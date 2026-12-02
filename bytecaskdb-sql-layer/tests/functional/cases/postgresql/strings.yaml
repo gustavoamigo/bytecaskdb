@@ -527,7 +527,7 @@
   teardown:
     - DROP TABLE t
 
-- name: a CHAR(n) compared with a VARCHAR is compared as text, the CHAR's spaces cut
+- name: a CHAR(n) compared with a VARCHAR is compared as bpchar, the spaces of both cut
   features: [E021-10, pg:char]
   ordered: true
   setup:
@@ -544,7 +544,7 @@
       rowcount: 1
     - sql: SELECT id, c = v FROM t WHERE id >= $1 ORDER BY id
       params: [0]
-      expected: [[1, false], [2, true], [3, false]]
+      expected: [[1, false], [2, true], [3, true]]
   teardown:
     - DROP TABLE t
 

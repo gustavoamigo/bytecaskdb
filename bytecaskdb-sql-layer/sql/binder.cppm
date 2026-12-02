@@ -4639,7 +4639,28 @@ public:
       }
     }
     if (is_number(l.type)) rescalable(l, r, std::max(decimal_scale(l.type), decimal_scale(r.type)), pos);
+    if (l.type.kind == SqlKind::Char && bpchar_operand(rhs, r)) r = trailing_spaces_cut(std::move(r));
+    if (r.type.kind == SqlKind::Char && bpchar_operand(lhs, l)) l = trailing_spaces_cut(std::move(l));
     return strict_null(logical::compare(op, std::move(l), std::move(r)));
+  }
+
+  // An operand PostgreSQL compares with a CHAR(n) as bpchar, ignoring the
+  // trailing spaces of both: a VARCHAR(n) value, a ::varchar cast (which
+  // the layer types as text), or an untyped literal. A TEXT operand
+  // compares as text, its spaces counting. A VARCHAR column of no length is
+  // stored as TEXT and compares as one (docs/types_design.md, *CHAR(n)*).
+  static auto bpchar_operand(const ast::Expr& written, const logical::Expr& bound) -> bool {
+    return bound.type.kind == SqlKind::Varchar || (written.kind == ast::Expr::Kind::Cast && written.cast_type == "varchar") ||
+           (is_constant(written) && fold(written).unknown);
+  }
+
+  // v without its trailing spaces, as bpchar compares it: a CHAR(n)'s value
+  // is stored without them, so the two then compare as bytes.
+  static auto trailing_spaces_cut(logical::Expr v) -> logical::Expr {
+    auto out = logical::expr(logical::Expr::Kind::TextFn, SqlType{SqlKind::Text});
+    out.text = logical::Expr::Text::Rtrim;
+    out.args.push_back(std::move(v));
+    return out;
   }
 
   // AND, OR and NOT of BOOLEAN operands (42804 otherwise).
@@ -5704,6 +5725,8 @@ public:
     if (col->kind == ast::Expr::Kind::Column && rhs->kind == ast::Expr::Kind::Column) {
       auto [lt, lc] = resolve(*col);
       auto [rt, rc] = resolve(*rhs);
+      // A CHAR(n) with a VARCHAR compares as bpchar, a filter of values.
+      if (bpchar_pair(lc->sql, rc->sql)) return compared_values(w, resolve);
       if (lt->id != rt->id) return joined_compare(op, written_op(w, op), lt->id, *lc, rt->id, *rc, w.pos);
       return columns_compare(w, op, lt->id, *lc, *rc);
     }
@@ -5833,15 +5856,17 @@ public:
       auto first = std::min<std::size_t>(w.on_from, end);
       auto visible = rels.subspan(first, end - first);
       Hidden hidden{rels.first(first), written.first(first)};
-      if (w.kind == ast::Compare::Kind::Compare && w.lhs.kind == ast::Expr::Kind::Column &&
-          w.rhs.kind == ast::Expr::Kind::Column) {
-        out.push_back(join_on(visible, w, hidden));
-        continue;
-      }
       Resolve resolve = [&](const ast::Expr& e) -> std::pair<const Table*, const Column*> {
         auto [side, col] = column(visible, e, hidden);
         return {visible[side], col};
       };
+      // A CHAR(n) with a VARCHAR compares as bpchar, a filter of values
+      // (compare), never a key.
+      if (w.kind == ast::Compare::Kind::Compare && w.lhs.kind == ast::Expr::Kind::Column &&
+          w.rhs.kind == ast::Expr::Kind::Column && !bpchar_pair(resolve(w.lhs).second->sql, resolve(w.rhs).second->sql)) {
+        out.push_back(join_on(visible, w, hidden));
+        continue;
+      }
       out.push_back(predicate(w, resolve));
     }
     return out;
@@ -5863,8 +5888,8 @@ public:
   // integer with a float, which compares as float8, as PostgreSQL casts the
   // integer. Two DECIMALs of different scales, or a DECIMAL with another
   // number, are not supported yet: the comparison does not rescale. Nor is
-  // a CHAR(n) with a VARCHAR, which PostgreSQL compares as bpchar, its
-  // trailing spaces ignored on both sides, nor a date with a timestamp. A
+  // a date with a timestamp. A CHAR(n) with a VARCHAR never comes here: it
+  // compares as bpchar, a filter of values (compared_values). A
   // pair PostgreSQL has no operator for is 42883, named in the order written.
   static auto columns_compare(const ast::Compare& w, ast::Compare::Op op, std::uint32_t table, const Column& lc,
                               const Column& rc) -> logical::Expr {
@@ -5920,8 +5945,8 @@ public:
   // l.lc <op> r.rc, columns of one SQL type: a pair PostgreSQL has no
   // operator for is its 42883 (no_operator, the operator as written); two
   // of different types it does compare are refused (docs/frontend_design.md,
-  // *Known differences*, #823), and a CHAR(n) with a VARCHAR (bpchar_pair)
-  // is not supported yet.
+  // *Known differences*, #823), and a CHAR(n) with a VARCHAR (bpchar_pair),
+  // which only USING and NATURAL bring here, is not supported yet.
   static auto joined_compare(ast::Compare::Op op, std::string_view written, std::uint32_t l, const Column& lc,
                              std::uint32_t r, const Column& rc, std::int32_t pos) -> logical::Expr {
     no_operator(lc.sql, written, rc.sql, pos);
@@ -7251,18 +7276,18 @@ public:
     }
     auto constant = is_constant(*rhs);
     // A text constant (a ::text cast, ||, lower()) beside a CHAR value:
-    // PostgreSQL casts the CHAR to text, so trailing spaces count, where a
-    // comparison as the CHAR's type would drop them. The WHERE compares it
-    // as values (compared_values); a HAVING has no such path, so it is
-    // refused rather than compared as a CHAR. A VARCHAR cast is folded as
-    // text but compared as the CHAR, as PostgreSQL's bpchar = bpchar is.
-    auto text_beside_char = [&](const Column& c) {
-      if (!constant || c.sql.kind != SqlKind::Char) return;
+    // PostgreSQL casts the CHAR to text, so the constant's trailing spaces
+    // count. The CHAR's value is stored without its own, so it is compared
+    // as bytes with the constant kept whole, as a TEXT. An untyped or
+    // VARCHAR constant (folded as text) is compared as the CHAR, cut as a
+    // literal is, as PostgreSQL's bpchar = bpchar is.
+    auto compared_as = [&](const Column& c) -> const Column& {
+      if (!constant || c.sql.kind != SqlKind::Char) return c;
       auto k = fold(*rhs);
       auto varchar = rhs->kind == ast::Expr::Kind::Cast && rhs->cast_type == "varchar";
-      if (!k.unknown && k.type.kind == SqlKind::Text && !varchar) {
-        not_supported("HAVING comparing a CHAR(n) column, or MIN or MAX of one, with a text value", w.pos);
-      }
+      if (k.unknown || k.type.kind != SqlKind::Text || varchar) return c;
+      synthetic_.push_back(Column{0, c.name, SqlType{SqlKind::Text}, PhysType::Bytes, true, {}});
+      return synthetic_.back();
     };
     // An expression key written alike: the group's value of it, compared as
     // a value of the key's type.
@@ -7285,8 +7310,10 @@ public:
     if (lhs->kind == ast::Expr::Kind::Column) {
       auto [t, c] = resolve(*lhs);
       auto g = grouped(*t, *c, lhs->pos);
-      text_beside_char(*c);
-      if (constant) return logical::compare(op, std::move(g), fixed(coerce(fold(*rhs), *c, false, op_text(op)), c->sql));
+      if (constant) {
+        const auto& as = compared_as(*c);
+        return logical::compare(op, std::move(g), fixed(coerce(fold(*rhs), as, false, op_text(op)), as.sql));
+      }
       auto sql = having_param(rhs->param, c->type, rhs->pos, *c, t->id);
       return logical::compare(op, std::move(g), logical::param(rhs->param, sql));
     }
@@ -7314,9 +7341,9 @@ public:
       synthetic_.push_back(Column{0, agg.name, agg.expr.type, phys, true, {}});
       as = &synthetic_.back();
     }
-    text_beside_char(*as);
     if (constant) {
-      return logical::compare(op, std::move(agg.expr), fixed(coerce(fold(*rhs), *as, false, op_text(op)), as->sql));
+      const auto& to = compared_as(*as);
+      return logical::compare(op, std::move(agg.expr), fixed(coerce(fold(*rhs), to, false, op_text(op)), to.sql));
     }
     auto sql = having_param(rhs->param, phys, rhs->pos, *as, table_id);
     return logical::compare(op, std::move(agg.expr), logical::param(rhs->param, sql));
