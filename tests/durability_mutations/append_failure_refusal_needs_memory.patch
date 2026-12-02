@@ -1,7 +1,9 @@
 A failed append whose degraded state cannot be published, for want of memory,
 leaves the engine writable, so the next write is appended after the chunks the
-failed one wrote and is lost on reopen. Reverts #583.
-Guarded-by: "alloc sweep: apply_batch"
+failed one wrote and is lost on reopen. Reverts #583. Since #517 running out
+of memory no longer fails an append between chunks, so an I/O failure after
+the first chunk is what reaches this handler.
+Guarded-by: "alloc sweep: apply_batch whose append fails after its first chunk"
 
 diff --git a/bytecaskdb/db_commit.cpp b/bytecaskdb/db_commit.cpp
 index 4093733..b0df3a2 100644

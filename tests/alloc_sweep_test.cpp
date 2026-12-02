@@ -1836,8 +1836,8 @@ TEST_CASE("alloc sweep: a parcel held whole is freed in part when the head "
 // threw with the earlier chunks in the file and the logical end past them
 // (#517). Each run is on a fresh thread, whose scratch buffer, pieces and
 // iovecs start empty, and the chunks grow: the second copies more bytes than
-// the first, the third has out-of-line values and so more iovecs, so on
-// main they each allocated after the first chunk was written. No DB runs
+// the first, the third has out-of-line values and so more iovecs, so before
+// #517 they each allocated after the first chunk was written. No DB runs
 // here, so the process-wide count is append_entries' alone.
 TEST_CASE("alloc sweep: an append that throws for want of memory has "
           "written nothing",
@@ -1864,8 +1864,9 @@ TEST_CASE("alloc sweep: an append that throws for want of memory has "
                        to_bytes(values[i])});
   REQUIRE(bytecask::test_writev_limits.entries == 2);
 
-  const auto dir = std::filesystem::temp_directory_path();
-  const auto name = std::format("bc_alloc_sweep_append_{}", ::getpid());
+  TempDir td;
+  const auto &dir = td.path;
+  const std::string name = "append";
   const auto path = dir / (name + ".data");
   long threw = 0;
   for (long n = 1;; ++n) {
@@ -1878,15 +1879,21 @@ TEST_CASE("alloc sweep: an append that throws for want of memory has "
     std::vector<bytecask::Offset> offsets(entries.size());
     bool fired = false;
     bool failed = false;
+    // Anything but bad_alloc is carried back to this thread: escaping the
+    // worker would end the process instead of failing the test.
+    std::exception_ptr other;
     std::thread{[&] {
       ScopedAllocFaults faults{n, true};
       try {
         file->append_entries(entries, offsets, kScratchBytes);
       } catch (const std::bad_alloc &) {
         failed = true;
+      } catch (...) {
+        other = std::current_exception();
       }
       fired = faults.report().fired;
     }}.join();
+    if (other) std::rethrow_exception(other);
     if (failed) {
       ++threw;
       CHECK(file->size() == 0);
@@ -1899,7 +1906,6 @@ TEST_CASE("alloc sweep: an append that throws for want of memory has "
     file.reset();
     if (!fired) break;
   }
-  std::filesystem::remove(path);
   // The sweep reached append_entries' allocations.
   CHECK(threw > 0);
 }
