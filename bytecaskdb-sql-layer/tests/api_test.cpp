@@ -4423,6 +4423,13 @@ TEST_CASE("embedded API: a CHAR(n) column ignores trailing spaces and is returne
     CHECK(text(*db, "SELECT id FROM t WHERE v = a OR id = 4 ORDER BY id") == V{"1", "4"});
     CHECK(text(*db, "SELECT x.id FROM t x, t y WHERE x.a = y.v ORDER BY x.id") == V{"1", "3", "9"});
     CHECK(text(*db, "SELECT x.id FROM t x JOIN t y ON y.v = x.a ORDER BY x.id") == V{"1", "3", "9"});
+    CHECK(db->execute("SELECT a = NULL::varchar FROM t WHERE id = 1").rows == Grid{{kNull}});
+    // A WHERE's CHAR(n) column against a VARCHAR subquery is not taken yet
+    // (42601); the select list compares the subquery's value as bpchar.
+    CHECK(state(*db, "SELECT id FROM t WHERE a = (SELECT v FROM t WHERE id = 1)") == "42601");
+    CHECK(state(*db, "SELECT id FROM t WHERE a IN (SELECT v FROM t)") == "42601");
+    CHECK(state(*db, "SELECT id FROM t WHERE a = (SELECT 'ab '::varchar)") == "42601");
+    CHECK(text(*db, "SELECT a = (SELECT v FROM t WHERE id = 1) FROM t WHERE id = 1") == V{"t"});
     (void)db->execute("UPDATE t SET v = 'ab' WHERE id = 1");
     CHECK(text(*db, "SELECT a = v FROM t WHERE id = 1") == V{"t"});
     // HAVING on a CHAR beside a text constant compares as text (#909): the

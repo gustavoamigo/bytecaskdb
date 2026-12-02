@@ -4655,12 +4655,13 @@ public:
   }
 
   // v without its trailing spaces, as bpchar compares it: a CHAR(n)'s value
-  // is stored without them, so the two then compare as bytes.
-  static auto trailing_spaces_cut(logical::Expr v) -> logical::Expr {
+  // is stored without them, so the two then compare as bytes. Strict: of a
+  // NULL constant it is the NULL constant, so the comparison still folds.
+  auto trailing_spaces_cut(logical::Expr v) -> logical::Expr {
     auto out = logical::expr(logical::Expr::Kind::TextFn, SqlType{SqlKind::Text});
     out.text = logical::Expr::Text::Rtrim;
     out.args.push_back(std::move(v));
-    return out;
+    return strict_null(std::move(out));
   }
 
   // AND, OR and NOT of BOOLEAN operands (42804 otherwise).
