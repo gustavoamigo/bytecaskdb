@@ -320,6 +320,16 @@ class HistoryCheckTest(unittest.TestCase):
         self.assertTrue(any("not shown to reach write skew" in p
                             for p in problems), problems)
 
+    def test_a_chaos_episode_leaves_the_exposure_to_the_run(self):
+        # run_chaos.py checks each short episode's history without the
+        # exposure requirement and asks for one across the run.
+        history = self.base() + txn(10, 1, 20, {6: 2 << 32},
+                                    {6: [[6, version(2, 0)]]})
+        problems, summary = ric.history_check(history, "unguarded",
+                                              require_exposure=False)
+        self.assertEqual(problems, [])
+        self.assertEqual(summary["exposures"], 0)
+
     def test_a_scan_that_misses_a_live_key_fails(self):
         history = self.base() + txn(10, 1, 20, {6: 2 << 32},
                                     {5: [[6, version(2, 0)]]})
