@@ -1476,10 +1476,12 @@ TEST_CASE("binder: each refusal carries PostgreSQL's SQLSTATE", "[sql][binder][s
   CHECK(state("SELECT a.k FROM u a JOIN u b ON a.ts > b.tm OR a.k = b.k") == "42883");
   CHECK(state("SELECT k FROM t JOIN u USING (qty)") == "bound");
   CHECK(state("SELECT a.k FROM u a JOIN u b ON a.qty = b.dbl") == "42601");
-  // A CHAR(n) with a VARCHAR, which PostgreSQL compares as bpchar: not yet, of one table or joined.
-  CHECK(state("SELECT k FROM w WHERE v = c") == "42601");
-  CHECK(state("SELECT a.k FROM w a JOIN w b ON a.v = b.c") == "42601");
-  CHECK(state("SELECT a.k FROM w a JOIN w b ON a.c = b.v OR a.k = b.k") == "42601");
+  // A CHAR(n) with a VARCHAR, which PostgreSQL compares as bpchar: a filter
+  // of values, in a WHERE and an ON; a USING of the two is not yet.
+  CHECK(state("SELECT k FROM w WHERE v = c") == "bound");
+  CHECK(state("SELECT a.k FROM w a, w b WHERE a.v = b.c") == "bound");
+  CHECK(state("SELECT a.k FROM w a JOIN w b ON a.v = b.c") == "bound");
+  CHECK(state("SELECT a.k FROM w a JOIN w b ON a.c = b.v OR a.k = b.k") == "bound");
   CHECK(state("SELECT k FROM w WHERE c = t AND v < t") == "bound");
   CHECK(state("CREATE TABLE u2 (k BIGINT PRIMARY KEY, v TIMESTAMPTZ)") == "bound");
   CHECK(state("CREATE TABLE u3 (k BIGINT PRIMARY KEY, v TIME WITH TIME ZONE, w TIMETZ(6), x TIME WITH TIME ZONE DEFAULT CURRENT_TIME)") ==
@@ -1619,13 +1621,19 @@ TEST_CASE("binder: MIN and MAX of text, varchar, name and a CHAR(n) column, type
   CHECK(state("SELECT k FROM m GROUP BY k HAVING max(ch) > $1") == "42601 a parameter compared with a CHAR(n) column is not supported yet");
   CHECK(state("SELECT k FROM m GROUP BY k HAVING max(ch) > 'a'") == "bound");
   // PostgreSQL compares a CHAR beside a text constant as text, trailing
-  // spaces counting; a HAVING has no such comparison, so it is refused
-  // rather than compared as the CHAR. A varchar constant compares as the CHAR.
-  CHECK(state("SELECT k FROM m GROUP BY k HAVING max(ch) = ' '::text") ==
-        "0A000 HAVING comparing a CHAR(n) column, or MIN or MAX of one, with a text value is not supported yet");
-  CHECK(state("SELECT k FROM m GROUP BY k HAVING min(ch) < 'a' || ''").starts_with("0A000 "));
-  CHECK(state("SELECT ch FROM m GROUP BY ch HAVING ch = ' '::text").starts_with("0A000 "));
-  CHECK(state("SELECT k FROM m GROUP BY k HAVING max(ch) = 'ab '::varchar") == "bound");
+  // spaces counting: the constant is kept whole, a TEXT. A varchar or
+  // untyped constant compares as the CHAR, its spaces cut.
+  auto having_constant = [&](std::string_view sql) {
+    auto b = bind_sql(cat, std::string{sql});
+    const auto& f = get<logical::Filter>(b);
+    REQUIRE(f.conjuncts.size() == 1);
+    return f.conjuncts[0].args.at(1).type;
+  };
+  CHECK(having_constant("SELECT k FROM m GROUP BY k HAVING max(ch) = ' '::text") == SqlType{SqlKind::Text});
+  CHECK(having_constant("SELECT k FROM m GROUP BY k HAVING min(ch) < 'a' || ''") == SqlType{SqlKind::Text});
+  CHECK(having_constant("SELECT ch FROM m GROUP BY ch HAVING ch = ' '::text") == SqlType{SqlKind::Text});
+  CHECK(having_constant("SELECT k FROM m GROUP BY k HAVING max(ch) = 'ab '::varchar").kind == SqlKind::Char);
+  CHECK(having_constant("SELECT k FROM m GROUP BY k HAVING max(ch) = 'ab '").kind == SqlKind::Char);
   // PostgreSQL's 42883 for what it has no aggregate of, at the call.
   CHECK(rejected(cat, "SELECT max(b) FROM m") == std::pair<std::string, std::int32_t>{"function max(bytea) does not exist", 7});
   CHECK(state("SELECT min(j) FROM m") == "42883 function min(jsonb) does not exist");

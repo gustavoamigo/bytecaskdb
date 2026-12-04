@@ -4409,14 +4409,36 @@ TEST_CASE("embedded API: a CHAR(n) column ignores trailing spaces and is returne
     CHECK(text(*db, "SELECT id FROM t WHERE a = lower('AB ')").empty());
     CHECK(text(*db, "SELECT id FROM t WHERE a = 'ab' || '' ORDER BY id") == V{"1", "3", "9"});
     CHECK(text(*db, "SELECT id FROM t WHERE a = 'ab '::varchar ORDER BY id") == V{"1", "3", "9"});
-    // Two CHARs compare without their spaces; a CHAR with a VARCHAR as text,
-    // the CHAR's spaces cut and the VARCHAR's kept.
+    // Two CHARs compare without their spaces; a CHAR with a VARCHAR as
+    // bpchar, the spaces of both cut (#900); with a TEXT as text, the
+    // CHAR's spaces cut and the TEXT's kept.
     CHECK(text(*db, "SELECT a = b FROM t WHERE id = 4") == V{"f"});
-    CHECK(text(*db, "SELECT a = v FROM t WHERE id = 1") == V{"f"});
+    CHECK(db->execute("SELECT a = v, v = a, a < v FROM t WHERE id = 1").rows == Grid{{Value{true}, Value{true}, Value{false}}});
     CHECK(text(*db, "SELECT a = v FROM t WHERE id = 3") == V{"f"});
-    CHECK(text(*db, "SELECT a = v FROM t WHERE id = 9") == V{"f"});
+    CHECK(text(*db, "SELECT a = 'ab '::varchar FROM t WHERE id = 1") == V{"t"});
+    CHECK(text(*db, "SELECT 'ab   '::varchar = a FROM t WHERE id = 1") == V{"t"});
+    CHECK(text(*db, "SELECT a = 'ab '::text FROM t WHERE id = 1") == V{"f"});
+    CHECK(text(*db, "SELECT a = 'ab ' FROM t WHERE id = 1") == V{"t"});
+    CHECK(text(*db, "SELECT id FROM t WHERE a = v") == V{"1"});
+    CHECK(text(*db, "SELECT id FROM t WHERE v = a OR id = 4 ORDER BY id") == V{"1", "4"});
+    CHECK(text(*db, "SELECT x.id FROM t x, t y WHERE x.a = y.v ORDER BY x.id") == V{"1", "3", "9"});
+    CHECK(text(*db, "SELECT x.id FROM t x JOIN t y ON y.v = x.a ORDER BY x.id") == V{"1", "3", "9"});
+    CHECK(db->execute("SELECT a = NULL::varchar FROM t WHERE id = 1").rows == Grid{{kNull}});
+    // A WHERE's CHAR(n) column against a VARCHAR subquery is not taken yet
+    // (42601); the select list compares the subquery's value as bpchar.
+    CHECK(state(*db, "SELECT id FROM t WHERE a = (SELECT v FROM t WHERE id = 1)") == "42601");
+    CHECK(state(*db, "SELECT id FROM t WHERE a IN (SELECT v FROM t)") == "42601");
+    CHECK(state(*db, "SELECT id FROM t WHERE a = (SELECT 'ab '::varchar)") == "42601");
+    CHECK(text(*db, "SELECT a = (SELECT v FROM t WHERE id = 1) FROM t WHERE id = 1") == V{"t"});
     (void)db->execute("UPDATE t SET v = 'ab' WHERE id = 1");
     CHECK(text(*db, "SELECT a = v FROM t WHERE id = 1") == V{"t"});
+    // HAVING on a CHAR beside a text constant compares as text (#909): the
+    // constant's trailing spaces count.
+    CHECK(text(*db, "SELECT a FROM t WHERE id < 5 GROUP BY a HAVING a = 'ab '::text").empty());
+    CHECK(text(*db, "SELECT a FROM t WHERE id < 5 GROUP BY a HAVING a = 'ab'::text") == V{"ab   "});
+    CHECK(text(*db, "SELECT a FROM t WHERE id < 5 GROUP BY a HAVING a = 'ab '::varchar") == V{"ab   "});
+    CHECK(text(*db, "SELECT max(a) FROM t HAVING max(a) > 'é' || ''").empty());
+    CHECK(text(*db, "SELECT min(a) FROM t HAVING min(a) < 'ab ' || ''") == V{"ab   "});
     CHECK(text(*db, "SELECT DISTINCT a FROM t ORDER BY a") == V{"ab   ", "abcde", "é    "});
     CHECK(state(*db, "UPDATE t SET a = $1 WHERE id = 1", {bytes("z  ")}) == "ok");
     CHECK(text(*db, "SELECT a FROM t WHERE id = 1") == V{"z    "});

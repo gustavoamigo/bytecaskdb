@@ -317,6 +317,25 @@
   teardown:
     - DROP TABLE wc
 
+- name: a CHAR(n) compared with a VARCHAR compares as bpchar
+  features: [E021-01, E021-02]
+  # PostgreSQL resolves bpchar = varchar as bpchar = bpchar: the trailing
+  # spaces of both are ignored, in a select list as in a WHERE
+  setup:
+    - CREATE TABLE wv (id INTEGER PRIMARY KEY, ch CHAR(5), v VARCHAR(8))
+    - INSERT INTO wv VALUES (1, 'ab', 'ab '), (2, 'ab', 'a'), (3, 'x', 'x  ')
+  steps:
+    - sql: SELECT id, ch = 'ab '::varchar, 'ab   '::varchar = ch, ch = 'ab '::text FROM wv ORDER BY id
+      expected: [[1, true, true, false], [2, true, true, false], [3, false, false, false]]
+    - sql: SELECT id, ch = v, v = ch, ch < v FROM wv ORDER BY id
+      expected: [[1, true, true, false], [2, false, false, false], [3, true, true, false]]
+    - sql: SELECT id FROM wv WHERE ch = v ORDER BY id
+      expected: [[1], [3]]
+    - sql: SELECT a.id, b.id FROM wv a, wv b WHERE a.ch = b.v ORDER BY a.id, b.id
+      expected: [[1, 1], [2, 1], [3, 3]]
+  teardown:
+    - DROP TABLE wv
+
 - name: a conjunct testing a correlated subquery keeps its written place
   features: [E061-08, E061-01]
   setup:

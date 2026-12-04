@@ -508,10 +508,10 @@ evaluated on each row a plan reads, never a key's bound.
   scale 0 with a `BIGINT`), two integers of any width, two floats, or an
   integer with a `REAL` or `DOUBLE PRECISION`, compared as float8 as
   PostgreSQL casts the integer: a `BIGINT` past 2^53 rounds, NaN is above
-  every number. Not yet (42601): a `DECIMAL` with another scale or another
-  number (the comparison does not rescale), a `CHAR(n)` with a `VARCHAR`
-  (PostgreSQL compares those as bpchar, both sides' trailing spaces
-  ignored), a `DATE` with a timestamp of either kind, a `TIMESTAMP` with
+  every number. A `CHAR(n)` with a `VARCHAR` is a filter of values
+  (`compared_values`), compared as PostgreSQL's bpchar, both sides'
+  trailing spaces ignored (#900). Not yet (42601): a `DECIMAL` with another scale or another
+  number (the comparison does not rescale), a `DATE` with a timestamp of either kind, a `TIMESTAMP` with
   a `TIMESTAMPTZ`. A pair PostgreSQL has no operator for is its 42883,
   `operator does not exist: text = integer`, the operator as written.
 - **A boolean constant:** `TRUE`, `FALSE` or `NULL` as a conjunct of a
@@ -1373,10 +1373,8 @@ That includes:
   another string type's values (0A000, *NAME*);
 - `MIN` and `MAX` of a `CHAR`-typed expression; of a `CHAR(n)` column in a
   scalar subquery's value other than compared with a column, in a derived
-  relation or in `CREATE TABLE AS`, where its padding to `n` is lost; and
-  a `HAVING` comparing `MIN` or `MAX` of a `CHAR(n)`, or a grouped
-  `CHAR(n)` column, with a text value, which PostgreSQL compares as text,
-  trailing spaces counting (0A000, *MIN and MAX of text*, #904);
+  relation or in `CREATE TABLE AS`, where its padding to `n` is lost
+  (0A000, *MIN and MAX of text*, #904);
 - a cast to `VARCHAR(n)` or `CHAR(n)`, and of a float to text (42601,
   #907); a cast of a `CHAR(n)` to other than a string type (0A000); a cast
   to or from `NUMERIC` of no precision but jsonb to it and it to text or
@@ -3140,12 +3138,14 @@ As built (M1):
   of a `CHAR(n)`'s, `$n` is refused as beside a `CHAR(n)` column (42601),
   and a constant is folded as for the column. A text constant (`' '::text`,
   `||`, `lower()`) beside a `CHAR(n)`'s `MIN` or `MAX`, or a grouped
-  `CHAR(n)` column, is 0A000: PostgreSQL resolves `text = text`, so
-  trailing spaces count, and a `HAVING` has no path that compares the
-  `CHAR` value as text (a `WHERE` does, `compared_values`). A `varchar`
-  constant compares as the `CHAR`, as PostgreSQL's `bpchar = bpchar`. The
-  grouped column's case was a wrong result before M1 (`HAVING c = ' '::text`
-  kept groups PostgreSQL drops).
+  `CHAR(n)` column, compares as text, as PostgreSQL resolves `text = text`:
+  the constant is kept whole, a `TEXT`, and compared as bytes with the
+  `CHAR`'s value, which is stored without its trailing spaces
+  (`having_conjunct`'s `compared_as`; M1 refused it with 0A000 until #909).
+  An untyped or `varchar` constant compares as the `CHAR`, cut as a
+  literal is, as PostgreSQL's `bpchar = bpchar`. The grouped column's case
+  was a wrong result before M1 (`HAVING c = ' '::text` kept groups
+  PostgreSQL drops).
 - Every 42883 refusal of an aggregate's argument type now has PG's message
   and HINT (`function avg(date) does not exist`), not only jsonb's.
 
@@ -3647,9 +3647,9 @@ fail on them.
 - **Comparing columns of two tables of different SQL types is refused,**
   in a `WHERE` and in a join, where PostgreSQL casts one to the other's
   (42601; a pair PostgreSQL has no operator for is its 42883). One key
-  encoding serves each join comparison. A `CHAR(n)` with a `VARCHAR` is
-  refused too, in a join and in one table: PostgreSQL compares the two as
-  bpchar. Two columns of one table compare across the numeric types above
+  encoding serves each join comparison. A `CHAR(n)` with a `VARCHAR` by
+  `USING` or `NATURAL` is refused too: PostgreSQL compares the two as
+  bpchar. In a `WHERE` or an `ON` the pair is a filter, compared as bpchar. Two columns of one table compare across the numeric types above
   (*`WHERE`*); joining them is #823. TPROC-C compares columns of one type
   only.
 - **A prepared statement's fixed parameter type that PostgreSQL would

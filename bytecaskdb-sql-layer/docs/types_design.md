@@ -184,11 +184,17 @@ are PostgreSQL's:
 - `'ab'` and `'ab   '` are one value: they compare equal, group, sort and
   `DISTINCT` together, and compare as the shorter run of the other's
   characters. Two `CHAR`s of different `n` compare the same way.
-- A `CHAR(n)` beside a `TEXT` column compares as text with the `CHAR`'s spaces cut and the other's kept, as PostgreSQL's
+- A `CHAR(n)` beside a `TEXT` value compares as text with the `CHAR`'s spaces cut and the other's kept, as PostgreSQL's
   implicit cast does: `CHAR(10)` `'foo'` equals `TEXT` `'foo'` and differs
-  from `'foo '`. Beside a `VARCHAR` column PostgreSQL compares the two as
-  `bpchar`, the `VARCHAR`'s trailing spaces ignored too, so the layer
-  refuses that pair (below).
+  from `'foo '`. Beside a `VARCHAR` PostgreSQL compares the two as
+  `bpchar`, the `VARCHAR`'s trailing spaces ignored too: the binder cuts
+  them (`Binder::compare_values`, an `rtrim` of the `VARCHAR` operand), so
+  `ch = 'ab '::varchar` is true of `'ab'` (#900), in a select list, a
+  `WHERE` and an `ON`, where the pair is a filter, never a key. So is an
+  untyped literal's. A `VARCHAR` is a
+  `VARCHAR(n)` value or a `::varchar` cast; a `VARCHAR` column of no length
+  is stored as `TEXT` and compares as one, where PostgreSQL's compares as
+  `bpchar`.
 - A value of more than `n` code points is cut when the excess is only
   spaces and refused otherwise (22001, `value too long for type
   character(n)`). This is PostgreSQL's rule; `VARCHAR(n)` refuses both.
@@ -206,9 +212,9 @@ Refused with a message, each for a reason:
 - **A parameter compared with a `CHAR(n)` column** (42601), for the same
   reason: a constant is cut when the statement is bound, a parameter would
   have to be cut at run time. A parameter that is only assigned works.
-- **A `CHAR(n)` column compared with a `VARCHAR` column** (42601), in one
-  table or a join: PostgreSQL's `bpchar` comparison ignores the `VARCHAR`'s
-  trailing spaces, which the layer stores.
+- **A `CHAR(n)` column and a `VARCHAR` column joined by `USING` or
+  `NATURAL`** (42601): one key encoding serves that join, and the
+  `VARCHAR`'s stored trailing spaces would have to be cut.
 - **A cast to `CHAR(n)`, `LIKE` on a `CHAR(n)`** (PostgreSQL's `bpchar`
   `LIKE` keeps the padding significant, which stored values do not),
   and **a set operation** that meets one and a different type.

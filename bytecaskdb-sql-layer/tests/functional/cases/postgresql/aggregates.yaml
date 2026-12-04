@@ -653,9 +653,7 @@
 
 - name: HAVING on MIN or MAX of a CHAR(n) beside a text constant compares as text
   features: [E091-03, E091-04]
-  # PostgreSQL casts the CHAR to text, so trailing spaces count; the layer
-  # refuses it (0A000) rather than compare as the CHAR
-  unimplemented: true
+  # PostgreSQL casts the CHAR to text, so the constant's trailing spaces count
   setup:
     - CREATE TABLE mch (id INTEGER PRIMARY KEY, g INTEGER, c CHAR(4))
     - INSERT INTO mch VALUES (1, 1, 'a'), (2, 1, 'ab'), (3, 2, NULL), (4, 2, '  '), (5, 3, '')
