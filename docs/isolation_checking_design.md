@@ -125,6 +125,9 @@ every read and scan is held to that map:
   value the key has held: reading a value the order never held is a
   violation, not an exposure. At least one transaction has to have read a
   state behind its own, or the run is not shown to reach write skew at all.
+  `run_isolation_check.py` asks it of every round's history. A chaos
+  episode's faults can end it after a few hundred transactions, too few to
+  be sure of one, so `run_chaos.py` asks it of the whole run instead.
 
 A final read, taken after every client stopped, is held to the end of the
 replayed order. This is what catches a write that was acknowledged and then

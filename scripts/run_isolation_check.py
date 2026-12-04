@@ -362,7 +362,8 @@ class RangeModel:
             self.state[k] = v
 
 
-def history_check(history: list[dict], config: str) -> tuple[list[str], dict]:
+def history_check(history: list[dict], config: str,
+                  require_exposure: bool = True) -> tuple[list[str], dict]:
     """Replays a range history against the commit order the engine
     enforced (#302), and returns the violations and a summary.
 
@@ -586,7 +587,10 @@ def history_check(history: list[dict], config: str) -> tuple[list[str], dict]:
         "reads": sum(len(c.reads()) for c in committed),
         "exposures": exposures,
     }
-    if config == "unguarded" and exposures == 0:
+    # A chaos episode may commit only a few hundred transactions before its
+    # faults end it, too few to be sure of one exposure; the rig asks for one
+    # across its whole run instead (require_exposure=False).
+    if config == "unguarded" and exposures == 0 and require_exposure:
         problems.append(
             "unguarded: no read or scan saw a state behind its own commit; "
             "the run is not shown to reach write skew")

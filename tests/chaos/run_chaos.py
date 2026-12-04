@@ -651,7 +651,9 @@ class Rig:
             # The range workload has no list-append model: the script's
             # history checker replays the commit order instead.
             problems, summary_range = ISOLATION.history_check(
-                history, self.args.config)
+                history, self.args.config, require_exposure=False)
+            self.totals["exposures"] = (self.totals.get("exposures", 0)
+                                        + summary_range["exposures"])
             if problems:
                 raise Failure("history check: " + "; ".join(problems[:5]))
             verdict = (f"history clean ({summary_range['committed']} committed, "
@@ -777,6 +779,13 @@ class Rig:
                 shutil.rmtree(ep_dir)
                 state.unlink(missing_ok=True)
                 episode += 1
+            if (a.workload == "elle" and a.elle_workload == "range"
+                    and a.config == "unguarded" and lives_run
+                    and self.totals.get("exposures", 0) == 0):
+                print(f"FAIL ({a.config}): no read or scan in any episode saw "
+                      f"a state behind its own commit; the run is not shown "
+                      f"to reach write skew", file=sys.stderr)
+                return 1
             fs_stats = self.ctl("stats")
             print(f"PASS {lives_run} lives in {time.monotonic() - started:.0f}s: "
                   f"{json.dumps(self.totals)}")
