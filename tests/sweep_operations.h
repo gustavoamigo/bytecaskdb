@@ -520,6 +520,25 @@ inline void promote_after_retry(Operation &op) {
   };
 }
 
+// The batch is written in chunks (two entries each in test builds), and the
+// append fails before the second: the first is in the file and the logical
+// end past it, as an I/O error on a later chunk leaves them. The handler must
+// refuse writes, with or without the memory to say why, and resume() drop
+// the open batch. Running out of memory no longer reaches this state
+// (append_entries allocates before its first chunk, #517), so this is what
+// keeps the handler under the allocation sweep.
+inline auto apply_batch_failed_later_chunk_operation() -> Operation {
+  auto op = apply_batch_operation();
+  op.name = "apply_batch whose append fails after its first chunk";
+  op.io_fault = [] {
+    auto fi = std::make_unique<ScopedFaultInjector>("io_data_file_append");
+    // The first entry of the second chunk: BulkBegin and n0 are written.
+    fi->inj.fail_on_nth_match = 3;
+    return fi;
+  };
+  return op;
+}
+
 inline auto ingest_failed_append_operation() -> Operation {
   auto op = ingest_operation();
   op.name = "ingest whose append fails";

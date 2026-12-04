@@ -39,6 +39,8 @@
 #include <exception>
 #include <filesystem>
 #include <format>
+#include <fstream>
+#include <iterator>
 #include <functional>
 #include <map>
 #include <memory>
@@ -48,6 +50,7 @@
 #include <span>
 #include <string>
 #include <string_view>
+#include <thread>
 #include <vector>
 
 #include "alloc_faults.h"
@@ -68,6 +71,10 @@ import bytecask;
 import bytecask.blind_btree;
 import bytecask.btree;
 import bytecask.version_chain;
+import bytecask.buffer_pool;
+import bytecask.data_entry;
+import bytecask.data_file;
+import bytecask.types;
 
 #include "proof/invariants.h"
 #include "sweep_operations.h"
@@ -702,6 +709,12 @@ TEST_CASE("alloc sweep: del_range", "[alloc_sweep]") {
 
 TEST_CASE("alloc sweep: apply_batch", "[alloc_sweep]") {
   alloc_sweep(apply_batch_operation());
+}
+
+TEST_CASE("alloc sweep: apply_batch whose append fails after its first chunk",
+          "[alloc_sweep]") {
+  REQUIRE(bytecask::test_writev_limits.entries == 2);
+  alloc_sweep(apply_batch_failed_later_chunk_operation());
 }
 
 TEST_CASE("alloc sweep: apply_batch that splits what it changed",
@@ -1814,6 +1827,87 @@ TEST_CASE("alloc sweep: a parcel held whole is freed in part when the head "
   }
   // The sweep reached the parcel it is about.
   REQUIRE(held_whole > 0);
+}
+
+// CONTRACT.md, "Out of memory is a failure like any other": before anything
+// is appended, std::bad_alloc and nothing changed. append_entries writes a
+// batch in chunks (two entries each in test builds), so every allocation it
+// makes has to come before the first chunk is written: one between chunks
+// threw with the earlier chunks in the file and the logical end past them
+// (#517). Each run is on a fresh thread, whose scratch buffer, pieces and
+// iovecs start empty, and the chunks grow: the second copies more bytes than
+// the first, the third has out-of-line values and so more iovecs, so before
+// #517 they each allocated after the first chunk was written. No DB runs
+// here, so the process-wide count is append_entries' alone.
+TEST_CASE("alloc sweep: an append that throws for want of memory has "
+          "written nothing",
+          "[alloc_sweep]") {
+  const auto io_backend =
+      GENERATE(bytecask::IoBackend::Pread, bytecask::IoBackend::Mmap,
+               bytecask::IoBackend::BufferPool);
+  CAPTURE(static_cast<int>(io_backend));
+  constexpr std::size_t kScratchBytes = std::size_t{1} << 20;
+  auto pool = std::make_shared<bytecask::BufferPool>(
+      bytecask::BufferPoolOptions{.capacity_bytes = 8 << 20}, kScratchBytes);
+  constexpr std::uint32_t kFileId = 21;
+  pool->set_active_file(kFileId);
+
+  const std::vector<std::string> keys{"a", "b", "c", "d", "e", "f"};
+  const std::vector<std::string> values{
+      std::string(10, 'a'),   std::string(20, 'b'),
+      std::string(200, 'c'),  std::string(300, 'd'),
+      std::string(bytecask::kInlineValueBytes + 1, 'e'),
+      std::string(bytecask::kInlineValueBytes + 2, 'f')};
+  std::vector<bytecask::DataEntryView> entries;
+  for (std::size_t i = 0; i < keys.size(); ++i)
+    entries.push_back({i + 1, bytecask::EntryType::Put, to_bytes(keys[i]),
+                       to_bytes(values[i])});
+  REQUIRE(bytecask::test_writev_limits.entries == 2);
+
+  TempDir td;
+  const auto &dir = td.path;
+  const std::string name = "append";
+  const auto path = dir / (name + ".data");
+  long threw = 0;
+  for (long n = 1;; ++n) {
+    REQUIRE(n <= kMaxAllocations);
+    INFO("allocation " << n << " and every one after it failed");
+    std::filesystem::remove(path);
+    auto file = bytecask::createDataFileForWrite(
+        dir, name, ".data", 4 << 20, io_backend, pool,
+        bytecask::FileId::unpooled(kFileId));
+    std::vector<bytecask::Offset> offsets(entries.size());
+    bool fired = false;
+    bool failed = false;
+    // Anything but bad_alloc is carried back to this thread: escaping the
+    // worker would end the process instead of failing the test.
+    std::exception_ptr other;
+    std::thread{[&] {
+      ScopedAllocFaults faults{n, true};
+      try {
+        file->append_entries(entries, offsets, kScratchBytes);
+      } catch (const std::bad_alloc &) {
+        failed = true;
+      } catch (...) {
+        other = std::current_exception();
+      }
+      fired = faults.report().fired;
+    }}.join();
+    if (other) std::rethrow_exception(other);
+    if (failed) {
+      ++threw;
+      CHECK(file->size() == 0);
+      std::ifstream in{path, std::ios::binary};
+      const std::string bytes{std::istreambuf_iterator<char>{in}, {}};
+      CHECK(bytes.find_first_not_of('\0') == std::string::npos);
+    } else {
+      CHECK(file->size() > 0);
+    }
+    file.reset();
+    if (!fired) break;
+  }
+  // The sweep reached append_entries' allocations.
+  CHECK(threw > 0);
 }
 
 #else  // BYTECASK_NO_ALLOC_FAULTS

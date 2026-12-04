@@ -1,0 +1,28 @@
+append_entries reserves its buffer per chunk again, so an allocation that
+fails for a later chunk throws with the earlier chunks in the file and the
+logical end past them. Reverts #517.
+Guarded-by: "alloc sweep: an append that throws for want of memory has written nothing"
+
+diff --git a/bytecaskdb/data_file.cppm b/bytecaskdb/data_file.cppm
+index bd630ce..935a294 100644
+--- a/bytecaskdb/data_file.cppm
++++ b/bytecaskdb/data_file.cppm
+@@ -697,15 +697,12 @@ struct WritableFileOps {
+     }
+     // Exactly the largest chunk's bytes: within scratch_bytes, like each
+     // chunk.
+-    buf.reserve(most_inline);
+-    // An entry adds at most three pieces: a buffer run, an out-of-line
+-    // value and the run holding its CRC.
+-    pieces.reserve(3 * most_entries);
+-    iov.reserve(3 * most_entries);
++    (void)most_entries;
+ 
+     for (std::size_t base = 0; base < entries.size();) {
+-      const auto chunk_end = chunk_at(base).first;
++      const auto [chunk_end, chunk_inline] = chunk_at(base);
+       buf.clear();
++      buf.reserve(chunk_inline);
+       pieces.clear();
+ 
+       std::size_t total_bytes = 0;

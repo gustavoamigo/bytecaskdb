@@ -663,28 +663,49 @@ struct WritableFileOps {
                       kInlineValueBytes + kCrcSize <=
                   kMinThreadScratchBytes);
 
-    for (std::size_t base = 0; base < entries.size();) {
-      // At least one entry, so an entry larger than max_bytes still goes
-      // out; the largest one an engine can write is well under it. The chunk
-      // also ends before the bytes it copies pass scratch_bytes, so buf stays
-      // within it and is kept between commits (#384).
-      auto chunk_end = base;
-      std::size_t chunk_inline = 0;
+    // The chunk starting at base: where it ends, and the bytes it copies
+    // into buf. At least one entry, so an entry larger than max_bytes still
+    // goes out; the largest one an engine can write is well under it. The
+    // chunk also ends before the bytes it copies pass scratch_bytes, so buf
+    // stays within it and is kept between commits (#384).
+    const auto chunk_at = [&](std::size_t base) {
+      auto end = base;
+      std::size_t inline_total = 0;
       for (std::size_t chunk_bytes = 0;
-           chunk_end < entries.size() && chunk_end - base < max_entries;
-           ++chunk_end) {
-        const auto &e = entries[chunk_end];
+           end < entries.size() && end - base < max_entries; ++end) {
+        const auto &e = entries[end];
         chunk_bytes += record_bytes(e);
-        const auto next_inline = chunk_inline + inline_bytes(e);
-        if (chunk_end > base &&
+        const auto next_inline = inline_total + inline_bytes(e);
+        if (end > base &&
             (chunk_bytes > max_bytes || next_inline > scratch_bytes))
           break;
-        chunk_inline = next_inline;
+        inline_total = next_inline;
       }
+      return std::pair{end, inline_total};
+    };
+    // Every allocation comes before the first chunk is written: one that
+    // threw between chunks would leave the earlier chunks in the file and
+    // the logical end past them, behind an append that failed (#517). The
+    // largest chunk sizes the scratch, and no chunk grows it after.
+    std::size_t most_inline = 0;
+    std::size_t most_entries = 0;
+    for (std::size_t base = 0; base < entries.size();) {
+      const auto [end, inline_total] = chunk_at(base);
+      most_inline = std::max(most_inline, inline_total);
+      most_entries = std::max(most_entries, end - base);
+      base = end;
+    }
+    // Exactly the largest chunk's bytes: within scratch_bytes, like each
+    // chunk.
+    buf.reserve(most_inline);
+    // An entry adds at most three pieces: a buffer run, an out-of-line
+    // value and the run holding its CRC.
+    pieces.reserve(3 * most_entries);
+    iov.reserve(3 * most_entries);
+
+    for (std::size_t base = 0; base < entries.size();) {
+      const auto chunk_end = chunk_at(base).first;
       buf.clear();
-      // Exactly the chunk's bytes: growth inside it cannot carry the
-      // capacity past the limit.
-      buf.reserve(chunk_inline);
       pieces.clear();
 
       std::size_t total_bytes = 0;

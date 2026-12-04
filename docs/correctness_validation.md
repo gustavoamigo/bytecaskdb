@@ -2942,7 +2942,8 @@ A site whose break nothing has to catch says why instead.
 | `commit_appended`: a failed rotation `fdatasync` throws its own error | `alloc sweep: rotation-crossing write whose rotation fdatasync fails` | `commit_rotation_sync_failure_not_rethrown` | #623 |
 | `commit_appended`: a next file that cannot be created throws its own error | `alloc sweep: rotation-crossing write whose next file cannot be created` | `commit_rotation_failure_not_rethrown` | #623 |
 | `commit_appended`: a failed sync after the rotation throws its own error | `alloc sweep: rotation-crossing write whose sync after the rotation fails` | `commit_post_rotation_sync_failure_not_rethrown` | #623 |
-| `execute_group`: a failed append refuses writes when the degraded state cannot be published | `alloc sweep: apply_batch` | `append_failure_refusal_needs_memory` | #583 |
+| `execute_group`: a failed append refuses writes when the degraded state cannot be published | `alloc sweep: apply_batch whose append fails after its first chunk` | `append_failure_refusal_needs_memory` | #583 |
+| `append_entries`: every allocation comes before the first chunk is written, so running out of memory throws with nothing in the file | `alloc sweep: an append that throws for want of memory has written nothing` | `append_entries_allocates_between_chunks` | #517 |
 | `ingest`: a failed append throws its own error, and refuses writes, when the degraded state cannot be published | `alloc sweep: ingest whose append fails` | `ingest_append_failure_not_refused` | #618 |
 | `ingest`: a failed final `fdatasync` throws its own error | `alloc sweep: ingest whose fdatasync fails` | `ingest_sync_failure_not_rethrown` | #618 |
 | `ingest`: a failed rotation `fdatasync` throws its own error | `alloc sweep: ingest whose rotation fdatasync fails`, `refuse writes: ingest's post-loop rotation fdatasync fails` | `ingest_rotation_sync_failure_not_rethrown` | #618 |
