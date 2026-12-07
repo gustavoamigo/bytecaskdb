@@ -33,7 +33,8 @@ In:
 - `hammerdb/`: the driver script and the script that runs the gate.
 
 Out, each refused with a stated error rather than half-supported: SSL and
-GSSAPI encryption, every authentication method but trust, binary format,
+GSSAPI encryption, every authentication method but trust, binary format
+(but for parameters of text, varchar, bytea and jsonb),
 `COPY`, the function-call protocol, `SET`, `SHOW` and `RESET` of any
 parameter but the transaction modes' and `client_encoding`'s (*Run-time
 parameters*), SQL
@@ -1395,8 +1396,11 @@ No microbenchmarks: the gate's numbers are HammerDB's.
 
 ## Known differences from PostgreSQL
 
-- Parameter OIDs from the client are not used.
-- Binary format, for parameters and results, is `0A000`.
+- Parameter OIDs from the client are not used, but to read a binary jsonb
+  parameter the client typed json (OID 114) as json's form
+  (`jsonb_design.md`, stage 1b).
+- Binary format is `0A000` for results, and for parameters of any type but
+  text, varchar, bytea and jsonb (`jsonb_design.md`, stage 1b).
 - A compared or added `DECIMAL` parameter finer than its column's scale is
   `22P02`; `NaN` is `22003` (stored by PostgreSQL), and so is a compared
   NaN or infinity, parameter or constant (PostgreSQL compares it and

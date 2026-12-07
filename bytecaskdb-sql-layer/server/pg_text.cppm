@@ -38,6 +38,60 @@ using bytecask::sql::TextError;
   return sql::from_text(text, p.type, p.assigned_only);
 }
 
+// json's type OID: a client naming it sends jsonb's text without the
+// version byte.
+inline constexpr std::int32_t kJsonOid = 114;
+
+// A parameter in binary format (docs/jsonb_design.md, *Wire format*, stage
+// 1b): a text or varchar is its bytes, as textrecv reads them; a bytea its
+// bytes; a jsonb the version byte 1 and its text, or the text alone when the
+// client typed the parameter json (OID 114), as PostgreSQL 17's jsonb_recv
+// and json_recv read them. Any other type is 0A000.
+[[nodiscard]] inline auto from_binary(std::string_view bytes, const ParamInfo& p, std::int32_t client_oid) -> Value {
+  if (p.path) throw TextError("binary format is not supported for a parameter of type text[]", "0A000");
+  switch (p.type.kind) {
+    case SqlKind::Text:
+    case SqlKind::Varchar: return from_text(bytes, p);
+    case SqlKind::Bytea: {
+      constexpr std::string_view kHex = "0123456789abcdef";
+      std::string text = "\\x";
+      text.reserve(2 + 2 * bytes.size());
+      for (auto c : bytes) {
+        const auto b = static_cast<unsigned char>(c);
+        text.push_back(kHex[b >> 4]);
+        text.push_back(kHex[b & 0xF]);
+      }
+      return from_text(text, p);
+    }
+    case SqlKind::Jsonb: {
+      if (client_oid == kJsonOid) return from_text(bytes, p);
+      if (bytes.empty()) throw TextError("insufficient data left in message", "08P01");
+      if (bytes.front() != 1) {
+        throw TextError("unsupported jsonb version number " + std::to_string(static_cast<unsigned char>(bytes.front())),
+                        "XX000");
+      }
+      return from_text(bytes.substr(1), p);
+    }
+    case SqlKind::SmallInt:
+    case SqlKind::Integer:
+    case SqlKind::BigInt:
+    case SqlKind::Real:
+    case SqlKind::Double:
+    case SqlKind::Boolean:
+    case SqlKind::Char:
+    case SqlKind::Name:
+    case SqlKind::Decimal:
+    case SqlKind::Numeric:
+    case SqlKind::Timestamp:
+    case SqlKind::TimestampTz:
+    case SqlKind::Date:
+    case SqlKind::Time:
+    case SqlKind::TimeTz: break;
+  }
+  throw TextError("binary format is not supported for a parameter of this type: only text, varchar, bytea and jsonb",
+                  "0A000");
+}
+
 }  // namespace bytecask::sql::pg
 
 namespace bytecask::sql::pg {

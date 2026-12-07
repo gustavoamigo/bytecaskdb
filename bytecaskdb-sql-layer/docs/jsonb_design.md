@@ -13,7 +13,10 @@ revision 22). Stage 4 is built but for `json_build_array` and
 modification and construction (plan API revision 25). Stage 2 is built:
 comparison, order, groups, `DISTINCT` and set operations by the jsonb sort
 key (plan API revision 26). *Stages of jsonb* says what each built and how
-it differs from this design. Stages 1b, 1c, 5 and 6 are not built.
+it differs from this design. Stage 1b is built: binary-format parameters
+of text, varchar, bytea and jsonb (json's form for a parameter the client
+types json, OID 114), with PG 17's `jsonb_recv` errors. Stages 1c, 5 and
+6 are not built.
 
 This document covers PostgreSQL's `jsonb` type, and `json` where it is
 cheap: what the layer matches exactly, how a value is stored, the plan API
@@ -1422,7 +1425,15 @@ estimates of changed lines, code and tests.
     properties (`tests/fuzz/jsonb_properties.h`) also run over seeded
     mutations in `sql_layer_tests`.
 - **Stage 1b: binary-format parameters** (about 300 lines; owner's
-  decision 3).
+  decision 3). Built as designed (#889 phase 1c): the Bind's format codes
+  (none, one for all, or one each) are read as PG 17's `exec_bind_message`
+  reads them, a code other than 0 or 1 is 22023 and a count that is neither
+  1 nor the parameters' 08P01. A binary parameter of text or varchar is its
+  bytes, of bytea its bytes, of jsonb the version byte 1 and the text; the
+  OID Parse named picks json's form (114). A binary parameter of any other
+  type, a `text[]` path among them, is 0A000; PG 17 reads those too. Binary
+  results stay 0A000 (#929 for lib/pq's default DSN). Checked against PG 18
+  through lib/pq with `binary_parameters=yes`.
 - **Stage 1c: the json type** (about 700 lines, down from 900: no column
   type, owner's decision 11). `SqlKind` 20, the `Json` class and its
   refusals, casts with jsonb and text, OID 114, the json column refusal.
