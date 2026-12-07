@@ -1396,7 +1396,9 @@ No microbenchmarks: the gate's numbers are HammerDB's.
 
 ## Known differences from PostgreSQL
 
-- Parameter OIDs from the client are not used.
+- Parameter OIDs from the client are not used, but to read a binary jsonb
+  parameter the client typed json (OID 114) as json's form
+  (`jsonb_design.md`, stage 1b).
 - Binary format is `0A000` for results, and for parameters of any type but
   text, varchar, bytea and jsonb (`jsonb_design.md`, stage 1b).
 - A compared or added `DECIMAL` parameter finer than its column's scale is

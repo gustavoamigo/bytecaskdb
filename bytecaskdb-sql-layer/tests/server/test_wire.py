@@ -569,8 +569,9 @@ def test_binary_parameters_of_text_varchar_bytea_and_jsonb(server):
         out = c.until_ready()
         assert [(f["C"], f["M"]) for f in (fields(b) for k, b in out if k == b"E")] == [(state, message_)], raw
     # A format code other than 0 and 1, and a format count that is neither 1 nor the parameters'.
-    c.send(parse("SELECT id FROM u WHERE id = $1"), bind([b"u1"], formats=[2]), SYNC)
-    assert states(c.until_ready()) == ["22023"]
+    for params in ([b"u1"], [None]):  # a NULL's format is checked too
+        c.send(parse("SELECT id FROM u WHERE id = $1"), bind(params, formats=[2]), SYNC)
+        assert states(c.until_ready()) == ["22023"], params
     c.send(parse("SELECT id FROM u WHERE id = $1 OR id = $2"), bind([b"u1", b"u2"], formats=[1, 1, 1]), SYNC)
     assert states(c.until_ready()) == ["08P01"]
 

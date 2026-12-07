@@ -2188,17 +2188,19 @@ private:
     auto portal = std::string{body.cstr()};
     auto statement = std::string{body.cstr()};
     const auto& p = find_statement(statement);
-    // Parameter formats: none (all text), one for all, or one each.
+    // Parameter formats: none (all text), one for all, or one each; checked
+    // in PostgreSQL 17's exec_bind_message order.
     auto formats = body.i16();
     std::vector<std::int16_t> format_codes;
-    for (std::int16_t i = 0; i < formats; ++i) {
-      auto code = body.i16();
-      if (code != 0 && code != 1) throw SessionError("unsupported format code: " + std::to_string(code), "22023");
-      format_codes.push_back(code);
-    }
+    for (std::int16_t i = 0; i < formats; ++i) format_codes.push_back(body.i16());
     auto reads = refit_given(p, Use::Bind);  // binds where it runs, with the types Parse fixed
     auto infos = p.record ? p.record->params : std::vector<ParamInfo>{};
     auto n = body.i16();
+    if (format_codes.size() > 1 && std::ssize(format_codes) != n) {
+      throw SessionError("bind message has " + std::to_string(format_codes.size()) + " parameter formats but " +
+                             std::to_string(n) + " parameters",
+                         "08P01");
+    }
     if (n < 0 || static_cast<std::size_t>(n) != infos.size()) {
       throw SessionError("bind message supplies " + std::to_string(n) + " parameters, but prepared statement \"" +
                              statement + "\" requires " + std::to_string(infos.size()),
@@ -2207,22 +2209,19 @@ private:
     if (p.kind == Classified::Kind::Sql || p.kind == Classified::Kind::Cursor || p.kind == Classified::Kind::Stats) {
       refuse_if_failed();
     }
-    if (format_codes.size() > 1 && std::ssize(format_codes) != n) {
-      throw SessionError("bind message has " + std::to_string(format_codes.size()) + " parameter formats but " +
-                             std::to_string(n) + " parameters",
-                         "08P01");
-    }
     Portal out{p, {}, std::move(reads), savepoints_.size()};
     for (std::int16_t i = 0; i < n; ++i) {
       const auto at = static_cast<std::size_t>(i);
       auto len = body.i32();
+      // A NULL's format is checked too, as PostgreSQL checks it.
+      const auto code = format_codes.empty() ? std::int16_t{0} : format_codes[format_codes.size() == 1 ? 0 : at];
+      if (code != 0 && code != 1) throw SessionError("unsupported format code: " + std::to_string(code), "22023");
       if (len < 0) {
         out.params.emplace_back(std::monostate{});
         continue;
       }
       auto bytes = body.bytes(static_cast<std::size_t>(len));
-      const auto binary = !format_codes.empty() && format_codes[format_codes.size() == 1 ? 0 : at] == 1;
-      if (binary) {
+      if (code == 1) {
         const auto client_type = at < p.client_types.size() ? p.client_types[at] : 0;
         out.params.push_back(from_binary(bytes, infos[at], client_type));
       } else {
