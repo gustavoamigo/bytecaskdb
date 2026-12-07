@@ -90,5 +90,7 @@
       error: "42601"
     - sql: SELECT version FROM m WHERE (version, name) = (1)
       error: "42883"
+    - sql: SELECT version FROM m WHERE ROW() = ROW()
+      error: "0A000"
   teardown:
     - DROP TABLE m

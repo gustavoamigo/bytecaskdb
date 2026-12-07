@@ -281,7 +281,8 @@ def test_lib_pq_s_startup_settings_are_taken(server):
     assert status(out) == "I"
     assert (b"S", b"DateStyle\0ISO, MDY\0") in out
     for settings in ({"DateStyle": "iso"}, {"datestyle": " mdy , ISO "}, {"datestyle": "us"},
-                     {"datestyle": "DEFAULT"}, {"datestyle": '"ISO"'}, {"extra_float_digits": "3"},
+                     {"datestyle": "DEFAULT"}, {"datestyle": '"ISO"'}, {"datestyle": "MDY, ISO"},
+                     {"datestyle": "DEFAULT, ISO"}, {"datestyle": "noneuropean"}, {"extra_float_digits": "3"},
                      {"extra_float_digits": " 1 "}, {"extra_float_digits": "2.4"}, {"TimeZone": "utc"},
                      {"timezone": "Etc/UTC"}, {"TIMEZONE": "GMT"}, {"IntervalStyle": "Postgres"}):
         assert status(Client(server).start(**settings)) == "I", settings
@@ -296,6 +297,14 @@ def test_lib_pq_s_startup_settings_are_taken(server):
         ({"datestyle": "German"}, "0A000", 'DateStyle "German" is not supported: the server writes ISO, MDY', None),
         ({"datestyle": "ISO, DMY"}, "0A000", 'DateStyle "ISO, DMY" is not supported: the server writes ISO, MDY', None),
         ({"datestyle": "SQL"}, "0A000", 'DateStyle "SQL" is not supported: the server writes ISO, MDY', None),
+        # As PostgreSQL 17 reads them: German, MDY is German with MDY; DEFAULT
+        # fills only what no word named, and German's DMY yields to a later DEFAULT.
+        ({"datestyle": "German, MDY"}, "0A000", 'DateStyle "German, MDY" is not supported: the server writes ISO, MDY',
+         None),
+        ({"datestyle": "ISO, DMY, DEFAULT"}, "0A000",
+         'DateStyle "ISO, DMY, DEFAULT" is not supported: the server writes ISO, MDY', None),
+        ({"datestyle": "DEFAULT, German"}, "0A000",
+         'DateStyle "DEFAULT, German" is not supported: the server writes ISO, MDY', None),
         ({"datestyle": "ISO, SQL"}, "22023", 'invalid value for parameter "datestyle": "ISO, SQL"',
          'Conflicting "datestyle" specifications.'),
         ({"datestyle": "ISO, Klingon"}, "22023", 'invalid value for parameter "datestyle": "ISO, Klingon"',

@@ -405,18 +405,24 @@ auto invalid_value(std::string_view name, std::string_view value, std::string de
 }
 
 // DateStyle as PostgreSQL 17's check_datestyle reads it: a comma-separated
-// list naming an output style and a field order. Taken when it asks for the
+// list naming an output style and a field order. A word naming a style or an
+// order already named otherwise conflicts; German sets DMY and DEFAULT sets
+// ISO, MDY only where no word named them. Taken when it asks for the
 // server's ISO, MDY (docs/server_design.md, *Startup*).
 auto check_datestyle(std::string_view name, std::string_view value) -> std::optional<StartupRefusal> {
-  enum class Style { None, Iso, Sql, Postgres, German } style{Style::None};
-  enum class Order { None, Ymd, Dmy, Mdy } order{Order::None};
+  enum class Style { Iso, Sql, Postgres, German };
+  enum class Order { Ymd, Dmy, Mdy };
+  std::optional<Style> style;  // as named
+  std::optional<Order> order;  // as named
+  std::optional<Style> style_default;
+  std::optional<Order> order_default;  // German's DMY, or DEFAULT's
   bool conflict = false;
   auto set_style = [&](Style s) {
-    if (style != Style::None && style != s) conflict = true;
+    if (style && *style != s) conflict = true;
     style = s;
   };
   auto set_order = [&](Order o) {
-    if (order != Order::None && order != o) conflict = true;
+    if (order && *order != o) conflict = true;
     order = o;
   };
   std::string_view rest = value;
@@ -425,7 +431,8 @@ auto check_datestyle(std::string_view name, std::string_view value) -> std::opti
     auto item = trimmed(rest.substr(0, comma));
     if (item.size() >= 2 && item.front() == '"' && item.back() == '"') {
       item = item.substr(1, item.size() - 2);
-    } else if (item.empty() || std::ranges::any_of(item, [](char c) { return std::isspace(static_cast<unsigned char>(c)) != 0; })) {
+    } else if (item.empty() ||
+               std::ranges::any_of(item, [](char c) { return std::isspace(static_cast<unsigned char>(c)) != 0; })) {
       return invalid_value(name, value, "List syntax is invalid.");
     }
     const auto tok = lower(item);
@@ -437,7 +444,7 @@ auto check_datestyle(std::string_view name, std::string_view value) -> std::opti
       set_style(Style::Postgres);
     } else if (tok == "german") {
       set_style(Style::German);
-      if (order == Order::None) order = Order::Dmy;
+      order_default = Order::Dmy;
     } else if (tok == "ymd") {
       set_order(Order::Ymd);
     } else if (tok == "dmy" || tok.starts_with("euro")) {
@@ -445,8 +452,8 @@ auto check_datestyle(std::string_view name, std::string_view value) -> std::opti
     } else if (tok == "mdy" || tok == "us" || tok.starts_with("noneuro")) {
       set_order(Order::Mdy);
     } else if (tok == "default") {
-      style = Style::Iso;
-      order = Order::Mdy;
+      style_default = Style::Iso;
+      order_default = Order::Mdy;
     } else {
       return invalid_value(name, value, "Unrecognized key word: \"" + tok + "\".");
     }
@@ -454,9 +461,9 @@ auto check_datestyle(std::string_view name, std::string_view value) -> std::opti
     rest.remove_prefix(comma + 1);
   }
   if (conflict) return invalid_value(name, value, "Conflicting \"datestyle\" specifications.");
-  if ((style == Style::None || style == Style::Iso) && (order == Order::None || order == Order::Mdy)) {
-    return std::nullopt;
-  }
+  const auto final_style = style.value_or(style_default.value_or(Style::Iso));
+  const auto final_order = order.value_or(order_default.value_or(Order::Mdy));
+  if (final_style == Style::Iso && final_order == Order::Mdy) return std::nullopt;
   return StartupRefusal{"0A000", "DateStyle \"" + std::string{value} + "\" is not supported: the server writes ISO, MDY"};
 }
 
@@ -509,33 +516,34 @@ auto check_intervalstyle(std::string_view name, std::string_view value) -> std::
   return invalid_value(name, value, {}, "Available values: postgres, postgres_verbose, sql_standard, iso_8601.");
 }
 
-// The server's fixed settings SHOW reads, by their lower-case name, with
-// PostgreSQL's spelling of the name (SHOW's column). Their values are the
-// session's where they depend on it (docs/server_design.md, *Run-time
-// parameters*).
 constexpr std::string_view kServerVersion = "17.0";
 constexpr std::string_view kDateStyle = "ISO, MDY";
 constexpr std::string_view kIntervalStyle = "postgres";
 constexpr std::string_view kTimeZone = "UTC";
 
+// The server's fixed settings SHOW reads (docs/server_design.md, *Run-time
+// parameters*): the lower-case name it is looked up by, PostgreSQL's
+// spelling of it (SHOW's column), and its value. Three take the session's
+// value, and have none here.
 struct FixedSetting {
   std::string_view key;
   std::string_view spelling;
+  std::optional<std::string_view> value;
 };
 constexpr std::array kFixedSettings{
-    FixedSetting{"server_version", "server_version"},
-    FixedSetting{"server_version_num", "server_version_num"},
-    FixedSetting{"server_encoding", "server_encoding"},
-    FixedSetting{"datestyle", "DateStyle"},
-    FixedSetting{"intervalstyle", "IntervalStyle"},
-    FixedSetting{"timezone", "TimeZone"},
-    FixedSetting{"integer_datetimes", "integer_datetimes"},
-    FixedSetting{"standard_conforming_strings", "standard_conforming_strings"},
-    FixedSetting{"max_identifier_length", "max_identifier_length"},
-    FixedSetting{"default_text_search_config", "default_text_search_config"},
-    FixedSetting{"extra_float_digits", "extra_float_digits"},
-    FixedSetting{"application_name", "application_name"},
-    FixedSetting{"is_superuser", "is_superuser"},
+    FixedSetting{"server_version", "server_version", kServerVersion},
+    FixedSetting{"server_version_num", "server_version_num", "170000"},
+    FixedSetting{"server_encoding", "server_encoding", "UTF8"},
+    FixedSetting{"datestyle", "DateStyle", kDateStyle},
+    FixedSetting{"intervalstyle", "IntervalStyle", kIntervalStyle},
+    FixedSetting{"timezone", "TimeZone", kTimeZone},
+    FixedSetting{"integer_datetimes", "integer_datetimes", "on"},
+    FixedSetting{"standard_conforming_strings", "standard_conforming_strings", "on"},
+    FixedSetting{"max_identifier_length", "max_identifier_length", "63"},
+    FixedSetting{"default_text_search_config", "default_text_search_config", "pg_catalog.english"},
+    FixedSetting{"is_superuser", "is_superuser", "off"},
+    FixedSetting{"extra_float_digits", "extra_float_digits", std::nullopt},
+    FixedSetting{"application_name", "application_name", std::nullopt},
 };
 
 auto fixed_setting(std::string_view key) -> const FixedSetting* {
@@ -1326,6 +1334,7 @@ private:
     if (key == "datestyle") return check_datestyle(name, value);
     if (key == "timezone") return check_timezone(value);
     if (key == "intervalstyle") return check_intervalstyle(name, value);
+    if (key != "extra_float_digits") throw std::logic_error("not a startup setting: " + key);
     auto checked = check_extra_float_digits(name, value);
     if (auto* refusal = std::get_if<StartupRefusal>(&checked)) return std::move(*refusal);
     extra_float_digits_ = std::get<int>(checked);
@@ -1816,20 +1825,14 @@ private:
     return fixed != nullptr ? std::string{fixed->spelling} : key;
   }
 
-  // A fixed setting's value, as ParameterStatus reports it where it does.
+  // A fixed setting's value: the table's, or the session's.
   [[nodiscard]] auto fixed_value(const std::string& key) const -> std::string {
-    if (key == "server_version") return std::string{kServerVersion};
-    if (key == "server_version_num") return "170000";
-    if (key == "server_encoding") return "UTF8";
-    if (key == "datestyle") return std::string{kDateStyle};
-    if (key == "intervalstyle") return std::string{kIntervalStyle};
-    if (key == "timezone") return std::string{kTimeZone};
-    if (key == "integer_datetimes" || key == "standard_conforming_strings") return "on";
-    if (key == "max_identifier_length") return "63";
-    if (key == "default_text_search_config") return "pg_catalog.english";
+    const auto* fixed = fixed_setting(key);
+    if (fixed == nullptr) throw std::logic_error("SHOW of a setting the session does not keep: " + key);
+    if (fixed->value) return std::string{*fixed->value};
     if (key == "extra_float_digits") return std::to_string(extra_float_digits_);
     if (key == "application_name") return application_name_;
-    return "off";  // is_superuser
+    throw std::logic_error("a fixed setting with no value: " + key);
   }
 
   // ------------------------------------------------------------ cursors
