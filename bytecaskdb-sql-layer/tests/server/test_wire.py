@@ -62,17 +62,22 @@ def query(sql: str) -> bytes:
     return message(b"Q", cstr(sql))
 
 
-def parse(sql: str, name: str = "") -> bytes:
-    return message(b"P", cstr(name) + cstr(sql) + struct.pack("!h", 0))
+def parse(sql: str, name: str = "", types: list[int] = ()) -> bytes:
+    body = cstr(name) + cstr(sql) + struct.pack("!h", len(types))
+    return message(b"P", body + b"".join(struct.pack("!i", t) for t in types))
 
 
-def bind(params: list[str | None], statement: str = "", portal: str = "", formats: list[int] = ()) -> bytes:
+def bind(params: list[str | bytes | None], statement: str = "", portal: str = "", formats: list[int] = (),
+         results: list[int] = ()) -> bytes:
+    """A str parameter is sent as its UTF-8 bytes, a bytes one as it is."""
     body = cstr(portal) + cstr(statement) + struct.pack("!h", len(formats))
     body += b"".join(struct.pack("!h", f) for f in formats)
     body += struct.pack("!h", len(params))
     for p in params:
-        body += struct.pack("!i", -1) if p is None else struct.pack("!i", len(p.encode())) + p.encode()
-    return message(b"B", body + struct.pack("!h", 0))
+        raw = p.encode() if isinstance(p, str) else p
+        body += struct.pack("!i", -1) if raw is None else struct.pack("!i", len(raw)) + raw
+    body += struct.pack("!h", len(results)) + b"".join(struct.pack("!h", f) for f in results)
+    return message(b"B", body)
 
 
 def describe(kind: str, name: str = "") -> bytes:
@@ -506,12 +511,59 @@ def test_an_error_discards_messages_up_to_sync(server):
 
 
 def test_binary_format_and_a_row_limit_are_refused(server):
+    """Binary parameters of other types than text, varchar, bytea and jsonb,
+    binary results, and a row limit stay 0A000."""
     c = connect(server)
     table(c)
-    c.send(parse("SELECT v FROM t WHERE k = $1"), bind(["1"], formats=[1]), SYNC)
+    c.send(parse("SELECT v FROM t WHERE k = $1"), bind([struct.pack("!i", 1)], formats=[1]), SYNC)
+    assert states(c.until_ready()) == ["0A000"]
+    c.send(parse("SELECT v FROM t WHERE k = $1"), bind(["1"], results=[1]), SYNC)
     assert states(c.until_ready()) == ["0A000"]
     c.send(parse("SELECT v FROM t WHERE k = $1"), bind(["1"]), execute(max_rows=1), SYNC)
     assert states(c.until_ready()) == ["0A000"]
+
+
+def test_binary_parameters_of_text_varchar_bytea_and_jsonb(server):
+    """docs/jsonb_design.md, *Wire format*, stage 1b: lib/pq with
+    binary_parameters=yes, Mattermost's DSN, sends every []byte argument in
+    binary. Values and errors are PostgreSQL 17's jsonb_recv, json_recv,
+    textrecv and bytearecv."""
+    c = connect(server)
+    q(c, "CREATE TABLE u (id TEXT PRIMARY KEY, props JSONB, blob BYTEA, note VARCHAR(20))")
+    insert = "INSERT INTO u VALUES ($1, $2, $3, $4)"
+    # One format for all parameters, each binary.
+    c.send(parse(insert), bind([b"u1", b'\x01{"b": 1, "a": [true, null]}', b"\x00\x01\xff", "héllo".encode()],
+                               formats=[1]), execute(), SYNC)
+    assert states(c.until_ready()) == []
+    # One format each: text, binary, text, binary; a binary NULL is NULL.
+    c.send(parse(insert), bind(["u2", b'\x01{"x": 2}', None, b""], formats=[0, 1, 0, 1]), execute(), SYNC)
+    assert states(c.until_ready()) == []
+    # A parameter the client typed json (OID 114) is json's form: the text alone.
+    c.send(parse("INSERT INTO u VALUES ($1, $2, NULL, NULL)", types=[25, 114]),
+           bind([b"u3", b'{"j": [1, 2]}'], formats=[1]), execute(), SYNC)
+    assert states(c.until_ready()) == []
+    c.send(parse("UPDATE u SET props = props || $1 WHERE id = $2"), bind([b'\x01{"c": 3}', b"u1"], formats=[1]),
+           execute(), SYNC)
+    assert states(c.until_ready()) == []
+    assert data(q(c, "SELECT id, props::text, blob::text, note FROM u ORDER BY id")) == [
+        ["u1", '{"a": [true, null], "b": 1, "c": 3}', "\\x0001ff", "héllo"],
+        ["u2", '{"x": 2}', None, ""],
+        ["u3", '{"j": [1, 2]}', None, None],
+    ]
+    c.send(parse("SELECT id FROM u WHERE props @> $1"), bind([b'\x01{"c": 3}'], formats=[1]), execute(), SYNC)
+    assert data(c.until_ready()) == [["u1"]]
+    # jsonb_recv's errors: another version, no byte at all, and a bad text.
+    for raw, state, message_ in ((b'{"x": 1}', "XX000", "unsupported jsonb version number 123"),
+                                 (b"", "08P01", "insufficient data left in message"),
+                                 (b"\x01", "22P02", "invalid input syntax for type json")):
+        c.send(parse("SELECT id FROM u WHERE props = $1"), bind([raw], formats=[1]), execute(), SYNC)
+        out = c.until_ready()
+        assert [(f["C"], f["M"]) for f in (fields(b) for k, b in out if k == b"E")] == [(state, message_)], raw
+    # A format code other than 0 and 1, and a format count that is neither 1 nor the parameters'.
+    c.send(parse("SELECT id FROM u WHERE id = $1"), bind([b"u1"], formats=[2]), SYNC)
+    assert states(c.until_ready()) == ["22023"]
+    c.send(parse("SELECT id FROM u WHERE id = $1 OR id = $2"), bind([b"u1", b"u2"], formats=[1, 1, 1]), SYNC)
+    assert states(c.until_ready()) == ["08P01"]
 
 
 def test_describe_statement_gives_parameter_types_and_columns(server):

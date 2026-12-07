@@ -878,6 +878,9 @@ struct Prepared {
   std::string sql;
   std::optional<StatementRecord> record;
   std::optional<ast::CursorStatement> cursor;  // Cursor
+  // The parameter types Parse named, 0 for one it left to the server: they
+  // pick a binary jsonb parameter's form (json's, OID 114), nothing else.
+  std::vector<std::int32_t> client_types;
 };
 
 // A session's cursor. A hold cursor
@@ -2137,7 +2140,8 @@ private:
     auto name = std::string{body.cstr()};
     auto text = std::string{body.cstr()};
     auto n = body.i16();
-    for (std::int16_t i = 0; i < n; ++i) (void)body.i32();  // the client's types: not used (docs/server_design.md)
+    std::vector<std::int32_t> client_types;
+    for (std::int16_t i = 0; i < n; ++i) client_types.push_back(body.i32());
     if (!name.empty() && statements_.contains(name)) {
       throw SessionError("prepared statement \"" + name + "\" already exists", "42P05");
     }
@@ -2146,7 +2150,8 @@ private:
     if (c.kind == Classified::Kind::Call || c.kind == Classified::Kind::Stat) {
       throw SessionError("this statement runs as a simple Query, not as a prepared statement", "0A000");
     }
-    Prepared p{c.kind, c.control, c.encoding, c.modes, c.name, std::move(c.variable), {}, std::nullopt, std::move(c.cursor)};
+    Prepared p{c.kind,         c.control,   c.encoding,         c.modes, c.name, std::move(c.variable), {},
+               std::nullopt, std::move(c.cursor), std::move(client_types)};
     if (c.kind == Classified::Kind::Stats) refuse_if_failed();
     if (c.kind == Classified::Kind::Cursor) {
       refuse_if_failed();
@@ -2180,9 +2185,13 @@ private:
     auto portal = std::string{body.cstr()};
     auto statement = std::string{body.cstr()};
     const auto& p = find_statement(statement);
+    // Parameter formats: none (all text), one for all, or one each.
     auto formats = body.i16();
+    std::vector<std::int16_t> format_codes;
     for (std::int16_t i = 0; i < formats; ++i) {
-      if (body.i16() != 0) throw SessionError("binary format is not supported", "0A000");
+      auto code = body.i16();
+      if (code != 0 && code != 1) throw SessionError("unsupported format code: " + std::to_string(code), "22023");
+      format_codes.push_back(code);
     }
     auto reads = refit_given(p, Use::Bind);  // binds where it runs, with the types Parse fixed
     auto infos = p.record ? p.record->params : std::vector<ParamInfo>{};
@@ -2195,14 +2204,27 @@ private:
     if (p.kind == Classified::Kind::Sql || p.kind == Classified::Kind::Cursor || p.kind == Classified::Kind::Stats) {
       refuse_if_failed();
     }
+    if (format_codes.size() > 1 && std::ssize(format_codes) != n) {
+      throw SessionError("bind message has " + std::to_string(format_codes.size()) + " parameter formats but " +
+                             std::to_string(n) + " parameters",
+                         "08P01");
+    }
     Portal out{p, {}, std::move(reads), savepoints_.size()};
     for (std::int16_t i = 0; i < n; ++i) {
+      const auto at = static_cast<std::size_t>(i);
       auto len = body.i32();
       if (len < 0) {
         out.params.emplace_back(std::monostate{});
         continue;
       }
-      out.params.push_back(from_text(body.bytes(static_cast<std::size_t>(len)), infos[static_cast<std::size_t>(i)]));
+      auto bytes = body.bytes(static_cast<std::size_t>(len));
+      const auto binary = !format_codes.empty() && format_codes[format_codes.size() == 1 ? 0 : at] == 1;
+      if (binary) {
+        const auto client_type = at < p.client_types.size() ? p.client_types[at] : 0;
+        out.params.push_back(from_binary(bytes, infos[at], client_type));
+      } else {
+        out.params.push_back(from_text(bytes, infos[at]));
+      }
     }
     auto results = body.i16();
     for (std::int16_t i = 0; i < results; ++i) {
