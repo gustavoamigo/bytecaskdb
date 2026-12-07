@@ -1835,7 +1835,7 @@ Each refusal of a clause names the clause as PG 17 does.
 | `expr [NOT] IN (SELECT …)`, `expr op ANY/ALL (SELECT …)` of an expression | 42601 `IN, ANY or ALL of a subquery of other than a column` (:4240), as today | `any_of` types the set by a column (:2845-2866); a follow-up issue |
 | A `CASE` or `COALESCE` arm that PG 17 drops without folding and whose fold raises (`CASE WHEN false THEN 1/0 …`, `COALESCE(1, 1/0)`) | 42601 `a branch of CASE (COALESCE) that raises an error and is not taken is not supported yet`, as in a select list today | *Constants and CASE arms* below |
 | `GREATEST`, `LEAST` | 42601 `expression not supported`, now with its position | no evaluator yet; Mattermost's `SET … = GREATEST(…)` is open question 6 |
-| `IS [NOT] DISTINCT FROM`, `= ANY($1)` of an array, `IN` of a row | 42601, now with the position | not a stage P form |
+| `IS [NOT] DISTINCT FROM`, `= ANY($1)` of an array | 42601, now with the position | not a stage P form; `IN` of a row is built (*Row comparisons and row-value IN*) |
 | A NUMERIC comparison | as today (`numeric_compared`, :4597-4602) | a jsonb's is built (`jsonb_design.md`, stage 2) |
 | A correlated subquery inside an expression | as today | #836 |
 | `UPDATE … SET col = expr` beyond `col ± x` | built by #904 stage S1 (*Expressions in UPDATE … SET*) | open question 6 |
@@ -3504,6 +3504,42 @@ rename, :1376; :1446's refusal); `planner_design.md`, *Expression filters*
 (:1548-1556, whose claim that stage 3 gives `(props->>'n')::int > 5` holds
 once C1 is built); `CONTRACT.md` as above; and `README.md`'s *Built* and
 *Not built yet*.
+
+### Row comparisons and row-value IN
+
+Status: **built** (Mattermost plan, phase 1b, #889). Mattermost's migration
+tool records each migration with `UPDATE db_migrations … WHERE (Version,
+Name) IN ((…))`, so the layer refused it before any schema loaded.
+
+- **Forms.** In a `WHERE`, `ON` or `HAVING` predicate: a row constructor,
+  `(a, b)` or `ROW(a, b)`, compared with another by `=`, `<>`, `<`, `<=`,
+  `>` or `>=`; and `row [NOT] IN (row, …)`.
+- **Meaning: PostgreSQL 17's `make_row_comparison_op`.** The parser
+  expands the comparison into the field comparisons the binder already
+  takes, so each field is typed, cast and compared as the same scalar
+  comparison written alone:
+  - `=` is the `AND` of the fields' `=`; `<>` is its `NOT`. Under three-valued
+    logic that is PostgreSQL's rule: equal when every pair is equal and not
+    NULL, not equal when some pair is not equal, else NULL.
+  - `<`, `<=`, `>`, `>=` compare from the left, and the first pair that is
+    not equal decides: `(a, b) < (x, y)` is `a < x OR (a = x AND b < y)`,
+    the last pair taking the operator itself (`<=` gives `b <= y`). A NULL
+    in the deciding pair gives NULL, as PostgreSQL's does.
+  - `row IN (r1, r2, …)` is the `OR` of `row = rN`; `NOT IN` its `NOT`.
+- **Each field is read again where the expansion repeats it.** A field
+  that calls a volatile function (`random()`) would be evaluated more than
+  once, where PostgreSQL evaluates it once; `random()` is already refused
+  in a filter (*What stays refused*), and the clock is the statement's.
+- **Refused.** A row against a value that is not a row constructor
+  (`(a, b) = 1`) is 42883, as PostgreSQL has no operator between a record
+  and a scalar (its message names the types: `record = integer`), and a
+  subquery's row (`(a, b) IN (SELECT …)`)
+  stays 42601; rows of different lengths, 42601 `unequal number of
+  entries in row expressions`, as PostgreSQL. A row anywhere else (select
+  list, `SET`, `ORDER BY`) stays refused as before. `IS [NOT] DISTINCT
+  FROM` of rows and row `IS NULL` stay refused.
+- **Tests.** `tests/functional/cases/postgresql/row_values.yaml`, run
+  against PostgreSQL 18 as the reference, and parser cases.
 
 ## Binding
 

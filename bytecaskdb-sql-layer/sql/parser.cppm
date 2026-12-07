@@ -592,6 +592,51 @@ auto negated(Compare c) -> Compare {
   return of_kind(Compare::Kind::Not, std::move(one), pos, on);
 }
 
+// A row constructor's fields, ROW(a, b) or (a, b); nullopt for any other
+// node.
+auto row_fields(const PgQuery__Node* n) -> std::optional<std::span<PgQuery__Node* const>> {
+  if (n == nullptr || n->node_case != PG_QUERY__NODE__NODE_ROW_EXPR) return std::nullopt;
+  return std::span<PgQuery__Node* const>{n->row_expr->args, n->row_expr->n_args};
+}
+
+// A comparison of two rows, as PostgreSQL 17's make_row_comparison_op
+// defines it (docs/frontend_design.md, *Row comparisons*): = is the AND of
+// the fields' =, <> its NOT, and <, <=, > and >= compare field by field from
+// the left, the first pair not equal deciding, a NULL pair giving NULL. Each
+// field is read again where the expansion repeats it.
+auto row_compare(const std::string& op, const PgQuery__Node* l, const PgQuery__Node* r, std::int32_t pos,
+                 std::uint32_t on) -> Compare {
+  auto lf = row_fields(l);
+  auto rf = row_fields(r);
+  if (!lf || !rf) reject("operator does not exist: a row compared with a value that is not a row", pos, kUndefinedFunction);
+  if (lf->empty() || lf->size() != rf->size()) reject("unequal number of entries in row expressions", pos);
+  const auto n = lf->size();
+  auto field = [&](Compare::Op o, std::size_t i) { return compare_of(o, expr((*lf)[i]), expr((*rf)[i]), pos, on); };
+  if (op == "=" || op == "<>") {
+    std::vector<Compare> each;
+    for (std::size_t i = 0; i < n; ++i) {
+      each.push_back(field(Compare::Op::Eq, i));
+      each.back().ne = op == "<>";
+    }
+    auto all = n == 1 ? std::move(each[0]) : of_kind(Compare::Kind::And, std::move(each), pos, on);
+    return op == "<>" ? negated(std::move(all)) : std::move(all);
+  }
+  const auto last = compare_op(op, pos);
+  const auto strict = last == Compare::Op::Lt || last == Compare::Op::Le ? Compare::Op::Lt : Compare::Op::Gt;
+  // From the last field back: f_i strict OR (f_i = AND the rest).
+  auto acc = field(last, n - 1);
+  for (std::size_t i = n - 1; i-- > 0;) {
+    std::vector<Compare> equal_then;
+    equal_then.push_back(field(Compare::Op::Eq, i));
+    equal_then.push_back(std::move(acc));
+    std::vector<Compare> either;
+    either.push_back(field(strict, i));
+    either.push_back(of_kind(Compare::Kind::And, std::move(equal_then), pos, on));
+    acc = of_kind(Compare::Kind::Or, std::move(either), pos, on);
+  }
+  return acc;
+}
+
 // A WHERE clause's conjunct, as a comparison or a predicate over them:
 // AND, OR, NOT, IS [NOT] NULL, <> (NOT =), BETWEEN [SYMMETRIC] (>= and <=;
 // SYMMETRIC either way round) and [NOT] IN of a list (= of each, OR'd); or
@@ -690,6 +735,10 @@ auto predicate(const PgQuery__Node* n, const std::string& clause, std::int32_t p
     case PG_QUERY__A__EXPR__KIND__AEXPR_OP: {
       if (a->n_name != 1) break;
       auto op = str(a->name[0]);
+      const auto comparison = op == "=" || op == "<>" || op == "<" || op == "<=" || op == ">" || op == ">=";
+      if (comparison && a->lexpr != nullptr && (row_fields(a->lexpr) || row_fields(a->rexpr))) {
+        return row_compare(op, a->lexpr, a->rexpr, a->location, on);
+      }
       // Any other operator gives a value: a BOOLEAN standing alone, or not.
       if (a->lexpr == nullptr || (op != "=" && op != "<>" && op != "<" && op != "<=" && op != ">" && op != ">=")) {
         return standing(expr(n));
@@ -758,10 +807,17 @@ auto predicate(const PgQuery__Node* n, const std::string& clause, std::int32_t p
         reject("IN of a subquery is not supported", a->location);
       }
       const auto* items = a->rexpr->list;
-      auto x = expr(a->lexpr);
       std::vector<Compare> any;
-      for (std::size_t i = 0; i < items->n_items; ++i) {
-        any.push_back(compare_of(Compare::Op::Eq, clone(x), expr(items->items[i]), a->location, on));
+      if (row_fields(a->lexpr)) {
+        // (a, b) IN ((1, 2), (3, 4)): the OR of the row equalities.
+        for (std::size_t i = 0; i < items->n_items; ++i) {
+          any.push_back(row_compare("=", a->lexpr, items->items[i], a->location, on));
+        }
+      } else {
+        auto x = expr(a->lexpr);
+        for (std::size_t i = 0; i < items->n_items; ++i) {
+          any.push_back(compare_of(Compare::Op::Eq, clone(x), expr(items->items[i]), a->location, on));
+        }
       }
       // IN of one is its equality alone.
       auto c = any.size() == 1 ? std::move(any[0]) : of_kind(Compare::Kind::Or, std::move(any), a->location, on);
