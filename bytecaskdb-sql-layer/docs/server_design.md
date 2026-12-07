@@ -303,9 +303,11 @@ nothing more. After startup, an invalid message length or type is `FATAL`.
      - `DateStyle`: a list of words, separated by commas or spaces, as
        `check_datestyle` reads it. `ISO`, `SQL`, `Postgres` and `German`
        name the output style; `YMD`, `DMY` (`Euro`, `European`) and `MDY`
-       (`US`, `NonEuro`, `NonEuropean`) the field order; `DEFAULT` resets
-       both. Taken when the style is `ISO` or not named and the order `MDY`
-       or not named. An unknown word is `FATAL 22023` `invalid value for
+       (`US`, `NonEuro`, `NonEuropean`) the field order. `German` also
+       means `DMY`, and `DEFAULT` means `ISO, MDY`, each only where no word
+       names an order (or a style) of its own, the later of the two
+       winning: `German, MDY` is German with MDY, `ISO, DMY, DEFAULT` is
+       ISO with DMY. Taken when the result is `ISO` with `MDY`. An unknown word is `FATAL 22023` `invalid value for
        parameter "DateStyle": "…"` with DETAIL `Unrecognized key word:
        "…".`; two styles or two orders, `FATAL 22023` with DETAIL
        `Conflicting "datestyle" specifications.`; another valid style or
