@@ -5717,7 +5717,7 @@ bc_view bc_jsonb_text(bc_ctx* cx, bc_jsonb j) {
     fail_jsonb(cx, r);
     return {};
   }
-  return cx->make_view(reinterpret_cast<const std::byte*>(text.data()), text.size());
+  return cx->make_view(std::as_bytes(text).data(), text.size());
   BC_GUARD_END(cx)
   return {};
 }
@@ -5783,7 +5783,7 @@ auto give_text(bc_ctx* cx, const JsonbIn& src, const std::optional<BytesView>& f
         fail_jsonb(cx, r);
         return false;
       }
-      auto v = cx->make_view(reinterpret_cast<const std::byte*>(text.data()), text.size());
+      auto v = cx->make_view(std::as_bytes(text).data(), text.size());
       if (!cx->ok()) return false;
       *out = v;
       return true;
@@ -6022,7 +6022,7 @@ bc_view bc_jsonb_to_num(bc_ctx* cx, bc_jsonb j) {
     fail_jsonb(cx, r);
     return {};
   }
-  return cx->make_view(reinterpret_cast<const std::byte*>(text.data()), text.size());
+  return cx->make_view(std::as_bytes(text).data(), text.size());
   BC_GUARD_END(cx)
   return {};
 }
@@ -6647,7 +6647,7 @@ bc_view bc_jsonb_pretty(bc_ctx* cx, bc_jsonb j) {
     fail_jsonb(cx, r);
     return {};
   }
-  return cx->make_view(reinterpret_cast<const std::byte*>(text.data()), text.size());
+  return cx->make_view(std::as_bytes(text).data(), text.size());
   BC_GUARD_END(cx)
   return {};
 }
