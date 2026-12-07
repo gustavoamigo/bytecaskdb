@@ -269,6 +269,93 @@ def test_utf8_its_alias_and_sql_ascii_are_the_client_encodings_taken(server, enc
     assert (b"S", b"client_encoding\0" + name.encode() + b"\0") in out
 
 
+def test_lib_pq_s_startup_settings_are_taken(server):
+    """docs/server_design.md, *Startup*: lib/pq (Go) sends datestyle and
+    extra_float_digits; a value asking for what the server does is taken."""
+    out = Client(server).start(datestyle="ISO, MDY", extra_float_digits="2", client_encoding="UTF8")
+    assert status(out) == "I"
+    assert (b"S", b"DateStyle\0ISO, MDY\0") in out
+    for settings in ({"DateStyle": "iso"}, {"datestyle": " mdy , ISO "}, {"datestyle": "us"},
+                     {"datestyle": "DEFAULT"}, {"datestyle": '"ISO"'}, {"datestyle": "MDY, ISO"},
+                     {"datestyle": "DEFAULT, ISO"}, {"datestyle": "noneuropean"}, {"extra_float_digits": "3"},
+                     {"extra_float_digits": " 1 "}, {"extra_float_digits": "2.4"}, {"TimeZone": "utc"},
+                     {"timezone": "Etc/UTC"}, {"TIMEZONE": "GMT"}, {"IntervalStyle": "Postgres"}):
+        assert status(Client(server).start(**settings)) == "I", settings
+    c = Client(server)
+    c.start(extra_float_digits="2")
+    assert data(q(c, "SHOW extra_float_digits")) == [["2"]]
+
+
+@pytest.mark.parametrize(
+    "settings, state, message, detail",
+    [
+        ({"datestyle": "German"}, "0A000", 'DateStyle "German" is not supported: the server writes ISO, MDY', None),
+        ({"datestyle": "ISO, DMY"}, "0A000", 'DateStyle "ISO, DMY" is not supported: the server writes ISO, MDY', None),
+        ({"datestyle": "SQL"}, "0A000", 'DateStyle "SQL" is not supported: the server writes ISO, MDY', None),
+        # As PostgreSQL 17 reads them: German, MDY is German with MDY; DEFAULT
+        # fills only what no word named, and German's DMY yields to a later DEFAULT.
+        ({"datestyle": "German, MDY"}, "0A000", 'DateStyle "German, MDY" is not supported: the server writes ISO, MDY',
+         None),
+        ({"datestyle": "ISO, DMY, DEFAULT"}, "0A000",
+         'DateStyle "ISO, DMY, DEFAULT" is not supported: the server writes ISO, MDY', None),
+        ({"datestyle": "DEFAULT, German"}, "0A000",
+         'DateStyle "DEFAULT, German" is not supported: the server writes ISO, MDY', None),
+        ({"datestyle": "ISO, SQL"}, "22023", 'invalid value for parameter "datestyle": "ISO, SQL"',
+         'Conflicting "datestyle" specifications.'),
+        ({"datestyle": "ISO, Klingon"}, "22023", 'invalid value for parameter "datestyle": "ISO, Klingon"',
+         'Unrecognized key word: "klingon".'),
+        ({"datestyle": "ISO MDY"}, "22023", 'invalid value for parameter "datestyle": "ISO MDY"',
+         "List syntax is invalid."),
+        ({"extra_float_digits": "0"}, "0A000",
+         "extra_float_digits 0 is not supported: the server writes the shortest exact text (1 to 3)", None),
+        ({"extra_float_digits": "4"}, "22023",
+         '4 is outside the valid range for parameter "extra_float_digits" (-15 .. 3)', None),
+        ({"extra_float_digits": "two"}, "22023", 'invalid value for parameter "extra_float_digits": "two"', None),
+        ({"TimeZone": "Europe/Copenhagen"}, "0A000",
+         'TimeZone "Europe/Copenhagen" is not supported: the server runs in UTC', None),
+        ({"IntervalStyle": "iso_8601"}, "0A000",
+         'IntervalStyle "iso_8601" is not supported: the server writes postgres', None),
+        ({"IntervalStyle": "fancy"}, "22023", 'invalid value for parameter "IntervalStyle": "fancy"', None),
+    ],
+)
+def test_startup_settings_asking_for_other_behaviour_are_fatal(server, settings, state, message, detail):
+    c = Client(server)
+    c.send(startup_packet(PROTOCOL_30, {"user": "wire", "database": "proof", **settings}))
+    kind, body = c.message()
+    assert kind == b"E"
+    f = fields(body)
+    assert (f["S"], f["C"], f["M"], f.get("D")) == ("FATAL", state, message, detail)
+    assert c.closed()
+
+
+def test_show_of_the_server_s_fixed_settings(server):
+    """docs/server_design.md, *Run-time parameters*: Mattermost's store reads
+    server_version_num and default_text_search_config before anything else."""
+    c = Client(server)
+    c.start(application_name="mm")
+    expected = {
+        "server_version": ("server_version", "17.0"),
+        "SERVER_VERSION_NUM": ("server_version_num", "170000"),
+        "server_encoding": ("server_encoding", "UTF8"),
+        "datestyle": ("DateStyle", "ISO, MDY"),
+        "IntervalStyle": ("IntervalStyle", "postgres"),
+        "timezone": ("TimeZone", "UTC"),
+        "integer_datetimes": ("integer_datetimes", "on"),
+        "standard_conforming_strings": ("standard_conforming_strings", "on"),
+        "max_identifier_length": ("max_identifier_length", "63"),
+        "default_text_search_config": ("default_text_search_config", "pg_catalog.english"),
+        "extra_float_digits": ("extra_float_digits", "1"),
+        "application_name": ("application_name", "mm"),
+        '"is_superuser"': ("is_superuser", "off"),
+    }
+    for name, (column, value) in expected.items():
+        for out in say_both(c, f"SHOW {name}"):
+            assert columns(out) == [column] and data(out) == [[value]], (name, out)
+    # Read-only here: SET and RESET of them stay refused.
+    for sql in ("SET datestyle = 'ISO, MDY'", "RESET extra_float_digits", "SET server_version_num = 1", "SHOW ALL"):
+        assert states(q(c, sql)) == ["0A000"], sql
+
+
 def test_the_default_database_name_is_the_directory_s_last_component():
     if not server_binary():
         pytest.skip("BYTECASK_SQL_SERVER is not set: no server to test")

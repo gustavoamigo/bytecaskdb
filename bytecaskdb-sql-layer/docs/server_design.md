@@ -295,8 +295,40 @@ nothing more. After startup, an invalid message length or type is `FATAL`.
      else `FATAL 22023`. There is no conversion: PostgreSQL converts
      nothing for `SQL_ASCII` either.
    - `options` must be empty.
+   - Four of PostgreSQL's settings that clients send at startup are taken
+     when their value asks for what the server already does, so a driver
+     such as lib/pq (Go), which sends `datestyle=ISO, MDY` and
+     `extra_float_digits=2`, connects. Each is read as PostgreSQL 17's check
+     reads it, and its name matches in any case:
+     - `DateStyle`: a list of words, separated by commas or spaces, as
+       `check_datestyle` reads it. `ISO`, `SQL`, `Postgres` and `German`
+       name the output style; `YMD`, `DMY` (`Euro`, `European`) and `MDY`
+       (`US`, `NonEuro`, `NonEuropean`) the field order. `German` also
+       means `DMY`, and `DEFAULT` means `ISO, MDY`, each only where no word
+       names an order (or a style) of its own, the later of the two
+       winning: `German, MDY` is German with MDY, `ISO, DMY, DEFAULT` is
+       ISO with DMY. Taken when the result is `ISO` with `MDY`. An unknown word is `FATAL 22023` `invalid value for
+       parameter "DateStyle": "…"` with DETAIL `Unrecognized key word:
+       "…".`; two styles or two orders, `FATAL 22023` with DETAIL
+       `Conflicting "datestyle" specifications.`; another valid style or
+       order, `FATAL 0A000`.
+     - `extra_float_digits`: an integer from -15 to 3, else `FATAL 22023`
+       (PostgreSQL's messages for a value that is not an integer and one out
+       of range). 1, 2 and 3 are taken: from PostgreSQL 12 every positive
+       value means the shortest text that reads back exactly, which is what
+       the layer writes (`text.cppm`). 0 and below ask for rounded output,
+       `FATAL 0A000`. The value is kept and `SHOW extra_float_digits`
+       returns it.
+     - `TimeZone`: `UTC`, `Etc/UTC`, `GMT` or `Etc/GMT`, any case; another
+       zone is `FATAL 0A000`.
+     - `IntervalStyle`: `postgres`, any case; `postgres_verbose`,
+       `sql_standard` and `iso_8601` are `FATAL 0A000`, anything else
+       `FATAL 22023`.
+     The `ParameterStatus` the server sends stays the server's (below).
    - Any other parameter is `FATAL 42704` (`undefined_object`), as
-     PostgreSQL refuses an unknown setting.
+     PostgreSQL refuses an unknown setting. A setting PostgreSQL knows and
+     the server does not keep (`search_path`, `statement_timeout`, …) is
+     refused the same way; PostgreSQL would take it.
 3. **Authentication: trust only.**
    `AuthenticationOk` is sent at once. Anyone who can reach the port is in,
    so the server listens on 127.0.0.1 unless `--listen` names another
@@ -499,8 +531,23 @@ column by its lower-case name.
 - **`SHOW`** of the six returns one text row named by the parameter, the
   tag `SHOW`; over the extended protocol `Describe` gives its
   `RowDescription`. In a block the three modes are the block's; outside one,
-  the defaults. `SHOW client_encoding` returns the session's encoding. `SHOW
-  ALL` and every other name are `0A000`. In a failed block `SHOW` is
+  the defaults. `SHOW client_encoding` returns the session's encoding.
+- **`SHOW` of the server's fixed settings.** Clients check the server
+  before they use it: Mattermost's `store.New` reads `server_version_num`
+  and `default_text_search_config`. These are read-only here, and `SHOW`
+  returns what PostgreSQL 17 would for a server set up as this one is:
+  `server_version` `17.0`, `server_version_num` `170000`, `server_encoding`
+  `UTF8`, `DateStyle` `ISO, MDY`, `IntervalStyle` `postgres`, `TimeZone`
+  `UTC`, `integer_datetimes` `on`, `standard_conforming_strings` `on`,
+  `max_identifier_length` `63`, `default_text_search_config`
+  `pg_catalog.english` (what `initdb` picks for an English locale; the
+  layer has no text search yet, so nothing reads it), `extra_float_digits`
+  (the session's, 1 unless startup asked for 2 or 3), `application_name`
+  and `is_superuser` (`off`, as `ParameterStatus` reports it). The column is
+  named by the parameter's own spelling, as PostgreSQL names it:
+  `SHOW datestyle` gives a column `DateStyle`. `SET` and `RESET` of these
+  stay `0A000`.
+- `SHOW ALL` and every other name are `0A000`. In a failed block `SHOW` is
   `25P02`.
 
 The extended protocol accepts these words too: `Parse` of `BEGIN` makes a
@@ -1360,7 +1407,12 @@ No microbenchmarks: the gate's numbers are HammerDB's.
 - `pg_stat_bytecask` is not a relation: only `select * from pg_stat_bytecask` reads it, and PostgreSQL has no such view.
 - `Execute` with a row limit, several statements in one `Query`, SQL
   `PREPARE`, `COPY`, and `SET`, `SHOW` and `RESET` of parameters other than
-  the transaction modes, their defaults and `client_encoding` are refused.
+  the transaction modes, their defaults and `client_encoding` are refused,
+  but `SHOW` of the fixed settings (*Run-time parameters*).
+- A startup parameter PostgreSQL knows but the server does not keep is
+  `FATAL 42704`; one of the four it reads (`DateStyle`,
+  `extra_float_digits`, `TimeZone`, `IntervalStyle`) asking for behaviour
+  the server does not have is `FATAL 0A000`. PostgreSQL takes both.
 - An extended-query pipeline outside `BEGIN` becomes a block at its second
   statement (*Extended query*); PostgreSQL's unnamed transaction starts
   with its first message. The two agree for every first statement whose
