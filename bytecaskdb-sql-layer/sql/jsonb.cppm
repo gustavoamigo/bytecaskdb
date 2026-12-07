@@ -448,7 +448,14 @@ auto utf8_sequence(const unsigned char* s, std::size_t n, std::size_t i) -> std:
   return len;
 }
 
-auto utf8_valid(const unsigned char* s, std::size_t n) -> bool {
+// The byte<->char reinterpretation, in one place: char, unsigned char and
+// std::byte may alias any object's bytes.
+auto chars(ByteView b) -> std::string_view { return {reinterpret_cast<const char*>(b.data()), b.size()}; }
+auto writable_chars(std::byte* p, std::size_t n) -> std::span<char> { return {reinterpret_cast<char*>(p), n}; }
+
+auto utf8_valid(std::string_view text) -> bool {
+  const auto* s = reinterpret_cast<const unsigned char*>(text.data());
+  auto n = text.size();
   for (std::size_t i = 0; i < n;) {
     auto len = utf8_sequence(s, n, i);
     if (len == 0) return false;
@@ -892,7 +899,7 @@ public:
     if (in_.size() > kMaxText) {
       return data({kProgramLimitExceeded, "total size of jsonb input exceeds the maximum of 1073741823 bytes", "", "", ""});
     }
-    if (!utf8_valid(reinterpret_cast<const unsigned char*>(in_.data()), in_.size())) {
+    if (!utf8_valid(in_)) {
       return data({kCharacterNotInRepertoire, "invalid byte sequence for encoding \"UTF8\"", "", "", ""});
     }
     if (auto r = pass1(); !r.ok()) return r;
@@ -903,7 +910,7 @@ public:
 private:
   auto key_bytes(const Node& k) const -> std::string_view {
     if ((k.flags & kEscaped) != 0) {
-      return {reinterpret_cast<const char*>(pool_bytes_.data()) + k.aux, k.count};
+      return chars(pool_bytes_).substr(k.aux, k.count);
     }
     return in_.substr(k.src + 1, k.count);
   }
@@ -1614,7 +1621,7 @@ auto to_text(ByteView node, Memory mem, Alloc out, std::span<char>& text) -> Out
   }
   auto* p = out.fn(out.self, static_cast<std::size_t>(length));
   if (p == nullptr) return refused();
-  text = {reinterpret_cast<char*>(p), static_cast<std::size_t>(length)};
+  text = writable_chars(p, static_cast<std::size_t>(length));
   return write_text(node, mem, text);
 }
 
@@ -2081,7 +2088,7 @@ struct PathCursor {
     auto len = rd32(path, at);
     at += 4;
     if (len == kPathNull) return std::nullopt;
-    std::string_view out{reinterpret_cast<const char*>(path.data()) + at, len};
+    auto out = chars(path).substr(at, len);
     at += len;
     return out;
   }
@@ -2256,7 +2263,7 @@ auto text_form(ByteView node, TextForm& form, ByteView& bytes) -> Outcome {
     case Type::Null: form = TextForm::Null; return {};
     case Type::String: {
       auto body = node.subspan(1);
-      if (!utf8_valid(reinterpret_cast<const unsigned char*>(body.data()), body.size())) {
+      if (!utf8_valid(chars(body))) {
         return corrupt("a string that is not UTF-8 or holds a NUL byte");
       }
       form = TextForm::Bytes;
@@ -2492,7 +2499,7 @@ public:
     auto off = pool_.vec().size();
     if (!pool_.reserve(off + count.n)) return refused();
     pool_.vec().resize(off + count.n);
-    WriteSink sink{{reinterpret_cast<char*>(pool_.vec().data() + off), static_cast<std::size_t>(count.n)}};
+    WriteSink sink{writable_chars(pool_.vec().data() + off, static_cast<std::size_t>(count.n))};
     if (auto r = walk(node, mem_, sink); !r.ok()) return r;
     pending_ = {nullptr, off, static_cast<std::uint32_t>(count.n)};
     has_key_ = true;
@@ -3193,7 +3200,7 @@ auto delete_keys(ByteView node, ByteView path, Memory mem, Alloc out, ByteView& 
   auto& sorted = keys.vec();
   std::ranges::sort(sorted);
   auto listed = [&](ByteView bytes) {
-    return std::ranges::binary_search(sorted, std::string_view{reinterpret_cast<const char*>(bytes.data()), bytes.size()});
+    return std::ranges::binary_search(sorted, chars(bytes));
   };
   Builder b{mem};
   if (auto r = b.open(c.object); !r.ok()) return r;
@@ -3334,7 +3341,7 @@ auto pretty(ByteView node, Memory mem, Alloc out, std::span<char>& text) -> Outc
   }
   auto* p = out.fn(out.self, static_cast<std::size_t>(count.n));
   if (p == nullptr) return refused();
-  text = {reinterpret_cast<char*>(p), static_cast<std::size_t>(count.n)};
+  text = writable_chars(p, static_cast<std::size_t>(count.n));
   WriteSink sink{text};
   auto r = walk<true>(node, mem, sink);
   if (r.ok() && sink.at != text.size()) return corrupt("text shorter than its length");
@@ -3370,7 +3377,7 @@ auto scalar(Scalar kind, std::string_view text, Memory mem, Alloc out, ByteView&
     }
     case Scalar::String: break;
   }
-  if (!utf8_valid(reinterpret_cast<const unsigned char*>(text.data()), text.size())) {
+  if (!utf8_valid(text)) {
     return data({kCharacterNotInRepertoire, "invalid byte sequence for encoding \"UTF8\"", "", "", ""});
   }
   if (text.size() >= kMaxBytes) return data(size_error(kTagString));
