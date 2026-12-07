@@ -609,7 +609,8 @@ auto row_compare(const std::string& op, const PgQuery__Node* l, const PgQuery__N
   auto lf = row_fields(l);
   auto rf = row_fields(r);
   if (!lf || !rf) reject("operator does not exist: a row compared with a value that is not a row", pos, kUndefinedFunction);
-  if (lf->empty() || lf->size() != rf->size()) reject("unequal number of entries in row expressions", pos);
+  if (lf->size() != rf->size()) reject("unequal number of entries in row expressions", pos);
+  if (lf->empty()) reject("cannot compare rows of zero length", pos, kFeatureNotSupported);
   const auto n = lf->size();
   auto field = [&](Compare::Op o, std::size_t i) { return compare_of(o, expr((*lf)[i]), expr((*rf)[i]), pos, on); };
   if (op == "=" || op == "<>") {
@@ -740,7 +741,7 @@ auto predicate(const PgQuery__Node* n, const std::string& clause, std::int32_t p
         return row_compare(op, a->lexpr, a->rexpr, a->location, on);
       }
       // Any other operator gives a value: a BOOLEAN standing alone, or not.
-      if (a->lexpr == nullptr || (op != "=" && op != "<>" && op != "<" && op != "<=" && op != ">" && op != ">=")) {
+      if (a->lexpr == nullptr || !comparison) {
         return standing(expr(n));
       }
       if (op == "<>") {
