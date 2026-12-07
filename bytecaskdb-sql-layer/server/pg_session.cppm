@@ -19,13 +19,16 @@ module;
 #include <unistd.h>
 
 #include <algorithm>
+#include <array>
 #include <atomic>
 #include <cerrno>
 #include <cctype>
 #include <chrono>
+#include <cmath>
 #include <condition_variable>
 #include <cstddef>
 #include <cstdint>
+#include <cstdlib>
 #include <deque>
 #include <exception>
 #include <functional>
@@ -374,6 +377,174 @@ auto client_encoding(std::string_view value) -> std::optional<std::string_view> 
                      "22023");
 }
 
+// A startup setting refused: the FATAL it is sent as.
+struct StartupRefusal {
+  const char* sqlstate;
+  std::string message;
+  std::string detail{};
+  std::string hint{};
+};
+
+auto lower(std::string_view word) -> std::string {
+  std::string out;
+  for (auto c : word) out.push_back(static_cast<char>(std::tolower(static_cast<unsigned char>(c))));
+  return out;
+}
+
+auto trimmed(std::string_view s) -> std::string_view {
+  auto space = [](char c) { return std::isspace(static_cast<unsigned char>(c)) != 0; };
+  while (!s.empty() && space(s.front())) s.remove_prefix(1);
+  while (!s.empty() && space(s.back())) s.remove_suffix(1);
+  return s;
+}
+
+auto invalid_value(std::string_view name, std::string_view value, std::string detail = {}, std::string hint = {})
+    -> StartupRefusal {
+  return {"22023", "invalid value for parameter \"" + std::string{name} + "\": \"" + std::string{value} + "\"",
+          std::move(detail), std::move(hint)};
+}
+
+// DateStyle as PostgreSQL 17's check_datestyle reads it: a comma-separated
+// list naming an output style and a field order. Taken when it asks for the
+// server's ISO, MDY (docs/server_design.md, *Startup*).
+auto check_datestyle(std::string_view name, std::string_view value) -> std::optional<StartupRefusal> {
+  enum class Style { None, Iso, Sql, Postgres, German } style{Style::None};
+  enum class Order { None, Ymd, Dmy, Mdy } order{Order::None};
+  bool conflict = false;
+  auto set_style = [&](Style s) {
+    if (style != Style::None && style != s) conflict = true;
+    style = s;
+  };
+  auto set_order = [&](Order o) {
+    if (order != Order::None && order != o) conflict = true;
+    order = o;
+  };
+  std::string_view rest = value;
+  for (;;) {
+    auto comma = rest.find(',');
+    auto item = trimmed(rest.substr(0, comma));
+    if (item.size() >= 2 && item.front() == '"' && item.back() == '"') {
+      item = item.substr(1, item.size() - 2);
+    } else if (item.empty() || std::ranges::any_of(item, [](char c) { return std::isspace(static_cast<unsigned char>(c)) != 0; })) {
+      return invalid_value(name, value, "List syntax is invalid.");
+    }
+    const auto tok = lower(item);
+    if (tok == "iso") {
+      set_style(Style::Iso);
+    } else if (tok == "sql") {
+      set_style(Style::Sql);
+    } else if (tok.starts_with("postgres")) {
+      set_style(Style::Postgres);
+    } else if (tok == "german") {
+      set_style(Style::German);
+      if (order == Order::None) order = Order::Dmy;
+    } else if (tok == "ymd") {
+      set_order(Order::Ymd);
+    } else if (tok == "dmy" || tok.starts_with("euro")) {
+      set_order(Order::Dmy);
+    } else if (tok == "mdy" || tok == "us" || tok.starts_with("noneuro")) {
+      set_order(Order::Mdy);
+    } else if (tok == "default") {
+      style = Style::Iso;
+      order = Order::Mdy;
+    } else {
+      return invalid_value(name, value, "Unrecognized key word: \"" + tok + "\".");
+    }
+    if (comma == std::string_view::npos) break;
+    rest.remove_prefix(comma + 1);
+  }
+  if (conflict) return invalid_value(name, value, "Conflicting \"datestyle\" specifications.");
+  if ((style == Style::None || style == Style::Iso) && (order == Order::None || order == Order::Mdy)) {
+    return std::nullopt;
+  }
+  return StartupRefusal{"0A000", "DateStyle \"" + std::string{value} + "\" is not supported: the server writes ISO, MDY"};
+}
+
+// extra_float_digits, read as PostgreSQL's parse_int reads an integer
+// setting (a fraction is rounded). 1 to 3 ask for the shortest exact text,
+// which the layer writes. The value taken, or the refusal.
+auto check_extra_float_digits(std::string_view name, std::string_view value)
+    -> std::variant<int, StartupRefusal> {
+  const auto text = std::string{trimmed(value)};
+  if (text.empty()) return invalid_value(name, value);
+  char* end = nullptr;
+  errno = 0;
+  const auto d = std::strtod(text.c_str(), &end);
+  if (end != text.c_str() + text.size() || errno == ERANGE || !std::isfinite(d)) return invalid_value(name, value);
+  const auto rounded = std::rint(d);
+  if (rounded < std::numeric_limits<int>::min() || rounded > std::numeric_limits<int>::max()) {
+    return invalid_value(name, value, {}, "Value exceeds integer range.");
+  }
+  const auto digits = static_cast<int>(rounded);
+  if (digits < -15 || digits > 3) {
+    return StartupRefusal{"22023", std::to_string(digits) + " is outside the valid range for parameter \"" +
+                                       std::string{name} + "\" (-15 .. 3)"};
+  }
+  if (digits <= 0) {
+    return StartupRefusal{"0A000", "extra_float_digits " + std::to_string(digits) +
+                                       " is not supported: the server writes the shortest exact text (1 to 3)"};
+  }
+  return digits;
+}
+
+// The four PostgreSQL settings startup reads; their names match in any case.
+auto startup_settings_read(std::string_view name) -> bool {
+  const auto key = lower(name);
+  return key == "datestyle" || key == "extra_float_digits" || key == "timezone" || key == "intervalstyle";
+}
+
+auto check_timezone(std::string_view value) -> std::optional<StartupRefusal> {
+  const auto zone = lower(trimmed(value));
+  if (zone == "utc" || zone == "etc/utc" || zone == "gmt" || zone == "etc/gmt") return std::nullopt;
+  return StartupRefusal{"0A000", "TimeZone \"" + std::string{value} + "\" is not supported: the server runs in UTC"};
+}
+
+auto check_intervalstyle(std::string_view name, std::string_view value) -> std::optional<StartupRefusal> {
+  const auto style = lower(value);
+  if (style == "postgres") return std::nullopt;
+  if (style == "postgres_verbose" || style == "sql_standard" || style == "iso_8601") {
+    return StartupRefusal{"0A000",
+                          "IntervalStyle \"" + std::string{value} + "\" is not supported: the server writes postgres"};
+  }
+  return invalid_value(name, value, {}, "Available values: postgres, postgres_verbose, sql_standard, iso_8601.");
+}
+
+// The server's fixed settings SHOW reads, by their lower-case name, with
+// PostgreSQL's spelling of the name (SHOW's column). Their values are the
+// session's where they depend on it (docs/server_design.md, *Run-time
+// parameters*).
+constexpr std::string_view kServerVersion = "17.0";
+constexpr std::string_view kDateStyle = "ISO, MDY";
+constexpr std::string_view kIntervalStyle = "postgres";
+constexpr std::string_view kTimeZone = "UTC";
+
+struct FixedSetting {
+  std::string_view key;
+  std::string_view spelling;
+};
+constexpr std::array kFixedSettings{
+    FixedSetting{"server_version", "server_version"},
+    FixedSetting{"server_version_num", "server_version_num"},
+    FixedSetting{"server_encoding", "server_encoding"},
+    FixedSetting{"datestyle", "DateStyle"},
+    FixedSetting{"intervalstyle", "IntervalStyle"},
+    FixedSetting{"timezone", "TimeZone"},
+    FixedSetting{"integer_datetimes", "integer_datetimes"},
+    FixedSetting{"standard_conforming_strings", "standard_conforming_strings"},
+    FixedSetting{"max_identifier_length", "max_identifier_length"},
+    FixedSetting{"default_text_search_config", "default_text_search_config"},
+    FixedSetting{"extra_float_digits", "extra_float_digits"},
+    FixedSetting{"application_name", "application_name"},
+    FixedSetting{"is_superuser", "is_superuser"},
+};
+
+auto fixed_setting(std::string_view key) -> const FixedSetting* {
+  for (const auto& s : kFixedSettings) {
+    if (s.key == key) return &s;
+  }
+  return nullptr;
+}
+
 auto upper(std::string_view word) -> std::string {
   std::string out;
   for (auto c : word) out.push_back(static_cast<char>(std::toupper(static_cast<unsigned char>(c))));
@@ -473,11 +644,7 @@ constexpr std::string_view kDefaultDeferrable = "default_transaction_deferrable"
 // A parameter's name as PostgreSQL's lookup matches it: any case, so that a
 // quoted "Transaction_Isolation" is transaction_isolation. An error names the
 // parameter as written, as PostgreSQL's does; SHOW's column, by this name.
-auto parameter_key(std::string_view name) -> std::string {
-  std::string out;
-  for (auto c : name) out.push_back(static_cast<char>(std::tolower(static_cast<unsigned char>(c))));
-  return out;
-}
+auto parameter_key(std::string_view name) -> std::string { return lower(name); }
 
 auto session_variable(const ast::VariableStatement& v) -> bool {
   using Kind = ast::VariableStatement::Kind;
@@ -488,7 +655,7 @@ auto session_variable(const ast::VariableStatement& v) -> bool {
                     kDefaultReadOnly, kDefaultDeferrable}) {
     if (key == name) return true;
   }
-  return v.kind == Kind::Show && key == "client_encoding";
+  return v.kind == Kind::Show && (key == "client_encoding" || fixed_setting(key) != nullptr);
 }
 
 // A SET's one value, as PostgreSQL's set_config_option takes it.
@@ -964,9 +1131,10 @@ private:
 
   // The session ends after it: nothing more is read or run, and any open
   // transaction is rolled back.
-  void fatal(std::string_view state, std::string_view message) {
+  void fatal(std::string_view state, std::string_view message, std::string_view detail = {},
+             std::string_view hint = {}) {
     fatal_sent_ = true;
-    send_fields('E', "FATAL", state, message, 0);
+    send_fields('E', "FATAL", state, message, 0, detail, hint);
     close();
   }
 
@@ -1148,6 +1316,19 @@ private:
     }
   }
 
+  // A PostgreSQL setting startup reads (docs/server_design.md, *Startup*):
+  // nullopt when the value is taken, else the refusal.
+  auto startup_setting(std::string_view name, std::string_view value) -> std::optional<StartupRefusal> {
+    const auto key = lower(name);
+    if (key == "datestyle") return check_datestyle(name, value);
+    if (key == "timezone") return check_timezone(value);
+    if (key == "intervalstyle") return check_intervalstyle(name, value);
+    auto checked = check_extra_float_digits(name, value);
+    if (auto* refusal = std::get_if<StartupRefusal>(&checked)) return std::move(*refusal);
+    extra_float_digits_ = std::get<int>(checked);
+    return std::nullopt;
+  }
+
   auto parameters(Body& body, std::int32_t minor) -> bool {
     std::optional<std::string> user;
     std::optional<std::string> database;
@@ -1169,6 +1350,11 @@ private:
           return false;
         }
         encoding_ = std::string{*encoding};
+      } else if (startup_settings_read(name)) {
+        if (auto refusal = startup_setting(name, value)) {
+          fatal(refusal->sqlstate, refusal->message, refusal->detail, refusal->hint);
+          return false;
+        }
       } else if (name == "options") {
         if (!value.empty()) {
           fatal("0A000", "startup options are not supported");
@@ -1206,12 +1392,12 @@ private:
       out_.cstr(v);
       out_.end();
     };
-    status("server_version", "17.0");
+    status("server_version", kServerVersion);
     status("server_encoding", "UTF8");
     status("client_encoding", encoding_);
-    status("DateStyle", "ISO, MDY");
-    status("IntervalStyle", "postgres");
-    status("TimeZone", "UTC");
+    status("DateStyle", kDateStyle);
+    status("IntervalStyle", kIntervalStyle);
+    status("TimeZone", kTimeZone);
     status("integer_datetimes", "on");
     status("standard_conforming_strings", "on");
     status("is_superuser", "off");
@@ -1604,11 +1790,13 @@ private:
       value = on_off(defaults_.read_only.value());
     } else if (key == kDefaultDeferrable) {
       value = on_off(defaults_.deferrable.value());
+    } else if (key == "client_encoding") {
+      value = encoding_;
     } else {
-      value = encoding_;  // client_encoding
+      value = fixed_value(key);
     }
     if (describe_it) row_description(show_columns(v));
-    Rows rows{.columns = {key}, .types = {SqlType{SqlKind::Text}}};
+    Rows rows{.columns = {column_name(key)}, .types = {SqlType{SqlKind::Text}}};
     auto bytes = std::as_bytes(std::span{value});
     rows.rows.push_back({Bytes(bytes.begin(), bytes.end())});
     data_rows(rows);
@@ -1616,7 +1804,29 @@ private:
   }
 
   static auto show_columns(const ast::VariableStatement& v) -> std::vector<ResultColumn> {
-    return {{parameter_key(v.name), SqlType{SqlKind::Text}}};
+    return {{column_name(parameter_key(v.name)), SqlType{SqlKind::Text}}};
+  }
+
+  // SHOW's column: the parameter's own spelling, as PostgreSQL names it.
+  static auto column_name(const std::string& key) -> std::string {
+    const auto* fixed = fixed_setting(key);
+    return fixed != nullptr ? std::string{fixed->spelling} : key;
+  }
+
+  // A fixed setting's value, as ParameterStatus reports it where it does.
+  [[nodiscard]] auto fixed_value(const std::string& key) const -> std::string {
+    if (key == "server_version") return std::string{kServerVersion};
+    if (key == "server_version_num") return "170000";
+    if (key == "server_encoding") return "UTF8";
+    if (key == "datestyle") return std::string{kDateStyle};
+    if (key == "intervalstyle") return std::string{kIntervalStyle};
+    if (key == "timezone") return std::string{kTimeZone};
+    if (key == "integer_datetimes" || key == "standard_conforming_strings") return "on";
+    if (key == "max_identifier_length") return "63";
+    if (key == "default_text_search_config") return "pg_catalog.english";
+    if (key == "extra_float_digits") return std::to_string(extra_float_digits_);
+    if (key == "application_name") return application_name_;
+    return "off";  // is_superuser
   }
 
   // ------------------------------------------------------------ cursors
@@ -2301,6 +2511,7 @@ private:
   std::deque<Input> queue_;
   Out out_;
   std::string application_name_;
+  int extra_float_digits_{1};  // as startup asked: 1 to 3 all write the shortest exact text
   // The startup packet's user: what CURRENT_USER and SESSION_USER return.
   // Every session is the bootstrap superuser, whatever it names.
   std::string user_;
