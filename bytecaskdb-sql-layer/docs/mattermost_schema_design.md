@@ -1,6 +1,6 @@
 # Loading Mattermost's schema
 
-Status: **design, waiting for the owner's approval.** Phase 2 of the
+Status: **design, approved by the owner on 2026-12-08.** Phase 2 of the
 Mattermost plan (#889). Nothing here is built.
 
 ## What Mattermost does at startup
