@@ -4365,6 +4365,32 @@ TEST_CASE("embedded API: a TIMESTAMP WITH TIME ZONE column keeps the instant, in
   CHECK(text(*db, "SELECT id FROM ev WHERE at > '2026-10-27 09:00:00Z' ORDER BY id") == std::vector<std::string>{"2", "3", "4"});
 }
 
+TEST_CASE("embedded API: an enum column keeps its labels, order and index across a reopen", "[sql][api][enum]") {
+  sql_test::TempDir dir{"api_enum"};
+  auto text = [](Database& d, std::string_view sql) {
+    std::vector<std::string> out;
+    auto r = d.execute(std::string{sql});
+    for (const auto& row : r.rows) out.push_back(to_text(row.at(0), r.types.at(0)));
+    return out;
+  };
+  {
+    auto db = Database::open(dir.path());
+    (void)db->execute("CREATE TYPE mood AS ENUM ('sad', 'ok', 'happy')");
+    (void)db->execute("CREATE TABLE p (id INTEGER PRIMARY KEY, m mood NOT NULL DEFAULT 'ok')");
+    (void)db->execute("CREATE INDEX p_m ON p (m)");
+    (void)db->execute("INSERT INTO p VALUES (1, 'happy'), (2, 'sad')");
+    (void)db->execute("INSERT INTO p (id) VALUES (3)");
+    CHECK_THROWS(db->execute("INSERT INTO p VALUES (4, 'angry')"));
+  }
+  auto db = Database::open(dir.path());
+  // Declared order, not the labels' alphabetical order.
+  CHECK(text(*db, "SELECT m FROM p ORDER BY m") == std::vector<std::string>{"sad", "ok", "happy"});
+  CHECK(text(*db, "SELECT id FROM p WHERE m > 'sad' ORDER BY id") == std::vector<std::string>{"1", "3"});
+  CHECK(text(*db, "SELECT max(m) FROM p") == std::vector<std::string>{"happy"});
+  CHECK(text(*db, "SELECT m::text FROM p WHERE id = 3") == std::vector<std::string>{"ok"});
+  CHECK_THROWS(db->execute("DROP TYPE mood"));
+}
+
 TEST_CASE("embedded API: a CHAR(n) column ignores trailing spaces and is returned padded to n", "[sql][api][char]") {
   sql_test::TempDir dir{"api_char"};
   auto state = [](Database& d, std::string_view sql, const std::vector<Value>& params = {}) -> std::string {
@@ -4751,6 +4777,19 @@ TEST_CASE("embedded API: a procedure variable's qualified type is refused at the
   // pg_catalog's own names stay, as does a FOR loop's own integer variable.
   declare("sum", "x pg_catalog.int8 := 0", "FOR i IN 1..3 LOOP x := x + i; END LOOP; r := x;");
   CHECK(db->call("sum", {Value{}}).rows == Grid{{i(6)}});
+  // An argument's type is refused at CREATE, named without quotes.
+  auto argument = [&](std::string_view type) -> std::pair<std::string, std::string> {
+    try {
+      (void)db->execute("CREATE PROCEDURE arg(a " + std::string{type} + ") LANGUAGE plpgsql AS $$ BEGIN END $$");
+    } catch (const std::exception& e) {
+      return {std::string{sqlstate(e)}, e.what()};
+    }
+    return {"created", ""};
+  };
+  CHECK(argument("public.int4") == std::pair<std::string, std::string>{"42704", "type public.int4 does not exist"});
+  (void)db->execute("CREATE SCHEMA s");
+  CHECK(argument("s.int4") == std::pair<std::string, std::string>{"42704", "type s.int4 does not exist"});
+  CHECK(argument("nosuch.int4").first == "3F000");
 }
 
 TEST_CASE("embedded API: a CALL that conflicts is run again from its arguments, as an autocommit statement is",

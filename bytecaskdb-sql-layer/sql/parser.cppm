@@ -191,11 +191,11 @@ auto is_grammar_alias(std::string_view name) -> bool {
 // A type name's schema, refused here as PostgreSQL 17 refuses it where the
 // answer needs no catalog (docs/catalog_design.md, *Name resolution with
 // schemas*): pg_catalog holds the built-in types, but not under the
-// grammar's SQL spellings; public and the other schemas PostgreSQL always
-// has hold none the layer can use (42704). Three parts name a database
-// (0A000), four or more are malformed (42601). Any other schema is
-// returned: a user schema's, which only the binder can tell missing (3F000)
-// from present (42704), and "" for none or pg_catalog.
+// grammar's SQL spellings; the other schemas PostgreSQL always has hold
+// none the layer can use (42704). Three parts name a database (0A000), four
+// or more are malformed (42601). Any other schema is returned: public's or
+// a user schema's, which only the binder can tell missing (3F000) from
+// present, an enum's or not (42704), and "" for none or pg_catalog.
 auto type_schema(const PgQuery__TypeName* tn, TypeNameUse use) -> std::string {
   if (tn->n_names == 1) return {};
   std::string dotted;
@@ -211,7 +211,7 @@ auto type_schema(const PgQuery__TypeName* tn, TypeNameUse use) -> std::string {
     if (is_grammar_alias(str(tn->names[1]))) missing_type();
     return {};
   }
-  if (system_schema(schema) != 0 || schema == "public") missing_type();
+  if (system_schema(schema) != 0) missing_type();
   return schema;
 }
 
@@ -1210,7 +1210,14 @@ auto create_type(const PgQuery__DefineStmt* s, std::int32_t pos) -> CreateType {
   if (s->kind != PG_QUERY__OBJECT_TYPE__OBJECT_TYPE || s->n_definition != 0 || s->n_args != 0 || s->replace) {
     reject("only CREATE TYPE name, a shell type, is supported", pos);
   }
-  return CreateType{dotted_name(s->defnames, s->n_defnames, pos), pos};
+  return CreateType{dotted_name(s->defnames, s->n_defnames, pos), std::nullopt, pos};
+}
+
+// CREATE TYPE name AS ENUM ('label', …): its labels in declared order.
+auto create_enum(const PgQuery__CreateEnumStmt* s, std::int32_t pos) -> CreateType {
+  std::vector<std::string> labels;
+  for (std::size_t i = 0; i < s->n_vals; ++i) labels.push_back(str(s->vals[i]));
+  return CreateType{dotted_name(s->type_name, s->n_type_name, pos), std::move(labels), pos};
 }
 
 // GRANT and REVOKE of privileges ON [TABLE] names TO or FROM roles or
@@ -2782,6 +2789,7 @@ auto parse(std::string_view sql) -> Statement {
   if (n->node_case == PG_QUERY__NODE__NODE_CREATE_DOMAIN_STMT) return create_domain(n->create_domain_stmt, pos);
   if (n->node_case == PG_QUERY__NODE__NODE_CREATE_SEQ_STMT) return create_sequence(n->create_seq_stmt, pos);
   if (n->node_case == PG_QUERY__NODE__NODE_DEFINE_STMT) return create_type(n->define_stmt, pos);
+  if (n->node_case == PG_QUERY__NODE__NODE_CREATE_ENUM_STMT) return create_enum(n->create_enum_stmt, pos);
   if (n->node_case == PG_QUERY__NODE__NODE_INSERT_STMT) return insert(n->insert_stmt, pos);
   if (n->node_case == PG_QUERY__NODE__NODE_CREATE_TABLE_AS_STMT) return create_table_as(n->create_table_as_stmt, pos);
   if (n->node_case == PG_QUERY__NODE__NODE_SELECT_STMT) {

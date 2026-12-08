@@ -1081,10 +1081,9 @@ TEST_CASE("parser: a qualified type name other than pg_catalog's is refused", "[
   // keeps it, never reading the type as its last name.
   CHECK(std::get<CreateTable>(parse("CREATE TABLE t (a foo.int4)")).columns[0].type_schema == "foo");
   CHECK(std::get<Select>(parse("SELECT 1::foo.int4")).targets[0].cast_schema == "foo");
-  auto in_public = refusal("CREATE TABLE t (a public.int4)");
-  CHECK(in_public.first == "42704");
-  CHECK(in_public.second == "type \"public.int4\" does not exist");
-  CHECK(refusal("SELECT 1::public.int4").first == "42704");
+  // public holds enums, so its qualifier is the binder's too.
+  CHECK(std::get<CreateTable>(parse("CREATE TABLE t (a public.int4)")).columns[0].type_schema == "public");
+  CHECK(std::get<Select>(parse("SELECT 1::public.int4")).targets[0].cast_schema == "public");
   CHECK(refusal("SELECT 1::information_schema.int4").first == "42704");
   CHECK(refusal("CREATE TABLE t (a foo.int4[])").first == "parsed");  // the schema before the array, by the binder
   auto three = refusal("SELECT 1::a.b.int4");
@@ -1099,16 +1098,14 @@ TEST_CASE("parser: a qualified type name other than pg_catalog's is refused", "[
   CHECK(alias.second == "type \"pg_catalog.integer\" does not exist");
   CHECK(refusal("CREATE TABLE t (a pg_catalog.\"boolean\")").first == "42704");
   // A procedure argument's type is named unquoted, as PostgreSQL 17 does.
-  auto arg = refusal("CREATE PROCEDURE p(a public.int4) LANGUAGE plpgsql AS 'BEGIN END'");
-  CHECK(arg.first == "42704");
-  CHECK(arg.second == "type public.int4 does not exist");
+  CHECK(refusal("CREATE PROCEDURE p(a public.int4) LANGUAGE plpgsql AS 'BEGIN END'").first == "parsed");
   CHECK(refusal("CREATE PROCEDURE p(a pg_catalog.integer) LANGUAGE plpgsql AS 'BEGIN END'").second ==
         "type pg_catalog.integer does not exist");
-  CHECK(refusal("DROP PROCEDURE p(public.int4)").second == "type \"public.int4\" does not exist");
+  CHECK(refusal("DROP PROCEDURE p(information_schema.int4)").second == "type \"information_schema.int4\" does not exist");
   // CREATE TABLE IF NOT EXISTS keeps the refusal for the binder, which
   // raises it only if the name is free.
   CHECK(refusal("CREATE TABLE IF NOT EXISTS t (a foo.int4)") == std::pair<std::string, std::string>{"parsed", ""});
-  auto ine = std::get<CreateTable>(parse("CREATE TABLE IF NOT EXISTS t (a int, b public.int4)"));
+  auto ine = std::get<CreateTable>(parse("CREATE TABLE IF NOT EXISTS t (a int, b pg_catalog.integer)"));
   REQUIRE(ine.refusal.has_value());
   CHECK(ine.refusal->sqlstate() == "42704");
   CHECK(ine.columns.empty());

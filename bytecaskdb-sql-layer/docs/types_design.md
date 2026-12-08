@@ -35,6 +35,7 @@ qualified by `pg_catalog.`; the parser refuses any other qualifier
 | `DATE` | `i64` | Days since 1970-01-01, in PostgreSQL's range: 4714-11-24 BC to 5874897-12-31. |
 | `TIME` | `i64` | Microseconds since midnight, in [0, 86 400 000 000]: 24:00:00 included, as in PostgreSQL. |
 | `TIME WITH TIME ZONE`, `TIMETZ` (precision 6) | `i64` | A `TIME` and its UTC offset, packed so that integer order is PostgreSQL's `timetz_cmp`, tag `SqlKind::TimeTz` (18) (*TIME WITH TIME ZONE*). |
+| An enum (`CREATE TYPE … AS ENUM`) | `i64` | Its label's position in the type, from 0, in 4 bytes in a row and in a key, tag `SqlKind::Enum` (20); the SqlType's `length` is the type's id (*Enums*). |
 | `jsonb` | `jsonb` (`PhysType::Jsonb`, a `bc_jsonb` in a plan) | The value in its binary layout (`jsonb_design.md`, *Binary layout of a jsonb value*): the format byte 0xF8, then one node, in a row's variable region. Tag `SqlKind::Jsonb` (19). Never a key part (*jsonb*). |
 
 `AVG` of an integer or `DECIMAL` is a `NUMERIC` of no declared precision
@@ -46,7 +47,7 @@ Rejected, each for a reason that is not "later": `NUMERIC(p, s)` with
 p > 18 (does not fit `i64`); `CHAR(8 CHARACTERS)`
 and `CHAR(8 OCTETS)`, which are not PostgreSQL syntax;
 `TIMESTAMP(p) WITH TIME ZONE` for p other than 6, and `TIME(p) WITH TIME ZONE` for p under 6, which would round on store;
-`INTERVAL`, `UUID`, arrays, enums, composite types, `BIT`, `MONEY`,
+`INTERVAL`, `UUID`, arrays, composite types, `BIT`, `MONEY`,
 `SERIAL` (sequences are a runtime service, deferred in the plan API).
 
 ### NUMERIC without a precision
@@ -167,6 +168,54 @@ operations by the jsonb sort key (stage 2). `json` is stage 1c and refused
   sorts, groups and sets today but does not decode.
 - **Edges.** A result, a parameter, a constant and Python's value are the
   canonical text; the binary form never leaves the layer.
+
+## Enums
+
+An enum type (`CREATE TYPE name AS ENUM ('a', 'b', …)`,
+`catalog_design.md`, *Domains, shell types and sequences*) is a
+column's type. A value is its label's position in the type, from 0, an
+`i64` stored and keyed at 4 bytes as an `INTEGER` is, so integer order is
+the declared order PostgreSQL compares in (`enum_cmp`), in `ORDER BY`, a
+key, an index, `MIN` and `MAX`.
+
+**The labels travel with the type.** A `SqlType` of kind `Enum` carries
+its type's id in `length` and a shared, immutable `EnumType` (name and
+labels) that the catalog version fills on every column, layout and type it
+holds (`rebuild_lookups`), and the binder on every type it resolves. Its
+identity is the id: two enums are the same type only when their ids are.
+So the text functions read and write labels with no catalog at hand:
+`from_text` reads a label as its position as `enum_in` does (the text
+exactly, no space trimmed; 22P02 `invalid input value for enum mood:
+"x"`), and `to_text` writes a position as its label. Every edge sees
+labels: a result's text, a parameter's text (typed by the column, the
+type's OID on the wire), the Python binding's `str`, a DEFAULT, a literal.
+A parameter given as a `str` or bytes to the API is read as a label
+(`Database::plan_params`).
+
+**Inside a plan a value is its position.** The plan API knows nothing of
+labels. Where a value meets text per row, the binder writes the labels
+into the plan: `m::text` (and an assignment of an enum to a string column)
+is `CASE WHEN m = 0 THEN 'sad' WHEN m = 1 THEN 'ok' … END`. Text computed
+per row cast to an enum is not built (0A000); a literal or a `$n` cast to
+one is read at bind or as the parameter arrives.
+
+**What an enum meets, as in PostgreSQL 17.** Its own type and a literal or
+parameter read as it: `=`, `<>`, `<`, `<=`, `>`, `>=`, `IN`, `MIN`, `MAX`,
+`GROUP BY`, `DISTINCT`. Another enum or a text value is 42883 (`operator
+does not exist: mood = text`), arithmetic and `SUM` 42883, a text value
+assigned to it 42804, an integer cast to it 42846. A cast to or from text
+is its input and output function.
+
+**On the wire** an enum's OID is PostgreSQL's `FirstNormalObjectId`
+(16384) plus its type's id (`enum_oid`), length 4: never a built-in
+type's OID, which a client would decode the label as. A parameter in
+binary format is its label's bytes, as `enum_recv` reads it.
+
+**Not built.** `ALTER TYPE … ADD VALUE` and `RENAME VALUE` (positions
+would have to move; PostgreSQL's float sort orders avoid that), a
+domain or array of an enum, an enum procedure argument or PL/pgSQL
+variable, `to_jsonb` of an enum, `LIKE` or a text function of one, and
+`DROP TYPE … CASCADE` of a type a column has (PostgreSQL drops the column).
 
 ## CHAR(n)
 

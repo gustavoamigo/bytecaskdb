@@ -63,6 +63,7 @@ export import bytecask.sql.tcc_loader;
 export import bytecask.sql.procedure;
 import bytecask.sql.parser;
 import bytecask.sql.jsonb;
+import bytecask.sql.text;
 
 export namespace bytecask::sql {
 
@@ -1618,6 +1619,10 @@ private:
   // Throws ParamError for parameters the plan does not take, and ExecError
   // BC_C_RANGE for a value outside its parameter's SQL type.
   static void check_params(const Compiled& c, const std::vector<Value>& params);
+  // Whether parameter i is an enum's, and its label as the position plan_params
+  // passes (22P02 for a label the type does not have).
+  static auto enum_param(const Compiled& c, std::size_t i) -> bool;
+  static auto enum_position(const Compiled& c, std::size_t i, const Bytes& label) -> std::int64_t;
   // What the plan's parameters are bound to: the caller's, a NAME's cut to
   // its 63 bytes, then the statement's constants, with the time's and the
   // session's slots filled from `r`.
@@ -2634,6 +2639,7 @@ auto notice_type_name(SqlKind k) -> std::string_view {
     case SqlKind::Timestamp: return "pg_catalog.timestamp";
     case SqlKind::TimestampTz: return "timestamptz";
     case SqlKind::Jsonb: return "jsonb";
+    case SqlKind::Enum: break;  // no procedure argument is one
   }
   return "";
 }
@@ -2955,6 +2961,18 @@ auto Database::create_table_as(const Statement& stmt, const std::vector<Value>& 
 // against the plan that will run, and so against the catalog it was
 // verified against: a DDL since the plan was compiled may have changed what
 // they are (an INTEGER key recreated as BIGINT).
+auto Database::enum_param(const Compiled& c, std::size_t i) -> bool {
+  return i < c.params.size() && c.params[i].type.kind == SqlKind::Enum;
+}
+
+auto Database::enum_position(const Compiled& c, std::size_t i, const Bytes& label) -> std::int64_t {
+  try {
+    return std::get<std::int64_t>(from_text(std::string_view{reinterpret_cast<const char*>(label.data()), label.size()}, c.params[i].type, true));
+  } catch (const TextError& e) {
+    throw ExecError(e.what(), BC_E_DATA, known_sqlstate(e.sqlstate()).value_or(kInvalidTextRepresentation).packed());
+  }
+}
+
 void Database::check_params(const Compiled& c, const std::vector<Value>& params) {
   const auto& types = c.plan->param_types;
   if (params.size() != types.size() - c.fixed.size()) {
@@ -2962,6 +2980,12 @@ void Database::check_params(const Compiled& c, const std::vector<Value>& params)
                      std::to_string(params.size()));
   }
   for (std::size_t i = 0; i < params.size(); ++i) {
+    // An enum's parameter is given as its label (plan_params reads it), or
+    // as the position the server's text reading made of one.
+    if (const auto* label = std::get_if<Bytes>(&params[i]); label != nullptr && enum_param(c, i)) {
+      (void)enum_position(c, i, *label);
+      continue;
+    }
     if (!datum_fits(params[i], types[i])) throw ParamError("parameter $" + std::to_string(i + 1) + " has the wrong type");
   }
   // An UPDATE's SET values first, then the rest, as PostgreSQL folds a
@@ -3029,6 +3053,11 @@ static auto clock_value(const bound::ClockSlot& k, const Reading& r) -> Value {
 
 auto Database::plan_params(const Compiled& c, const std::vector<Value>& params, const Reading& r) -> std::vector<Value> {
   auto out = params;
+  for (std::size_t i = 0; i < params.size(); ++i) {
+    if (const auto* label = std::get_if<Bytes>(&params[i]); label != nullptr && enum_param(c, i)) {
+      out[i] = enum_position(c, i, *label);
+    }
+  }
   // A parameter typed name is cut to its 63 bytes, as PostgreSQL's namein
   // reads one: a key or a comparison sees what a NAME column stores.
   for (std::size_t i = 0; i < params.size() && i < c.params.size(); ++i) {

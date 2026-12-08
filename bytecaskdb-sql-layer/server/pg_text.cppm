@@ -412,6 +412,7 @@ auto from_binary(std::string_view bytes, const ParamInfo& p, std::int32_t client
   const auto inferred = type_info(p.type).oid;
   // Unspecified and unknown: the bytes are the inferred type's.
   const auto client = client_oid == 0 || client_oid == 705 ? inferred : client_oid;
+  if (p.type.kind == SqlKind::Enum && client == inferred) return from_text(bytes, p);  // enum_recv: the label's text
   check_readable(client, inferred);
   if (auto wire = wire_of_oid(client)) {
     Reader r{bytes};
@@ -469,7 +470,8 @@ auto to_binary(const Value& v, SqlType t) -> std::string {
     case SqlKind::Text:
     case SqlKind::Varchar:
     case SqlKind::Char:
-    case SqlKind::Name: return sql::to_text(v, t);  // textsend, bpcharsend, namesend: the text
+    case SqlKind::Name:
+    case SqlKind::Enum: return sql::to_text(v, t);  // textsend, bpcharsend, namesend, enum_send: the text
     case SqlKind::Jsonb: return '\x01' + sql::to_text(v, t);  // jsonb_send: version 1, then the text
     case SqlKind::Decimal:
     case SqlKind::Numeric: return numeric_send(sql::to_text(v, t));
@@ -515,6 +517,7 @@ auto type_info(SqlType t) -> TypeInfo {
     case SqlKind::TimeTz: return {1266, 12, -1};
     case SqlKind::Numeric: return {1700, -1, -1};
     case SqlKind::Jsonb: return {3802, -1, -1};
+    case SqlKind::Enum: return {enum_oid(t), 4, -1};
   }
   return {25, -1, -1};
 }
