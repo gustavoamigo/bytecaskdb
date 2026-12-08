@@ -59,6 +59,7 @@
 
 import bytecask.sql.api;
 import bytecask.sql.jsonb;
+import bytecask.sql.text;
 
 namespace nb = nanobind;
 using namespace nb::literals;
