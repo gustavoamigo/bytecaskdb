@@ -119,12 +119,12 @@ TEST_CASE("codegen: the other bound forms produce plans; no rule, no plan", "[sq
   // no index and no key: the runtime derives them.
   auto partial = generate(f.cat(), "INSERT INTO t (id) VALUES ($1)").source;
   CHECK(partial.find("COL_1_1") == std::string::npos);
-  CHECK(partial.find("bc_row_set_param(cx, r, COL_1_0, 0);\n  bc_insert(cx, TBL_1, bc_row_end(cx, r));") !=
+  CHECK(partial.find("bc_row_set_param(cx, r, COL_1_0, 0);\n  bc_insert(cx, TBL_1, bc_row_end(cx, r), 0);") !=
         std::string::npos);
   CHECK(partial.find("IDX_") == std::string::npos);
   // A SET from a parameter copies it, NULL included.
   auto set = generate(f.cat(), "UPDATE t SET name = $2 WHERE id = $1").source;
-  CHECK(set.find("bc_row_set_param(cx, r, COL_1_1, 1);\n  bc_update(cx, TBL_1, old, bc_row_end(cx, r));") !=
+  CHECK(set.find("bc_row_set_param(cx, r, COL_1_1, 1);\n  bc_update(cx, TBL_1, old, bc_row_end(cx, r), 0, 0);") !=
         std::string::npos);
 
   // Nothing bounds the table: a full scan of its primary key, the conjunct a
@@ -154,7 +154,7 @@ TEST_CASE("codegen: UPDATE and DELETE write each row their key reaches, and coun
   CHECK(up.tables_written == std::vector<std::uint32_t>{1});
   CHECK(up.source.find("bc_emit_count(cx, 0);\n    return;") != std::string::npos);
   CHECK(up.source.find("while (bc_scan_next(cx, c)) {\n    bc_view old = bc_scan_row(cx, c);") != std::string::npos);
-  CHECK(up.source.find("bc_update(cx, TBL_1, old, bc_row_end(cx, r));\n    ++n;\n  }\n  bc_emit_count(cx, n);") !=
+  CHECK(up.source.find("bc_update(cx, TBL_1, old, bc_row_end(cx, r), 0, 0);\n    ++n;\n  }\n  bc_emit_count(cx, n);") !=
         std::string::npos);
   auto del = generate(f.cat(), "DELETE FROM t WHERE id >= $1 AND id < $2");
   CHECK(del.source.find("bc_scan_open(cx, TBL_1, lo, hi, BC_SCAN_FORWARD)") != std::string::npos);

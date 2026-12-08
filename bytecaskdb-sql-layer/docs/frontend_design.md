@@ -41,7 +41,9 @@ kind the transformer doesn't take is refused with its position.
   under a hidden row id no statement sees (`catalog_design.md`, *Tables
   without a primary key*). `UNIQUE` on a column or on the table, named or
   not, is a unique index created with the table (`catalog_design.md`,
-  *UNIQUE constraints*). `REFERENCES` on a column and `FOREIGN KEY … REFERENCES`
+  *UNIQUE constraints*). `CREATE [UNIQUE] INDEX … WHERE pred` makes a
+  partial index, which holds the rows `pred` is true of; on a table that
+  has rows it is refused (0A000) (`catalog_design.md`, *Partial indexes*). `REFERENCES` on a column and `FOREIGN KEY … REFERENCES`
   on the table, named or not, `ON DELETE` and `ON UPDATE` `NO ACTION` or
   `RESTRICT`, are checked as PostgreSQL checks them when it creates them:
   the referenced table and columns exist, and are its primary key (the
@@ -124,9 +126,15 @@ kind the transformer doesn't take is refused with its position.
   commit a conflict, retried in autocommit, where the retry reads the row
   and skips it, and 40001 in a transaction. A row skipped because the
   snapshot holds it stays skipped when a concurrent commit deletes it
-  (*Known differences*). Refused (0A000): `ON CONSTRAINT`, a
-  `WHERE` on the target, an expression, collation or operator class in it,
-  `ON CONFLICT` into a view, and in a procedure.
+  (*Known differences*). A `WHERE` on the target, `ON CONFLICT (cols)
+  WHERE pred`, infers a partial unique index over the columns whose
+  predicate's every conjunct is one of `pred`'s, bound as a `WHERE` of the
+  table, or a unique constraint of every row; without one, a partial index
+  is no arbiter, and a target only a partial index matches is 42P10, as in
+  PostgreSQL. With no target, a partial unique index is an arbiter for a
+  row it holds. Refused (0A000): `ON CONSTRAINT`, an expression, collation
+  or operator class in the target, `ON CONFLICT` into a view, and in a
+  procedure.
 - `INSERT … VALUES … ON CONFLICT (columns) DO UPDATE SET …`: a row whose
   key under the arbiter (inferred as for `DO NOTHING`) is taken updates the
   row that holds it instead, and the rest are inserted. `DO UPDATE` with no
@@ -1365,7 +1373,7 @@ That includes:
   join is `RIGHT` or `FULL`;
 - `RETURNING` in a procedure; `VALUES` outside `INSERT`; `OFFSET` on a set operation, in one of
   its arms or in a view;
-- `ON CONFLICT ON CONSTRAINT`, a `WHERE`, an
+- `ON CONFLICT ON CONSTRAINT`, an
   expression, a collation or an operator class in `ON CONFLICT`'s target,
   `DO UPDATE … WHERE`, and `ON CONFLICT` into a view or in a procedure
   (0A000); `INSERT … SELECT … ON CONFLICT DO UPDATE`, `excluded` inside an

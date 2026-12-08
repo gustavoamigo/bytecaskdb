@@ -71,7 +71,7 @@ void insert_w(bc_ctx* cx) {
   bc_row_set_param(cx, r, kA, 1);
   bc_row_set_param(cx, r, kB, 2);
   bc_row_set_param(cx, r, kC, 3);
-  bc_insert(cx, kW, bc_row_end(cx, r));
+  bc_insert(cx, kW, bc_row_end(cx, r), 0);
   bc_emit_count(cx, 1);
 }
 
@@ -89,7 +89,7 @@ void update_w(bc_ctx* cx) {
   bc_row_set_param(cx, r, kA, 2);
   bc_row_set_param(cx, r, kB, 3);
   bc_row_set_param(cx, r, kC, 4);
-  bc_update(cx, kW, old, bc_row_end(cx, r));
+  bc_update(cx, kW, old, bc_row_end(cx, r), 0, 0);
   bc_emit_count(cx, 1);
 }
 
@@ -122,7 +122,7 @@ void insert_null_c(bc_ctx* cx) {
   bc_row r = bc_row_begin(cx, kW);
   bc_row_set_param(cx, r, kId, 0);
   bc_row_set_null(cx, r, kC);
-  bc_insert(cx, kW, bc_row_end(cx, r));
+  bc_insert(cx, kW, bc_row_end(cx, r), 0);
 }
 
 // c set NULL, then to $2: the last set is the row's, and NOT NULL is
@@ -133,7 +133,7 @@ void insert_null_then_c(bc_ctx* cx) {
   bc_row_set_param(cx, r, kId, 0);
   bc_row_set_null(cx, r, kC);
   bc_row_set_param(cx, r, kC, 1);
-  bc_insert(cx, kW, bc_row_end(cx, r));
+  bc_insert(cx, kW, bc_row_end(cx, r), 0);
 }
 
 // INSERT INTO w (id) VALUES ($1): c, NOT NULL with no default, never set
@@ -141,7 +141,7 @@ void insert_without_c(bc_ctx* cx) {
   ++g_runs;
   bc_row r = bc_row_begin(cx, kW);
   bc_row_set_param(cx, r, kId, 0);
-  bc_insert(cx, kW, bc_row_end(cx, r));
+  bc_insert(cx, kW, bc_row_end(cx, r), 0);
 }
 
 std::uint32_t g_col_d = 0;
@@ -153,7 +153,7 @@ void insert_with_d(bc_ctx* cx) {
   bc_row_set_param(cx, r, kId, 0);
   bc_row_set_param(cx, r, kC, 1);
   bc_row_set_param(cx, r, g_col_d, 2);
-  bc_insert(cx, kW, bc_row_end(cx, r));
+  bc_insert(cx, kW, bc_row_end(cx, r), 0);
 }
 
 // Every index of every table holds exactly the entries its rows derive, and
@@ -427,6 +427,83 @@ TEST_CASE("plan writes: an index created after the plan was compiled is maintain
 }
 
 namespace {
+
+// INSERT INTO w VALUES ($1, $2, $3, $4), its partial index mask $5.
+void insert_w_in(bc_ctx* cx) {
+  bc_row r = bc_row_begin(cx, kW);
+  bc_row_set_param(cx, r, kId, 0);
+  bc_row_set_param(cx, r, kA, 1);
+  bc_row_set_param(cx, r, kB, 2);
+  bc_row_set_param(cx, r, kC, 3);
+  bc_insert(cx, kW, bc_row_end(cx, r), static_cast<std::uint64_t>(bc_param_i64(cx, 4)));
+  bc_emit_count(cx, 1);
+}
+
+// UPDATE w SET c = $2 WHERE id = $1, the masks of the row as read ($3)
+// and as written ($4).
+void update_w_in(bc_ctx* cx) {
+  bool found = false;
+  bc_view old = bc_get(cx, bc_key_params(cx, kW, 0, 1), &found);
+  if (!found) {
+    bc_emit_count(cx, 0);
+    return;
+  }
+  bc_row r = bc_row_from(cx, kW, old);
+  bc_row_set_param(cx, r, kC, 1);
+  bc_update(cx, kW, old, bc_row_end(cx, r), static_cast<std::uint64_t>(bc_param_i64(cx, 2)),
+            static_cast<std::uint64_t>(bc_param_i64(cx, 3)));
+  bc_emit_count(cx, 1);
+}
+
+}  // namespace
+
+// docs/plan_api_design.md, *Partial indexes*: the plan evaluates the
+// predicate; the runtime writes an entry only where the mask says, checks
+// uniqueness among those rows alone, and refuses a plan that does not name
+// the index.
+TEST_CASE("plan writes: a partial index holds the rows its mask says and checks uniqueness among them alone",
+          "[sql][algebra][writes][partial]") {
+  Fixture f;
+  create_w(f);
+  f.ddl(bytecask::sql::CreateIndexDdl{"w_live", {kPublicSchema, "w"}, {{"a"}}, true, "c = 0"});
+  const auto live = f.cat().index({kPublicSchema, "w_live"}).second->id;
+  // Every row has a = 5, and distinct b and c, so only w_live's key collides.
+  auto row = [](std::int64_t id, std::int64_t in) -> std::vector<bc_value> {
+    return {id, std::int64_t{5}, bytes(std::to_string(id)), id, in};
+  };
+  auto update = [](std::int64_t id, std::int64_t c, std::int64_t old_in, std::int64_t new_in) -> std::vector<bc_value> {
+    return {id, c, old_in, new_in};
+  };
+  CHECK(run(f, insert_w_in, row(1, 1)) == BC_COMMITTED);
+  CHECK(run(f, insert_w_in, row(2, 0)) == BC_COMMITTED);
+  CHECK(count_entries(*f.db, bytecask::sql::kNsIndex, live) == 1);
+  CHECK(run(f, insert_w_in, row(3, 1)) == BC_FAILED);
+  CHECK(bc_error_detail(f.cx) == unique_on(live));
+  // Entering the index checks the key; leaving it frees the key.
+  CHECK(run(f, update_w_in, update(2, 20, 0, 1)) == BC_FAILED);
+  CHECK(bc_error_detail(f.cx) == unique_on(live));
+  CHECK(run(f, update_w_in, update(1, 10, 1, 0)) == BC_COMMITTED);
+  CHECK(count_entries(*f.db, bytecask::sql::kNsIndex, live) == 0);
+  CHECK(run(f, update_w_in, update(2, 20, 0, 1)) == BC_COMMITTED);
+  CHECK(count_entries(*f.db, bytecask::sql::kNsIndex, live) == 1);
+  CHECK(run(f, delete_w, {std::int64_t{2}}) == BC_COMMITTED);
+  CHECK(run(f, delete_w, {std::int64_t{1}}) == BC_COMMITTED);
+  CHECK(count_entries(*f.db, bytecask::sql::kNsIndex, live) == 0);
+  // A bit past the table's partial indexes is a malformed plan.
+  CHECK(run(f, insert_w_in, row(4, 2)) == BC_FAILED);
+  CHECK(bc_error(f.cx) == BC_E_HANDLE);
+  // A write plan whose reference does not name the partial index was
+  // compiled before it: incompatible, never a write that skips it.
+  SchemaRef sr{{kW}, {kW}, table_cols(f.cat(), kW), {}, f.cat().version()};
+  auto ref = sr.get();
+  auto ps = params(row(4, 1));
+  CHECK(bc_execute(f.cx, insert_w_in, &ref, &ps, {}, false, 0) == BC_FAILED);
+  CHECK(bc_error(f.cx) == BC_E_LAYOUT);
+  CHECK(bc_error_detail(f.cx) == BC_L_INCOMPATIBLE);
+  CHECK(count_entries(*f.db, bytecask::sql::kNsRow, kW) == 0);
+}
+
+namespace {
 // SELECT id FROM t ORDER BY name: covering, from the index key alone.
 void covering(bc_ctx* cx) {
   bc_cursor c = bc_scan_open(cx, 3, bc_empty(cx), bc_empty(cx), BC_SCAN_FORWARD);
@@ -446,14 +523,14 @@ void insert_t(bc_ctx* cx) {
   bc_row_set_param(cx, r, 0, 0);
   bc_row_set_param(cx, r, 1, 1);
   bc_row_set_param(cx, r, 2, 2);
-  bc_insert(cx, 1, bc_row_end(cx, r));
+  bc_insert(cx, 1, bc_row_end(cx, r), 0);
 }
 void del_all_t(bc_ctx* cx) { bc_del_range(cx, 1, bc_empty(cx), bc_empty(cx)); }
 std::uint32_t g_plain = 0;  // a table with no secondary index
 void insert_plain(bc_ctx* cx) {
   bc_row r = bc_row_begin(cx, g_plain);
   bc_row_set_param(cx, r, 0, 0);
-  bc_insert(cx, g_plain, bc_row_end(cx, r));
+  bc_insert(cx, g_plain, bc_row_end(cx, r), 0);
 }
 void del_all_plain(bc_ctx* cx) { bc_del_range(cx, g_plain, bc_empty(cx), bc_empty(cx)); }
 // Rewrites row $1 of t with the same name: no index entry moves.
@@ -462,7 +539,7 @@ void touch_qty(bc_ctx* cx) {
   bc_view old = bc_get(cx, bc_key_params(cx, 1, 0, 1), &found);
   bc_row r = bc_row_from(cx, 1, old);
   bc_row_set_param(cx, r, 2, 1);
-  bc_update(cx, 1, old, bc_row_end(cx, r));
+  bc_update(cx, 1, old, bc_row_end(cx, r), 0, 0);
 }
 }  // namespace
 
@@ -521,7 +598,7 @@ void update_with_built_old(bc_ctx* cx) {
   bc_row r = bc_row_begin(cx, 1);
   bc_row_set_param(cx, r, 0, 0);
   bc_view row = bc_row_end(cx, r);
-  bc_update(cx, 1, row, row);
+  bc_update(cx, 1, row, row, 0, 0);
 }
 void delete_built(bc_ctx* cx) {
   bc_row r = bc_row_begin(cx, 1);
@@ -532,10 +609,10 @@ void delete_built(bc_ctx* cx) {
 void insert_into_other(bc_ctx* cx) {
   bc_row r = bc_row_begin(cx, 1);
   bc_row_set_param(cx, r, 0, 0);
-  bc_insert(cx, kW, bc_row_end(cx, r));
+  bc_insert(cx, kW, bc_row_end(cx, r), 0);
 }
 // A parameter is not a row.
-void insert_param(bc_ctx* cx) { bc_insert(cx, 1, bc_param_bytes(cx, 0)); }
+void insert_param(bc_ctx* cx) { bc_insert(cx, 1, bc_param_bytes(cx, 0), 0); }
 // Reads row $1 of t through bc_get and decodes its id.
 void read_id(bc_ctx* cx) {
   bool found = false;
@@ -550,17 +627,17 @@ void update_twice(bc_ctx* cx) {
   bc_view old = bc_get(cx, bc_key_params(cx, kW, 0, 1), &found);
   bc_row r1 = bc_row_from(cx, kW, old);
   bc_row_set_param(cx, r1, kA, 1);
-  bc_update(cx, kW, old, bc_row_end(cx, r1));
+  bc_update(cx, kW, old, bc_row_end(cx, r1), 0, 0);
   bc_row r2 = bc_row_from(cx, kW, old);
   bc_row_set_param(cx, r2, kA, 2);
-  bc_update(cx, kW, old, bc_row_end(cx, r2));
+  bc_update(cx, kW, old, bc_row_end(cx, r2), 0, 0);
 }
 void update_then_delete(bc_ctx* cx) {
   bool found = false;
   bc_view old = bc_get(cx, bc_key_params(cx, kW, 0, 1), &found);
   bc_row r = bc_row_from(cx, kW, old);
   bc_row_set_param(cx, r, kA, 1);
-  bc_update(cx, kW, old, bc_row_end(cx, r));
+  bc_update(cx, kW, old, bc_row_end(cx, r), 0, 0);
   bc_delete(cx, kW, old);
 }
 void insert_twice(bc_ctx* cx) {
@@ -575,7 +652,7 @@ void insert_two_sharing_b(bc_ctx* cx) {
     bc_row_set_param(cx, r, kId, id);
     bc_row_set_param(cx, r, kB, 1);
     bc_row_set_param(cx, r, kC, id == 0 ? 2 : 4);
-    bc_insert(cx, kW, bc_row_end(cx, r));
+    bc_insert(cx, kW, bc_row_end(cx, r), 0);
   }
 }
 // UPDATE w SET b = $3 WHERE id = $1 or id = $2: two rows given one unique b.
@@ -585,7 +662,7 @@ void update_two_to_one_b(bc_ctx* cx) {
     bc_view old = bc_get(cx, bc_key_params(cx, kW, id, 1), &found);
     bc_row r = bc_row_from(cx, kW, old);
     bc_row_set_param(cx, r, kB, 2);
-    bc_update(cx, kW, old, bc_row_end(cx, r));
+    bc_update(cx, kW, old, bc_row_end(cx, r), 0, 0);
   }
 }
 // The row at key $1 moved to $2, then the row at $3 to $4: as the snapshot
@@ -600,7 +677,7 @@ void move_two(bc_ctx* cx) {
     }
     bc_row r = bc_row_from(cx, kW, old);
     bc_row_set_param(cx, r, kId, at + 1);
-    bc_update(cx, kW, old, bc_row_end(cx, r));
+    bc_update(cx, kW, old, bc_row_end(cx, r), 0, 0);
   }
 }
 // A row's key moved away, then inserted again in the same plan.
@@ -609,11 +686,11 @@ void move_then_insert(bc_ctx* cx) {
   bc_view old = bc_get(cx, bc_key_params(cx, kW, 0, 1), &found);
   bc_row r = bc_row_from(cx, kW, old);
   bc_row_set_param(cx, r, kId, 1);
-  bc_update(cx, kW, old, bc_row_end(cx, r));
+  bc_update(cx, kW, old, bc_row_end(cx, r), 0, 0);
   bc_row n = bc_row_begin(cx, kW);
   bc_row_set_param(cx, n, kId, 0);
   bc_row_set_param(cx, n, kC, 2);
-  bc_insert(cx, kW, bc_row_end(cx, n));
+  bc_insert(cx, kW, bc_row_end(cx, n), 0);
 }
 // A range delete mixed with row writes on one table, in both orders.
 void insert_then_del_range(bc_ctx* cx) {
@@ -626,7 +703,7 @@ void del_range_then_update(bc_ctx* cx) {
   bc_del_range(cx, kW, bc_empty(cx), bc_empty(cx));
   bc_row r = bc_row_from(cx, kW, old);
   bc_row_set_param(cx, r, kA, 1);
-  bc_update(cx, kW, old, bc_row_end(cx, r));
+  bc_update(cx, kW, old, bc_row_end(cx, r), 0, 0);
 }
 // Two range deletes that overlap, and two that do not.
 void del_ranges_overlapping(bc_ctx* cx) {
@@ -804,7 +881,7 @@ void decrement_qty(bc_ctx* cx) {
   }
   bc_row r = bc_row_from(cx, 1, old);
   bc_row_set_i64(cx, r, 2, bc_sub(cx, bc_col_i64(cx, old, 2), 1));
-  bc_update(cx, 1, old, bc_row_end(cx, r));
+  bc_update(cx, 1, old, bc_row_end(cx, r), 0, 0);
   bc_emit_count(cx, 1);
 }
 // DELETE FROM t WHERE id = $1
@@ -953,7 +1030,7 @@ void insert_w_on_conflict(bc_ctx* cx) {
   bc_row_set_param(cx, r, kA, 1);
   bc_row_set_param(cx, r, kB, 2);
   bc_row_set_param(cx, r, kC, 3);
-  bc_emit_count(cx, bc_insert_on_conflict(cx, kW, bc_row_end(cx, r), g_arbiter) ? 1 : 0);
+  bc_emit_count(cx, bc_insert_on_conflict(cx, kW, bc_row_end(cx, r), g_arbiter, 0) ? 1 : 0);
 }
 
 // INSERT INTO w (id, b, c) VALUES ($1, $2, 0), ($3, $4, 0) ON CONFLICT … DO NOTHING
@@ -964,7 +1041,7 @@ void insert_two_on_conflict(bc_ctx* cx) {
     bc_row_set_param(cx, r, kId, p);
     bc_row_set_param(cx, r, kB, p + 1);
     bc_row_set_i64(cx, r, kC, 0);
-    if (bc_insert_on_conflict(cx, kW, bc_row_end(cx, r), g_arbiter)) ++n;
+    if (bc_insert_on_conflict(cx, kW, bc_row_end(cx, r), g_arbiter, 0)) ++n;
   }
   bc_emit_count(cx, n);
 }
@@ -978,7 +1055,7 @@ void delete_then_insert_on_conflict(bc_ctx* cx) {
   bc_row r = bc_row_begin(cx, kW);
   bc_row_set_param(cx, r, kId, 0);
   bc_row_set_i64(cx, r, kC, 0);
-  bc_emit_count(cx, bc_insert_on_conflict(cx, kW, bc_row_end(cx, r), kW) ? 1 : 0);
+  bc_emit_count(cx, bc_insert_on_conflict(cx, kW, bc_row_end(cx, r), kW, 0) ? 1 : 0);
 }
 
 }  // namespace
@@ -1157,10 +1234,10 @@ void upsert_w_n(bc_ctx* cx, int times) {
     bc_row_set_param(cx, r, kB, 2);
     bc_row_set_param(cx, r, kC, 3);
     bc_view old = bc_empty(cx);
-    if (!bc_insert_or_existing(cx, kW, bc_row_end(cx, r), g_arbiter, &old)) {
+    if (!bc_insert_or_existing(cx, kW, bc_row_end(cx, r), g_arbiter, 0, &old)) {
       bc_row u = bc_row_from(cx, kW, old);
       bc_row_set_i64(cx, u, kC, bc_add(cx, bc_col_i64(cx, old, kC), 1));
-      bc_update(cx, kW, old, bc_row_end(cx, u));
+      bc_update(cx, kW, old, bc_row_end(cx, u), 0, 0);
     }
     ++n;
   }

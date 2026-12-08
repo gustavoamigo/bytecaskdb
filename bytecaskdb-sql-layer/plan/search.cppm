@@ -48,6 +48,7 @@ module;
 #include <optional>
 #include <stdexcept>
 #include <string>
+#include <span>
 #include <type_traits>
 #include <utility>
 #include <variant>
@@ -361,12 +362,16 @@ struct Path {
   std::size_t unique;
 };
 
-auto paths(const Table& t) -> std::vector<Path> {
+// A partial index is a path only where `usable` names it: the statement's
+// conjuncts on the table contain its predicate (logical::Get::partial).
+// `every`: each index, to find the path of a scan already chosen.
+auto paths(const Table& t, std::span<const std::uint32_t> usable, bool every = false) -> std::vector<Path> {
   std::vector<Path> out;
   Path pk{t.id, true, {}, t.pk_col_ids.size()};
   for (auto id : t.pk_col_ids) pk.parts.push_back({id, false});
   out.push_back(pk);
   for (const auto& ix : t.indexes) {
+    if (ix.partial() && !every && !std::ranges::contains(usable, ix.id)) continue;
     Path p{ix.id, false, {}, 0};
     for (const auto& part : ix.parts) p.parts.push_back({part.col_id, part.desc});
     for (auto id : t.pk_col_ids) p.parts.push_back({id, false});
@@ -581,6 +586,12 @@ struct Rel {
   [[nodiscard]] auto for_update() const -> bool {
     const auto* g = std::get_if<const logical::Get*>(&source);
     return g != nullptr && (*g)->for_update;
+  }
+  // The partial indexes its access paths may scan.
+  [[nodiscard]] auto partial() const -> std::span<const std::uint32_t> {
+    const auto* g = std::get_if<const logical::Get*>(&source);
+    if (g == nullptr) return {};
+    return (*g)->partial;
   }
   // Each conjunct in the order the plan wrote it: of `preds` (true) or of
   // `where`, and its index there.
@@ -851,7 +862,7 @@ private:
           using T = std::decay_t<decltype(op)>;
           if constexpr (std::is_same_v<T, logical::Insert>) {
             constants(*op.table);
-            physical::Insert ins{op.table->id, {}, op.checks, returned(op.returning), op.arbiter, op.update, op.view_checks};
+            physical::Insert ins{op.table->id, {}, op.checks, returned(op.returning), op.arbiter, op.update, op.view_checks, op.partial};
             for (const auto& values : op.rows) {
               auto& row = ins.rows.emplace_back();
               for (std::size_t i = 0; i < op.table->columns.size(); ++i) {
@@ -884,18 +895,18 @@ private:
             }
             for (auto& f : out) {
               if (!std::holds_alternative<physical::Emit>(f.root->op)) no_plan("an insert of a query whose rows are not an Emit's");
-              f.root = physical::node(physical::InsertFrom{std::move(f.root), op.table->id, filled, op.fixed, op.checks, returning, op.arbiter, op.view_checks});
+              f.root = physical::node(physical::InsertFrom{std::move(f.root), op.table->id, filled, op.fixed, op.checks, returning, op.arbiter, op.view_checks, op.partial});
             }
             return out;
           } else if constexpr (std::is_same_v<T, logical::Update>) {
             constants(*op.table);
             return write_rows(*op.input, [&](physical::NodePtr rows) {
-              return physical::node(physical::Update{std::move(rows), op.table->id, op.set, op.checks, returned(op.returning)});
+              return physical::node(physical::Update{std::move(rows), op.table->id, op.set, op.checks, returned(op.returning), op.partial});
             });
           } else if constexpr (std::is_same_v<T, logical::Delete>) {
             constants(*op.table);
             return write_rows(*op.input, [&](physical::NodePtr rows) {
-              return physical::node(physical::Delete{std::move(rows), op.table->id, returned(op.returning)});
+              return physical::node(physical::Delete{std::move(rows), op.table->id, returned(op.returning), op.partial});
             });
           } else {
             return select(root);
@@ -1243,7 +1254,7 @@ private:
       return {physical::KeyBound::Kind::Value, operand_of(*c), successor};
     };
     auto null_part = [](bool successor) { return physical::KeyBound{physical::KeyBound::Kind::NullPart, std::nullopt, successor}; };
-    for (const auto& p : paths(t)) {
+    for (const auto& p : paths(t, rel.partial())) {
       auto b = bounds(p, where);
       const auto run = b.eq.size();
       auto bounded = run > 0 || b.lo != nullptr || b.hi != nullptr;
@@ -3128,7 +3139,7 @@ private:
   // (physical::starts_at_nulls) and arg is nullable, it starts past them
   // instead.
   static auto min_from_first_entry(const Table& t, physical::Scan& sc, const ColumnRef& arg) -> bool {
-    const auto all = paths(t);
+    const auto all = paths(t, {}, true);
     const auto& path = *std::ranges::find_if(all, [&](const Path& p) { return p.object == sc.object; });
     if (sc.prefix.size() >= path.parts.size()) return false;
     const auto& part = path.parts[sc.prefix.size()];

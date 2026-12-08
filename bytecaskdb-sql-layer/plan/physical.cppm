@@ -523,6 +523,7 @@ struct Insert {
   // row that holds the key; its count is then the rows inserted or updated.
   std::vector<std::vector<std::pair<ColumnRef, Expr>>> update;
   std::vector<logical::ViewCheck> view_checks;  // logical::Insert's, over each row once written
+  std::vector<logical::PartialIndex> partial;  // logical::Insert's: the membership mask each write passes
 };
 
 // INSERT … SELECT: each row its input, an Emit, gives, written as a row of
@@ -549,6 +550,7 @@ struct InsertFrom {
   std::vector<Expr> returning;
   std::optional<std::uint32_t> arbiter;
   std::vector<logical::ViewCheck> view_checks;
+  std::vector<logical::PartialIndex> partial;  // as Insert's
 };
 
 // UPDATE and DELETE write each row their input gives, read from the
@@ -559,12 +561,14 @@ struct Update {
   std::vector<std::pair<ColumnRef, Expr>> set;
   std::vector<Expr> checks;  // logical::Update's
   std::vector<Expr> returning;  // as Insert's, over the row as updated
+  std::vector<logical::PartialIndex> partial;  // logical::Update's: over the row as read, and as written
 };
 
 struct Delete {
   NodePtr input;
   std::uint32_t table{0};
   std::vector<Expr> returning;  // as Insert's, over the row as it was
+  std::vector<std::uint32_t> partial;  // logical::Delete's
 };
 
 struct Node {
@@ -936,6 +940,16 @@ private:
       if (std::ranges::any_of(cols, [&](const ColumnRef& c) { return c.table != table; })) {
         broken("a SET value over a column of another table than the one written");
       }
+    }
+  }
+
+  // A write's partial predicates: BOOLEAN values, at most
+  // kMaxPartialIndexes, one bit each of the mask.
+  void partial(const std::vector<logical::PartialIndex>& list) const {
+    if (list.size() > kMaxPartialIndexes) broken("a write with more partial predicates than a mask holds");
+    for (const auto& p : list) {
+      if (p.predicate.type.kind != SqlKind::Boolean) broken("a partial index predicate that is not BOOLEAN");
+      params(p.predicate);
     }
   }
 
@@ -1953,6 +1967,7 @@ private:
               for (const auto& [col, e] : row) params(e);
             }
             for (const auto& c : op.checks) params(c);
+            partial(op.partial);
             view_checks(op.view_checks, op.arbiter);
             returned(op.table, op.returning);
             if (!op.update.empty()) {
@@ -1989,12 +2004,14 @@ private:
               param(x.param);
             }
             for (const auto& c : op.checks) params(c);
+            partial(op.partial);
             view_checks(op.view_checks, op.arbiter);
             returned(op.table, op.returning);
             node(*op.input, &n);
           } else if constexpr (std::is_same_v<T, Update>) {
             returned(op.table, op.returning);
             for (const auto& c : op.checks) params(c);
+            partial(op.partial);
             set_list(op.table, op.set);
             node(*op.input, &n);
           } else if constexpr (std::is_same_v<T, Delete>) {

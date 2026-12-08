@@ -217,6 +217,50 @@ with the primary key in the value, keeps `bc_scan_row`, the covering reads
 and `DESC` the same for every index, and needs no second shape for the
 entries whose parts are null.
 
+## Partial indexes
+
+`CREATE [UNIQUE] INDEX name ON t (cols) WHERE pred` (#889 phase 2c) makes
+an index that holds an entry only for a row `pred` is true of: not false,
+not NULL. A unique one checks uniqueness among those rows alone.
+
+- **The record.** The index entry of the table record carries the
+  predicate's text, as written after `WHERE`, after its parts
+  (`Index::predicate`); an index of every row has none, so records written
+  before stay readable. The text is the definition, as a `CHECK`'s is: each
+  statement that writes or reads the table binds it again, as a `WHERE` of
+  the table alone, so a constant like `'P'::channel_type` is resolved by
+  the catalog the statement binds against.
+- **Who evaluates it.** Only a plan can evaluate an expression, so the plan
+  does: every `INSERT`, `UPDATE` and upsert of the table evaluates each
+  partial index's predicate over the row as written, and an `UPDATE` over
+  the row as read too, and gives the runtime the row's membership as a
+  64-bit mask (`docs/plan_api_design.md`, *Partial indexes*). The runtime
+  writes, moves and checks only the entries the mask says; a delete removes
+  the row's entry from every index, which for a partial index the row was
+  not in deletes a key that is absent. A table has at most 64 partial
+  indexes (0A000).
+- **Compatibility.** A write plan names its table's partial indexes among
+  the objects it reads, and the runtime refuses, as incompatible
+  (`BC_L_INCOMPATIBLE`), a plan that writes a table with a partial index it
+  does not name: one created after it, whose predicate it never evaluates.
+  An index of every row stays maintained by plans older than it
+  (*Compatibility*).
+- **Created on an empty table only.** The catalog cannot evaluate a
+  predicate, so `CREATE INDEX … WHERE` on a table that has rows is refused
+  (0A000), where PostgreSQL builds it. Mattermost creates its sixteen on
+  the empty tables of a new schema (`mattermost_schema_design.md`). A
+  backfill through a plan is follow-up work (#940).
+- **The predicate.** It binds as a `WHERE` of the table: a column the table
+  lacks is 42703, a value that is not BOOLEAN 42804. As PostgreSQL requires,
+  it reads only the row: a subquery is 0A000 "cannot use subquery in index
+  predicate", and a clock reading (`LOCALTIMESTAMP`, `CURRENT_DATE`, …) or
+  `random()` is 42P17 "functions in index predicate must be marked
+  IMMUTABLE", since its value would differ between the write that adds an
+  entry and the one that removes it. A parameter is 42P02.
+- **What it is not.** A partial unique index is no key a `FOREIGN KEY` may
+  reference, as in PostgreSQL. `ON CONFLICT (cols)` infers one only with a
+  `WHERE` that contains its predicate (`frontend_design.md`, *ON CONFLICT*).
+
 ## Tables without a primary key
 
 PostgreSQL takes a table without a primary key, and keeps every row

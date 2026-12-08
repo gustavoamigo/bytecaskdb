@@ -74,7 +74,7 @@ void insert_jt(bc_ctx* cx) {
   bc_row_set_param(cx, r, kKCol, 0);
   bc_row_set_param(cx, r, kJCol, 1);
   bc_row_set_param(cx, r, kSCol, 2);
-  bc_insert(cx, g_jt, bc_row_end(cx, r));
+  bc_insert(cx, g_jt, bc_row_end(cx, r), 0);
 }
 
 // Over every row of jt, in key order, `emit` of its j (NULL as NULL).

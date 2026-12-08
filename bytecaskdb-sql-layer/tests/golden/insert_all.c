@@ -9,6 +9,6 @@ void plan(bc_ctx *cx) {
   bc_row_set_param(cx, r, COL_1_0, 0);
   bc_row_set_param(cx, r, COL_1_1, 1);
   bc_row_set_param(cx, r, COL_1_2, 2);
-  bc_insert(cx, TBL_1, bc_row_end(cx, r));
+  bc_insert(cx, TBL_1, bc_row_end(cx, r), 0);
   bc_emit_count(cx, 1);
 }

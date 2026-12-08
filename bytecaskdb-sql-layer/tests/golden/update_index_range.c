@@ -26,7 +26,7 @@ void plan(bc_ctx *cx) {
     } else {
       bc_row_set_i64(cx, r, COL_4_2, v0);
     }
-    bc_update(cx, TBL_4, old, bc_row_end(cx, r));
+    bc_update(cx, TBL_4, old, bc_row_end(cx, r), 0, 0);
     ++n;
   }
   bc_emit_count(cx, n);

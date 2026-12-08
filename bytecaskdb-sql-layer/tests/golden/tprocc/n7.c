@@ -15,6 +15,6 @@ void plan(bc_ctx *cx) {
   bc_row_set_param(cx, r, COL_18_7, 5);
   bc_row_set_param(cx, r, COL_18_8, 6);
   bc_row_set_param(cx, r, COL_18_9, 8);
-  bc_insert(cx, TBL_18, bc_row_end(cx, r));
+  bc_insert(cx, TBL_18, bc_row_end(cx, r), 0);
   bc_emit_count(cx, 1);
 }
