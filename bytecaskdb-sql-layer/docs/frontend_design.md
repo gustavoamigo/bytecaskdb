@@ -50,6 +50,19 @@ kind the transformer doesn't take is refused with its position.
   its SQLSTATE where they are not. Then nothing is kept: the constraint is
   not enforced (*Known differences*). `CASCADE`, `SET NULL`, `SET DEFAULT`,
   `MATCH FULL` and `PARTIAL`, `DEFERRABLE` and `NOT VALID` are refused.
+  A column's `DEFAULT` is a constant, the clock, a session function, or a
+  constant cast to a type, as `pg_dump` writes every string default
+  (`''::character varying`, `NULL::character varying`, `'0'::bigint`,
+  `'{}'::jsonb`): the constant is read as the cast's type by its input
+  function, so `''::bigint` is 22P02 at the DDL as in PostgreSQL, then
+  assigned to the column, checked as a plain constant `DEFAULT` is (*Known
+  differences*, a `DEFAULT` outside its column's type). The cast is taken
+  where it keeps the value's class: a string type to a string type, an
+  integer type to an integer type, a type to itself, jsonb to jsonb. A
+  string cast for a column outside the strings is PostgreSQL's 42804; any
+  other pair PostgreSQL assigns (`1::bigint` for a text column,
+  `'1.5'::numeric(3,1)` for an integer one) is refused (0A000), not built
+  yet.
   `CHECK (…)` on a column or on the table, named or not, is tested on every
   `INSERT` and `UPDATE` of the table, over the row as written, and refuses
   a row it makes false with 23514 (`catalog_design.md`, *CHECK
@@ -546,7 +559,11 @@ evaluated on each row a plan reads, never a key's bound.
 - **Subqueries**, uncorrelated, in a `SELECT`'s and in an `UPDATE`'s or
   `DELETE`'s `WHERE`: `col op (SELECT …)` of one value, `[NOT] EXISTS (SELECT
   …)`, `col [NOT] IN (SELECT …)` and `col op ANY | SOME | ALL (SELECT …)`; and
-  `(SELECT …)` in a select list. Each runs once, before the statement's own
+  `(SELECT …)` and `EXISTS (SELECT …)` in a select list, the latter a
+  BOOLEAN named `exists`, as PostgreSQL names it, that an expression may
+  take as an operand (`NOT EXISTS (…)`, `EXISTS (…) AND …`, a `CASE`;
+  Mattermost's `SELECT EXISTS (SELECT 1 FROM information_schema.tables
+  …)`). Each runs once, before the statement's own
   plan, on its snapshot (`planner_design.md`, *Subqueries*). Its semantics
   are PostgreSQL's: a scalar subquery of no row is NULL, of two or more
   21000; `IN` is `= ANY` and `NOT IN` its `NOT`; `ANY` is true where a row
@@ -1164,7 +1181,7 @@ prepared, so its 22P02 comes first with PostgreSQL's DETAIL and CONTEXT; a
 `$n`, typed jsonb, read when it runs; `$n::jsonb`; another jsonb by
 `INSERT … SELECT` and `CREATE TABLE AS`), `UPDATE`'s `SET` of those or of
 another jsonb column, `DEFAULT` (a string, or a string cast to jsonb:
-`DEFAULT '{}'::jsonb`, the one cast a `DEFAULT` takes) and `ADD COLUMN`;
+`DEFAULT '{}'::jsonb`; *Statements*, a cast `DEFAULT`) and `ADD COLUMN`;
 read, returned by `RETURNING`, a view and `UNION ALL`, tested by `IS [NOT]
 NULL` (JSON `null` is not SQL NULL), counted by `COUNT`, and carried by
 `CASE` and `COALESCE` of jsonb values. A string value (a column, a

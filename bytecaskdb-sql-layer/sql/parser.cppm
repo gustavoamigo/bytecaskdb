@@ -490,11 +490,12 @@ auto expr(const PgQuery__Node* n) -> Expr {
   }
   if (n->node_case == PG_QUERY__NODE__NODE_SUB_LINK) {
     const auto* l = n->sub_link;
-    if (l->sub_link_type != PG_QUERY__SUB_LINK_TYPE__EXPR_SUBLINK) {
-      reject("only a subquery of one value, (SELECT …), is supported here", l->location);
+    if (l->sub_link_type != PG_QUERY__SUB_LINK_TYPE__EXPR_SUBLINK && l->sub_link_type != PG_QUERY__SUB_LINK_TYPE__EXISTS_SUBLINK) {
+      reject("only a subquery of one value, (SELECT …), or EXISTS (…) is supported here", l->location);
     }
     Expr e{Expr::Kind::Subquery, {}, 0, nullptr, nullptr, l->location};
     e.subquery = subquery(l);
+    e.exists = l->sub_link_type == PG_QUERY__SUB_LINK_TYPE__EXISTS_SUBLINK;
     return e;
   }
   if (n->node_case == PG_QUERY__NODE__NODE_SQLVALUE_FUNCTION) {
@@ -973,11 +974,12 @@ auto column_def(const PgQuery__ColumnDef* cd, int& primary_keys, std::string_vie
         col.default_clock_precision = e.constant;
       } else if (d->node_case == PG_QUERY__NODE__NODE_TYPE_CAST && d->type_cast->arg != nullptr &&
                  d->type_cast->arg->node_case == PG_QUERY__NODE__NODE_A_CONST) {
-        // '…'::T: the string, and the type the binder checks it against.
+        // c::T: the constant, and the type the binder reads it as.
         auto type = type_ast(d->type_cast->type_name, "", d->type_cast->location);
-        if (type.type != "jsonb" || !type.type_schema.empty() || !type.typmods.empty()) reject("DEFAULT must be a constant", -1);
         col.default_value = literal(d->type_cast->arg);
         col.default_cast = std::move(type.type);
+        col.default_cast_typmods = std::move(type.typmods);
+        col.default_cast_schema = std::move(type.type_schema);
       } else {
         col.default_value = literal(d);
       }
