@@ -374,6 +374,7 @@ struct CreateTable {
 struct IndexColumnAst {
   std::string name;
   bool desc{false};
+  bool lower{false};  // lower(name)
 };
 
 struct CreateIndex {

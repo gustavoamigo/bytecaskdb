@@ -373,9 +373,15 @@ struct Column {
   std::optional<ClockDefault> clock_default;  // default_value is then NULL
 };
 
+// An index part: a column, or lower() of a TEXT or VARCHAR column, whose
+// key holds the column's value with its ASCII letters lowered, as the
+// layer's lower() returns it (docs/catalog_design.md, *Expression indexes*).
 struct IndexPart {
   std::uint32_t col_id;
   bool desc{false};
+  bool lower{false};
+
+  [[nodiscard]] auto operator==(const IndexPart&) const -> bool = default;
 };
 
 // A secondary index: its parts, then the primary key's. A unique index has
@@ -618,6 +624,7 @@ struct ColumnSpec {
 struct IndexColumnSpec {
   std::string name;
   bool desc{false};
+  bool lower{false};  // lower(name), IndexPart::lower
 };
 
 // What a key builder needs for a table (its primary key) or an index.
@@ -1403,6 +1410,30 @@ auto put_part_from_row(const Table& t, std::uint32_t col_id, KeyPart part, Bytes
   return false;
 }
 
+// A lower() part: the text column's value with its ASCII letters lowered,
+// as bc_text_case lowers them, so a key matches lower(col) of the row.
+auto put_lower_part_from_row(const Table& t, std::uint32_t col_id, KeyPart part, BytesView row, Bytes& out,
+                             bool& was_null) -> bool {
+  const auto* slot = t.layout.find(col_id);
+  if (slot == nullptr || slot->type != PhysType::Bytes) return false;
+  auto v = row_column(row, *slot);
+  switch (v.state) {
+    case ColumnState::Malformed: return false;
+    case ColumnState::Absent:
+      if (!part.nullable) return false;
+      was_null = true;
+      key_put_null(out, part);
+      return true;
+    case ColumnState::Value: break;
+  }
+  Bytes lowered(v.bytes.begin(), v.bytes.end());
+  for (auto& b : lowered) {
+    if (b >= std::byte{'A'} && b <= std::byte{'Z'}) b |= std::byte{0x20};
+  }
+  key_put_bytes(out, lowered, part);
+  return true;
+}
+
 auto put_op(std::vector<DdlOp>& ops, DdlOp::Kind kind, Bytes a, Bytes b = {}) -> void {
   ops.push_back(DdlOp{kind, std::move(a), std::move(b)});
 }
@@ -2107,7 +2138,7 @@ auto serialize_table(const Table& t) -> Bytes {
       e.u16(ix.parts.size());
       for (const auto& p : ix.parts) {
         e.u32(p.col_id);
-        e.u8(p.desc ? 1 : 0);
+        e.u8((p.desc ? 1 : 0) | (p.lower ? 2 : 0));
       }
       if (ix.partial()) e.blob(std::as_bytes(std::span{ix.predicate}));
     });
@@ -2532,10 +2563,11 @@ auto parse_table(BytesView in) -> Table {
     for (std::uint32_t j = 0; j < n; ++j) {
       IndexPart p;
       p.col_id = e.u32();
-      auto desc = e.u8();
-      if (desc > 1) corrupt("index " + ix.name + " has a bad direction flag");
-      p.desc = desc == 1;
-      if (std::ranges::find(ix.parts, p.col_id, &IndexPart::col_id) != ix.parts.end()) {
+      auto flags = e.u8();
+      if (flags > 3) corrupt("index " + ix.name + " has a bad part flag");
+      p.desc = (flags & 1) != 0;
+      p.lower = (flags & 2) != 0;
+      if (std::ranges::any_of(ix.parts, [&](const IndexPart& q) { return q.col_id == p.col_id && q.lower == p.lower; })) {
         corrupt("index " + ix.name + " repeats a column");
       }
       ix.parts.push_back(p);
@@ -2574,11 +2606,15 @@ auto parse_table(BytesView in) -> Table {
     corrupt("a table's or index's name is empty or holds a NUL byte");
   }
 
-  // Every key column is a column of the table, and the current layout holds
-  // every column exactly once.
+  // Every key column is a column of the table, a lower() part's a TEXT or
+  // VARCHAR one, and the current layout holds every column exactly once.
   auto known = [&](std::uint32_t id) { return t.column(id) != nullptr; };
   auto index_ok = [&](const Index& ix) {
-    return std::ranges::all_of(ix.parts, [&](const IndexPart& p) { return known(p.col_id); });
+    return std::ranges::all_of(ix.parts, [&](const IndexPart& p) {
+      if (!known(p.col_id)) return false;
+      auto kind = t.column(p.col_id)->sql.kind;
+      return !p.lower || kind == SqlKind::Text || kind == SqlKind::Varchar;
+    });
   };
   if (t.pk_col_ids.empty() || !std::ranges::all_of(t.pk_col_ids, known) || !std::ranges::all_of(t.indexes, index_ok)) {
     corrupt("record of table " + t.name + " names a key column it does not have");
@@ -3182,11 +3218,13 @@ auto Catalog::constants(const Table& t) -> std::vector<PlanConstant> {
   for (const auto& c : t.columns) out.push_back({"COL_" + id(t.id) + "_" + id(c.id), c.id, t.name + "." + named(c)});
   // Key parts by position: a table's primary key, then each index's parts
   // and the primary key after them. A column an index names and its primary
-  // key suffix repeats keeps its first position.
+  // key suffix repeats keeps its first position. A lower() part holds no
+  // column's value: it names none (kLowerPart).
+  constexpr auto kLowerPart = std::numeric_limits<std::uint32_t>::max();
   auto parts = [&](std::uint32_t key_id, const std::string& key_name, const std::vector<std::uint32_t>& cols) {
     std::vector<std::uint32_t> seen;
     for (std::size_t i = 0; i < cols.size(); ++i) {
-      if (std::ranges::find(seen, cols[i]) != seen.end()) continue;
+      if (cols[i] == kLowerPart || std::ranges::find(seen, cols[i]) != seen.end()) continue;
       seen.push_back(cols[i]);
       out.push_back({"PART_" + id(key_id) + "_" + id(cols[i]), static_cast<std::uint32_t>(i),
                      key_name + "." + named(*t.column(cols[i]))});
@@ -3195,7 +3233,7 @@ auto Catalog::constants(const Table& t) -> std::vector<PlanConstant> {
   parts(t.id, t.name, t.pk_col_ids);
   for (const auto& ix : t.indexes) {
     std::vector<std::uint32_t> cols;
-    for (const auto& p : ix.parts) cols.push_back(p.col_id);
+    for (const auto& p : ix.parts) cols.push_back(p.lower ? kLowerPart : p.col_id);
     cols.insert(cols.end(), t.pk_col_ids.begin(), t.pk_col_ids.end());
     parts(ix.id, ix.name, cols);
   }
@@ -3623,11 +3661,14 @@ auto Catalog::next_version(const Ddl& ddl, const RowSource& rows, std::vector<Dd
     for (const auto& c : ci->columns) {
       const auto* col = t.column(c.name);
       if (col == nullptr) throw DdlRefused("column \"" + std::string{c.name} + "\" does not exist", kUndefinedColumn);
-      if (std::ranges::find(ix.parts, col->id, &IndexPart::col_id) != ix.parts.end()) {
+      if (std::ranges::any_of(ix.parts, [&](const IndexPart& p) { return p.col_id == col->id && p.lower == c.lower; })) {
         throw DdlRefused("column \"" + col->name + "\" appears twice in the index", kDuplicateColumn);
       }
       refuse_key_type(*col);
-      ix.parts.push_back({col->id, c.desc});
+      if (c.lower && col->sql.kind != SqlKind::Text && col->sql.kind != SqlKind::Varchar) {
+        throw DdlRefused("an index on lower() of a column that is not TEXT or VARCHAR is not supported yet", kFeatureNotSupported);
+      }
+      ix.parts.push_back({col->id, c.desc, c.lower});
     }
     ix.id = reserve_ids(next->next_id_, 1);
     t.indexes.push_back(ix);
@@ -4417,7 +4458,12 @@ auto encode_index_key_from_row(const Table& t, const Index& ix, BytesView row, B
   for (const auto& p : ix.parts) {
     const auto* c = t.column(p.col_id);
     bool was_null = false;
-    if (!put_part_from_row(t, p.col_id, key_part(*c, c->nullable, p.desc), row, out, &was_null)) return false;
+    auto part = key_part(*c, c->nullable, p.desc);
+    if (p.lower) {
+      if (!put_lower_part_from_row(t, p.col_id, part, row, out, was_null)) return false;
+    } else if (!put_part_from_row(t, p.col_id, part, row, out, &was_null)) {
+      return false;
+    }
     any_null = any_null || was_null;
   }
   if (prefix_len != nullptr) *prefix_len = out.size();
