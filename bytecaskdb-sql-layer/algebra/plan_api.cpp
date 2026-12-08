@@ -76,6 +76,7 @@ using bytecask::sql::ConstraintDetail;
 using bytecask::sql::has_prefix;
 using bytecask::sql::Datum;
 using bytecask::sql::Index;
+using bytecask::sql::IndexPart;
 using bytecask::sql::kCursorEntryBytes;
 using bytecask::sql::kAggBytes;
 using bytecask::sql::kAggHeldBytes;
@@ -8576,7 +8577,9 @@ struct NewRow {
   keys.push_back({t.id, std::set<std::uint32_t>(t.pk_col_ids.begin(), t.pk_col_ids.end()), false});
   for (const auto& ix : t.indexes) {
     if (!ix.unique) continue;
-    auto& k = keys.emplace_back(Key{ix.id, {}, ix.partial()});
+    // An expression index is no key of its columns' values: like a partial
+    // one, only ANY or its own id covers it.
+    auto& k = keys.emplace_back(Key{ix.id, {}, ix.partial() || std::ranges::any_of(ix.parts, &IndexPart::lower)});
     for (const auto& p : ix.parts) k.cols.insert(p.col_id);
   }
   const auto named = std::ranges::find(keys, arbiter, &Key::id);

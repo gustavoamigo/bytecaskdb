@@ -43,7 +43,11 @@ kind the transformer doesn't take is refused with its position.
   not, is a unique index created with the table (`catalog_design.md`,
   *UNIQUE constraints*). `CREATE [UNIQUE] INDEX … WHERE pred` makes a
   partial index, which holds the rows `pred` is true of; on a table that
-  has rows it is refused (0A000) (`catalog_design.md`, *Partial indexes*). `REFERENCES` on a column and `FOREIGN KEY … REFERENCES`
+  has rows it is refused (0A000) (`catalog_design.md`, *Partial indexes*).
+  A part may be `lower(col)` of a `TEXT` or `VARCHAR` column, and take the
+  operator class `text_pattern_ops` or `varchar_pattern_ops`, which changes
+  nothing; any other expression or operator class, and a collation, is
+  refused (`catalog_design.md`, *Expression indexes*). `REFERENCES` on a column and `FOREIGN KEY … REFERENCES`
   on the table, named or not, `ON DELETE` and `ON UPDATE` `NO ACTION` or
   `RESTRICT`, are checked as PostgreSQL checks them when it creates them:
   the referenced table and columns exist, and are its primary key (the

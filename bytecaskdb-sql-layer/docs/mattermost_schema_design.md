@@ -5,8 +5,9 @@ Mattermost plan (#889). Built: 2a, cast `DEFAULT`s and `EXISTS` in a
 select list (`frontend_design.md`, *The dialect*) and
 `information_schema.tables` and `.columns` (`catalog_design.md`, *System
 relations*); 2b, enum types (`types_design.md`, *Enums*); 2c, partial
-indexes (`catalog_design.md`, *Partial indexes*). Nothing else here is
-built.
+indexes (`catalog_design.md`, *Partial indexes*); 2d, indexes on
+`lower(col)` (`catalog_design.md`, *Expression indexes*), which the
+planner does not read yet (#942). Nothing else here is built.
 
 ## What Mattermost does at startup
 

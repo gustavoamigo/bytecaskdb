@@ -3154,7 +3154,8 @@ auto referenced_keys(const Table& t) -> ReferencedKeys {
     for (auto id : t.pk_col_ids) k.pk.push_back(t.column(id)->name);
   }
   for (const auto& ix : t.indexes) {
-    if (!ix.unique || ix.partial()) continue;  // a partial index is no key a FOREIGN KEY may reference
+    // A partial or expression index is no key a FOREIGN KEY may reference.
+    if (!ix.unique || ix.partial() || std::ranges::any_of(ix.parts, &IndexPart::lower)) continue;
     auto& cols = k.unique.emplace_back();
     for (const auto& p : ix.parts) cols.push_back(t.column(p.col_id)->name);
   }
@@ -5024,6 +5025,7 @@ public:
     }
     for (const auto& ix : t.indexes) {
       if (!ix.unique || (ix.partial() && !std::ranges::contains(usable, ix.id))) continue;
+      if (std::ranges::any_of(ix.parts, &IndexPart::lower)) continue;  // an expression index: no column target infers it
       std::vector<std::uint32_t> cols;
       for (const auto& p : ix.parts) cols.push_back(p.col_id);
       if (same(cols)) return ix.id;
@@ -9617,7 +9619,7 @@ auto bind_statement(const ast::Statement& stmt, const Catalog& cat, std::span<co
           CreateIndexDdl out{s.index, lookup_name(s.table, cat), {}, s.unique, s.predicate};
           for (const auto& c : s.columns) {
             (void)Binder::column(*t, c.name, s.pos);
-            out.columns.push_back({c.name, c.desc});
+            out.columns.push_back({c.name, c.desc, c.lower});
           }
           if (!s.predicate.empty()) check_index_predicate(*t, s.predicate, cat, s.pos);
           return {Ddl{std::move(out)}, s.pos};

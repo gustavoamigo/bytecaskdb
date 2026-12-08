@@ -261,6 +261,33 @@ not NULL. A unique one checks uniqueness among those rows alone.
   reference, as in PostgreSQL. `ON CONFLICT (cols)` infers one only with a
   `WHERE` that contains its predicate (`frontend_design.md`, *ON CONFLICT*).
 
+## Expression indexes
+
+`CREATE [UNIQUE] INDEX name ON t (lower(col) …)` (#889 phase 2d) makes an
+index whose part is `lower()` of a `TEXT` or `VARCHAR` column, as
+Mattermost's schema declares nine. Any other index expression is refused
+(0A000), as is `lower()` of a column of another type.
+
+- **The record.** A part's flag byte holds its direction in bit 0 and
+  `lower()` in bit 1 (`IndexPart::lower`). A part without it reads as
+  before; a reader that predates it refuses the flag as corrupt.
+- **Who evaluates it.** The runtime: the part's key is the column's value
+  with its ASCII letters lowered, as the layer's `lower()` lowers them
+  (`bc_text_case`), built wherever a row's index key is
+  (`encode_index_key_from_row`). So writes keep it with no change to the
+  plan API, a unique one is checked as any unique index is (23505), and
+  `CREATE INDEX` on a table that has rows builds it, as PostgreSQL does.
+- **Operator classes.** `text_pattern_ops` and `varchar_pattern_ops` order
+  text byte by byte, which is the order every text key here already has, so
+  they are accepted on any part and change nothing. Any other operator class
+  is refused.
+- **What it is not.** A unique expression index is no key a `FOREIGN KEY`
+  may reference, and no `ON CONFLICT (cols)` target infers it, as in
+  PostgreSQL. A part that is `lower(col)` holds no value of `col`, so no
+  read takes the column from it.
+- **Not a path yet.** The planner does not read an expression index: a
+  query on `lower(col)` scans the table, with the same rows (#942).
+
 ## Tables without a primary key
 
 PostgreSQL takes a table without a primary key, and keeps every row

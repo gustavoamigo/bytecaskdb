@@ -1070,6 +1070,35 @@ auto index_predicate(const std::string& text) -> std::string;
 
 // `text` is the statement's: a partial index's WHERE is kept as its text,
 // which the binder binds (docs/catalog_design.md, *Partial indexes*).
+// The column of an index expression lower(column), or "" for any other.
+auto index_lower_column(const PgQuery__Node* n) -> std::string {
+  if (n->node_case != PG_QUERY__NODE__NODE_FUNC_CALL) return {};
+  const auto* f = n->func_call;
+  if (f->n_args != 1 || str(f->funcname[f->n_funcname - 1]) != "lower" ||
+      (f->n_funcname == 2 && str(f->funcname[0]) != "pg_catalog") || f->n_funcname > 2 || f->agg_star ||
+      f->agg_distinct || f->n_agg_order != 0 || f->agg_filter != nullptr || f->over != nullptr || f->func_variadic) {
+    return {};
+  }
+  const auto* a = f->args[0];
+  if (a->node_case != PG_QUERY__NODE__NODE_COLUMN_REF || a->column_ref->n_fields != 1 ||
+      a->column_ref->fields[0]->node_case != PG_QUERY__NODE__NODE_STRING) {
+    return {};
+  }
+  return str(a->column_ref->fields[0]);
+}
+
+// No operator class, or text_pattern_ops or varchar_pattern_ops (optionally
+// in pg_catalog): they order text byte by byte, the order the layer's text
+// keys have, so they change nothing (docs/catalog_design.md, *Expression
+// indexes*).
+auto pattern_opclass(const PgQuery__IndexElem* e) -> bool {
+  if (e->n_opclass == 0) return true;
+  if (e->n_opclassopts != 0 || e->n_opclass > 2) return false;
+  if (e->n_opclass == 2 && str(e->opclass[0]) != "pg_catalog") return false;
+  auto name = str(e->opclass[e->n_opclass - 1]);
+  return name == "text_pattern_ops" || name == "varchar_pattern_ops";
+}
+
 auto create_index(const PgQuery__IndexStmt* s, std::int32_t pos, const std::string& text) -> CreateIndex {
   if (s->n_index_including_params != 0 || empty(s->idxname) || s->primary ||
       s->isconstraint || s->concurrent || s->if_not_exists || s->nulls_not_distinct ||
@@ -1085,8 +1114,10 @@ auto create_index(const PgQuery__IndexStmt* s, std::int32_t pos, const std::stri
   }
   for (std::size_t i = 0; i < s->n_index_params; ++i) {
     const auto* e = s->index_params[i]->index_elem;
-    if (empty(e->name) || e->expr != nullptr || e->n_collation != 0 || e->n_opclass != 0) {
-      reject("index expressions, collations and operator classes are not supported", s->relation->location);
+    auto lower_of = e->expr == nullptr ? std::string{} : index_lower_column(e->expr);
+    if ((empty(e->name) && lower_of.empty()) || e->n_collation != 0 || !pattern_opclass(e)) {
+      reject("index expressions but lower(column), collations and operator classes but text_pattern_ops are not supported",
+             s->relation->location);
     }
     if (e->nulls_ordering != PG_QUERY__SORT_BY_NULLS__SORTBY_NULLS_DEFAULT) {
       reject("NULLS FIRST and NULLS LAST are not supported: nulls sort first under ASC and last under DESC",
@@ -1096,7 +1127,11 @@ auto create_index(const PgQuery__IndexStmt* s, std::int32_t pos, const std::stri
     if (!desc && e->ordering != PG_QUERY__SORT_BY_DIR__SORTBY_DEFAULT && e->ordering != PG_QUERY__SORT_BY_DIR__SORTBY_ASC) {
       reject("index ordering not supported", s->relation->location);
     }
-    ix.columns.push_back({e->name, desc});
+    if (lower_of.empty()) {
+      ix.columns.push_back({e->name, desc, false});
+    } else {
+      ix.columns.push_back({lower_of, desc, true});
+    }
   }
   return ix;
 }

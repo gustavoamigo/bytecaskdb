@@ -49,6 +49,18 @@ TEST_CASE("parser: the seven statements of the prototype", "[sql][parser]") {
     CHECK(s.columns[0].name == "name");
   }
   {
+    auto s = std::get<CreateIndex>(
+        parse("CREATE INDEX t_lower ON t (lower(name) text_pattern_ops DESC, pg_catalog.lower(v), w varchar_pattern_ops)"));
+    REQUIRE(s.columns.size() == 3);
+    CHECK((s.columns[0].name == "name" && s.columns[0].lower && s.columns[0].desc));
+    CHECK((s.columns[1].name == "v" && s.columns[1].lower));
+    CHECK((s.columns[2].name == "w" && !s.columns[2].lower));
+    CHECK_THROWS_AS(parse("CREATE INDEX u ON t (upper(name))"), SqlError);
+    CHECK_THROWS_AS(parse("CREATE INDEX u ON t (lower(t.name))"), SqlError);
+    CHECK_THROWS_AS(parse("CREATE INDEX u ON t (name int4_ops)"), SqlError);
+    CHECK_THROWS_AS(parse("CREATE INDEX u ON t (name COLLATE \"C\")"), SqlError);
+  }
+  {
     auto s = std::get<Insert>(parse("INSERT INTO t VALUES ($1, $2, $3)"));
     CHECK(s.table == ObjectName{"", "t"});
     CHECK(s.columns.empty());
