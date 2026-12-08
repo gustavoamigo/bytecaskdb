@@ -597,6 +597,27 @@ auto timetz_from(std::string_view text) -> std::int64_t {
   return timetz_pack({t, offset / kMicrosPerSecond});
 }
 
+// ---------------------------------------------------------------- enums
+
+// An enum's label as its position, as enum_in reads it: the text exactly,
+// no space trimmed and no case folded.
+auto enum_position(std::string_view text, const SqlType& t) -> std::int64_t {
+  if (t.enum_type == nullptr) throw TextError("an enum type without its labels", "XX000");
+  const auto& labels = t.enum_type->labels;
+  for (std::size_t i = 0; i < labels.size(); ++i) {
+    if (labels[i] == text) return static_cast<std::int64_t>(i);
+  }
+  throw TextError("invalid input value for enum " + t.enum_type->name + ": \"" + std::string{text} + "\"", "22P02");
+}
+
+// A position as its label, as enum_out writes it.
+auto enum_label(std::int64_t v, const SqlType& t) -> std::string {
+  if (t.enum_type == nullptr || v < 0 || v >= std::ssize(t.enum_type->labels)) {
+    throw TextError("invalid internal value for enum: " + std::to_string(v), "XX000");
+  }
+  return t.enum_type->labels[static_cast<std::size_t>(v)];
+}
+
 // ---------------------------------------------------------------- numbers
 
 // An integer's text as PostgreSQL 17's pg_strtoint16/32/64 read it, for a
@@ -1163,6 +1184,7 @@ auto to_text(const Datum& v, SqlType t) -> std::string {
             case SqlKind::Date: return date_text(x);
             case SqlKind::Time: return time_part(x);
             case SqlKind::TimeTz: return timetz_text(x);
+            case SqlKind::Enum: return enum_label(x, t);
             case SqlKind::SmallInt:
             case SqlKind::Integer:
             case SqlKind::BigInt:
@@ -1209,6 +1231,7 @@ auto from_text(std::string_view text, SqlType t, bool assigned_only) -> Datum {
     case SqlKind::TimeTz: return timetz_from(text);
     case SqlKind::Numeric: return text_bytes(numeric_in(text));  // its numeric_out text
     case SqlKind::Jsonb: return text_bytes(jsonb_in(text));       // its canonical text
+    case SqlKind::Enum: return enum_position(text, t);
   }
   return text_bytes(text);
 }
@@ -1419,7 +1442,8 @@ auto jsonb_scalar_text(const Datum& v, SqlType t, bool key) -> JsonbScalarText {
         return {S::String, std::move(text)};
       }
       case SqlKind::Time:
-      case SqlKind::TimeTz: return {S::String, to_text(v, t)};
+      case SqlKind::TimeTz:
+      case SqlKind::Enum: return {S::String, to_text(v, t)};
       case SqlKind::SmallInt:
       case SqlKind::Integer:
       case SqlKind::BigInt:
@@ -1473,7 +1497,8 @@ auto cast_kind(SqlType from, SqlType to) -> CastKind {
     case K::TimestampTz: return f == K::Date || is_instant(f) ? CastKind::Function : CastKind::None;
     case K::TimeTz: return f == K::Time || f == K::TimestampTz ? CastKind::Function : CastKind::None;
     case K::Bytea:
-    case K::Jsonb: return CastKind::None;
+    case K::Jsonb:
+    case K::Enum: return CastKind::None;  // an enum's casts are text's, above
     case K::Text:
     case K::Varchar:
     case K::Char:

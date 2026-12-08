@@ -141,7 +141,9 @@ public:
     // declarations of every block, and the rows INTO lists make.
     for (std::size_t i = 0; i < datums.size(); ++i) {
       auto [kind, d] = node(datums[i]);
-      if (kind == "PLpgSQL_var") {
+      // An argument whose type PL/pgSQL can't resolve, a schema-qualified
+      // one, reads as a record: the binder resolves or refuses its type.
+      if (kind == "PLpgSQL_var" || (i < nargs_ && kind == "PLpgSQL_rec")) {
         Var v;
         v.name = d->str("refname");
         if (i >= nargs_ && v.name != "found") {

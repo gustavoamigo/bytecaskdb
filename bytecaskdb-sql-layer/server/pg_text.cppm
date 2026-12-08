@@ -51,7 +51,8 @@ inline constexpr std::int32_t kJsonOid = 114;
   if (p.path) throw TextError("binary format is not supported for a parameter of type text[]", "0A000");
   switch (p.type.kind) {
     case SqlKind::Text:
-    case SqlKind::Varchar: return from_text(bytes, p);
+    case SqlKind::Varchar:
+    case SqlKind::Enum: return from_text(bytes, p);  // enum_recv reads the label's text
     case SqlKind::Bytea: {
       constexpr std::string_view kHex = "0123456789abcdef";
       std::string text = "\\x";
@@ -121,6 +122,7 @@ auto type_info(SqlType t) -> TypeInfo {
     case SqlKind::TimeTz: return {1266, 12, -1};
     case SqlKind::Numeric: return {1700, -1, -1};
     case SqlKind::Jsonb: return {3802, -1, -1};
+    case SqlKind::Enum: return {enum_oid(t), 4, -1};
   }
   return {25, -1, -1};
 }
