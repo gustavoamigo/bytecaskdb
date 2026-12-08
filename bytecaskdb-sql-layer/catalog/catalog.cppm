@@ -353,7 +353,8 @@ struct ClockDefault {
     case SqlKind::Char:
     case SqlKind::Name:
     case SqlKind::Bytea:
-    case SqlKind::Jsonb: return false;
+    case SqlKind::Jsonb:
+    case SqlKind::Enum: return false;
   }
   return false;
 }
@@ -523,16 +524,32 @@ inline constexpr std::uint16_t kSchema = kUsage | kCreate;
 }  // namespace privilege
 
 // A type of the type namespace, which tables' and views' row types share
-// too: a domain over a base type, or a shell type (CREATE TYPE name), which
-// nothing can use, as in PostgreSQL. A domain is not yet a column's type.
+// too: a domain over a base type, a shell type (CREATE TYPE name), which
+// nothing can use, as in PostgreSQL, or an enum (CREATE TYPE name AS ENUM),
+// a column's type. A domain is not yet a column's type.
 struct TypeObject {
-  enum class Kind : std::uint8_t { Shell = 1, Domain = 2 };
+  enum class Kind : std::uint8_t { Shell = 1, Domain = 2, Enum = 3 };
   std::uint32_t id{0};
   std::string name;
   Kind kind{Kind::Shell};
   SqlType base{};  // a domain's
   std::uint32_t schema{kPublicSchema};
+  std::shared_ptr<const EnumType> enum_type{};  // an enum's name and labels
+  // A column's type of this enum: its id and labels.
+  [[nodiscard]] auto as_column_type() const -> SqlType { return SqlType{SqlKind::Enum, id, 0, 0, enum_type}; }
 };
+
+// NAMEDATALEN - 1: the most bytes an enum's label holds, as PostgreSQL's.
+inline constexpr std::size_t kMaxEnumLabelBytes = 63;
+
+// PostgreSQL's first OID of an object a user creates (FirstNormalObjectId):
+// an enum type's OID, on the wire and in messages, is it plus the type's
+// catalog id, so it is never a built-in type's, as which a client would
+// decode the label.
+inline constexpr std::int32_t kFirstNormalObjectId = 16384;
+[[nodiscard]] inline auto enum_oid(const SqlType& t) -> std::int32_t {
+  return kFirstNormalObjectId + narrow<std::int32_t>(t.length);
+}
 
 // A sequence: a name of the relation namespace, and an id. Its options and
 // its counter, nextval and the rest are not built.
@@ -691,8 +708,10 @@ struct CreateDomainDdl {
   QualifiedName name;
   SqlType base;
 };
+// CREATE TYPE name, a shell type, or CREATE TYPE name AS ENUM (labels).
 struct CreateTypeDdl {
   QualifiedName name;
+  std::optional<std::vector<std::string>> labels;  // an enum's, in declared order
 };
 struct CreateSequenceDdl {
   QualifiedName name;
@@ -800,6 +819,9 @@ public:
   [[nodiscard]] auto procedure(const QualifiedName& name) const -> const Procedure*;
   [[nodiscard]] auto types() const -> const std::map<std::uint32_t, TypeObject>& { return types_; }
   [[nodiscard]] auto type(const QualifiedName& name) const -> const TypeObject*;
+  // Each column of enum type `id`, as PostgreSQL's DETAIL names it ("column
+  // c of table t"), in table and column order.
+  [[nodiscard]] auto enum_users(std::uint32_t id) const -> std::vector<std::string>;
   [[nodiscard]] auto sequences() const -> const std::map<std::uint32_t, Sequence>& { return sequences_; }
   [[nodiscard]] auto sequence(const QualifiedName& name) const -> const Sequence*;
   [[nodiscard]] auto roles() const -> const std::map<std::uint32_t, Role>& { return roles_; }
@@ -1599,6 +1621,8 @@ auto sql_type_valid(SqlType t) -> bool {
     // scale, is never a column's type.
     case SqlKind::Numeric: return t.length == 0 && t.precision == 0 && t.scale == 0;
     case SqlKind::Jsonb: return t.length == 0 && t.precision == 0 && t.scale == 0;
+    // Its type's id; whether that names an enum type is the catalog's check.
+    case SqlKind::Enum: return t.length != 0 && t.precision == 0 && t.scale == 0;
   }
   return false;  // a kind no build knows
 }
@@ -1627,6 +1651,7 @@ auto sql_type_name(SqlType t) -> std::string {
     case SqlKind::TimeTz: return "timetz";
     case SqlKind::Numeric: return "numeric";
     case SqlKind::Jsonb: return "jsonb";
+    case SqlKind::Enum: return t.enum_type != nullptr ? t.enum_type->name : "enum";
   }
   return "?";
 }
@@ -1689,7 +1714,8 @@ auto compared_type(SqlType t) -> ComparedType {
     case SqlKind::Time:
     case SqlKind::TimeTz:
     case SqlKind::Numeric:
-    case SqlKind::Jsonb: return same(t);
+    case SqlKind::Jsonb:
+    case SqlKind::Enum: return same(t);
   }
   return same(t);
 }
@@ -1732,6 +1758,13 @@ auto out_of_range(SqlType t, std::int64_t v) -> std::optional<std::string> {
     case SqlKind::Name:
     case SqlKind::Numeric:
     case SqlKind::Jsonb: break;
+    // A position its type does not have is a value no input made: the
+    // runtime's internal error, never a stored row.
+    case SqlKind::Enum:
+      if (t.enum_type != nullptr && (v < 0 || v >= std::ssize(t.enum_type->labels))) {
+        return "invalid internal value for enum: " + std::to_string(v);
+      }
+      break;
   }
   return std::nullopt;
 }
@@ -1786,6 +1819,7 @@ constexpr RangeMessage kRangeMessages[] = {
     {"date out of range", "22008"},
     {"timestamp out of range", "22008"},
     {"time out of range", "22008"},
+    {"invalid internal value for enum", "XX000"},
 };
 
 }  // namespace
@@ -2199,9 +2233,10 @@ auto parse_role(BytesView in) -> Role {
   return role;
 }
 
-// A type record: u16 format, u32 id, str name, u8 kind (1 shell, 2 domain),
-// and a domain's base type: u8 kind, u32 length, u8 precision, u8 scale;
-// format 2 then u32 schema.
+// A type record: u16 format, u32 id, str name, u8 kind (1 shell, 2 domain,
+// 3 enum), and a domain's base type: u8 kind, u32 length, u8 precision, u8
+// scale, or an enum's u32 count and its labels, each a str, in declared
+// order; format 2 then u32 schema.
 auto serialize_type(const TypeObject& t) -> Bytes {
   RecordWriter w;
   w.u16(kTypeRecordFormat);
@@ -2214,8 +2249,31 @@ auto serialize_type(const TypeObject& t) -> Bytes {
     w.u8(t.base.precision);
     w.u8(t.base.scale);
   }
+  if (t.kind == TypeObject::Kind::Enum) {
+    w.u32(narrow<std::uint32_t>(t.enum_type->labels.size()));
+    for (const auto& l : t.enum_type->labels) w.str(l);
+  }
   w.u32(t.schema);
   return w.bytes();
+}
+
+// An enum's labels as PostgreSQL's DefineEnum takes them: each of at most
+// 63 bytes (42602), none twice, which pg_enum's unique index refuses (23505).
+// Empty, and an empty label, are taken.
+void check_enum_labels(const std::vector<std::string>& labels, std::uint32_t type_id) {
+  std::set<std::string_view> seen;
+  for (const auto& l : labels) {
+    if (l.size() > kMaxEnumLabelBytes) {
+      throw DdlRefused("invalid enum label \"" + l + "\"", kInvalidName)
+          .with_notes("Labels must be " + std::to_string(kMaxEnumLabelBytes) + " bytes or less.", "");
+    }
+    if (!seen.insert(l).second) {
+      throw DdlRefused("duplicate key value violates unique constraint \"pg_enum_typid_label_index\"", kUniqueViolation)
+          .with_notes("Key (enumtypid, enumlabel)=(" + std::to_string(enum_oid(SqlType{SqlKind::Enum, type_id})) + ", " + l +
+                          ") already exists.",
+                      "");
+    }
+  }
 }
 
 auto parse_type(BytesView in) -> TypeObject {
@@ -2225,7 +2283,7 @@ auto parse_type(BytesView in) -> TypeObject {
   t.id = r.u32();
   t.name = r.str();
   auto kind = r.u8();
-  if (kind != 1 && kind != 2) corrupt("type " + t.name + " has an unknown kind");
+  if (kind != 1 && kind != 2 && kind != 3) corrupt("type " + t.name + " has an unknown kind");
   t.kind = static_cast<TypeObject::Kind>(kind);
   if (t.kind == TypeObject::Kind::Domain) {
     t.base.kind = static_cast<SqlKind>(r.u8());
@@ -2233,6 +2291,18 @@ auto parse_type(BytesView in) -> TypeObject {
     t.base.precision = r.u8();
     t.base.scale = r.u8();
     if (!sql_type_valid(t.base)) corrupt("domain " + t.name + " has an invalid type");
+  }
+  if (t.kind == TypeObject::Kind::Enum) {
+    auto e = std::make_shared<EnumType>();
+    e->name = t.name;
+    auto n = r.u32();
+    for (std::uint32_t i = 0; i < n; ++i) e->labels.push_back(r.str());
+    try {
+      check_enum_labels(e->labels, t.id);
+    } catch (const DdlRefused&) {
+      corrupt("enum " + t.name + " has an invalid label");
+    }
+    t.enum_type = std::move(e);
   }
   if (format == kTypeRecordFormat) t.schema = r.u32();
   r.expect_end("record of type " + t.name);
@@ -2854,6 +2924,21 @@ void Catalog::rebuild_lookups() {
   };
   for (const auto& [id, v] : views_) name_taken(v.schema, v.name, id);
   for (const auto& [id, s] : sequences_) name_taken(s.schema, s.name, id);
+  // An enum column's labels are its type's, in this version: every copy of
+  // its SqlType, in the columns and in each layout, carries them.
+  auto labelled = [&](SqlType& sql, const std::string& what) {
+    if (sql.kind != SqlKind::Enum) return;
+    const auto it = types_.find(sql.length);
+    if (it == types_.end() || it->second.kind != TypeObject::Kind::Enum) corrupt(what + " is of an enum type that does not exist");
+    sql.enum_type = it->second.enum_type;
+  };
+  for (auto& [id, t] : tables_) {
+    for (auto& c : t.columns) labelled(c.sql, "column " + c.name + " of table " + t.name);
+    for (auto& c : t.layout.columns) labelled(c.sql, "a column of table " + t.name);
+    for (auto& [lid, l] : t.retired_layouts) {
+      for (auto& c : l.columns) labelled(c.sql, "a column of table " + t.name);
+    }
+  }
   for (const auto& [id, t] : tables_) {
     name_taken(t.schema, t.name, id);
     std::vector<KeyPart> pk_parts;
@@ -2995,6 +3080,16 @@ auto Catalog::view(std::uint32_t id) const -> const View* {
 auto Catalog::procedure(const QualifiedName& name) const -> const Procedure* {
   auto it = procedure_names_.find(name);
   return it == procedure_names_.end() ? nullptr : &procedures_.at(it->second);
+}
+
+auto Catalog::enum_users(std::uint32_t id) const -> std::vector<std::string> {
+  std::vector<std::string> out;
+  for (const auto& [tid, t] : tables_) {
+    for (const auto& c : t.columns) {
+      if (c.sql.kind == SqlKind::Enum && c.sql.length == id) out.push_back("column " + c.name + " of table " + t.name);
+    }
+  }
+  return out;
 }
 
 auto Catalog::type(const QualifiedName& name) const -> const TypeObject* {
@@ -3139,6 +3234,7 @@ auto signature_type(SqlType t) -> std::string_view {
     case SqlKind::TimeTz: return "time with time zone";
     case SqlKind::Timestamp: return "timestamp without time zone";
     case SqlKind::TimestampTz: return "timestamp with time zone";
+    case SqlKind::Enum: break;  // no procedure argument is one
   }
   return "unknown";
 }
@@ -3209,6 +3305,24 @@ auto Catalog::schema_drop(const DropSchemaDdl& ddl) const -> SchemaDrop {
       readers(vid);
     }
   };
+  // A column of a dropped enum in a table that stays: PostgreSQL's CASCADE
+  // drops the column, which the layer does not (no DROP COLUMN), so the
+  // schema is not dropped.
+  if (ddl.cascade) {
+    for (const auto& [id, t] : types_) {
+      if (!held.contains(id) || t.kind != TypeObject::Kind::Enum) continue;
+      for (const auto& [tid, tab] : tables_) {
+        if (held.contains(tid)) continue;
+        for (const auto& c : tab.columns) {
+          if (c.sql.kind == SqlKind::Enum && c.sql.length == id) {
+            throw DdlRefused("DROP SCHEMA … CASCADE of enum type " + t.name + ", which column " + c.name + " of table " +
+                                 tab.name + " outside the schema has, is not supported",
+                             kFeatureNotSupported);
+          }
+        }
+      }
+    }
+  }
   for (const auto& [id, schema] : held) {
     listed.insert(id);
     out.objects.push_back({id, described(id), "schema " + schema_name(schema)});  // bare, as PostgreSQL 17
@@ -3223,6 +3337,15 @@ auto Catalog::next_version(const Ddl& ddl, const RowSource& rows, std::vector<Dd
   if (std::holds_alternative<SkippedDdl>(ddl)) return nullptr;
   auto next = std::make_shared<Catalog>(clone());
   next->version_ = version_ + 1;
+  // An enum column's type is one of this version's: a DDL since the binder
+  // resolved it may have dropped it.
+  auto enum_known = [&](const SqlType& sql) {
+    if (sql.kind != SqlKind::Enum) return;
+    const auto it = types_.find(sql.length);
+    if (it == types_.end() || it->second.kind != TypeObject::Kind::Enum) {
+      throw DdlRefused("type with OID " + std::to_string(enum_oid(sql)) + " does not exist", kUndefinedObject);
+    }
+  };
   auto finish = [&] {
     guard_catalog(ops);
     put_counters(ops, next->next_id_, next->version_);
@@ -3373,6 +3496,7 @@ auto Catalog::next_version(const Ddl& ddl, const RowSource& rows, std::vector<Dd
     std::vector<ColumnDef> defs;
     for (const auto& spec : ct->columns) {
       check_column_spec(spec);
+      enum_known(spec.sql);
       auto cname = std::string{spec.name};
       auto in_pk = std::ranges::any_of(ct->pk, [&](const std::string& p) { return std::string{p} == cname; });
       Column c{t.next_col_id++, cname, spec.sql, phys_type(spec.sql), spec.nullable && !in_pk, spec.default_value};
@@ -3730,14 +3854,25 @@ auto Catalog::next_version(const Ddl& ddl, const RowSource& rows, std::vector<Dd
   }
 
   if (const auto* cty = std::get_if<CreateTypeDdl>(&ddl)) {
-    if (type(cty->name) != nullptr || table(cty->name) != nullptr || view(cty->name) != nullptr) {
+    // An enum fills a shell type of its name, as a domain does.
+    const auto* shell = cty->labels ? type(cty->name) : nullptr;
+    if (shell != nullptr && shell->kind != TypeObject::Kind::Shell) shell = nullptr;
+    if ((shell == nullptr && type(cty->name) != nullptr) || table(cty->name) != nullptr || view(cty->name) != nullptr) {
       throw DdlRefused("type \"" + cty->name.name + "\" already exists", kDuplicateObject);
     }
-    TypeObject t{reserve_ids(next->next_id_, 1), cty->name.name, TypeObject::Kind::Shell, {}, cty->name.schema};
-    put_op(ops, DdlOp::Kind::EnsureAbsent, type_name_key(cty->name));
-    put_op(ops, DdlOp::Kind::Put, type_name_key(cty->name), name_value(kKindType, t.id));
+    TypeObject t{shell != nullptr ? shell->id : reserve_ids(next->next_id_, 1), cty->name.name, TypeObject::Kind::Shell, {},
+                 cty->name.schema};
+    if (cty->labels) {
+      check_enum_labels(*cty->labels, t.id);
+      t.kind = TypeObject::Kind::Enum;
+      t.enum_type = std::make_shared<const EnumType>(EnumType{t.name, *cty->labels});
+    }
+    if (shell == nullptr) {
+      put_op(ops, DdlOp::Kind::EnsureAbsent, type_name_key(cty->name));
+      put_op(ops, DdlOp::Kind::Put, type_name_key(cty->name), name_value(kKindType, t.id));
+    }
     put_op(ops, DdlOp::Kind::Put, type_record_key(t.id), serialize_type(t));
-    next->types_.emplace(t.id, std::move(t));
+    next->types_.insert_or_assign(t.id, std::move(t));
     return finish();
   }
 
@@ -3767,6 +3902,12 @@ auto Catalog::next_version(const Ddl& ddl, const RowSource& rows, std::vector<Dd
     }
     if (dty->domain && found->kind != TypeObject::Kind::Domain) {
       throw DdlRefused("\"" + dty->name.name + "\" is not a domain", kWrongObjectType);
+    }
+    if (auto users = enum_users(found->id); !users.empty()) {
+      std::string detail;
+      for (const auto& u : users) detail += (detail.empty() ? "" : "\n") + u + " depends on type " + found->name;
+      throw DdlRefused("cannot drop type " + found->name + " because other objects depend on it", kDependentObjectsStillExist)
+          .with_notes(detail, "Use DROP ... CASCADE to drop the dependent objects too.");
     }
     drop_type(*found);
     return finish();
@@ -4026,6 +4167,7 @@ auto Catalog::next_version(const Ddl& ddl, const RowSource& rows, std::vector<Dd
   const auto& ac = std::get<AddColumnDdl>(ddl);
   auto t = find_table(ac.table);
   check_column_spec(ac.column);
+  enum_known(ac.column.sql);
   auto cname = std::string{ac.column.name};
   if (t.column(cname) != nullptr) {
     throw DdlRefused("column \"" + cname + "\" of relation \"" + t.name + "\" already exists", kDuplicateColumn);

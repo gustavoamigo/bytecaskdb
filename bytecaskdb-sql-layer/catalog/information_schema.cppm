@@ -75,15 +75,21 @@ auto data_type(SqlType t) -> std::string_view {
     case SqlKind::TimeTz: return "time with time zone";
     case SqlKind::Timestamp: return "timestamp without time zone";
     case SqlKind::TimestampTz: return "timestamp with time zone";
+    case SqlKind::Enum: return "USER-DEFINED";
   }
   return "";
 }
 
-// A literal's type label as PostgreSQL's deparser writes it after '…'::.
-auto type_label(SqlType t) -> std::string_view {
+// A literal's type label as PostgreSQL's deparser writes it after '…':::
+// an enum's name, qualified by its schema when that is not public.
+auto type_label(const Catalog& cat, SqlType t) -> std::string {
   switch (t.kind) {
     case SqlKind::Char: return "bpchar";
     case SqlKind::Varchar: return "character varying";
+    case SqlKind::Enum: {
+      const auto& e = cat.types().at(t.length);
+      return (e.schema == kPublicSchema ? "" : cat.schema_name(e.schema) + ".") + e.name;
+    }
     case SqlKind::SmallInt:
     case SqlKind::Integer:
     case SqlKind::BigInt:
@@ -102,7 +108,7 @@ auto type_label(SqlType t) -> std::string_view {
     case SqlKind::Timestamp:
     case SqlKind::TimestampTz: break;
   }
-  return data_type(t);
+  return std::string{data_type(t)};
 }
 
 auto clock_text(const ClockDefault& c) -> std::string {
@@ -126,7 +132,7 @@ auto clock_text(const ClockDefault& c) -> std::string {
 // a number bare (quoted and labelled when negative), a boolean bare, any
 // other value quoted and labelled with its type ('x'::character varying).
 // nullopt for no default.
-auto default_text(const Column& c) -> std::optional<std::string> {
+auto default_text(const Catalog& cat, const Column& c) -> std::optional<std::string> {
   if (c.clock_default) return clock_text(*c.clock_default);
   if (std::holds_alternative<std::monostate>(c.default_value)) return std::nullopt;
   std::string text;
@@ -147,7 +153,7 @@ auto default_text(const Column& c) -> std::optional<std::string> {
       if (ch == '\'') q += '\'';
       q += ch;
     }
-    return q + "'::" + std::string{type_label(c.sql)};
+    return q + "'::" + type_label(cat, c.sql);
   };
   switch (c.sql.kind) {
     case SqlKind::Boolean: return text;
@@ -168,7 +174,8 @@ auto default_text(const Column& c) -> std::optional<std::string> {
     case SqlKind::Time:
     case SqlKind::TimeTz:
     case SqlKind::Timestamp:
-    case SqlKind::TimestampTz: break;
+    case SqlKind::TimestampTz:
+    case SqlKind::Enum: break;
   }
   return quoted();
 }
@@ -198,7 +205,8 @@ auto numeric_precision(SqlType t) -> std::optional<std::int64_t> {
     case SqlKind::Time:
     case SqlKind::TimeTz:
     case SqlKind::Timestamp:
-    case SqlKind::TimestampTz: break;
+    case SqlKind::TimestampTz:
+    case SqlKind::Enum: break;
   }
   return std::nullopt;
 }
@@ -223,7 +231,8 @@ auto numeric_scale(SqlType t) -> std::optional<std::int64_t> {
     case SqlKind::Time:
     case SqlKind::TimeTz:
     case SqlKind::Timestamp:
-    case SqlKind::TimestampTz: break;
+    case SqlKind::TimestampTz:
+    case SqlKind::Enum: break;
   }
   return std::nullopt;
 }
@@ -304,7 +313,7 @@ auto system_rows(const Catalog& cat, std::uint32_t id, std::string_view database
     for (const auto& c : r.table->columns) {
       if (c.hidden) continue;
       auto opt = [](std::optional<std::int64_t> v) -> Cell { return v ? Cell{*v} : Cell{}; };
-      auto dflt = default_text(c);
+      auto dflt = default_text(cat, c);
       auto not_null = !c.nullable;
       rows.add({db, r.schema, r.name, c.name, ++position, dflt ? Cell{*dflt} : Cell{}, std::string{not_null ? "NO" : "YES"},
                 std::string{data_type(c.sql)}, opt(character_maximum_length(c.sql)), opt(numeric_precision(c.sql)),

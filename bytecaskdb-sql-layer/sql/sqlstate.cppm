@@ -41,6 +41,7 @@ inline constexpr SqlState kFeatureNotSupported{"0A000"};
 inline constexpr SqlState kNumericValueOutOfRange{"22003"};
 inline constexpr SqlState kDivisionByZero{"22012"};
 inline constexpr SqlState kNotNullViolation{"23502"};
+inline constexpr SqlState kUniqueViolation{"23505"};  // a catalog's own unique index (an enum's labels)
 inline constexpr SqlState kGroupingError{"42803"};
 inline constexpr SqlState kDatatypeMismatch{"42804"};
 inline constexpr SqlState kUndefinedFunction{"42883"};  // also an operator
@@ -119,7 +120,7 @@ inline constexpr SqlState kTooManyArguments{"54023"};
 
 // The constant above whose code is `code`, or nullopt.
 [[nodiscard]] constexpr auto known_sqlstate(std::string_view code) noexcept -> std::optional<SqlState> {
-  for (auto s : {kSyntaxError, kFeatureNotSupported, kNumericValueOutOfRange, kDivisionByZero, kNotNullViolation, kGroupingError,
+  for (auto s : {kSyntaxError, kFeatureNotSupported, kNumericValueOutOfRange, kDivisionByZero, kNotNullViolation, kUniqueViolation, kGroupingError,
                  kDatatypeMismatch, kUndefinedFunction, kAmbiguousFunction, kUndefinedColumn, kUndefinedTable, kUndefinedObject,
                  kDuplicateColumn, kDuplicateTable, kDuplicateObject, kAmbiguousColumn, kDuplicateAlias, kIndeterminateDatatype, kAmbiguousParameter, kWrongObjectType, kInvalidColumnReference, kInvalidForeignKey, kDependentObjectsStillExist, kUndefinedParameter, kDuplicateFunction, kInvalidFunctionDefinition, kNullValueNotAllowed, kNoDataFound, kTooManyRows,
                  kInvalidTextRepresentation, kStringDataRightTruncation, kInvalidDatetimeFormat,
