@@ -362,9 +362,10 @@ struct Path {
   std::size_t unique;
 };
 
-// A partial index is a path only where `usable` names it: the statement's
-// conjuncts on the table contain its predicate (logical::Get::partial).
-// `every`: each index, to find the path of a scan already chosen.
+// An expression index is never a path. A partial index is one only where
+// `usable` names it: the statement's conjuncts on the table contain its
+// predicate (logical::Get::partial). `every`: each partial index, to find
+// the path of a scan already chosen.
 auto paths(const Table& t, std::span<const std::uint32_t> usable, bool every = false) -> std::vector<Path> {
   std::vector<Path> out;
   Path pk{t.id, true, {}, t.pk_col_ids.size()};
@@ -372,6 +373,9 @@ auto paths(const Table& t, std::span<const std::uint32_t> usable, bool every = f
   out.push_back(pk);
   for (const auto& ix : t.indexes) {
     if (ix.partial() && !every && !std::ranges::contains(usable, ix.id)) continue;
+    // An expression index's key holds no column's value: no statement's
+    // conjuncts or order reach it yet (#942).
+    if (std::ranges::any_of(ix.parts, &IndexPart::lower)) continue;
     Path p{ix.id, false, {}, 0};
     for (const auto& part : ix.parts) p.parts.push_back({part.col_id, part.desc});
     for (auto id : t.pk_col_ids) p.parts.push_back({id, false});

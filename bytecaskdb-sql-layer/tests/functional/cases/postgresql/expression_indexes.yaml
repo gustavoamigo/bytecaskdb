@@ -1,0 +1,66 @@
+# Indexes on lower(column), as Mattermost's schema declares nine, with the
+# operator class text_pattern_ops (docs/mattermost_schema_design.md, PR 2d).
+# Expected values are PostgreSQL's.
+
+- name: a unique index on lower(column) refuses a value that differs only in case
+  features: [pg:expression-index]
+  setup:
+    - CREATE TABLE u (id INTEGER PRIMARY KEY, email VARCHAR(128), name TEXT)
+    - CREATE UNIQUE INDEX u_email ON u (lower(email))
+    - CREATE INDEX u_name ON u (lower(name) text_pattern_ops)
+  steps:
+    - sql: INSERT INTO u VALUES (1, 'Ann@Example.com', 'Ann'), (2, 'bob@example.com', 'BOB'), (3, NULL, NULL), (4, NULL, 'Émile')
+      rowcount: 4
+    - sql: INSERT INTO u VALUES (5, 'ANN@example.COM', 'x')
+      error: "23505"
+    - sql: UPDATE u SET email = 'BOB@EXAMPLE.COM' WHERE id = 1
+      error: "23505"
+    - sql: UPDATE u SET email = 'ann@example.com' WHERE id = 1
+      rowcount: 1
+    - sql: INSERT INTO u VALUES (5, 'Bob@example.org', 'bob')
+      rowcount: 1
+    - sql: DELETE FROM u WHERE id = 2
+      rowcount: 1
+    - sql: INSERT INTO u VALUES (6, 'BOB@example.com', 'Bob')
+      rowcount: 1
+    - sql: SELECT id FROM u WHERE lower(email) = 'bob@example.com'
+      expected: [[6]]
+    - sql: SELECT id FROM u WHERE lower(name) = 'bob' ORDER BY id
+      expected: [[5], [6]]
+    - sql: SELECT id FROM u WHERE lower(name) LIKE 'b%' ORDER BY id
+      expected: [[5], [6]]
+    - sql: SELECT id, email FROM u ORDER BY id
+      expected: [[1, ann@example.com], [3, null], [4, null], [5, Bob@example.org], [6, BOB@example.com]]
+  teardown:
+    - DROP TABLE u
+
+- name: an index on lower(column) created on a table that has rows
+  features: [pg:expression-index]
+  setup:
+    - CREATE TABLE ch (id INTEGER PRIMARY KEY, name VARCHAR(64))
+    - INSERT INTO ch VALUES (1, 'Town-Square'), (2, 'off-topic'), (3, 'TOWN-square')
+  steps:
+    - sql: CREATE UNIQUE INDEX ch_name ON ch (lower(name))
+      error: "23505"
+    - sql: DELETE FROM ch WHERE id = 3
+      rowcount: 1
+    - sql: CREATE UNIQUE INDEX ch_name ON ch (lower(name) varchar_pattern_ops)
+    - sql: INSERT INTO ch VALUES (3, 'OFF-TOPIC')
+      error: "23505"
+    - sql: SELECT id FROM ch WHERE lower(name) = 'town-square'
+      expected: [[1]]
+  teardown:
+    - DROP TABLE ch
+
+- name: an expression index on other than lower() of a column is not built
+  features: [pg:expression-index]
+  # index expressions but lower(column) are refused (0A000)
+  unimplemented: true
+  setup:
+    - CREATE TABLE t (id INTEGER PRIMARY KEY, a TEXT)
+  steps:
+    - sql: CREATE INDEX t_up ON t (upper(a))
+    - sql: INSERT INTO t VALUES (1, 'x')
+      rowcount: 1
+  teardown:
+    - DROP TABLE t
