@@ -421,6 +421,13 @@ struct Table {
   static constexpr std::uint32_t kDerivedBase = std::uint32_t{1} << 29;
   static constexpr std::uint32_t kDerivedEnd = kDerivedBase + (std::uint32_t{1} << 20);
   [[nodiscard]] static constexpr auto derived(std::uint32_t id) -> bool { return id >= kDerivedBase && id < kDerivedEnd; }
+  // A system relation, information_schema's views (docs/catalog_design.md,
+  // *System relations*): a table of no storage, the same in every catalog,
+  // with an id in [kSystemBase, kSystemEnd) and a hidden row id for its key.
+  // Its rows are built from the statement's catalog when a scan opens it.
+  static constexpr std::uint32_t kSystemBase = kDerivedEnd;
+  static constexpr std::uint32_t kSystemEnd = kSystemBase + 256;
+  [[nodiscard]] static constexpr auto system(std::uint32_t id) -> bool { return id >= kSystemBase && id < kSystemEnd; }
 
   // The table whose rows this one reads: its own, or its source's.
   [[nodiscard]] auto storage_id() const -> std::uint32_t;
@@ -1122,6 +1129,14 @@ struct ParsedAcl {
 
 // Encodes the primary key of `t` from a row: kNsRow, the table id, the parts.
 [[nodiscard]] auto encode_pk_from_row(const Table& t, BytesView row, Bytes& out) -> bool;
+
+// The system relations: information_schema.tables and
+// information_schema.columns, built once, never stored. Their key layouts
+// are a table's (kNsRow, the hidden row id).
+inline constexpr std::uint32_t kInformationSchemaTables = Table::kSystemBase;
+inline constexpr std::uint32_t kInformationSchemaColumns = Table::kSystemBase + 1;
+[[nodiscard]] auto system_tables() -> const std::map<std::uint32_t, Table>&;
+[[nodiscard]] auto system_key_layout(std::uint32_t id) -> const KeyLayout*;
 // Encodes the index entry of row: kNsIndex, the index id, the parts, the
 // primary key. `prefix_len`, if given, receives the length of the index-part
 // prefix, and `has_null` whether any index part was null.
@@ -2877,13 +2892,94 @@ auto Catalog::estimated_bytes() const noexcept -> std::uint64_t {
 
 auto Catalog::table(const QualifiedName& name) const -> const Table* {
   auto it = names_.find(name);
-  if (it == names_.end()) return nullptr;
+  if (it == names_.end()) {
+    if (name.schema != kInformationSchema) return nullptr;
+    for (const auto& [id, t] : system_tables()) {
+      if (t.name == name.name) return &t;
+    }
+    return nullptr;
+  }
   return table(it->second);
 }
 
 auto Catalog::table(std::uint32_t id) const -> const Table* {
+  if (Table::system(id)) {
+    auto s = system_tables().find(id);
+    return s == system_tables().end() ? nullptr : &s->second;
+  }
   auto it = tables_.find(id);
   return it == tables_.end() ? nullptr : &it->second;
+}
+
+namespace {
+// A system relation's columns, in order, then its hidden row id.
+auto system_table(std::uint32_t id, std::string name, std::vector<std::pair<std::string, SqlType>> cols) -> Table {
+  Table t;
+  t.id = id;
+  t.name = std::move(name);
+  t.schema = kInformationSchema;
+  std::vector<ColumnDef> defs;
+  for (auto& [n, ty] : cols) {
+    Column c{t.next_col_id++, std::move(n), ty, phys_type(ty), true, {}, false};
+    defs.emplace_back(c.id, c.sql, c.nullable);
+    t.columns.push_back(std::move(c));
+  }
+  Column rid{t.next_col_id++, "", {SqlKind::BigInt}, PhysType::I64, false, {}, true};
+  defs.emplace_back(rid.id, rid.sql, rid.nullable);
+  t.pk_col_ids.push_back(rid.id);
+  t.columns.push_back(std::move(rid));
+  t.layout = make_layout(defs);
+  t.layout_id = id;
+  return t;
+}
+}  // namespace
+
+// PostgreSQL 17's information_schema domains as the layer's types:
+// sql_identifier a name, character_data and yes_or_no text,
+// cardinal_number an integer.
+auto system_tables() -> const std::map<std::uint32_t, Table>& {
+  // Built once and kept for the process: the destructor at exit is harmless.
+#pragma clang diagnostic push
+#pragma clang diagnostic ignored "-Wexit-time-destructors"
+  static const auto tables = [] {
+    const SqlType id{SqlKind::Name}, text{SqlKind::Text}, number{SqlKind::Integer};
+    std::map<std::uint32_t, Table> out;
+    out.emplace(kInformationSchemaTables,
+                system_table(kInformationSchemaTables, "tables",
+                             {{"table_catalog", id}, {"table_schema", id}, {"table_name", id}, {"table_type", text}}));
+    out.emplace(kInformationSchemaColumns,
+                system_table(kInformationSchemaColumns, "columns",
+                             {{"table_catalog", id},
+                              {"table_schema", id},
+                              {"table_name", id},
+                              {"column_name", id},
+                              {"ordinal_position", number},
+                              {"column_default", text},
+                              {"is_nullable", text},
+                              {"data_type", text},
+                              {"character_maximum_length", number},
+                              {"numeric_precision", number},
+                              {"numeric_scale", number}}));
+    return out;
+  }();
+#pragma clang diagnostic pop
+  return tables;
+}
+
+auto system_key_layout(std::uint32_t id) -> const KeyLayout* {
+  // Built once and kept for the process: the destructor at exit is harmless.
+#pragma clang diagnostic push
+#pragma clang diagnostic ignored "-Wexit-time-destructors"
+  static const auto layouts = [] {
+    std::map<std::uint32_t, KeyLayout> out;
+    for (const auto& [tid, t] : system_tables()) {
+      out.emplace(tid, KeyLayout{kNsRow, &t, nullptr, {key_part(*t.row_id())}, 0});
+    }
+    return out;
+  }();
+#pragma clang diagnostic pop
+  auto it = layouts.find(id);
+  return it == layouts.end() ? nullptr : &it->second;
 }
 
 auto Catalog::view(const QualifiedName& name) const -> const View* {
@@ -2959,6 +3055,7 @@ auto Catalog::index(const QualifiedName& name) const -> std::pair<const Table*, 
 }
 
 auto Catalog::key_layout(std::uint32_t id) const -> const KeyLayout* {
+  if (Table::system(id)) return system_key_layout(id);
   auto it = key_layouts_.find(id);
   return it == key_layouts_.end() ? nullptr : &it->second;
 }
@@ -3163,8 +3260,14 @@ auto Catalog::next_version(const Ddl& ddl, const RowSource& rows, std::vector<Dd
   auto type_free = [&](const QualifiedName& name) {
     if (type_names_.contains(name)) throw DdlRefused("type \"" + name.name + "\" already exists", kDuplicateObject);
   };
+  // A system relation is a view to DDL, as information_schema's are in
+  // PostgreSQL (docs/catalog_design.md, *System relations*).
+  auto not_system = [&](const Table& t) {
+    if (Table::system(t.id)) throw DdlRefused("\"" + t.name + "\" is not a table", kWrongObjectType);
+  };
   auto find_table = [&](const QualifiedName& name) -> const Table& {
     const auto* t = table(name);
+    if (t != nullptr) not_system(*t);
     if (t == nullptr && view(name) != nullptr) throw DdlRefused("\"" + name.name + "\" is not a table", kWrongObjectType);
     if (t == nullptr) throw DdlRefused("relation \"" + name.name + "\" does not exist", kUndefinedTable);
     return *t;
@@ -3422,6 +3525,7 @@ auto Catalog::next_version(const Ddl& ddl, const RowSource& rows, std::vector<Dd
       throw DdlRefused("table \"" + dt->name.name + "\" does not exist", kUndefinedTable);
     }
     const auto& t = *found;
+    not_system(t);
     if (const auto* dependent = find_view_dependent(t.id)) {
       throw DdlRefused("cannot drop table " + t.name + " because other objects depend on it: view " + dependent->name +
                            " depends on table " + t.name,
@@ -3460,6 +3564,7 @@ auto Catalog::next_version(const Ddl& ddl, const RowSource& rows, std::vector<Dd
     std::ranges::sort(v.depends_on);
     v.depends_on.erase(std::unique(v.depends_on.begin(), v.depends_on.end()), v.depends_on.end());
     for (auto dep : v.depends_on) {
+      if (Table::system(dep)) throw DdlRefused("a view of information_schema's views is not supported yet", kFeatureNotSupported);
       if (table(dep) == nullptr && view(dep) == nullptr) {
         throw DdlRefused("a relation view \"" + v.name + "\" reads does not exist", kUndefinedTable);
       }
@@ -3752,6 +3857,7 @@ auto Catalog::next_version(const Ddl& ddl, const RowSource& rows, std::vector<Dd
       switch (g->target) {
         case Target::Table:
           if (const auto* t = table(object)) {
+            if (Table::system(t->id)) throw DdlRefused("GRANT and REVOKE on information_schema's views are not supported yet", kFeatureNotSupported);
             objects.push_back(t->id);
           } else if (const auto* v = view(object)) {
             objects.push_back(v->id);

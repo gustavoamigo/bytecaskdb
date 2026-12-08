@@ -2079,3 +2079,5 @@ pg:jsonb:
   description: the jsonb type, its input and output text, and its operators, functions and aggregates (docs/jsonb_design.md)
 pg:json:
   description: the json type, its input text kept verbatim (docs/jsonb_design.md, stage 1c)
+pg:information-schema:
+  description: information_schema.tables and information_schema.columns, as PostgreSQL 17 gives them for the relations the layer has (docs/catalog_design.md, *System relations*)

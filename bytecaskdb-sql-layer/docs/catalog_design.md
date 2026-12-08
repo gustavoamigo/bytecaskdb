@@ -475,6 +475,64 @@ u16 ncols { str name }       ; the view's columns, as created
   views each plan was expanded through and rebuilds it after any DDL
   (`frontend_design.md`, *Views*).
 
+## System relations
+
+`information_schema.tables` and `information_schema.columns` are system
+relations: tables of the catalog that have no storage and no record. They
+are the same in every catalog (`system_tables()`), with ids in
+`[Table::kSystemBase, kSystemEnd)`, above the derived relations' and below
+the instances', schema `information_schema`, and a hidden row id as their
+key. `Catalog::table` finds them by name and id and `Catalog::key_layout`
+gives their key layout, so the binder, the planner, codegen and the schema
+ref treat them as tables, and a plan reads them with `bc_scan_open` as it
+reads any table. Nothing about them is written, so they need no format
+version and an older build never meets one.
+
+**Their rows are built when a scan opens one.** The runtime builds a system
+relation's rows from the catalog the execution pinned (`system_rows`,
+`catalog/information_schema.cppm`), encodes them as the table's rows under
+row ids 1, 2, …, charges them to the statement's budget, and keeps them for
+the rest of the execution; a cursor over one reads them in place of the
+view (`ViewEntries`). The catalog an execution pinned is its snapshot's, or
+in a transaction the transaction's with its own DDL, so the rows are what
+that statement's catalog holds, and a plan cached across catalog versions
+still reads the version it runs on. The range a scan reads is recorded for
+`SERIALIZABLE` like any other; no commit writes those keys, so it never
+conflicts. `table_catalog` is the database's name, which the API gives each
+context (`bc_ctx_set_database`).
+
+**What they list.** `tables`: every table (`BASE TABLE`) and view (`VIEW`)
+of the catalog, and the two system relations (`VIEW`, schema
+`information_schema`), ordered by schema and name: `table_catalog`,
+`table_schema`, `table_name`, `table_type`. `columns`: every column of
+those tables and of the system relations, by `ordinal_position`, with
+`column_default`, `is_nullable` (`NO` for `NOT NULL` and primary key
+columns), `data_type`, `character_maximum_length`, `numeric_precision` and
+`numeric_scale` as PostgreSQL 17 gives them. Every session is the superuser
+(#653), so every row is shown, as PostgreSQL shows a superuser.
+
+**Writes and DDL.** They are views to every statement that would change
+them, as information_schema's are in PostgreSQL: `INSERT`, `UPDATE` and
+`DELETE` are 55000 `cannot insert into view "tables"`; `DROP TABLE`, `ALTER
+TABLE` and `CREATE INDEX` are 42809 `"tables" is not a table`. Refused
+(0A000) where PostgreSQL takes them: `FOR UPDATE` of one, a view that reads
+one (its record would name an object no record holds), and `GRANT` or
+`REVOKE` on one.
+
+**Differences from PostgreSQL 17.** PostgreSQL lists its system catalogs
+and all of information_schema's views too (213 rows of
+`information_schema.tables` on PostgreSQL 18), and more columns of each view (`self_referencing_column_name`,
+`udt_name`, `is_identity`, …); the layer has only these rows and columns,
+and another column is 42703. A view's columns are not listed: the catalog
+keeps a view's column names, not their types. `column_default` is the
+default's value as PostgreSQL deparses that constant written plainly (`0`,
+`'-1'::integer`, `''::character varying`, `false`, `CURRENT_TIMESTAMP`),
+not the text written: a `DEFAULT '0'::bigint` reads `0`, where PostgreSQL
+keeps `'0'::bigint`, and `now()` reads `CURRENT_TIMESTAMP`. The domains'
+types are their base types: `sql_identifier` a `name`, `character_data` and
+`yes_or_no` a `text` (PostgreSQL: `character varying`, OID 1043 over the
+wire), `cardinal_number` an `integer`.
+
 ## Compatibility
 
 `bc_schema_ref` lists what a plan depends on, and `bc_ctx_run` checks it
