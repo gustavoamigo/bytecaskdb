@@ -913,6 +913,8 @@ struct Portal {
   // while the portal lives (Transaction::bind_portal).
   std::shared_ptr<const PortalReads> reads;
   std::size_t savepoints{0};  // the block's savepoints when it was bound: a ROLLBACK TO past them drops it
+  // Bind's result formats: none (all text), one for every column, or one each.
+  std::vector<std::int16_t> result_formats;
 };
 
 }  // namespace
@@ -1241,10 +1243,34 @@ private:
   }
 
 
+  // The result formats of the portal a Describe or Execute is answering,
+  // for as long as it answers; a simple Query's rows are text.
+  struct FormatScope {
+    Session& s;
+    FormatScope(Session& session, const std::vector<std::int16_t>& formats) : s{session} { s.result_formats_ = formats; }
+    FormatScope(const FormatScope&) = delete;
+    FormatScope& operator=(const FormatScope&) = delete;
+    ~FormatScope() { s.result_formats_.clear(); }
+  };
+
+  // Column i's format: the portal's being described or run, else text.
+  [[nodiscard]] auto result_format(std::size_t i, std::size_t columns) const -> std::int16_t {
+    if (result_formats_.empty()) return 0;
+    if (result_formats_.size() == 1) return result_formats_.front();
+    if (result_formats_.size() != columns) {
+      throw SessionError("bind message has " + std::to_string(result_formats_.size()) + " result formats but query has " +
+                             std::to_string(columns) + " columns",
+                         "08P01");
+    }
+    return result_formats_[i];
+  }
+
   void row_description(const std::vector<ResultColumn>& cols) {
+    if (!cols.empty()) (void)result_format(0, cols.size());  // the count, checked before any output
     out_.begin('T');
     out_.i16(static_cast<std::int16_t>(cols.size()));
-    for (const auto& c : cols) {
+    for (std::size_t i = 0; i < cols.size(); ++i) {
+      const auto& c = cols[i];
       auto t = type_info(c.type);
       out_.cstr(c.name);
       out_.i32(0);
@@ -1252,7 +1278,7 @@ private:
       out_.i32(t.oid);
       out_.i16(t.length);
       out_.i32(t.modifier);
-      out_.i16(0);
+      out_.i16(result_format(i, cols.size()));
     }
     out_.end();
   }
@@ -1263,6 +1289,7 @@ private:
   }
 
   void data_rows(const Rows& r) {
+    if (!r.rows.empty()) (void)result_format(0, r.types.size());  // the count, checked before any output
     for (const auto& row : r.rows) {
       out_.begin('D');
       out_.i16(static_cast<std::int16_t>(row.size()));
@@ -1271,7 +1298,7 @@ private:
           out_.i32(-1);
           continue;
         }
-        auto text = to_text(row[i], r.types.at(i));
+        auto text = result_format(i, row.size()) == 1 ? to_binary(row[i], r.types.at(i)) : to_text(row[i], r.types.at(i));
         out_.i32(static_cast<std::int32_t>(text.size()));
         out_.bytes(text);
       }
@@ -1848,7 +1875,7 @@ private:
     if (d.scroll == ast::DeclareCursor::Scroll::Scroll && d.for_update) {
       throw SessionError("DECLARE SCROLL CURSOR ... FOR UPDATE is not supported", "0A000");
     }
-    if (d.binary) throw SessionError("DECLARE BINARY CURSOR is not supported: binary results are not", "0A000");
+    if (d.binary) throw SessionError("DECLARE BINARY CURSOR is not supported", "0A000");
   }
 
   // The open block's transaction, explicit or implicit; null outside one.
@@ -2228,9 +2255,19 @@ private:
         out.params.push_back(from_text(bytes, infos[at]));
       }
     }
+    // Result formats, checked as PostgreSQL 17's PortalSetResultFormat does:
+    // codes here, their count against the columns once they are known.
     auto results = body.i16();
     for (std::int16_t i = 0; i < results; ++i) {
-      if (body.i16() != 0) throw SessionError("binary format is not supported", "0A000");
+      const auto code = body.i16();
+      if (code != 0 && code != 1) throw SessionError("unsupported format code: " + std::to_string(code), "22023");
+      out.result_formats.push_back(code);
+    }
+    if (out.result_formats.size() > 1 && p.record && returns_rows(*p.record) &&
+        out.result_formats.size() != p.record->columns.size()) {
+      throw SessionError("bind message has " + std::to_string(out.result_formats.size()) +
+                             " result formats but query has " + std::to_string(p.record->columns.size()) + " columns",
+                         "08P01");
     }
     forget_closed_cursors();
     if (!portal.empty() && (portals_.contains(portal) || cursors_.contains(portal))) {
@@ -2285,9 +2322,10 @@ private:
       out_.end();
       describe_result(p);
     } else if (what == 'P') {
-      const auto& p = find_portal(name).prepared;
-      (void)refit_given(p, Use::Describe);
-      describe_result(p);
+      const auto& portal = find_portal(name);
+      (void)refit_given(portal.prepared, Use::Describe);
+      const FormatScope formats{*this, portal.result_formats};
+      describe_result(portal.prepared);
     } else {
       throw SessionError("invalid DESCRIBE message subtype", "08P01");
     }
@@ -2335,6 +2373,7 @@ private:
     if (body.i32() > 0) throw SessionError("Execute with a row limit is not supported", "0A000");
     const auto& portal = find_portal(name);
     const auto& p = portal.prepared;
+    const FormatScope formats{*this, portal.result_formats};
     if (p.kind == Classified::Kind::Empty) {
       simple_reply('I');
       return true;
@@ -2541,6 +2580,7 @@ private:
   std::string user_;
   std::string encoding_{"UTF8"};  // client_encoding, as ParameterStatus reports it
   std::string last_text_;         // the statement an error's position is into
+  std::vector<std::int16_t> result_formats_;  // the answered portal's (FormatScope); empty: text
   std::map<std::string, Prepared> statements_;
   std::map<std::string, Portal> portals_;
   std::map<std::string, SessionCursor> cursors_;  // the block's cursors; they share the portals' namespace
