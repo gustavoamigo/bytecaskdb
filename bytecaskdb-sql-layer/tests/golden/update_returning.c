@@ -18,7 +18,7 @@ void plan(bc_ctx *cx) {
   bc_row r = bc_row_from(cx, TBL_1, old);
   bc_row_set_param(cx, r, COL_1_2, 0);
   bc_view nr = bc_row_end(cx, r);
-  bc_update(cx, TBL_1, old, nr);
+  bc_update(cx, TBL_1, old, nr, 0, 0);
   int64_t v0 = 0;
   bool n0 = bc_col_null(cx, nr, COL_1_2) || bc_param_null(cx, 2);
   if (!n0) {

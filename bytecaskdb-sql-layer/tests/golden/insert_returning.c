@@ -9,7 +9,7 @@ void plan(bc_ctx *cx) {
   bc_row_set_param(cx, r, COL_1_0, 0);
   bc_row_set_param(cx, r, COL_1_1, 1);
   bc_view nr = bc_row_end(cx, r);
-  bc_insert(cx, TBL_1, nr);
+  bc_insert(cx, TBL_1, nr, 0);
   bc_emit_begin(cx);
   bc_emit_i64(cx, bc_col_i64(cx, nr, COL_1_0));
   if (bc_col_null(cx, nr, COL_1_1)) {

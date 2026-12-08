@@ -211,6 +211,10 @@ using NodePtr = std::unique_ptr<Node>;
 struct Get {
   const Table* table{nullptr};
   bool for_update{false};
+  // The table's partial indexes the statement may scan: each whose
+  // predicate the statement's own conjuncts on the table contain. Any other
+  // lacks rows the statement reads (docs/planner_design.md, *Partial indexes*).
+  std::vector<std::uint32_t> partial;
 };
 
 // The rows of a grouped view's query, read as a relation of its own
@@ -333,6 +337,14 @@ struct ViewCheck {
   Expr where;
 };
 
+// A partial index of a written table, by id, and its predicate: a BOOLEAN
+// over the table's columns and constants (docs/catalog_design.md,
+// *Partial indexes*).
+struct PartialIndex {
+  std::uint32_t index{0};
+  Expr predicate;
+};
+
 struct Insert {
   const Table* table{nullptr};
   std::vector<std::vector<std::optional<Expr>>> rows;  // VALUES' rows, written in order
@@ -341,6 +353,10 @@ struct Insert {
   std::optional<std::uint32_t> arbiter;
   std::vector<std::vector<std::pair<ColumnRef, Expr>>> update;  // empty but for DO UPDATE
   std::vector<ViewCheck> view_checks;
+  // The table's partial indexes, in its index order, each predicate over
+  // the row as written: the row is in an index whose predicate is true
+  // (bc_insert's membership mask).
+  std::vector<PartialIndex> partial;
 };
 
 // INSERT … SELECT: each row the input gives, a SELECT's rows (a Project
@@ -358,6 +374,7 @@ struct InsertFrom {
   std::vector<Output> returning;
   std::optional<std::uint32_t> arbiter;
   std::vector<ViewCheck> view_checks;
+  std::vector<PartialIndex> partial;  // as Insert's
 };
 
 // Each row the input gives, written: its set columns from expressions of
@@ -368,12 +385,16 @@ struct Update {
   std::vector<std::pair<ColumnRef, Expr>> set;
   std::vector<Expr> checks;  // as Insert's, over the row as it will be written
   std::vector<Output> returning;  // as Insert's, over the row as updated
+  std::vector<PartialIndex> partial;  // as Insert's, over the row as read and as it will be written
 };
 
 struct Delete {
   NodePtr input;
   const Table* table{nullptr};
   std::vector<Output> returning;  // as Insert's, over the row as it was
+  // The table's partial indexes, which the plan names as Insert's partial
+  // does, though the runtime deletes the row's entry from every index.
+  std::vector<std::uint32_t> partial;
 };
 
 // UNION, INTERSECT or EXCEPT of two queries' rows, each a Project (under a

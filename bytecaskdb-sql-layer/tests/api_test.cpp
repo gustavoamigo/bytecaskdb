@@ -4391,6 +4391,38 @@ TEST_CASE("embedded API: an enum column keeps its labels, order and index across
   CHECK_THROWS(db->execute("DROP TYPE mood"));
 }
 
+// docs/planner_design.md, *Partial indexes*.
+TEST_CASE("embedded API: a partial index is scanned only by a statement whose WHERE contains its predicate",
+          "[sql][api][partial]") {
+  sql_test::TempDir dir{"api_partial"};
+  auto db = Database::open(dir.path());
+  (void)db->execute("CREATE TABLE pv (id INTEGER PRIMARY KEY, g TEXT, d BIGINT NOT NULL)");
+  (void)db->execute("CREATE UNIQUE INDEX pv_live ON pv (g) WHERE d = 0");
+  const auto& insert = db->prepare("INSERT INTO pv VALUES ($1, $2, $3)");
+  for (std::int64_t id = 1; id <= 40; ++id) (void)db->execute(insert, {i(id), bytes("g" + std::to_string(id % 20)), i(id / 20)});
+  // A write plan evaluates the predicate into the row's membership mask.
+  CHECK(insert.plan_source().find("uint64_t in0 = ") != std::string::npos);
+  auto scans = [&](std::string_view sql) {
+    const auto& s = db->prepare(std::string{sql});
+    return s.plan_source().find("pv_live") != std::string::npos;
+  };
+  CHECK(scans("SELECT id FROM pv WHERE g = 'g3' AND d = 0"));
+  CHECK(scans("SELECT id FROM pv WHERE d = 0 AND g > 'g3'"));
+  CHECK_FALSE(scans("SELECT id FROM pv WHERE g = 'g3'"));
+  CHECK_FALSE(scans("SELECT id FROM pv WHERE g = 'g3' AND d = 1"));
+  CHECK_FALSE(scans("SELECT id FROM pv WHERE g = 'g3' AND d = $1"));
+  CHECK_FALSE(scans("SELECT id FROM pv WHERE g = 'g3' OR d = 0"));
+  auto rows = [&](std::string_view sql) { return ids(db->execute(std::string{sql})); };
+  CHECK(rows("SELECT id FROM pv WHERE g = 'g3' AND d = 0") == std::vector<std::int64_t>{3});
+  CHECK(rows("SELECT id FROM pv WHERE g = 'g3' ORDER BY id") == std::vector<std::int64_t>{3, 23});
+  // The index outlives a reopen with its predicate.
+  db.reset();
+  db = Database::open(dir.path());
+  CHECK_THROWS(db->execute("INSERT INTO pv VALUES (41, 'g3', 0)"));
+  (void)db->execute("INSERT INTO pv VALUES (41, 'g3', 7)");
+  CHECK(rows("SELECT id FROM pv WHERE d = 0 AND g = 'g3'") == std::vector<std::int64_t>{3});
+}
+
 TEST_CASE("embedded API: a CHAR(n) column ignores trailing spaces and is returned padded to n", "[sql][api][char]") {
   sql_test::TempDir dir{"api_char"};
   auto state = [](Database& d, std::string_view sql, const std::vector<Value>& params = {}) -> std::string {
@@ -5572,7 +5604,8 @@ TEST_CASE("embedded API: INSERT … ON CONFLICT DO NOTHING skips a row whose arb
   CHECK(state("INSERT INTO oc VALUES (1, 10, 1) ON CONFLICT (id, v) DO NOTHING") == "42P10");
   CHECK(state("INSERT INTO oc VALUES (1, 10, 1) ON CONFLICT (zz) DO NOTHING") == "42703");
   CHECK(state("INSERT INTO oc VALUES (1, 10, 1) ON CONFLICT ON CONSTRAINT oc_pkey DO NOTHING") == "0A000");
-  CHECK(state("INSERT INTO oc VALUES (1, 10, 1) ON CONFLICT (id) WHERE id > 0 DO NOTHING") == "0A000");
+  // A WHERE in the target still infers the primary key, an index of every row.
+  CHECK(state("INSERT INTO oc VALUES (1, 10, 1) ON CONFLICT (id) WHERE id > 0 DO NOTHING") == "ran");
   CHECK(state("INSERT INTO oc VALUES (1, 10, 1) ON CONFLICT ((id + 1)) DO NOTHING") == "0A000");
   CHECK(state("INSERT INTO oc VALUES (1, 10, 1) ON CONFLICT (id) DO UPDATE SET v = 1 WHERE oc.v > 0") == "0A000");
   (void)db->execute("CREATE VIEW ocv AS SELECT id, v, w FROM oc");

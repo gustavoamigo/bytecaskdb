@@ -1,0 +1,145 @@
+# Partial indexes, as Mattermost's schema declares sixteen (five unique)
+# and upserts through one (docs/mattermost_schema_design.md, PR 2c).
+# Expected values are PostgreSQL's.
+
+- name: a partial unique index checks only the rows its predicate holds
+  features: [pg:partial-index]
+  setup:
+    - CREATE TABLE pv (id INTEGER PRIMARY KEY, g TEXT, f TEXT, deleteat BIGINT NOT NULL DEFAULT 0)
+    - CREATE UNIQUE INDEX pv_live ON pv (g, f) WHERE deleteat = 0
+  steps:
+    - sql: INSERT INTO pv VALUES (1, 'a', 'x', 0), (2, 'a', 'x', 5), (3, 'a', 'x', 7)
+      rowcount: 3
+    - sql: INSERT INTO pv VALUES (4, 'a', 'x', 0)
+      error: "23505"
+    - sql: INSERT INTO pv VALUES (4, 'a', 'y', 0)
+      rowcount: 1
+    # Leaving the index frees its key; entering it takes one.
+    - sql: UPDATE pv SET deleteat = 9 WHERE id = 1
+      rowcount: 1
+    - sql: INSERT INTO pv VALUES (5, 'a', 'x', 0)
+      rowcount: 1
+    - sql: UPDATE pv SET deleteat = 0 WHERE id = 2
+      error: "23505"
+    - sql: UPDATE pv SET f = 'x' WHERE id = 4
+      error: "23505"
+    - sql: DELETE FROM pv WHERE id = 5
+      rowcount: 1
+    - sql: UPDATE pv SET deleteat = 0 WHERE id = 2
+      rowcount: 1
+    - sql: SELECT id FROM pv WHERE g = 'a' AND f = 'x' AND deleteat = 0
+      expected: [[2]]
+    - sql: SELECT id FROM pv WHERE g = 'a' AND f = 'x'
+      expected: [[1], [2], [3]]
+    - sql: SELECT count(*) FROM pv WHERE deleteat = 0
+      expected: [[2]]
+  teardown:
+    - DROP TABLE pv
+
+- name: a partial index serves a query whose WHERE contains its predicate, with the rows a scan finds
+  features: [pg:partial-index]
+  setup:
+    - CREATE TABLE ch (id INTEGER PRIMARY KEY, team TEXT, discoverable BOOLEAN, deleteat BIGINT)
+    - CREATE INDEX ch_disc ON ch (team) WHERE discoverable = true AND deleteat = 0
+    - CREATE INDEX ch_tok ON ch (deleteat) WHERE deleteat > 0
+    - >-
+      INSERT INTO ch VALUES (1, 't1', true, 0), (2, 't1', false, 0), (3, 't1', true, 4),
+      (4, 't2', true, 0), (5, 't1', NULL, 0), (6, 't1', true, NULL)
+  steps:
+    - sql: SELECT id FROM ch WHERE team = 't1' AND discoverable = true AND deleteat = 0
+      expected: [[1]]
+    - sql: SELECT id FROM ch WHERE deleteat = 0 AND team = 't1' AND discoverable = true ORDER BY id
+      ordered: true
+      expected: [[1]]
+    - sql: SELECT id FROM ch WHERE team = 't1' ORDER BY id
+      ordered: true
+      expected: [[1], [2], [3], [5], [6]]
+    - sql: SELECT id FROM ch WHERE deleteat > 0
+      expected: [[3]]
+    - sql: SELECT id FROM ch WHERE deleteat > 1
+      expected: [[3]]
+    - sql: UPDATE ch SET discoverable = true WHERE id = 2
+      rowcount: 1
+    - sql: UPDATE ch SET deleteat = 0 WHERE id = 3
+      rowcount: 1
+    - sql: SELECT id FROM ch WHERE team = 't1' AND discoverable = true AND deleteat = 0
+      expected: [[1], [2], [3]]
+    - sql: DELETE FROM ch WHERE discoverable = true AND deleteat = 0 AND team = 't1'
+      rowcount: 3
+    - sql: SELECT id FROM ch ORDER BY id
+      ordered: true
+      expected: [[4], [5], [6]]
+  teardown:
+    - DROP TABLE ch
+
+- name: ON CONFLICT (cols) WHERE pred infers the partial unique index whose predicate it contains
+  features: [pg:partial-index]
+  setup:
+    - CREATE TABLE pvs (id TEXT PRIMARY KEY, g TEXT, t TEXT, f TEXT, v TEXT, deleteat BIGINT NOT NULL DEFAULT 0)
+    - CREATE UNIQUE INDEX pvs_u ON pvs (g, t, f) WHERE deleteat = 0
+  steps:
+    - sql: >-
+        INSERT INTO pvs VALUES ('a', 'g', 't', 'f', 'one', 0)
+        ON CONFLICT (g, t, f) WHERE deleteat = 0 DO UPDATE SET v = excluded.v
+      rowcount: 1
+    - sql: >-
+        INSERT INTO pvs VALUES ('b', 'g', 't', 'f', 'two', 0)
+        ON CONFLICT (g, t, f) WHERE deleteat = 0 DO UPDATE SET v = excluded.v
+      rowcount: 1
+    - sql: SELECT id, v FROM pvs
+      expected: [["a", "two"]]
+    - sql: >-
+        INSERT INTO pvs VALUES ('c', 'g', 't', 'f', 'three', 0)
+        ON CONFLICT (g, t, f) WHERE deleteat = 0 DO NOTHING
+      rowcount: 0
+    - sql: >-
+        INSERT INTO pvs VALUES ('d', 'g', 't', 'f', 'four', 3)
+        ON CONFLICT (g, t, f) WHERE deleteat = 0 DO NOTHING
+      rowcount: 1
+    - sql: INSERT INTO pvs VALUES ('e', 'g', 't', 'f', 'five', 0) ON CONFLICT DO NOTHING
+      rowcount: 0
+    - sql: INSERT INTO pvs VALUES ('e', 'g', 't', 'f', 'five', 0) ON CONFLICT (g, t, f) DO NOTHING
+      error: "42P10"
+    - sql: INSERT INTO pvs VALUES ('e', 'g', 't', 'f', 'five', 0) ON CONFLICT (g, t, f) WHERE deleteat = 1 DO NOTHING
+      error: "42P10"
+    - sql: SELECT id, v, deleteat FROM pvs ORDER BY id
+      ordered: true
+      expected: [["a", "two", 0], ["d", "four", 3]]
+  teardown:
+    - DROP TABLE pvs
+
+- name: an index predicate PostgreSQL refuses
+  features: [pg:partial-index]
+  setup:
+    - CREATE TABLE ip (id INTEGER PRIMARY KEY, a INTEGER, at TIMESTAMP)
+  steps:
+    - sql: CREATE INDEX ip_s ON ip (a) WHERE a IN (SELECT 1)
+      error: "0A000"
+    - sql: CREATE INDEX ip_v ON ip (a) WHERE at < LOCALTIMESTAMP
+      error: "42P17"
+    - sql: CREATE INDEX ip_b ON ip (a) WHERE a
+      error: "42804"
+    - sql: CREATE INDEX ip_c ON ip (a) WHERE nope = 1
+      error: "42703"
+    - sql: CREATE INDEX ip_ok ON ip (a) WHERE a IS NOT NULL
+    - sql: INSERT INTO ip VALUES (1, NULL, NULL), (2, 2, NULL)
+      rowcount: 2
+    - sql: SELECT id FROM ip WHERE a IS NOT NULL
+      expected: [[2]]
+  teardown:
+    - DROP TABLE ip
+
+- name: a partial index created on a table that has rows
+  features: [pg:partial-index]
+  # only a statement can evaluate a predicate, so the layer builds a partial
+  # index on an empty table only: refused (0A000)
+  unimplemented: true
+  setup:
+    - CREATE TABLE ipr (id INTEGER PRIMARY KEY, a INTEGER)
+    - INSERT INTO ipr VALUES (1, 1), (2, 2)
+  steps:
+    - sql: CREATE INDEX ipr_a ON ipr (a) WHERE a > 1
+    - sql: SELECT id FROM ipr WHERE a > 1
+      expected: [[2]]
+  teardown:
+    - DROP TABLE ipr

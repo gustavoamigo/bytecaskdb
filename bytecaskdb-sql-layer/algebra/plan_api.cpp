@@ -3113,7 +3113,15 @@ auto key_slots(bc_ctx* cx, const Table& t) -> const KeySlots& {
   };
   for (auto id : written) {
     if (is_index(id)) return not_a_table(id);
-    if (cat.table(id) == nullptr) return incompatible("table " + std::to_string(id) + " the plan writes no longer exists");
+    const auto* t = cat.table(id);
+    if (t == nullptr) return incompatible("table " + std::to_string(id) + " the plan writes no longer exists");
+    // A write plan evaluates its table's partial indexes' predicates and
+    // names each among what it reads: one it does not name is newer than it.
+    for (const auto& ix : t->indexes) {
+      if (ix.partial() && std::ranges::find(read, ix.id) == read.end()) {
+        return incompatible("table " + t->name + " has partial index " + ix.name + ", which the plan does not evaluate");
+      }
+    }
   }
   if (!e.result_layout || !std::ranges::equal(codes, e.result_codes)) {
     // Built aside and committed by moves, which cannot throw: a failure
@@ -3376,8 +3384,30 @@ struct Entry {
   Bytes key;
   std::size_t prefix_len{0};
   bool has_null{false};
+  // Whether the row is in the index: false only for a partial index whose
+  // predicate is not true of it. Such an entry is neither written nor checked.
+  bool held{true};
   [[nodiscard]] auto prefix() const -> BytesView { return BytesView{key}.first(prefix_len); }
 };
+
+// A write's membership mask (docs/plan_api_design.md, *Partial indexes*):
+// bit k is the row's membership in the table's k-th partial index, in its
+// index order. Whether the row is in index `i` of `t`: always for an index
+// of every row. `k` counts the partial indexes before it, its caller
+// walking t.indexes in order.
+[[nodiscard]] auto held(const Index& ix, std::uint64_t mask, std::size_t& k) -> bool {
+  if (!ix.partial()) return true;
+  return ((mask >> k++) & 1U) != 0;
+}
+
+// A mask names no partial index the table lacks: a bit past them is a
+// malformed plan (BC_E_HANDLE).
+[[nodiscard]] auto mask_fits(bc_ctx* cx, const Table& t, std::uint64_t mask) -> bool {
+  auto n = std::ranges::count_if(t.indexes, &Index::partial);
+  if (n >= 64 || (mask >> n) == 0) return true;
+  cx->fail(BC_E_HANDLE, "a write's partial index mask names more partial indexes than table " + t.name + " has");
+  return false;
+}
 
 [[nodiscard]] auto encode_entry(bc_ctx* cx, const Table& t, const Index& ix, BytesView row, Entry& out) -> bool {
   if (bytecask::sql::encode_index_key_from_row(t, ix, row, out.key, &out.prefix_len, &out.has_null)) return true;
@@ -8512,37 +8542,49 @@ struct NewRow {
 };
 
 // (Results through `out` here: these functions have C linkage.)
-[[nodiscard]] auto new_row(bc_ctx* cx, uint32_t table, bc_view row, NewRow& n) -> bool {
+[[nodiscard]] auto new_row(bc_ctx* cx, uint32_t table, bc_view row, uint64_t partial_in, NewRow& n) -> bool {
   n.t = cx->table(table, true);
-  if (n.t == nullptr) return false;
+  if (n.t == nullptr || !mask_fits(cx, *n.t, partial_in)) return false;
   auto r = write_row(cx, *n.t, row, false);
   if (!r) return false;
   n.row = *r;
   n.entries.resize(n.t->indexes.size());
   if (!encode_pk(cx, *n.t, *r, n.pk)) return false;
+  std::size_t k = 0;
   for (std::size_t i = 0; i < n.t->indexes.size(); ++i) {
-    if (!encode_entry(cx, *n.t, n.t->indexes[i], *r, n.entries[i])) return false;
+    const auto& ix = n.t->indexes[i];
+    n.entries[i].held = held(ix, partial_in, k);
+    if (n.entries[i].held && !encode_entry(cx, *n.t, ix, *r, n.entries[i])) return false;
   }
   return true;
 }
 
 // The unique keys ON CONFLICT's `arbiter` covers, by object id, into
 // `out`: the table's (its primary key) and its unique indexes'.
-// BC_ARBITER_ANY covers each; a named key covers every unique key over its
-// columns, as a set, as PostgreSQL makes each such index an arbiter. False
-// when `arbiter` is no unique key of the table.
+// BC_ARBITER_ANY covers each, a partial one for a row it holds; a named
+// key of every row covers every unique key of every row over its columns,
+// as a set, as PostgreSQL makes each such index an arbiter. A named partial
+// index covers itself: the binder chose it by its predicate. False when
+// `arbiter` is no unique key of the table.
 [[nodiscard]] auto arbiter_keys(const Table& t, std::uint32_t arbiter, std::vector<std::uint32_t>& out) -> bool {
-  std::vector<std::pair<std::uint32_t, std::set<std::uint32_t>>> keys;
-  keys.emplace_back(t.id, std::set<std::uint32_t>(t.pk_col_ids.begin(), t.pk_col_ids.end()));
+  struct Key {
+    std::uint32_t id;
+    std::set<std::uint32_t> cols;
+    bool partial;
+  };
+  std::vector<Key> keys;
+  keys.push_back({t.id, std::set<std::uint32_t>(t.pk_col_ids.begin(), t.pk_col_ids.end()), false});
   for (const auto& ix : t.indexes) {
     if (!ix.unique) continue;
-    auto& [id, cols] = keys.emplace_back(ix.id, std::set<std::uint32_t>{});
-    for (const auto& p : ix.parts) cols.insert(p.col_id);
+    auto& k = keys.emplace_back(Key{ix.id, {}, ix.partial()});
+    for (const auto& p : ix.parts) k.cols.insert(p.col_id);
   }
-  const auto named = std::ranges::find_if(keys, [&](const auto& k) { return k.first == arbiter; });
+  const auto named = std::ranges::find(keys, arbiter, &Key::id);
   if (arbiter != BC_ARBITER_ANY && named == keys.end()) return false;
-  for (const auto& [id, cols] : keys) {
-    if (arbiter == BC_ARBITER_ANY || cols == named->second) out.push_back(id);
+  for (const auto& k : keys) {
+    if (arbiter == BC_ARBITER_ANY || k.id == arbiter || (!named->partial && !k.partial && k.cols == named->cols)) {
+      out.push_back(k.id);
+    }
   }
   return true;
 }
@@ -8575,13 +8617,15 @@ void insert_row(bc_ctx* cx, NewRow& n, std::span<const std::uint32_t> arbiters) 
   for (std::size_t i = 0; i < t.indexes.size(); ++i) {
     const auto& ix = t.indexes[i];
     // Nulls are distinct: an entry with a null part collides with nothing.
-    if (!ix.unique || n.entries[i].has_null) continue;
+    if (!ix.unique || !n.entries[i].held || n.entries[i].has_null) continue;
     if (!(arbiter_covers(arbiters, ix.id) ? take_arbiter_prefix(cx, ix, n.entries[i]) : unique_free(cx, ix, n.entries[i]))) {
       return;
     }
   }
   cx->push_effect(EffectKind::Put, std::move(n.pk), n.row);
-  for (auto& e : n.entries) cx->push_effect(EffectKind::Put, std::move(e.key));
+  for (auto& e : n.entries) {
+    if (e.held) cx->push_effect(EffectKind::Put, std::move(e.key));
+  }
 }
 
 // Whether ON CONFLICT DO NOTHING skips the row: a key under an arbiter is
@@ -8602,7 +8646,7 @@ void insert_row(bc_ctx* cx, NewRow& n, std::span<const std::uint32_t> arbiters) 
   }
   for (std::size_t i = 0; i < t.indexes.size(); ++i) {
     const auto& ix = t.indexes[i];
-    if (!ix.unique || !arbiter_covers(arbiters, ix.id) || n.entries[i].has_null) continue;
+    if (!ix.unique || !arbiter_covers(arbiters, ix.id) || !n.entries[i].held || n.entries[i].has_null) continue;
     auto prefix = n.entries[i].prefix();
     if (cx->unique_written.contains({ix.id, Bytes(prefix.begin(), prefix.end())})) return true;
     if (!cx->charge()) return true;
@@ -8644,7 +8688,7 @@ void insert_row(bc_ctx* cx, NewRow& n, std::span<const std::uint32_t> arbiters) 
   }
   for (std::size_t i = 0; i < t.indexes.size(); ++i) {
     const auto& ix = t.indexes[i];
-    if (!ix.unique || !arbiter_covers(arbiters, ix.id) || n.entries[i].has_null) continue;
+    if (!ix.unique || !arbiter_covers(arbiters, ix.id) || !n.entries[i].held || n.entries[i].has_null) continue;
     auto prefix = n.entries[i].prefix();
     if (cx->unique_written.contains({ix.id, Bytes(prefix.begin(), prefix.end())})) return twice();
     auto end = bytecask::sql::key_successor(prefix);
@@ -8681,19 +8725,19 @@ void insert_row(bc_ctx* cx, NewRow& n, std::span<const std::uint32_t> arbiters) 
 
 }  // namespace
 
-void bc_insert(bc_ctx* cx, uint32_t table, bc_view row) {
+void bc_insert(bc_ctx* cx, uint32_t table, bc_view row, uint64_t partial_in) {
   BC_GUARD_BEGIN
   if (!cx->writable("INSERT")) return;
   NewRow n{};
-  if (new_row(cx, table, row, n)) insert_row(cx, n, {});
+  if (new_row(cx, table, row, partial_in, n)) insert_row(cx, n, {});
   BC_GUARD_END(cx)
 }
 
-bool bc_insert_on_conflict(bc_ctx* cx, uint32_t table, bc_view row, uint32_t arbiter) {
+bool bc_insert_on_conflict(bc_ctx* cx, uint32_t table, bc_view row, uint32_t arbiter, uint64_t partial_in) {
   BC_GUARD_BEGIN
   if (!cx->writable("INSERT")) return false;
   NewRow n{};
-  if (!new_row(cx, table, row, n)) return false;
+  if (!new_row(cx, table, row, partial_in, n)) return false;
   const auto& t = *n.t;
   std::vector<std::uint32_t> arbiters;
   if (!arbiter_keys(t, arbiter, arbiters)) {
@@ -8707,12 +8751,13 @@ bool bc_insert_on_conflict(bc_ctx* cx, uint32_t table, bc_view row, uint32_t arb
   return false;
 }
 
-bool bc_insert_or_existing(bc_ctx* cx, uint32_t table, bc_view row, uint32_t arbiter, bc_view* existing) {
+bool bc_insert_or_existing(bc_ctx* cx, uint32_t table, bc_view row, uint32_t arbiter, uint64_t partial_in,
+                           bc_view* existing) {
   BC_GUARD_BEGIN
   if (existing != nullptr) *existing = {};
   if (!cx->writable("INSERT")) return false;
   NewRow n{};
-  if (!new_row(cx, table, row, n)) return false;
+  if (!new_row(cx, table, row, partial_in, n)) return false;
   const auto& t = *n.t;
   std::vector<std::uint32_t> arbiters;
   if (!arbiter_keys(t, arbiter, arbiters)) {
@@ -8739,11 +8784,11 @@ bool bc_insert_or_existing(bc_ctx* cx, uint32_t table, bc_view row, uint32_t arb
   return false;
 }
 
-void bc_update(bc_ctx* cx, uint32_t table, bc_view old, bc_view row) {
+void bc_update(bc_ctx* cx, uint32_t table, bc_view old, bc_view row, uint64_t old_in, uint64_t new_in) {
   BC_GUARD_BEGIN
   if (!cx->writable("UPDATE")) return;
   const auto* t = cx->table(table, true);
-  if (t == nullptr) return;
+  if (t == nullptr || !mask_fits(cx, *t, old_in) || !mask_fits(cx, *t, new_in)) return;
   auto o = write_row(cx, *t, old, true);
   auto n = write_row(cx, *t, row, false);
   if (!o || !n) return;
@@ -8762,25 +8807,31 @@ void bc_update(bc_ctx* cx, uint32_t table, bc_view old, bc_view row) {
   auto vacated = moved_pk && vacated_here(cx, pk_new);
   if (!first_write(cx, *t, pk_old, !moved_pk) || (moved_pk && !first_write(cx, *t, pk_new, true, true))) return;
   // Only the entries whose keys changed move; with the primary key, all do.
-  // An index none of whose columns changed is not encoded.
+  // An index none of whose columns changed is not encoded, unless the row
+  // enters or leaves it (a partial index whose predicate changed). An
+  // entry the row is not in on one side is neither deleted nor put there.
   struct Move {
     const Index* ix;
     Entry from, to;
   };
   std::vector<Move> moves;
+  std::size_t k_old = 0, k_new = 0;
   for (std::size_t i = 0; i < t->indexes.size(); ++i) {
     const auto& ix = t->indexes[i];
-    if (!moved_pk && std::ranges::all_of(keys.parts[i], same)) continue;
     Move m{&ix, {}, {}};
-    if (!encode_entry(cx, *t, ix, *o, m.from) || !encode_entry(cx, *t, ix, *n, m.to)) return;
-    if (m.from.key != m.to.key) moves.push_back(std::move(m));
+    m.from.held = held(ix, old_in, k_old);
+    m.to.held = held(ix, new_in, k_new);
+    if (!m.from.held && !m.to.held) continue;
+    if (m.from.held == m.to.held && !moved_pk && std::ranges::all_of(keys.parts[i], same)) continue;
+    if ((m.from.held && !encode_entry(cx, *t, ix, *o, m.from)) || (m.to.held && !encode_entry(cx, *t, ix, *n, m.to))) return;
+    if (m.from.held != m.to.held || m.from.key != m.to.key) moves.push_back(std::move(m));
   }
   if (moved_pk && !vacated && !pk_free(cx, *t, pk_new)) return;
   for (const auto& m : moves) {
     // A row never collides with itself: checked only when the prefix changed.
-    if (!m.ix->unique || std::ranges::equal(m.from.prefix(), m.to.prefix())) continue;
-    if (!m.to.has_null && !unique_free(cx, *m.ix, m.to)) return;
-    if (!m.from.has_null && !vacate_unique(cx, *m.ix, m.from.prefix())) return;
+    if (!m.ix->unique || (m.from.held && m.to.held && std::ranges::equal(m.from.prefix(), m.to.prefix()))) continue;
+    if (m.to.held && !m.to.has_null && !unique_free(cx, *m.ix, m.to)) return;
+    if (m.from.held && !m.from.has_null && !vacate_unique(cx, *m.ix, m.from.prefix())) return;
   }
   lock_row(cx, pk_old, *o);
   if (moved_pk) {
@@ -8790,8 +8841,8 @@ void bc_update(bc_ctx* cx, uint32_t table, bc_view old, bc_view row) {
     cx->push_effect(EffectKind::Put, std::move(pk_old), *n);
   }
   for (auto& m : moves) {
-    cx->push_effect(EffectKind::Del, std::move(m.from.key));
-    cx->push_effect(EffectKind::Put, std::move(m.to.key));
+    if (m.from.held) cx->push_effect(EffectKind::Del, std::move(m.from.key));
+    if (m.to.held) cx->push_effect(EffectKind::Put, std::move(m.to.key));
   }
   BC_GUARD_END(cx)
 }

@@ -70,7 +70,7 @@ void insert_w(bc_ctx* cx) {
   bc_row_set_param(cx, r, kA, 1);
   bc_row_set_param(cx, r, kB, 2);
   bc_row_set_param(cx, r, kC, 3);
-  bc_insert(cx, kW, bc_row_end(cx, r));
+  bc_insert(cx, kW, bc_row_end(cx, r), 0);
   bc_emit_count(cx, 1);
 }
 
@@ -86,7 +86,7 @@ void update_w(bc_ctx* cx) {
   bc_row_set_param(cx, r, kA, 1);
   bc_row_set_param(cx, r, kB, 2);
   bc_row_set_param(cx, r, kC, 3);
-  bc_update(cx, kW, old, bc_row_end(cx, r));
+  bc_update(cx, kW, old, bc_row_end(cx, r), 0, 0);
   bc_emit_count(cx, 1);
 }
 
@@ -100,7 +100,7 @@ void move_w(bc_ctx* cx) {
   }
   bc_row r = bc_row_from(cx, kW, old);
   bc_row_set_param(cx, r, kId, 1);
-  bc_update(cx, kW, old, bc_row_end(cx, r));
+  bc_update(cx, kW, old, bc_row_end(cx, r), 0, 0);
   bc_emit_count(cx, 1);
 }
 
@@ -141,7 +141,7 @@ void insert_w_on_conflict(bc_ctx* cx) {
   bc_row_set_param(cx, r, kB, 2);
   bc_row_set_param(cx, r, kC, 3);
   const auto arbiter = static_cast<std::uint32_t>(bc_param_i64(cx, 4));
-  bc_emit_count(cx, bc_insert_on_conflict(cx, kW, bc_row_end(cx, r), arbiter) ? 1 : 0);
+  bc_emit_count(cx, bc_insert_on_conflict(cx, kW, bc_row_end(cx, r), arbiter, 0) ? 1 : 0);
 }
 
 // INSERT INTO w VALUES ($1, $2, $3, $4) ON CONFLICT DO UPDATE SET c = 0,
@@ -154,14 +154,14 @@ void upsert_w(bc_ctx* cx) {
   bc_row_set_param(cx, r, kC, 3);
   const auto arbiter = static_cast<std::uint32_t>(bc_param_i64(cx, 4));
   bc_view old = bc_empty(cx);
-  if (bc_insert_or_existing(cx, kW, bc_row_end(cx, r), arbiter, &old)) {
+  if (bc_insert_or_existing(cx, kW, bc_row_end(cx, r), arbiter, 0, &old)) {
     bc_emit_count(cx, 1);
     return;
   }
   if (bc_error(cx) != BC_OK) return;
   bc_row u = bc_row_from(cx, kW, old);
   bc_row_set_i64(cx, u, kC, 0);
-  bc_update(cx, kW, old, bc_row_end(cx, u));
+  bc_update(cx, kW, old, bc_row_end(cx, u), 0, 0);
   bc_emit_count(cx, 0);
 }
 
@@ -194,7 +194,7 @@ void insert_then_read(bc_ctx* cx) {
   bc_row r = bc_row_begin(cx, kW);
   bc_row_set_param(cx, r, kId, 0);
   bc_row_set_param(cx, r, kC, 3);
-  bc_insert(cx, kW, bc_row_end(cx, r));
+  bc_insert(cx, kW, bc_row_end(cx, r), 0);
   bc_emit_count(cx, bc_exists(cx, bc_key_params(cx, kW, 0, 1)) ? 1 : 0);
 }
 
@@ -1201,7 +1201,7 @@ std::uint32_t g_private_table = 0;
 void insert_private(bc_ctx* cx) {
   bc_row r = bc_row_begin(cx, g_private_table);
   bc_row_set_param(cx, r, 0, 0);
-  bc_insert(cx, g_private_table, bc_row_end(cx, r));
+  bc_insert(cx, g_private_table, bc_row_end(cx, r), 0);
 }
 
 // CREATE TABLE <name> (id BIGINT PRIMARY KEY) as a step of `txn`; the table's id.

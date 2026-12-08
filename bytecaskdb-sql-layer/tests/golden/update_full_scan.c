@@ -18,7 +18,7 @@ void plan(bc_ctx *cx) {
     if (bc_col_null(cx, old, COL_1_2) || bc_param_null(cx, 1) || !(bc_col_i64(cx, old, COL_1_2) == bc_param_i64(cx, 1))) continue;
     bc_row r = bc_row_from(cx, TBL_1, old);
     bc_row_set_param(cx, r, COL_1_1, 0);
-    bc_update(cx, TBL_1, old, bc_row_end(cx, r));
+    bc_update(cx, TBL_1, old, bc_row_end(cx, r), 0, 0);
     ++n;
   }
   bc_emit_count(cx, n);

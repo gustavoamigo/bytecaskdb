@@ -3389,9 +3389,36 @@ private:
     return "nr";
   }
 
-  // Writes the row `r` with `call` + the row + ");", checked as checked_row says.
-  void write_checked(std::uint32_t table, const std::vector<Expr>& checks, const std::string& call, bool keep = false) {
-    w_.line(call + checked_row(table, checks, keep) + ");");
+  // The row `row` of `table`'s membership in its partial indexes, as a
+  // write passes it (bc_insert's `partial_in`): a variable whose bit k is
+  // whether the k-th's predicate is true, not false or NULL; "0" for a table
+  // with none. The plan names each such index among what it reads, so one
+  // created after it makes it incompatible (docs/plan_api_design.md,
+  // *Partial indexes*).
+  auto membership(std::uint32_t table, const std::vector<logical::PartialIndex>& partial, const std::string& row) -> std::string {
+    if (partial.empty()) return "0";
+    auto outer = std::exchange(rows_, std::vector<Binding>{{table, row}});
+    std::string mask;
+    for (std::size_t k = 0; k < partial.size(); ++k) {
+      w_.reads(partial[k].index);
+      auto v = eval(partial[k].predicate);
+      auto truth = v.null.empty() ? "(" + v.value + ")" : "(!(" + v.null + ") && (" + v.value + "))";
+      mask += (k == 0 ? "" : " | ") + std::string{"("} + truth + " ? UINT64_C(1) << " + std::to_string(k) + " : 0)";
+    }
+    rows_ = std::move(outer);
+    auto name = "in" + std::to_string(masks_++);
+    w_.line("uint64_t " + name + " = " + mask + ";");
+    return name;
+  }
+
+  // Writes the row `r` with `call` + the row + its membership mask + ");",
+  // checked as checked_row says; `old_in`, an update's mask of the row as
+  // read, goes before it.
+  void write_checked(std::uint32_t table, const std::vector<Expr>& checks, const std::string& call, bool keep,
+                     const std::vector<logical::PartialIndex>& partial, const std::string& old_in = {}) {
+    auto row = checked_row(table, checks, keep || !partial.empty());
+    auto in = membership(table, partial, row);
+    w_.line(call + row + (old_in.empty() ? "" : ", " + old_in) + ", " + in + ");");
   }
 
   // Inserts the row `r` and gives its RETURNING row; with ON CONFLICT DO
@@ -3410,10 +3437,11 @@ private:
   // with its view's id and the row.
   void insert_row(std::uint32_t table, const std::vector<Expr>& checks, const std::vector<logical::ViewCheck>& view_checks,
                   const std::vector<Expr>& returning, std::optional<std::uint32_t> arbiter, const std::string& count,
+                  const std::vector<logical::PartialIndex>& partial,
                   const std::vector<std::pair<ColumnRef, Expr>>* update = nullptr) {
     if (arbiter && !view_checks.empty()) throw std::logic_error{"physical plan: a check option on an insert with an arbiter"};
     if (!arbiter) {
-      write_checked(table, checks, "bc_insert(cx, " + w_.tbl(table) + ", ", !returning.empty() || !view_checks.empty());
+      write_checked(table, checks, "bc_insert(cx, " + w_.tbl(table) + ", ", !returning.empty() || !view_checks.empty(), partial);
       if (!view_checks.empty()) {
         auto outer = std::exchange(rows_, std::vector<Binding>{{table, "nr"}});
         for (const auto& c : view_checks) {
@@ -3428,10 +3456,11 @@ private:
       if (!count.empty()) w_.line("++" + count + ";");
       return;
     }
-    auto row = checked_row(table, checks, !returning.empty());
+    auto row = checked_row(table, checks, !returning.empty() || !partial.empty());
+    auto in = membership(table, partial, row);
     auto by = *arbiter == logical::kAnyArbiter ? std::string{"BC_ARBITER_ANY"} : w_.obj(*arbiter);
     if (update == nullptr) {
-      w_.open("if (bc_insert_on_conflict(cx, " + w_.tbl(table) + ", " + row + ", " + by + "))");
+      w_.open("if (bc_insert_on_conflict(cx, " + w_.tbl(table) + ", " + row + ", " + by + ", " + in + "))");
       returned(table, "nr", returning);
       w_.line("++" + count + ";");
       w_.close();
@@ -3439,7 +3468,7 @@ private:
     }
     w_.reads(table);
     w_.line("bc_view old = bc_empty(cx);");
-    w_.open("if (bc_insert_or_existing(cx, " + w_.tbl(table) + ", " + row + ", " + by + ", &old))");
+    w_.open("if (bc_insert_or_existing(cx, " + w_.tbl(table) + ", " + row + ", " + by + ", " + in + ", &old))");
     returned(table, "nr", returning);
     w_.otherwise();
     // An inner block: its `r` and `nr` are the updated row's.
@@ -3447,7 +3476,8 @@ private:
     auto outer = std::exchange(rows_, std::vector<Binding>{{table, "old"}});
     for (const auto& [col, e] : *update) set(col, e);
     rows_ = std::move(outer);
-    write_checked(table, checks, "bc_update(cx, " + w_.tbl(table) + ", old, ", !returning.empty());
+    auto old_in = membership(table, partial, "old");
+    write_checked(table, checks, "bc_update(cx, " + w_.tbl(table) + ", old, ", !returning.empty(), partial, old_in);
     returned(table, "nr", returning);
     w_.close();
     w_.line("++" + count + ";");
@@ -3469,7 +3499,8 @@ private:
       for (const auto& [col, e] : s.rows[i]) {
         w_.line("bc_row_set_param(cx, r, " + w_.col(col) + ", " + std::to_string(e.param) + ");");
       }
-      insert_row(s.table, s.checks, s.view_checks, s.returning, s.arbiter, count, s.update.empty() ? nullptr : &s.update[i]);
+      insert_row(s.table, s.checks, s.view_checks, s.returning, s.arbiter, count, s.partial,
+                 s.update.empty() ? nullptr : &s.update[i]);
       if (blocks) w_.close();
     }
     w_.line("bc_emit_count(cx, " + (s.arbiter ? count : std::to_string(s.rows.size())) + ");");
@@ -3489,7 +3520,7 @@ private:
       for (const auto& [col, e] : s.fixed) {
         w.line("bc_row_set_param(cx, r, " + w.col(col) + ", " + std::to_string(e.param) + ");");
       }
-      insert_row(s.table, s.checks, s.view_checks, s.returning, s.arbiter, count);
+      insert_row(s.table, s.checks, s.view_checks, s.returning, s.arbiter, count, s.partial);
       w.close();
     };
     sink_ = &sink;
@@ -3527,14 +3558,17 @@ private:
     write_rows(s.table, *s.input, [&] {
       w_.line("bc_row r = bc_row_from(cx, " + w_.tbl(s.table) + ", old);");
       for (const auto& [col, e] : s.set) set(col, e);
-      // The runtime moves the index entries whose keys changed.
-      write_checked(s.table, s.checks, "bc_update(cx, " + w_.tbl(s.table) + ", old, ", !s.returning.empty());
+      // The runtime moves the index entries whose keys or membership changed.
+      auto old_in = membership(s.table, s.partial, "old");
+      write_checked(s.table, s.checks, "bc_update(cx, " + w_.tbl(s.table) + ", old, ", !s.returning.empty(), s.partial,
+                    s.partial.empty() ? "0" : old_in);
       returned(s.table, "nr", s.returning);
     });
   }
 
   void produce(const physical::Delete& s, const Consume&) {
     write_rows(s.table, *s.input, [&] {
+      for (auto ix : s.partial) w_.reads(ix);
       w_.line("bc_delete(cx, " + w_.tbl(s.table) + ", old);");
       returned(s.table, "old", s.returning);
     });
@@ -3595,6 +3629,7 @@ private:
   std::vector<std::string> no_rows_;
   std::string row_name_{"row"};  // the row a leaf reads into: "old" for a write
   std::vector<Binding> rows_;    // the rows in hand, outer first
+  int masks_{0};                 // membership masks named so far: in0, in1, …
   const Binding* keyed_{nullptr};  // the covering scan whose entry the row has bound as `key`, or null
   bool loop_{false};             // inside a loop: a miss is `continue`
   std::string limit_;            // a LIMIT's condition, n < its count, or empty

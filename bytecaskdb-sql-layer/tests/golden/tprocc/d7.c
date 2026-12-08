@@ -35,6 +35,6 @@ void plan(bc_ctx *cx) {
   } else {
     bc_row_set_i64(cx, r, COL_8_16, v1);
   }
-  bc_update(cx, TBL_8, old, bc_row_end(cx, r));
+  bc_update(cx, TBL_8, old, bc_row_end(cx, r), 0, 0);
   bc_emit_count(cx, 1);
 }

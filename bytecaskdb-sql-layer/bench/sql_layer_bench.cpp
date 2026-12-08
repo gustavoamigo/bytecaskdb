@@ -171,7 +171,7 @@ void payment_built(bc_ctx* cx) {
 void payment_update(bc_ctx* cx) {
   bc_view old{};
   bc_view row = payment_row(cx, &old);
-  bc_update(cx, g_customer, old, row);
+  bc_update(cx, g_customer, old, row, 0, 0);
 }
 
 // Reads customer (1, 1, 1) and, 64 times, tests one of its nullable VARCHAR

@@ -379,13 +379,24 @@ struct IndexPart {
 };
 
 // A secondary index: its parts, then the primary key's. A unique index has
-// the same entries; its check is on the prefix of its parts.
+// the same entries; its check is on the prefix of its parts. A partial
+// index has a `predicate`, the text of its WHERE, bound again by each
+// statement that writes or reads its table, as a CHECK's is: it holds an
+// entry only for a row the predicate is true of (docs/catalog_design.md,
+// *Partial indexes*). Empty for an index of every row.
 struct Index {
   std::uint32_t id;
   std::string name;
   bool unique{false};
   std::vector<IndexPart> parts;
+  std::string predicate;
+
+  [[nodiscard]] auto partial() const -> bool { return !predicate.empty(); }
 };
+
+// At most this many partial indexes on one table: a write gives the
+// runtime the row's membership in them as one 64-bit mask.
+inline constexpr std::size_t kMaxPartialIndexes = 64;
 
 // A CHECK constraint: its name and the text of its expression, bound again
 // at each INSERT and UPDATE of the table (the text is the definition, as a
@@ -657,6 +668,7 @@ struct CreateIndexDdl {
   QualifiedName table;  // `name` is in its schema
   std::vector<IndexColumnSpec> columns;
   bool unique{false};
+  std::string predicate;  // Index::predicate, which the binder checked binds
 };
 struct DropTableDdl {
   QualifiedName name;
@@ -2097,6 +2109,7 @@ auto serialize_table(const Table& t) -> Bytes {
         e.u32(p.col_id);
         e.u8(p.desc ? 1 : 0);
       }
+      if (ix.partial()) e.blob(std::as_bytes(std::span{ix.predicate}));
     });
   }
   w.u16(t.retired_layouts.size() + 1);
@@ -2526,6 +2539,11 @@ auto parse_table(BytesView in) -> Table {
         corrupt("index " + ix.name + " repeats a column");
       }
       ix.parts.push_back(p);
+    }
+    if (!e.at_end()) {
+      auto text = e.blob();
+      ix.predicate.assign(reinterpret_cast<const char*>(text.data()), text.size());
+      if (!ix.partial()) corrupt("index " + ix.name + " has an empty predicate");
     }
     e.expect_end("index entry of table " + t.name);
     if (unique > 1 || ix.parts.empty()) corrupt("index " + ix.name + " is malformed");
@@ -3598,6 +3616,10 @@ auto Catalog::next_version(const Ddl& ddl, const RowSource& rows, std::vector<Dd
     Index ix;
     ix.name = name;
     ix.unique = ci->unique;
+    ix.predicate = ci->predicate;
+    if (ix.partial() && std::cmp_greater_equal(std::ranges::count_if(t.indexes, &Index::partial), kMaxPartialIndexes)) {
+      throw DdlRefused("a table has at most " + std::to_string(kMaxPartialIndexes) + " partial indexes", kFeatureNotSupported);
+    }
     for (const auto& c : ci->columns) {
       const auto* col = t.column(c.name);
       if (col == nullptr) throw DdlRefused("column \"" + std::string{c.name} + "\" does not exist", kUndefinedColumn);
@@ -3620,6 +3642,11 @@ auto Catalog::next_version(const Ddl& ddl, const RowSource& rows, std::vector<Dd
     std::set<Bytes> prefixes;  // a unique index's non-null prefixes seen so far
     BackfillBudget budget{t.name, backfill_limit};
     rows.scan(row_prefix(t.id), [&](BytesView, BytesView row) {
+      // Only a statement can evaluate a predicate, so a partial index is
+      // built on an empty table, its entries then written by each write.
+      if (ix.partial()) {
+        throw DdlRefused("CREATE INDEX … WHERE on a table that has rows is not supported yet", kFeatureNotSupported);
+      }
       Bytes k;
       std::size_t prefix_len = 0;
       bool has_null = false;

@@ -2083,3 +2083,5 @@ pg:information-schema:
   description: information_schema.tables and information_schema.columns, as PostgreSQL 17 gives them for the relations the layer has (docs/catalog_design.md, *System relations*)
 pg:enum:
   description: enum types (CREATE TYPE … AS ENUM), their columns, labels in and out, and order by declared position (docs/types_design.md, *Enums*)
+pg:partial-index:
+  description: partial indexes (CREATE [UNIQUE] INDEX … WHERE), their membership and uniqueness on insert, update and delete, and ON CONFLICT (cols) WHERE pred (docs/catalog_design.md, *Partial indexes*)
