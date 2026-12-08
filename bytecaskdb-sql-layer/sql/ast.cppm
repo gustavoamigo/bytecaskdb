@@ -147,6 +147,7 @@ struct Expr {
   std::string cast_schema;             // Cast: a user schema qualifying it (ColumnDefAst::type_schema)
   std::vector<std::int32_t> cast_typmods;
   std::shared_ptr<const Select> subquery;  // Subquery
+  bool exists{false};  // Subquery: EXISTS (…), a BOOLEAN, not the subquery's value
   std::string alias;  // a select-list item's AS name, "" for none
   // And, Or: two or more operands; Not: one. Case: WHEN, THEN, WHEN, THEN … in order, `lhs` the simple form's operand
   // and `rhs` its ELSE, each none where absent. Coalesce: its arguments.
@@ -319,9 +320,12 @@ struct ColumnDefAst {
   // pg_catalog: the parser cannot tell a missing schema (3F000) from a
   // missing type (42704), so the binder raises QualifiedTypeName for it.
   std::string type_schema;
-  // A DEFAULT written as a string cast to a type ('{}'::jsonb): the type,
-  // "" for a plain constant. Only jsonb is taken so (docs/jsonb_design.md).
+  // A DEFAULT written as a constant cast to a type (''::character varying,
+  // '0'::bigint, '{}'::jsonb): the type, as `type`, `typmods` and
+  // `type_schema` name a column's; "" for a plain constant.
   std::string default_cast;
+  std::vector<std::int32_t> default_cast_typmods;
+  std::string default_cast_schema;
 };
 
 // A type qualified by a user schema, raised where the type is read and
