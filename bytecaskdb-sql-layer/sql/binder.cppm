@@ -4860,13 +4860,25 @@ public:
   }
 
   // The table an UPDATE or DELETE writes; a view is refused (#678).
-  auto updated_table(const ast::ObjectName& name, std::int32_t pos) const -> const Table* {
+  auto updated_table(const ast::ObjectName& name, std::int32_t pos, std::string_view verb) const -> const Table* {
     auto at = lookup_name(name, cat_);
     if (cat_.table(at) == nullptr && cat_.view(at) != nullptr) {
       throw SqlError{"\"" + name.name + "\" is a view: UPDATE and DELETE through a view are not supported yet (#678)", pos,
                      kFeatureNotSupported};
     }
-    return table(name, pos);
+    return written_table(name, pos, verb);
+  }
+
+  // The table a write names: a system relation is one of information_schema's
+  // views, which no statement writes, as PostgreSQL 17's 55000 says
+  // (`verb`: "insert into", "update", "delete from").
+  auto written_table(const ast::ObjectName& name, std::int32_t pos, std::string_view verb) const -> const Table* {
+    const auto* t = table(name, pos);
+    if (Table::system(t->id)) {
+      throw SqlError{"cannot " + std::string{verb} + " view \"" + t->name + "\"", pos, kObjectNotInPrerequisiteState}.with_notes(
+          "Views that do not select from a single table or view are not automatically updatable.", "");
+    }
+    return t;
   }
 
   // A table by name as written: a missing schema is a missing relation
@@ -6577,6 +6589,7 @@ public:
     // Each relation's rows: a table's, or a derived relation's query.
     auto leaf = [&](const Table* t) {
       if (Table::derived(t->id)) return logical::node(logical::Derived{std::move(derived_.at(t->id - Table::kDerivedBase).plan), t});
+      if (s.for_update && Table::system(t->id)) not_supported("FOR UPDATE of a view of information_schema", s.pos);
       return logical::node(logical::Get{t, !joined && s.for_update});
     };
     auto rows = leaf(rels[joined ? steps[0].rels[0] : 0]);
@@ -9512,7 +9525,7 @@ auto bind_statement(const ast::Statement& stmt, const Catalog& cat, std::span<co
           // The API binds the query alone and creates the table from its rows.
           throw std::logic_error("CREATE TABLE AS is bound through its query");
         } else if constexpr (std::is_same_v<T, ast::Insert>) {
-          const auto* t = b.table(s.table, s.pos);
+          const auto* t = b.written_table(s.table, s.pos, "insert into");
           if (s.query) return {insert_query(b, *t, s), s.pos};
           logical::Insert out{t, {}, {}};
           const auto width = s.rows.front().size();  // every row's: the parser checked
@@ -9564,7 +9577,7 @@ auto bind_statement(const ast::Statement& stmt, const Catalog& cat, std::span<co
         } else if constexpr (std::is_same_v<T, ast::Select>) {
           return {b.select(s), s.pos};
         } else if constexpr (std::is_same_v<T, ast::Update>) {
-          const auto* t = b.updated_table(s.table, s.pos);
+          const auto* t = b.updated_table(s.table, s.pos, "update");
           FoldedErrors folded;
           auto set = update_set(b, *t, s, folded);
           b.set_scope({t});
@@ -9575,7 +9588,7 @@ auto bind_statement(const ast::Statement& stmt, const Catalog& cat, std::span<co
           return {logical::node(logical::Update{std::move(rows), t, std::move(set), std::move(checks), std::move(returning)}),
                   s.pos};
         } else {
-          const auto* t = b.updated_table(s.table, s.pos);
+          const auto* t = b.updated_table(s.table, s.pos, "delete from");
           b.set_scope({t});
           auto rows = Binder::rows(*t, s.current_of.empty() ? b.where(*t, s.where) : b.current_of(*t, own, s.pos));
           return {logical::node(logical::Delete{std::move(rows), t, b.returning(*t, s.returning)}), s.pos};

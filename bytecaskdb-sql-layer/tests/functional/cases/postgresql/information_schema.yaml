@@ -1,0 +1,114 @@
+# information_schema.tables and information_schema.columns
+# (docs/catalog_design.md, *System relations*): the queries Mattermost runs
+# at startup, and the columns the layer gives. Expected values are
+# PostgreSQL's. The layer lists its own relations and its two views of
+# information_schema; PostgreSQL also lists its system catalogs' views, so
+# each query here names the relations it reads.
+
+- name: Mattermost asks whether a table exists in the current schema
+  features: [pg:information-schema]
+  setup:
+    - CREATE TABLE db_migrations (version BIGINT NOT NULL PRIMARY KEY, name VARCHAR NOT NULL)
+  steps:
+    - sql: >-
+        SELECT EXISTS (SELECT 1 FROM information_schema.tables
+        WHERE LOWER(table_name) = $1 AND table_schema = current_schema())
+      params: ["db_migrations"]
+      expected: [[true]]
+    - sql: >-
+        SELECT EXISTS (SELECT 1 FROM information_schema.tables
+        WHERE LOWER(table_name) = $1 AND table_schema = current_schema())
+      params: ["systems"]
+      expected: [[false]]
+    - sql: SELECT table_catalog = current_database(), table_schema, table_type FROM information_schema.tables WHERE table_name = 'db_migrations'
+      expected: [[true, "public", "BASE TABLE"]]
+  teardown:
+    - DROP TABLE db_migrations
+
+- name: Mattermost reads a column's maximum length
+  features: [pg:information-schema]
+  setup:
+    - CREATE TABLE posts (id VARCHAR(26) PRIMARY KEY, message VARCHAR(65535) DEFAULT '' NOT NULL, props JSONB)
+  steps:
+    - sql: >-
+        SELECT COALESCE(character_maximum_length, 0) FROM information_schema.columns
+        WHERE lower(table_name) = lower($1) AND lower(column_name) = lower($2)
+      params: ["Posts", "Message"]
+      expected: [[65535]]
+    - sql: >-
+        SELECT COALESCE(character_maximum_length, 0) FROM information_schema.columns
+        WHERE table_name = 'posts' AND column_name = 'props'
+      expected: [[0]]
+  teardown:
+    - DROP TABLE posts
+
+- name: information_schema.columns gives each column's position, default, nullability and type
+  features: [pg:information-schema]
+  setup:
+    - >-
+      CREATE TABLE ic (id VARCHAR(26) PRIMARY KEY, n BIGINT DEFAULT 0, m INTEGER DEFAULT -1 NOT NULL,
+      s SMALLINT, t TEXT DEFAULT 'it''s', v VARCHAR(10) DEFAULT '', c CHAR(2), b BOOLEAN DEFAULT false,
+      j JSONB DEFAULT '{}', d NUMERIC(5,2), r REAL, f DOUBLE PRECISION, u NUMERIC, ts TIMESTAMP, dt DATE,
+      by BYTEA, nm NAME)
+  steps:
+    - sql: >-
+        SELECT column_name, ordinal_position, column_default, is_nullable, data_type,
+        character_maximum_length, numeric_precision, numeric_scale
+        FROM information_schema.columns WHERE table_name = 'ic' ORDER BY ordinal_position
+      ordered: true
+      expected:
+        - ["id", 1, null, "NO", "character varying", 26, null, null]
+        - ["n", 2, "0", "YES", "bigint", null, 64, 0]
+        - ["m", 3, "'-1'::integer", "NO", "integer", null, 32, 0]
+        - ["s", 4, null, "YES", "smallint", null, 16, 0]
+        - ["t", 5, "'it''s'::text", "YES", "text", null, null, null]
+        - ["v", 6, "''::character varying", "YES", "character varying", 10, null, null]
+        - ["c", 7, null, "YES", "character", 2, null, null]
+        - ["b", 8, "false", "YES", "boolean", null, null, null]
+        - ["j", 9, "'{}'::jsonb", "YES", "jsonb", null, null, null]
+        - ["d", 10, null, "YES", "numeric", null, 5, 2]
+        - ["r", 11, null, "YES", "real", null, 24, null]
+        - ["f", 12, null, "YES", "double precision", null, 53, null]
+        - ["u", 13, null, "YES", "numeric", null, null, null]
+        - ["ts", 14, null, "YES", "timestamp without time zone", null, null, null]
+        - ["dt", 15, null, "YES", "date", null, null, null]
+        - ["by", 16, null, "YES", "bytea", null, null, null]
+        - ["nm", 17, null, "YES", "name", null, null, null]
+  teardown:
+    - DROP TABLE ic
+
+- name: information_schema.tables lists tables and views, and sees a transaction's own DDL
+  features: [pg:information-schema]
+  setup:
+    - CREATE TABLE ist (a INTEGER)
+    - CREATE VIEW isv AS SELECT a FROM ist
+  steps:
+    - sql: SELECT table_name, table_type FROM information_schema.tables WHERE table_name IN ('ist', 'isv', 'isx') ORDER BY table_name
+      ordered: true
+      expected: [["ist", "BASE TABLE"], ["isv", "VIEW"]]
+    - sql: BEGIN
+    - sql: CREATE TABLE isx (b INTEGER)
+    - sql: SELECT table_name FROM information_schema.tables WHERE table_name IN ('ist', 'isv', 'isx') ORDER BY table_name
+      ordered: true
+      expected: [["ist"], ["isv"], ["isx"]]
+    - sql: ROLLBACK
+    - sql: SELECT table_name FROM information_schema.tables WHERE table_name IN ('ist', 'isv', 'isx') ORDER BY table_name
+      ordered: true
+      expected: [["ist"], ["isv"]]
+  teardown:
+    - DROP VIEW isv
+    - DROP TABLE ist
+
+- name: information_schema's views are not written
+  features: [pg:information-schema]
+  steps:
+    - sql: INSERT INTO information_schema.tables (table_name) VALUES ('x')
+      error: "55000"
+    - sql: UPDATE information_schema.columns SET column_name = 'x'
+      error: "55000"
+    - sql: DELETE FROM information_schema.tables
+      error: "55000"
+    - sql: DROP TABLE information_schema.tables
+      error: "42809"
+    - sql: ALTER TABLE information_schema.tables ADD COLUMN x INTEGER
+      error: "42809"
