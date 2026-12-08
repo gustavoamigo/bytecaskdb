@@ -217,6 +217,29 @@ domain or array of an enum, an enum procedure argument or PL/pgSQL
 variable, `to_jsonb` of an enum, `LIKE` or a text function of one, and
 `DROP TYPE … CASCADE` of a type a column has (PostgreSQL drops the column).
 
+## Arrays
+
+A column may be a one-dimensional array of `TEXT` or `VARCHAR(n)`
+(`text[]`, `varchar(n)[]`), as Mattermost's `retentionidsfordeletion.ids`
+is (#889 phase 2f). `SqlKind::TextArray`; the type's `length` is the
+elements' n, 0 for `TEXT`.
+
+- **Its value is its text.** A value is read as PostgreSQL 17's `array_in`
+  reads it, written back as `array_out` writes it, and stored so
+  (`PhysType::Bytes`, `text_array_in`): `'{ a , "b c", NULL }'` is stored
+  and returned as `{a,"b c",NULL}`. A malformed literal is 22P02, an element
+  past a `VARCHAR(n)`'s length 22001, as PostgreSQL reports them. A
+  string constant, `DEFAULT`, or parameter in text format takes it; a
+  parameter in binary format is 0A000.
+- **On the wire** its OID is `_text` (1009) or `_varchar` (1015, with the
+  elements' typmod), and its text is `array_out`'s.
+- **Not yet.** More than one dimension, dimension decoration
+  (`'[1:2]={a,b}'`) and arrays of other types are 0A000. An array is not
+  compared, ordered, grouped, aggregated, cast, computed with or keyed
+  (0A000): its text's byte order is not PostgreSQL's array order, and its
+  functions and operators (`ANY`, `unnest`, `array_length`, `ARRAY[…]`) are
+  not built.
+
 ## CHAR(n)
 
 PostgreSQL's `char(n)` pads a value with spaces to `n` and ignores the

@@ -76,6 +76,7 @@ auto data_type(SqlType t) -> std::string_view {
     case SqlKind::Timestamp: return "timestamp without time zone";
     case SqlKind::TimestampTz: return "timestamp with time zone";
     case SqlKind::Enum: return "USER-DEFINED";
+    case SqlKind::TextArray: return "ARRAY";
   }
   return "";
 }
@@ -90,6 +91,7 @@ auto type_label(const Catalog& cat, SqlType t) -> std::string {
       const auto& e = cat.types().at(t.length);
       return (e.schema == kPublicSchema ? "" : cat.schema_name(e.schema) + ".") + e.name;
     }
+    case SqlKind::TextArray: return t.length == 0 ? "text[]" : "character varying[]";
     case SqlKind::SmallInt:
     case SqlKind::Integer:
     case SqlKind::BigInt:
@@ -175,7 +177,8 @@ auto default_text(const Catalog& cat, const Column& c) -> std::optional<std::str
     case SqlKind::TimeTz:
     case SqlKind::Timestamp:
     case SqlKind::TimestampTz:
-    case SqlKind::Enum: break;
+    case SqlKind::Enum:
+    case SqlKind::TextArray: break;
   }
   return quoted();
 }
@@ -206,7 +209,8 @@ auto numeric_precision(SqlType t) -> std::optional<std::int64_t> {
     case SqlKind::TimeTz:
     case SqlKind::Timestamp:
     case SqlKind::TimestampTz:
-    case SqlKind::Enum: break;
+    case SqlKind::Enum:
+    case SqlKind::TextArray: break;
   }
   return std::nullopt;
 }
@@ -232,7 +236,8 @@ auto numeric_scale(SqlType t) -> std::optional<std::int64_t> {
     case SqlKind::TimeTz:
     case SqlKind::Timestamp:
     case SqlKind::TimestampTz:
-    case SqlKind::Enum: break;
+    case SqlKind::Enum:
+    case SqlKind::TextArray: break;
   }
   return std::nullopt;
 }

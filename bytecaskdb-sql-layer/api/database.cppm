@@ -2639,7 +2639,8 @@ auto notice_type_name(SqlKind k) -> std::string_view {
     case SqlKind::Timestamp: return "pg_catalog.timestamp";
     case SqlKind::TimestampTz: return "timestamptz";
     case SqlKind::Jsonb: return "jsonb";
-    case SqlKind::Enum: break;  // no procedure argument is one
+    case SqlKind::Enum:
+    case SqlKind::TextArray: break;  // no procedure argument is one
   }
   return "";
 }

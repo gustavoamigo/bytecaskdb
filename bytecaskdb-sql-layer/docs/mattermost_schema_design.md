@@ -7,7 +7,8 @@ select list (`frontend_design.md`, *The dialect*) and
 relations*); 2b, enum types (`types_design.md`, *Enums*); 2c, partial
 indexes (`catalog_design.md`, *Partial indexes*); 2d, indexes on
 `lower(col)` (`catalog_design.md`, *Expression indexes*), which the
-planner does not read yet (#942). Nothing else here is built.
+planner does not read yet (#942); 2f, array columns of `text` and
+`varchar(n)` (`types_design.md`, *Arrays*). Nothing else here is built.
 
 ## What Mattermost does at startup
 

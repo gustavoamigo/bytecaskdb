@@ -354,7 +354,8 @@ struct ClockDefault {
     case SqlKind::Name:
     case SqlKind::Bytea:
     case SqlKind::Jsonb:
-    case SqlKind::Enum: return false;
+    case SqlKind::Enum:
+    case SqlKind::TextArray: return false;
   }
   return false;
 }
@@ -1666,6 +1667,8 @@ auto sql_type_valid(SqlType t) -> bool {
     case SqlKind::Jsonb: return t.length == 0 && t.precision == 0 && t.scale == 0;
     // Its type's id; whether that names an enum type is the catalog's check.
     case SqlKind::Enum: return t.length != 0 && t.precision == 0 && t.scale == 0;
+    // Its elements' VARCHAR(n): n, or 0 for TEXT.
+    case SqlKind::TextArray: return t.precision == 0 && t.scale == 0;
   }
   return false;  // a kind no build knows
 }
@@ -1695,6 +1698,7 @@ auto sql_type_name(SqlType t) -> std::string {
     case SqlKind::Numeric: return "numeric";
     case SqlKind::Jsonb: return "jsonb";
     case SqlKind::Enum: return t.enum_type != nullptr ? t.enum_type->name : "enum";
+    case SqlKind::TextArray: return t.length == 0 ? "text[]" : "varchar(" + std::to_string(t.length) + ")[]";
   }
   return "?";
 }
@@ -1758,7 +1762,8 @@ auto compared_type(SqlType t) -> ComparedType {
     case SqlKind::TimeTz:
     case SqlKind::Numeric:
     case SqlKind::Jsonb:
-    case SqlKind::Enum: return same(t);
+    case SqlKind::Enum:
+    case SqlKind::TextArray: return same(t);
   }
   return same(t);
 }
@@ -1800,7 +1805,8 @@ auto out_of_range(SqlType t, std::int64_t v) -> std::optional<std::string> {
     case SqlKind::Char:
     case SqlKind::Name:
     case SqlKind::Numeric:
-    case SqlKind::Jsonb: break;
+    case SqlKind::Jsonb:
+    case SqlKind::TextArray: break;
     // A position its type does not have is a value no input made: the
     // runtime's internal error, never a stored row.
     case SqlKind::Enum:
@@ -1828,7 +1834,7 @@ auto out_of_range(SqlType t, BytesView v) -> std::optional<std::string> {
   // parameter's encoding before numeric_in reads it.
   // A NAME's longer value is cut, not refused (name_prefix).
   if (t.kind != SqlKind::Text && t.kind != SqlKind::Varchar && t.kind != SqlKind::Char && t.kind != SqlKind::Name &&
-      t.kind != SqlKind::Numeric) {
+      t.kind != SqlKind::Numeric && t.kind != SqlKind::TextArray) {
     return std::nullopt;
   }
   auto n = utf8_code_points(v);
@@ -2021,6 +2027,11 @@ void refuse_key_type(const Column& c) {
   // phase's (docs/jsonb_design.md, *jsonb as a key, unique or index column*).
   if (c.sql.kind == SqlKind::Jsonb) {
     throw DdlRefused("jsonb column \"" + c.name + "\" as a primary key, unique or index column is not supported yet",
+                     kFeatureNotSupported);
+  }
+  // An array is held as its text, whose byte order is not PostgreSQL's array order.
+  if (c.sql.kind == SqlKind::TextArray) {
+    throw DdlRefused("array column \"" + c.name + "\" as a primary key, unique or index column is not supported yet",
                      kFeatureNotSupported);
   }
 }
@@ -3290,7 +3301,8 @@ auto signature_type(SqlType t) -> std::string_view {
     case SqlKind::TimeTz: return "time with time zone";
     case SqlKind::Timestamp: return "timestamp without time zone";
     case SqlKind::TimestampTz: return "timestamp with time zone";
-    case SqlKind::Enum: break;  // no procedure argument is one
+    case SqlKind::Enum:
+    case SqlKind::TextArray: break;  // no procedure argument is one
   }
   return "unknown";
 }
