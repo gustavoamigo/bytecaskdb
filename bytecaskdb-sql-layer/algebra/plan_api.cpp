@@ -65,6 +65,7 @@
 // catalog and codecs through it.
 import bytecask.sql.runtime;
 import bytecask.sql.text;
+import bytecask.sql.information_schema;
 import bytecask.sql.jsonb;
 
 using bytecask::sql::Bytes;
@@ -689,6 +690,11 @@ public:
         lo_(lo.begin(), lo.end()),
         hi_(hi.begin(), hi.end()),
         reverse_{reverse} {}
+  // A system relation's entries (docs/catalog_design.md, *System
+  // relations*): the rows built from the statement's catalog, in key order,
+  // read in place of the view. Nothing writes their keys.
+  ViewEntries(const std::vector<std::pair<Bytes, Bytes>>& rows, BytesView lo, BytesView hi, bool reverse)
+      : snap_{nullptr}, overlay_{nullptr}, lo_(lo.begin(), lo.end()), hi_(hi.begin(), hi.end()), reverse_{reverse}, system_{&rows} {}
 
   // The next entry; false at the end, or with the context's error set.
   [[nodiscard]] auto next(bc_ctx* cx) -> bool;
@@ -716,6 +722,10 @@ private:
   bool snap_live_{false}, point_live_{false};
   bool snap_pending_{false}, point_pending_{false};  // the entry handed out: step past it next time
   BytesView key_, value_;
+  const std::vector<std::pair<Bytes, Bytes>>* system_{nullptr};
+  std::size_t system_at_{0};  // forward: the next entry; reverse: one past it
+
+  [[nodiscard]] auto system_next(bc_ctx* cx) -> bool;
 };
 
 struct Cursor {
@@ -1118,6 +1128,16 @@ struct bc_ctx {
   std::shared_ptr<const Catalog> pinned;
   Catalog unpinned;
   const Catalog* cat{&unpinned};
+  // The session's database, table_catalog of the system relations
+  // (bc_ctx_set_database), and the rows of each system relation this
+  // execution opened, built from `cat` at its first open and dropped with it.
+  std::string database;
+  std::map<std::uint32_t, std::vector<std::pair<Bytes, Bytes>>> system;
+
+  // A system relation's rows over the pinned catalog, built once per
+  // execution and charged to the statement's budget; nullptr with the
+  // error set.
+  auto system_rows(std::uint32_t id) -> const std::vector<std::pair<Bytes, Bytes>>*;
   // Copies a step owns (bc_get's records, keys, decoded parts), and the
   // copies bc_pin makes, which live until reset.
   Arena arena;
@@ -1838,6 +1858,7 @@ struct bc_ctx {
     sort_keys.clear();
     rows.clear();
     verified.cols.clear();  // each ColSlot's sql points into the pinned catalog: before it
+    system.clear();  // built from the pinned catalog: before it
     cat = &unpinned;
     pinned.reset();  // an idle context keeps no superseded catalog alive
     written_rows.clear();
@@ -2236,6 +2257,16 @@ auto bc_ctx::record_scan(Cursor& c, BytesView lo, BytesView hi) -> std::optional
   return Recorded{};
 }
 
+auto bc_ctx::system_rows(std::uint32_t id) -> const std::vector<std::pair<Bytes, Bytes>>* {
+  if (auto it = system.find(id); it != system.end()) return &it->second;
+  auto built = bytecask::sql::system_rows(*cat, id, database);
+  std::uint64_t bytes = 0;
+  for (const auto& [k, v] : built) bytes += k.size() + v.size() + sizeof(std::pair<Bytes, Bytes>);
+  if (!take(bytes)) return nullptr;
+  return &system.emplace(id, std::move(built)).first->second;
+}
+
+
 namespace {
 
 // k⁺ in place (docs/transaction_design.md, *What a read records for
@@ -2439,8 +2470,33 @@ auto ViewEntries::point_step(bc_ctx* cx) -> bool {
   return !point_live_ || cx->charge();
 }
 
+auto ViewEntries::system_next(bc_ctx* cx) -> bool {
+  const auto& rows = *system_;
+  auto key_of = [](const std::pair<Bytes, Bytes>& e) -> BytesView { return e.first; };
+  if (!started_) {
+    started_ = true;
+    system_at_ = static_cast<std::size_t>(
+        !reverse_ ? std::ranges::lower_bound(rows, BytesView{lo_}, BytesLess{}, key_of) - rows.begin()
+                  : std::ranges::lower_bound(rows, BytesView{hi_}, BytesLess{}, key_of) - rows.begin());
+  }
+  if (!cx->charge()) return false;
+  if (!reverse_) {
+    if (system_at_ >= rows.size() || !std::is_lt(bytes_cmp(rows[system_at_].first, hi_))) return false;
+    key_ = rows[system_at_].first;
+    value_ = rows[system_at_].second;
+    ++system_at_;
+    return true;
+  }
+  if (system_at_ == 0 || std::is_lt(bytes_cmp(rows[system_at_ - 1].first, lo_))) return false;
+  --system_at_;
+  key_ = rows[system_at_].first;
+  value_ = rows[system_at_].second;
+  return true;
+}
+
 auto ViewEntries::next(bc_ctx* cx) -> bool {
   if (!cx->ok()) return false;
+  if (system_ != nullptr) return system_next(cx);
   if (!started_) {
     if (!snap_step(cx) || (overlay_ != nullptr && !point_step(cx))) return false;
     started_ = true;
@@ -2547,7 +2603,14 @@ auto cursor_advance(bc_ctx* cx, Cursor& c) -> bool {
     auto end = bytecask::sql::key_successor(c.prefix);
     BytesView lo = std::is_lt(bytes_cmp(c.lo, c.prefix)) ? BytesView{c.prefix} : BytesView{c.lo};
     BytesView hi = !c.hi.empty() && std::is_lt(bytes_cmp(c.hi, end)) ? BytesView{c.hi} : BytesView{end};
-    c.entries.emplace(cx->view(*c.recorded), cx->overlay, lo, hi, (c.flags & BC_SCAN_REVERSE) != 0);
+    auto reverse = (c.flags & BC_SCAN_REVERSE) != 0;
+    if (bytecask::sql::Table::system(c.layout->table->id)) {
+      const auto* rows = cx->system_rows(c.layout->table->id);
+      if (rows == nullptr) return false;
+      c.entries.emplace(*rows, lo, hi, reverse);
+    } else {
+      c.entries.emplace(cx->view(*c.recorded), cx->overlay, lo, hi, reverse);
+    }
   }
   return c.entries->next(cx);
 }
@@ -3555,6 +3618,8 @@ auto written_changed(const bytecask::Snapshot& before, bytecask::DB& db, Keys&& 
 }
 
 }  // namespace
+
+void bc_ctx_set_database(bc_ctx* cx, std::string_view database) { cx->database.assign(database); }
 
 void bc_ctx_begin_frame(bc_ctx* cx, const bc_params* params, bc_budget budget) {
   BC_GUARD_BEGIN
