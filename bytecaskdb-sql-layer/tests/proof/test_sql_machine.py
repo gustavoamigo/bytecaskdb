@@ -3115,6 +3115,17 @@ def test_every_range_message_maps_to_its_sqlstate(tmp_path):
             seen.update(start for start, _ in messages if str(e).startswith(start))
         else:
             raise AssertionError("t::integer past INTEGER's range was returned")
+        # An enum's position, which this module passes as an integer: one its
+        # type has no label for is the runtime's internal error.
+        db.execute("CREATE TYPE re AS ENUM ('a', 'b')")
+        db.execute("CREATE TABLE ren (k BIGINT PRIMARY KEY, e re)")
+        try:
+            db.execute("INSERT INTO ren VALUES ($1, $2)", (1, 2))
+        except bytecask_sql.ExecError as e:
+            assert e.constraint == "range" and o.layer_sqlstate(e) == "XX000", str(e)
+            seen.update(start for start, _ in messages if str(e).startswith(start))
+        else:
+            raise AssertionError("enum position 2 of two labels was written")
         assert seen == {start for start, _ in messages}, {start for start, _ in messages} - seen
     finally:
         db.close()
