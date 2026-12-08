@@ -87,7 +87,8 @@ inline constexpr std::int32_t kJsonOid = 114;
     case SqlKind::TimestampTz:
     case SqlKind::Date:
     case SqlKind::Time:
-    case SqlKind::TimeTz: break;
+    case SqlKind::TimeTz:
+    case SqlKind::TextArray: break;
   }
   throw TextError("binary format is not supported for a parameter of this type: only text, varchar, bytea and jsonb",
                   "0A000");
@@ -123,6 +124,8 @@ auto type_info(SqlType t) -> TypeInfo {
     case SqlKind::Numeric: return {1700, -1, -1};
     case SqlKind::Jsonb: return {3802, -1, -1};
     case SqlKind::Enum: return {enum_oid(t), 4, -1};
+    // _text and _varchar, the typmod its elements'.
+    case SqlKind::TextArray: return t.length == 0 ? TypeInfo{1009, -1, -1} : TypeInfo{1015, -1, static_cast<std::int32_t>(t.length) + 4};
   }
   return {25, -1, -1};
 }

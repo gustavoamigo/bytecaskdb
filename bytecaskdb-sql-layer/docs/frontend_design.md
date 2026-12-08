@@ -3904,6 +3904,13 @@ Gaps, not decisions: PostgreSQL runs each, and the layer refuses it until
 it is built. The functional suite marks the cases that need one as not
 implemented (`functional_testing_design.md`).
 
+- **Arrays are partial.** A column of `text[]` or `varchar(n)[]` is
+  written and returned as PostgreSQL's array text (`types_design.md`,
+  *Arrays*). Refused (0A000): arrays of other types or of more than one
+  dimension, dimension decoration, comparing, ordering, grouping,
+  aggregating, casting or keying one, a parameter of one in binary format;
+  `ARRAY[…]` but as a jsonb path, `= ANY (array)`, `unnest` and the other
+  array functions are not built.
 - **`TIME WITH TIME ZONE` is partial.** The type, its order, keys,
   `CURRENT_TIME` and the casts of constants are built (`types_design.md`,
   *TIME WITH TIME ZONE*). Refused: a precision under 6

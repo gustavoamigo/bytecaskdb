@@ -4429,6 +4429,37 @@ TEST_CASE("embedded API: an index on lower(column) keeps lowered keys, checks th
   CHECK(to_text(r.rows.at(0).at(0), r.types.at(0)) == "Bobby");
 }
 
+TEST_CASE("embedded API: an array column keeps array_out's text across a reopen and refuses what it does not build",
+          "[sql][api][array]") {
+  sql_test::TempDir dir{"api_text_array"};
+  auto state = [](Database& d, std::string_view sql) -> std::string {
+    try {
+      (void)d.execute(std::string{sql});
+    } catch (const std::exception& e) {
+      return std::string{sqlstate(e)};
+    }
+    return "ran";
+  };
+  {
+    auto db = Database::open(dir.path());
+    (void)db->execute("CREATE TABLE r (id INTEGER PRIMARY KEY, ids VARCHAR(4)[], t TEXT[] DEFAULT '{ x }')");
+    (void)db->execute("INSERT INTO r (id, ids) VALUES (1, '{ a , \"b c\", NULL }')");
+    CHECK(state(*db, "INSERT INTO r (id, ids) VALUES (2, '{abcde}')") == "22001");
+    CHECK(state(*db, "INSERT INTO r (id, ids) VALUES (2, '{{a}}')") == "0A000");
+    CHECK(state(*db, "INSERT INTO r (id, ids) VALUES (2, '[1:1]={a}')") == "0A000");
+    CHECK(state(*db, "SELECT id FROM r WHERE ids = '{a}'") == "0A000");
+    CHECK(state(*db, "SELECT id FROM r ORDER BY ids") == "0A000");
+    CHECK(state(*db, "SELECT ids, count(*) FROM r GROUP BY ids") == "0A000");
+    CHECK(state(*db, "CREATE INDEX r_ids ON r (ids)") == "0A000");
+    CHECK(state(*db, "CREATE TABLE r2 (id INTEGER PRIMARY KEY, n INTEGER[])") == "0A000");
+  }
+  auto db = Database::open(dir.path());
+  auto r = db->execute("SELECT ids, t FROM r");
+  CHECK(to_text(r.rows.at(0).at(0), r.types.at(0)) == "{a,\"b c\",NULL}");
+  CHECK(to_text(r.rows.at(0).at(1), r.types.at(1)) == "{x}");
+  CHECK(r.types.at(0) == SqlType{SqlKind::TextArray, 4});
+}
+
 // docs/planner_design.md, *Partial indexes*.
 TEST_CASE("embedded API: a partial index is scanned only by a statement whose WHERE contains its predicate",
           "[sql][api][partial]") {

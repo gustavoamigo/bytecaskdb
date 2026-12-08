@@ -176,7 +176,9 @@ auto table_column_aliases(const PgQuery__RangeVar* rv) -> std::vector<std::strin
 
 // How PostgreSQL 17 words a type name it cannot find: quoted, except for a
 // CREATE PROCEDURE argument (its FunctionParameter path).
-enum class TypeNameUse { Quoted, ProcedureArgument };
+// Column: a column definition's, which may be a one-dimensional array of a
+// built-in type (`text[]`, `varchar(n)[]`), named with "[]" appended.
+enum class TypeNameUse { Quoted, ProcedureArgument, Column };
 
 // The SQL spellings PostgreSQL's grammar turns into pg_catalog's types:
 // none of them is a type of pg_catalog itself (pg_catalog.integer is 42704).
@@ -203,7 +205,7 @@ auto type_schema(const PgQuery__TypeName* tn, TypeNameUse use) -> std::string {
   if (tn->n_names > 3) reject("improper qualified name (too many dotted names): " + dotted, tn->location);
   if (tn->n_names == 3) reject("cross-database references are not implemented: " + dotted, tn->location, kFeatureNotSupported);
   auto missing_type = [&] [[noreturn]] {
-    auto named = use == TypeNameUse::Quoted ? "\"" + dotted + "\"" : dotted;
+    auto named = use != TypeNameUse::ProcedureArgument ? "\"" + dotted + "\"" : dotted;
     reject("type " + named + " does not exist", tn->location, kUndefinedObject);
   };
   auto schema = str(tn->names[0]);
@@ -223,11 +225,12 @@ auto type_ast(const PgQuery__TypeName* tn, std::string name, std::int32_t pos, T
   if (tn == nullptr || tn->n_names == 0 || tn->setof || tn->pct_type) reject("type not supported", pos);
   auto schema = type_schema(tn, use);
   // A user schema's type is refused by the binder, its schema first.
-  if (tn->n_array_bounds != 0 && schema.empty()) reject("type not supported", pos);
+  auto array = use == TypeNameUse::Column && tn->n_array_bounds == 1 && schema.empty();
+  if (tn->n_array_bounds != 0 && schema.empty() && !array) reject("type not supported", pos);
   ColumnDefAst out;
   out.type_schema = std::move(schema);
   out.name = std::move(name);
-  out.type = str(tn->names[tn->n_names - 1]);
+  out.type = str(tn->names[tn->n_names - 1]) + (array ? "[]" : "");
   out.pos = pos;
   for (std::size_t k = 0; k < tn->n_typmods; ++k) {
     const auto* m = tn->typmods[k];
@@ -953,7 +956,7 @@ auto check_constraint(const PgQuery__Constraint* c, std::string_view sql) -> Che
 // Adds each PRIMARY KEY constraint on the column to `primary_keys`, so a
 // repeated one counts twice.
 auto column_def(const PgQuery__ColumnDef* cd, int& primary_keys, std::string_view sql) -> ColumnDefAst {
-  auto col = type_ast(cd->type_name, cd->colname, cd->location);
+  auto col = type_ast(cd->type_name, cd->colname, cd->location, TypeNameUse::Column);
   col.not_null = cd->is_not_null != 0;
   if (cd->coll_clause != nullptr) reject("COLLATE is not supported", cd->location);
   for (std::size_t k = 0; k < cd->n_constraints; ++k) {

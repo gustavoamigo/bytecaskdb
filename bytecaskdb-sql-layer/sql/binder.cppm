@@ -384,6 +384,16 @@ auto numeric_bytes(std::string_view text, std::int32_t pos) -> Bytes {
 // domain or a procedure argument of it still needs a precision.
 auto column_type(const ast::ColumnDefAst& c) -> SqlType {
   if (c.type == "numeric" && c.typmods.empty()) return SqlType{SqlKind::Numeric};
+  // An array of TEXT or VARCHAR(n), one dimension (docs/types_design.md, *Arrays*).
+  if (c.type.ends_with("[]")) {
+    auto element = c.type.substr(0, c.type.size() - 2);
+    if (element == "text" && c.typmods.empty()) return SqlType{SqlKind::TextArray};
+    if (element == "varchar" && c.typmods.empty()) return SqlType{SqlKind::TextArray};
+    if (element == "varchar" && c.typmods.size() == 1 && c.typmods[0] > 0) {
+      return SqlType{SqlKind::TextArray, static_cast<std::uint32_t>(c.typmods[0])};
+    }
+    throw SqlError{"an array column of other than text or varchar(n) is not supported yet", c.pos, kFeatureNotSupported};
+  }
   return sql_type(c);
 }
 
@@ -510,8 +520,10 @@ auto fold_default(const ast::Literal& l, SqlType t, std::string_view column) -> 
     case SqlKind::Time:
     case SqlKind::TimeTz:
       throw SqlError{"a DEFAULT for type " + sql_type_name(t) + " is not supported yet", l.pos};
+    case SqlKind::TextArray:
     case SqlKind::Enum: {
-      // A label, read as enum_in reads it (22P02 for one the type lacks).
+      // A label, read as enum_in reads it (22P02 for one the type lacks);
+      // an array's text, as array_in reads it.
       if (l.kind != K::String) bad();
       try {
         return from_text(l.text, t, true);
@@ -530,7 +542,7 @@ auto fold_default(const ast::Literal& l, SqlType t, std::string_view column) -> 
 // meets no other type but text in a cast and a string column on assignment.
 // An enum is a class of its own too: it meets only its own type, and a
 // string in a cast or on assignment to a string column.
-enum class TypeClass { Number, Temporal, Boolean, String, Bytea, Jsonb, Enum };
+enum class TypeClass { Number, Temporal, Boolean, String, Bytea, Jsonb, Enum, Array };
 
 constexpr auto type_class(SqlKind k) -> TypeClass {
   switch (k) {
@@ -554,6 +566,7 @@ constexpr auto type_class(SqlKind k) -> TypeClass {
     case SqlKind::Bytea: return TypeClass::Bytea;
     case SqlKind::Jsonb: return TypeClass::Jsonb;
     case SqlKind::Enum: return TypeClass::Enum;
+    case SqlKind::TextArray: return TypeClass::Array;
   }
   std::unreachable();
 }
@@ -648,6 +661,7 @@ auto pg_type_name(SqlType t) -> std::string {
     case SqlKind::Jsonb:
     case SqlKind::Date:
     case SqlKind::Enum: return sql_type_name(t);
+    case SqlKind::TextArray: return t.length == 0 ? "text[]" : "character varying[]";
   }
   return sql_type_name(t);
 }
@@ -754,7 +768,16 @@ void name_union(SqlType first, SqlType next, const std::string& what, std::int32
 // group, compute or aggregate but by COUNT yet (0A000): a NUMERIC of no
 // precision (refuse_numeric). jsonb compares by its sort key
 // (docs/jsonb_design.md, stage 2).
-constexpr auto uncompared(SqlKind k) -> bool { return k == SqlKind::Numeric; }
+// An array is its text too (docs/types_design.md, *Arrays*).
+constexpr auto uncompared(SqlKind k) -> bool { return k == SqlKind::Numeric || k == SqlKind::TextArray; }
+
+// refuse_numeric's for an uncompared value of kind k: an array's names it.
+[[noreturn]] void refuse_uncompared(SqlKind k, std::string what, std::int32_t pos) {
+  if (k != SqlKind::TextArray) refuse_numeric(what, pos);
+  if (auto at = what.find("a NUMERIC"); at != std::string::npos) what.replace(at, 9, "an array");
+  if (auto at = what.find("NUMERIC"); at != std::string::npos) what.replace(at, 7, "an array");
+  throw SqlError{what + " is not supported yet", pos, kFeatureNotSupported};
+}
 
 auto integer_constant(std::int64_t v, std::int32_t pos) -> Constant {
   return {v, SqlType{std::in_range<std::int32_t>(v) ? SqlKind::Integer : SqlKind::BigInt}, false, {}, pos};
@@ -2726,7 +2749,7 @@ auto coerce_value(const Constant& k, const Column& c, bool assigned, std::string
       }
     }
     if (k.unknown || type_class(k.type.kind) == type_class(c.sql.kind)) {
-      refuse_numeric("a NUMERIC column compared or computed with a constant", k.pos);
+      refuse_uncompared(c.sql.kind, "a NUMERIC column compared or computed with a constant", k.pos);
     }
   }
   if (k.unknown) {
@@ -2870,7 +2893,8 @@ auto coerce_value(const Constant& k, const Column& c, bool assigned, std::string
     case SqlKind::TimeTz:
     case SqlKind::Numeric:
     case SqlKind::Jsonb:
-    case SqlKind::Enum: break;  // refused by type_refusal
+    case SqlKind::Enum:
+    case SqlKind::TextArray: break;  // refused by type_refusal
   }
   throw SqlError{"expression not supported", k.pos};
 }
@@ -3427,7 +3451,7 @@ public:
       type = outs[0].expr.type;
       // AVG's or a NUMERIC column's: compared or matched where a subquery
       // stands, which a NUMERIC is not yet.
-      if (uncompared(type.kind)) refuse_numeric("a subquery of a NUMERIC value", pos);
+      if (uncompared(type.kind)) refuse_uncompared(type.kind, "a subquery of a NUMERIC value", pos);
       name = outs[0].name;
     }
     // Its parameters, NULL until it runs: its value or values, then its flags.
@@ -3990,7 +4014,7 @@ public:
       auto a = arg(e.args[0], SqlType{SqlKind::Text});
       auto b = arg(e.args[1], SqlType{SqlKind::Text});
       for (const auto* x : {&a, &b}) {
-        if (uncompared(x->type.kind)) refuse_numeric("|| of a NUMERIC", e.pos);
+        if (uncompared(x->type.kind)) refuse_uncompared(x->type.kind, "|| of a NUMERIC", e.pos);
         if (!texty(x->type) && !exact(x->type)) not_yet("|| of a " + pg_type_name(x->type) + " value", e.pos);
       }
       if (!texty(a.type) && !texty(b.type)) {
@@ -4245,7 +4269,8 @@ public:
       case SqlKind::TimeTz:
       case SqlKind::Numeric:
       case SqlKind::Jsonb:
-      case SqlKind::Enum: break;
+      case SqlKind::Enum:
+      case SqlKind::TextArray: break;
     }
     return 0;
   }
@@ -5322,6 +5347,7 @@ public:
       case SqlKind::Time: return {!sum, kSyntaxError};
       case SqlKind::Numeric: return {false, kFeatureNotSupported};  // a column's text: refuse_numeric
       case SqlKind::Jsonb: return {false, kUndefinedFunction};       // PostgreSQL has no SUM, AVG, MIN or MAX of jsonb
+      case SqlKind::TextArray: return {false, sum ? kUndefinedFunction : kFeatureNotSupported};  // MIN and MAX not yet
     }
     std::unreachable();
   }
@@ -5430,7 +5456,8 @@ public:
       case SqlKind::TimeTz:
       case SqlKind::Numeric:
       case SqlKind::Jsonb:
-      case SqlKind::Enum: return t;
+      case SqlKind::Enum:
+      case SqlKind::TextArray: return t;
     }
     std::unreachable();
   }
@@ -5617,10 +5644,12 @@ public:
              pg_type_name(to);
     };
     if (uncompared(from.kind) || uncompared(to.kind) || from.kind == SqlKind::Jsonb || to.kind == SqlKind::Jsonb) {
-      if (from.kind == to.kind) return v;  // its text or its jsonb value, as it is stored
+      // An array into an array of elements no longer: its text as it is.
+      auto fits = from.kind != SqlKind::TextArray || to.length == 0 || (from.length != 0 && from.length <= to.length);
+      if (from.kind == to.kind && fits) return v;  // its text or its jsonb value, as it is stored
       if (from.kind == SqlKind::Jsonb && type_class(to.kind) == TypeClass::String) return cast_node(std::move(v), text_for(to));
       if (type_refusal(from, to, true)) throw assignment_mismatch(c.name, pg_type_name(to), pg_type_name(from), pos);
-      refuse_numeric(value_into(), pos);
+      refuse_uncompared(uncompared(from.kind) ? from.kind : to.kind, value_into(), pos);
     }
     if (is_integer(from) && is_integer(to)) return v;
     if (type_class(to.kind) == TypeClass::String) {
@@ -6191,7 +6220,7 @@ public:
   // A NUMERIC compared: not yet (refuse_numeric), once PostgreSQL has the
   // operator (no_operator before it).
   static void numeric_compared(SqlType a, SqlType b, std::int32_t pos) {
-    if (uncompared(a.kind) || uncompared(b.kind)) refuse_numeric("a comparison of a NUMERIC column", pos);
+    if (uncompared(a.kind) || uncompared(b.kind)) refuse_uncompared(uncompared(a.kind) ? a.kind : b.kind, "a comparison of a NUMERIC column", pos);
   }
 
   // A CHAR(n) with a VARCHAR: PostgreSQL compares the two as bpchar, the
@@ -6652,7 +6681,7 @@ public:
         continue;
       }
       auto [t, c] = resolve(e);
-      if (uncompared(c->sql.kind)) refuse_numeric(std::string{distinct_groups ? "DISTINCT" : "GROUP BY"} + " of a NUMERIC column", e.pos);
+      if (uncompared(c->sql.kind)) refuse_uncompared(c->sql.kind, std::string{distinct_groups ? "DISTINCT" : "GROUP BY"} + " of a NUMERIC column", e.pos);
       // A derived relation's groups are keyed by values the plan holds in
       // locals: integers and booleans (#833).
       if (Table::derived(t->id) && c->type != PhysType::I64 && c->type != PhysType::Bool) {
@@ -6768,7 +6797,7 @@ public:
     for (const auto& o : s.order_by) {
       if (o.expr.kind == ast::Expr::Kind::Column) {
         auto [t, c] = resolve(o.expr);
-        if (uncompared(c->sql.kind)) refuse_numeric("ORDER BY a NUMERIC column", o.pos);
+        if (uncompared(c->sql.kind)) refuse_uncompared(c->sql.kind, "ORDER BY a NUMERIC column", o.pos);
         auto key = aggregated ? grouped(*t, *c, o.pos) : logical::column_of(t->id, *c);
         keys.push_back({std::move(key), o.desc, o.nulls_first.value_or(o.desc)});
         continue;
@@ -7004,7 +7033,7 @@ public:
     }
     auto key = plain_output(e, resolve).expr;
     if (key.kind == logical::Expr::Kind::Param || key.kind == logical::Expr::Kind::Const) return std::nullopt;
-    if (uncompared(key.type.kind)) refuse_numeric("ORDER BY a NUMERIC value", e.pos);
+    if (uncompared(key.type.kind)) refuse_uncompared(key.type.kind, "ORDER BY a NUMERIC value", e.pos);
     return key;
   }
 
@@ -7083,7 +7112,7 @@ public:
         auto type = set_type(lo[i].expr.type, ro[i].expr.type, l.untyped[i], r.untyped[i], what, q.pos);
         // UNION ALL only carries a NUMERIC; the others compare its rows.
         if (uncompared(type.kind) && (op.kind != ast::SetOperation::Kind::Union || !op.all)) {
-          refuse_numeric(what + " of a NUMERIC column", q.pos);
+          refuse_uncompared(type.kind, what + " of a NUMERIC column", q.pos);
         }
         out.outputs.push_back({logical::param(0, type), lo[i].name});
         arm.untyped.push_back(l.untyped[i] && r.untyped[i]);
@@ -7468,7 +7497,7 @@ public:
     if (e.kind == K::Param) text_if_untyped(e);
     auto g = e.kind == K::Param ? logical::param(e.param, params_[e.param].first->col->sql) : plain_output(e, resolve).expr;
     const auto* of = distinct ? "DISTINCT" : "GROUP BY";
-    if (uncompared(g.type.kind)) refuse_numeric(std::string{of} + " of a NUMERIC value", e.pos);
+    if (uncompared(g.type.kind)) refuse_uncompared(g.type.kind, std::string{of} + " of a NUMERIC value", e.pos);
     if (g.type.kind == SqlKind::Char && g.kind != logical::Expr::Kind::Column) {
       not_supported(std::string{of} + " of a CHAR expression other than a column", e.pos);
     }
