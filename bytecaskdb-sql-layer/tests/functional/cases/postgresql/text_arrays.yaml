@@ -1,0 +1,82 @@
+# Array columns of varchar(n) and text, as Mattermost's
+# retentionidsfordeletion.ids is varchar(26)[] (docs/mattermost_schema_design.md,
+# PR 2f). Expected values are PostgreSQL's.
+
+- name: an array column takes array_in's text and returns array_out's
+  features: [pg:text-array]
+  setup:
+    - CREATE TABLE r (id VARCHAR(26) PRIMARY KEY, tablename VARCHAR(64), ids VARCHAR(26)[], tags TEXT[])
+  steps:
+    - sql: >-
+        INSERT INTO r VALUES ('a', 'Posts', '{p1,p2,p3}', '{}'),
+        ('b', 'Posts', '{ "x y" , NULL, "NULL", "", "q\"t", "b\\s" }', '{ a , b }'),
+        ('c', 'Files', NULL, '{null,"{x}","a,b"}')
+      rowcount: 3
+    - sql: SELECT id, ids, tags FROM r ORDER BY id
+      expected:
+        - [a, "{p1,p2,p3}", "{}"]
+        - [b, "{\"x y\",NULL,\"NULL\",\"\",\"q\\\"t\",\"b\\\\s\"}", "{a,b}"]
+        - [c, null, "{NULL,\"{x}\",\"a,b\"}"]
+    - sql: SELECT ids FROM r WHERE tablename = 'Posts' AND id = 'a'
+      expected: [["{p1,p2,p3}"]]
+    - sql: UPDATE r SET ids = '{p4}' WHERE id = 'a'
+      rowcount: 1
+    - sql: SELECT ids FROM r WHERE id = 'a'
+      expected: [["{p4}"]]
+    - sql: SELECT ids IS NULL FROM r ORDER BY id
+      expected: [[f], [f], [t]]
+    - sql: DELETE FROM r WHERE id = 'a'
+      rowcount: 1
+  teardown:
+    - DROP TABLE r
+
+- name: an array literal PostgreSQL refuses
+  features: [pg:text-array]
+  setup:
+    - CREATE TABLE r2 (id INTEGER PRIMARY KEY, ids VARCHAR(3)[])
+  steps:
+    - sql: INSERT INTO r2 VALUES (1, '{abcd}')
+      error: "22001"
+    - sql: INSERT INTO r2 VALUES (1, 'abc')
+      error: "22P02"
+    - sql: INSERT INTO r2 VALUES (1, '{a,}')
+      error: "22P02"
+    - sql: INSERT INTO r2 VALUES (1, '{a} x')
+      error: "22P02"
+    - sql: INSERT INTO r2 VALUES (1, '{"a}')
+      error: "22P02"
+    - sql: INSERT INTO r2 VALUES (1, '{abc}')
+      rowcount: 1
+    - sql: SELECT ids FROM r2
+      expected: [["{abc}"]]
+  teardown:
+    - DROP TABLE r2
+
+- name: an array parameter in text format
+  features: [pg:text-array]
+  setup:
+    - CREATE TABLE r3 (id INTEGER PRIMARY KEY, ids TEXT[])
+  steps:
+    - sql: INSERT INTO r3 VALUES ($1, $2)
+      params: [1, '{"a b",c}']
+      rowcount: 1
+    - sql: SELECT ids FROM r3 WHERE id = $1
+      params: [1]
+      expected: [["{\"a b\",c}"]]
+  teardown:
+    - DROP TABLE r3
+
+- name: an array compared or used as a key is not built
+  features: [pg:text-array]
+  # comparing, ordering and keying an array are refused (0A000)
+  unimplemented: true
+  setup:
+    - CREATE TABLE r4 (id INTEGER PRIMARY KEY, ids TEXT[])
+    - INSERT INTO r4 VALUES (1, '{a}'), (2, '{a,b}')
+  steps:
+    - sql: SELECT id FROM r4 WHERE ids = '{a}'
+      expected: [[1]]
+    - sql: SELECT id FROM r4 ORDER BY ids
+      expected: [[1], [2]]
+  teardown:
+    - DROP TABLE r4

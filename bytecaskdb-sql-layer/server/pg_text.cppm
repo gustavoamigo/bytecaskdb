@@ -9,6 +9,7 @@
 // which string literals share. Pure functions: no I/O, no state.
 
 module;
+#include <algorithm>
 #include <bit>
 #include <cmath>
 #include <cstdint>
@@ -140,6 +141,8 @@ auto oid_name(std::int32_t oid) -> std::string {
     case 17: return "bytea";
     case 114: return "json";
     case 3802: return "jsonb";
+    case 1009: return "text[]";
+    case 1015: return "character varying[]";
     case 16: return "boolean";
     case 21: return "smallint";
     case 23: return "integer";
@@ -259,6 +262,28 @@ auto numeric_text_from(Reader& r) -> std::string {
   frac.resize(dscale);
   const auto zero = whole == "0" && frac.find_first_not_of('0') == std::string::npos;
   return (sign == kNeg && !zero ? "-" : "") + whole + (dscale > 0 ? "." + frac : "");
+}
+
+// array_send of a TextArray's stored array_out text: dimensions (none for
+// an empty array, else one with lower bound 1), a has-NULL flag, the
+// element OID (text or varchar), then each element's length and bytes,
+// -1 for a NULL.
+auto text_array_send(std::string_view text, SqlType t) -> std::string {
+  const auto elements = sql::text_array_elements(text);
+  const auto has_null = std::ranges::any_of(elements, [](const auto& e) { return !e.has_value(); });
+  std::string out;
+  put(out, elements.empty() ? 0 : 1, 4);
+  put(out, has_null ? 1 : 0, 4);
+  put(out, t.length == 0 ? 25 : 1043, 4);
+  if (!elements.empty()) {
+    put(out, elements.size(), 4);
+    put(out, 1, 4);
+  }
+  for (const auto& e : elements) {
+    put(out, e ? e->size() : 0xFFFF'FFFFu, 4);
+    if (e) out += *e;
+  }
+  return out;
 }
 
 // numeric_send of numeric's text: base-10000 digits around the point,
@@ -484,6 +509,7 @@ auto to_binary(const Value& v, SqlType t) -> std::string {
     }
     case SqlKind::Timestamp:
     case SqlKind::TimestampTz: return big_endian(integer() - static_cast<std::uint64_t>(kPgEpochMicros), 8);
+    case SqlKind::TextArray: return text_array_send(sql::to_text(v, t), t);
   }
   return {};
 }
@@ -518,6 +544,8 @@ auto type_info(SqlType t) -> TypeInfo {
     case SqlKind::Numeric: return {1700, -1, -1};
     case SqlKind::Jsonb: return {3802, -1, -1};
     case SqlKind::Enum: return {enum_oid(t), 4, -1};
+    // _text and _varchar, the typmod its elements'.
+    case SqlKind::TextArray: return t.length == 0 ? TypeInfo{1009, -1, -1} : TypeInfo{1015, -1, static_cast<std::int32_t>(t.length) + 4};
   }
   return {25, -1, -1};
 }
