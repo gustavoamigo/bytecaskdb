@@ -629,6 +629,72 @@ def test_binary_parameters_are_read_by_the_client_s_type(server):
     assert states(c.until_ready()) == ["08P01"]
 
 
+def test_binary_parameters_are_converted_as_postgresql_casts_them(server):
+    """A binary float or numeric for another numeric type is converted as
+    PostgreSQL 17's cast converts it, not by its shortest text: a float4
+    widens exactly, a float8 into a numeric keeps 15 digits, a float rounds
+    to even and a numeric half away from zero into an integer."""
+    c = connect(server)
+    q(c, "CREATE TABLE cv (k INTEGER PRIMARY KEY, i INTEGER, n NUMERIC, d DOUBLE PRECISION)")
+    c.send(parse("INSERT INTO cv VALUES (1, $1, $2, $3)", types=[701, 701, 700]),
+           bind([struct.pack("!d", 2.5), struct.pack("!d", 0.30000000000000004), struct.pack("!f", 1.1)],
+                formats=[1]), execute(), SYNC)
+    assert states(c.until_ready()) == []
+    numeric = {7.5: struct.pack("!hhHhhh", 2, 0, 0, 1, 7, 5000), -7.5: struct.pack("!hhHhhh", 2, 0, 0x4000, 1, 7, 5000),
+               0.5: struct.pack("!hhHhh", 1, -1, 0, 1, 5000), 99.5: struct.pack("!hhHhhh", 2, 0, 0, 1, 99, 5000)}
+    for k, (value, raw) in enumerate(numeric.items(), start=2):
+        c.send(parse(f"INSERT INTO cv (k, i) VALUES ({k}, $1)", types=[1700]), bind([raw], formats=[1]), execute(), SYNC)
+        assert states(c.until_ready()) == [], value
+    assert data(q(c, "SELECT k, i, n, d FROM cv ORDER BY k")) == [
+        ["1", "2", "0.3", "1.100000023841858"],
+        ["2", "8", None, None], ["3", "-8", None, None], ["4", "1", None, None], ["5", "100", None, None],
+    ]
+    # A float past the integer's range, and a numeric NaN, as PostgreSQL refuses them.
+    for oid, raw, state in ((701, struct.pack("!d", 3e9), "22003"), (1700, struct.pack("!hhHh", 0, 0, 0xC000, 0), "0A000")):
+        c.send(parse("INSERT INTO cv (k, i) VALUES (9, $1)", types=[oid]), bind([raw], formats=[1]), execute(), SYNC)
+        assert states(c.until_ready()) == [state], oid
+
+
+def test_binary_parameters_of_another_family_are_refused(server):
+    """The bytes of a type the client named are never read as another
+    type's layout: a string for a number is 42804, as PostgreSQL refuses
+    it; a number for a string, which PostgreSQL assigns by its text in an
+    INSERT only, is 0A000. A name longer than 63 bytes is namerecv's 42622."""
+    c = connect(server)
+    q(c, "CREATE TABLE fam (k INTEGER PRIMARY KEY, s TEXT, j JSONB, b BYTEA, nm NAME)")
+    for sql, oid, raw, state in (
+            ("INSERT INTO fam (k) VALUES ($1)", 25, b"abcd", "42804"),
+            ("INSERT INTO fam (k, j) VALUES (1, $1)", 25, b'{"a": 1}', "42804"),
+            ("INSERT INTO fam (k, b) VALUES (1, $1)", 25, b"ab", "42804"),
+            ("SELECT k FROM fam WHERE k = $1", 16, b"\x01", "42804"),
+            ("INSERT INTO fam (k, s) VALUES (1, $1)", 23, struct.pack("!i", 7), "0A000"),
+            ("INSERT INTO fam (k, nm) VALUES (1, $1)", 19, b"n" * 64, "42622")):
+        c.send(parse(sql, types=[oid]), bind([raw], formats=[1]), execute(), SYNC)
+        assert states(c.until_ready()) == [state], (sql, oid)
+    c.send(parse("INSERT INTO fam (k, nm) VALUES (1, $1)", types=[19]), bind([b"n" * 63], formats=[1]), execute(), SYNC)
+    assert states(c.until_ready()) == []
+    assert data(q(c, "SELECT nm FROM fam")) == [["n" * 63]]
+
+
+def test_a_fetch_checks_its_result_formats_at_bind(server):
+    """PortalSetResultFormat checks a FETCH's format count against its
+    cursor's columns at Bind, before the cursor moves; a DECLARE, MOVE or
+    CLOSE returns no rows, so its count is not checked."""
+    c = connect(server)
+    table(c)
+    q(c, "INSERT INTO t VALUES (1, 10), (2, 20)")
+    c.send(parse("DECLARE c CURSOR FOR SELECT k, v FROM t ORDER BY k"), bind([], results=[1, 1, 1]), execute(), SYNC)
+    assert states(c.until_ready()) == []
+    c.send(parse("FETCH 1 FROM c"), bind([], results=[1, 1, 1]), execute(), SYNC)
+    assert states(c.until_ready()) == ["08P01"]
+    c.send(parse("FETCH 1 FROM c"), bind([], results=[0, 1]), execute(), SYNC)
+    assert raw_columns(c.until_ready()) == [[b"1", struct.pack("!q", 10)]]  # the first row: the refused FETCH moved nothing
+    c.send(parse("MOVE 1 IN c"), bind([], results=[1, 1, 1]), execute(), SYNC)
+    assert states(c.until_ready()) == []
+    c.send(parse("CLOSE c"), bind([], results=[1, 1, 1]), execute(), SYNC)
+    assert states(c.until_ready()) == []
+
+
 def test_binary_parameters_of_text_varchar_bytea_and_jsonb(server):
     """docs/jsonb_design.md, *Wire format*, stage 1b: lib/pq with
     binary_parameters=yes, Mattermost's DSN, sends every []byte argument in

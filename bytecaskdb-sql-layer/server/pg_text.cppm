@@ -10,7 +10,9 @@
 
 module;
 #include <bit>
+#include <cmath>
 #include <cstdint>
+#include <format>
 #include <limits>
 #include <optional>
 #include <string>
@@ -51,13 +53,16 @@ inline constexpr std::int32_t kJsonOid = 114;
 // bytes and a result's, as PostgreSQL 17's *recv and *send functions read and
 // write them.
 //
-// A parameter is read by its client's OID when that names a type of fixed
-// layout (the integers, floats, boolean, numeric and the datetimes), and
-// otherwise as the type the layer inferred: the bytes' meaning depends on
-// the type they were written as. The value then goes through the type's
-// text input, so a binary parameter is checked, rounded and range-checked
-// exactly as the same value in text. json's OID 114 picks json's form of a
-// jsonb parameter. Throws TextError.
+// A parameter is read as the type its client's OID names (the inferred
+// type when the OID is 0 or unknown), then converted to the inferred type
+// as PostgreSQL casts it: between the numbers (a float rounded to even into
+// an integer, to 15 or 6 digits into a numeric; a numeric rounded half away
+// into an integer), and from a date into a timestamp. A type of another
+// family is refused: a string into anything else with 42804, as PostgreSQL
+// refuses it, and anything into a string with 0A000. The value then goes
+// through the inferred type's text input, so it is checked, rounded and
+// range-checked as the same value in text. json's OID 114 picks json's
+// form of a jsonb parameter. Throws TextError.
 [[nodiscard]] auto from_binary(std::string_view bytes, const ParamInfo& p, std::int32_t client_oid) -> Value;
 
 // A result value, not NULL, as type t's send function writes it.
@@ -72,7 +77,6 @@ namespace {
 // Days and microseconds between 1970-01-01, the layer's epoch, and
 // 2000-01-01, PostgreSQL's.
 constexpr std::int64_t kPgEpochDays = 10'957;
-constexpr std::int64_t kMicrosPerDay = 86'400'000'000;
 constexpr std::int64_t kPgEpochMicros = kPgEpochDays * kMicrosPerDay;
 
 // The OIDs whose binary form is a fixed layout rather than text or bytes.
@@ -96,47 +100,84 @@ auto wire_of_oid(std::int32_t oid) -> std::optional<Wire> {
   }
 }
 
-// The OIDs a client may name for a parameter read as its inferred type:
-// none, the string types and bytea, and json.
-auto as_inferred_oid(std::int32_t oid) -> bool {
+// A parameter type's family: a binary value of one family is read only as
+// a type of the same family, or as PostgreSQL converts it (check_readable).
+enum class Family { String, Bytea, Json, Bool, Integer, Float, Numeric, Date, Time, TimeTz, Timestamp, Other };
+
+auto family_of_oid(std::int32_t oid) -> Family {
   switch (oid) {
-    case 0:      // unspecified
     case 25:     // text
     case 1043:   // varchar
     case 1042:   // bpchar
     case 19:     // name
-    case 705:    // unknown
-    case 17:     // bytea
+      return Family::String;
+    case 17: return Family::Bytea;
     case 114:    // json
     case 3802:   // jsonb
-      return true;
-    default: return false;
+      return Family::Json;
+    case 16: return Family::Bool;
+    case 21:
+    case 23:
+    case 20: return Family::Integer;
+    case 700:
+    case 701: return Family::Float;
+    case 1700: return Family::Numeric;
+    case 1082: return Family::Date;
+    case 1083: return Family::Time;
+    case 1266: return Family::TimeTz;
+    case 1114:
+    case 1184: return Family::Timestamp;
+    default: return Family::Other;
   }
 }
 
-auto wire_of_kind(SqlType t) -> std::optional<Wire> {
-  switch (t.kind) {
-    case SqlKind::SmallInt: return Wire::Int2;
-    case SqlKind::Integer: return Wire::Int4;
-    case SqlKind::BigInt: return Wire::Int8;
-    case SqlKind::Real: return Wire::Float4;
-    case SqlKind::Double: return Wire::Float8;
-    case SqlKind::Boolean: return Wire::Bool;
-    case SqlKind::Decimal:
-    case SqlKind::Numeric: return Wire::Numeric;
-    case SqlKind::Date: return Wire::Date;
-    case SqlKind::Time: return Wire::Time;
-    case SqlKind::TimeTz: return Wire::TimeTz;
-    case SqlKind::Timestamp: return Wire::Timestamp;
-    case SqlKind::TimestampTz: return Wire::TimestampTz;
-    case SqlKind::Bytea:
-    case SqlKind::Text:
-    case SqlKind::Varchar:
-    case SqlKind::Char:
-    case SqlKind::Name:
-    case SqlKind::Jsonb: return std::nullopt;
+auto oid_name(std::int32_t oid) -> std::string {
+  switch (oid) {
+    case 25: return "text";
+    case 1043: return "character varying";
+    case 1042: return "character";
+    case 19: return "name";
+    case 17: return "bytea";
+    case 114: return "json";
+    case 3802: return "jsonb";
+    case 16: return "boolean";
+    case 21: return "smallint";
+    case 23: return "integer";
+    case 20: return "bigint";
+    case 700: return "real";
+    case 701: return "double precision";
+    case 1700: return "numeric";
+    case 1082: return "date";
+    case 1083: return "time without time zone";
+    case 1266: return "time with time zone";
+    case 1114: return "timestamp without time zone";
+    case 1184: return "timestamp with time zone";
+    default: return "OID " + std::to_string(oid);
   }
-  return std::nullopt;
+}
+
+// Throws unless a binary value of the client's type may be read as the
+// inferred one: the same family, between the numbers, or a date as a
+// timestamp, as PostgreSQL converts them. A string read as anything else
+// is PostgreSQL's 42804. Anything read as a string, and the datetime casts
+// this layer leaves out, are 0A000: PostgreSQL assigns those (into a
+// string by its output text, in an INSERT or UPDATE only).
+void check_readable(std::int32_t client, std::int32_t inferred) {
+  const auto c = family_of_oid(client);
+  const auto k = family_of_oid(inferred);
+  if (c == Family::Other) {
+    throw TextError("binary format is not supported for a parameter of type " + oid_name(client), "0A000");
+  }
+  if (c == k) return;
+  auto number = [](Family f) { return f == Family::Integer || f == Family::Float || f == Family::Numeric; };
+  auto datetime = [](Family f) {
+    return f == Family::Date || f == Family::Time || f == Family::TimeTz || f == Family::Timestamp;
+  };
+  if (number(c) && number(k)) return;
+  if (c == Family::Date && k == Family::Timestamp) return;
+  const auto cast = c != Family::String && (k == Family::String || (datetime(c) && datetime(k)));
+  throw TextError("binary parameter of type " + oid_name(client) + " cannot be read as " + oid_name(inferred),
+                  cast ? "0A000" : "42804");
 }
 
 // PostgreSQL's StringInfo reads: past the end is 08P01; bytes left over
@@ -262,20 +303,74 @@ auto numeric_send(std::string_view text) -> std::string {
   return out;
 }
 
+// A float as the text target's input reads into what PostgreSQL's cast
+// from the float makes: rounded to even into an integer (dtoi4), to 15
+// significant digits from a float8 and 6 from a float4 into a numeric
+// (float8_numeric, float4_numeric), exactly from a float4 into a float8.
+auto float_text(double d, bool float4, SqlType target) -> std::string {
+  const auto oid = type_info(target).oid;
+  switch (family_of_oid(oid)) {
+    case Family::Integer: {
+      const auto r = std::nearbyint(d);
+      if (!(r >= -0x1p63 && r < 0x1p63)) throw TextError(oid_name(oid) + " out of range", "22003");
+      return std::to_string(static_cast<std::int64_t>(r));
+    }
+    case Family::Numeric:
+      if (std::isnan(d)) return "NaN";
+      if (std::isinf(d)) return d > 0 ? "Infinity" : "-Infinity";
+      return std::format("{:.{}g}", d, float4 ? 6 : 15);
+    case Family::String:
+    case Family::Bytea:
+    case Family::Json:
+    case Family::Bool:
+    case Family::Float:
+    case Family::Date:
+    case Family::Time:
+    case Family::TimeTz:
+    case Family::Timestamp:
+    case Family::Other: break;
+  }
+  return text_of(d, target.kind == SqlKind::Double ? SqlKind::Double : SqlKind::Real);
+}
+
+// A numeric's text as target reads it: rounded half away from zero into an
+// integer, as numeric_int4 rounds.
+auto numeric_text_as(std::string text, SqlType target) -> std::string {
+  const auto oid = type_info(target).oid;
+  if (family_of_oid(oid) != Family::Integer) return text;
+  if (text == "NaN") throw TextError("cannot convert NaN to " + oid_name(oid), "0A000");
+  if (text.ends_with("Infinity")) throw TextError("cannot convert infinity to " + oid_name(oid), "0A000");
+  const auto negative = text.starts_with('-');
+  if (negative) text.erase(0, 1);
+  const auto dot = text.find('.');
+  auto whole = text.substr(0, dot);
+  if (dot != std::string::npos && dot + 1 < text.size() && text[dot + 1] >= '5') {
+    auto i = whole.size();
+    while (i > 0 && whole[i - 1] == '9') whole[--i] = '0';
+    if (i == 0) {
+      whole.insert(whole.begin(), '1');
+    } else {
+      ++whole[i - 1];
+    }
+  }
+  return (negative && whole != "0" ? "-" : "") + whole;
+}
+
 // A fixed-layout value as the text its type's output writes, the form the
-// layer's input then reads.
-auto wire_text(Wire w, Reader& r) -> std::string {
+// layer's input for target then reads (the floats and numeric as their
+// casts to target convert them).
+auto wire_text(Wire w, Reader& r, SqlType target) -> std::string {
   switch (w) {
     case Wire::Int2: return std::to_string(r.i16());
     case Wire::Int4: return std::to_string(r.i32());
     case Wire::Int8: return std::to_string(r.i64());
     case Wire::Float4: {
       const auto bits = static_cast<std::uint32_t>(r.take(4));
-      return text_of(static_cast<double>(std::bit_cast<float>(bits)), SqlKind::Real);
+      return float_text(static_cast<double>(std::bit_cast<float>(bits)), true, target);
     }
-    case Wire::Float8: return text_of(std::bit_cast<double>(static_cast<std::uint64_t>(r.take(8))), SqlKind::Double);
+    case Wire::Float8: return float_text(std::bit_cast<double>(static_cast<std::uint64_t>(r.take(8))), false, target);
     case Wire::Bool: return r.take(1) != 0 ? "t" : "f";  // boolrecv: any byte but 0 is true
-    case Wire::Numeric: return numeric_text_from(r);
+    case Wire::Numeric: return numeric_text_as(numeric_text_from(r), target);
     case Wire::Date: {
       const auto d = r.i32();
       if (d == std::numeric_limits<std::int32_t>::min()) return "-infinity";
@@ -310,37 +405,29 @@ auto wire_text(Wire w, Reader& r) -> std::string {
   return {};
 }
 
-auto hex_text(std::string_view bytes) -> std::string {
-  constexpr std::string_view kHex = "0123456789abcdef";
-  std::string text = "\\x";
-  text.reserve(2 + 2 * bytes.size());
-  for (auto c : bytes) {
-    const auto b = static_cast<unsigned char>(c);
-    text.push_back(kHex[b >> 4]);
-    text.push_back(kHex[b & 0xF]);
-  }
-  return text;
-}
-
 }  // namespace
 
 auto from_binary(std::string_view bytes, const ParamInfo& p, std::int32_t client_oid) -> Value {
   if (p.path) throw TextError("binary format is not supported for a parameter of type text[]", "0A000");
-  auto wire = wire_of_oid(client_oid);
-  if (!wire && !as_inferred_oid(client_oid)) {
-    throw TextError("binary format is not supported for a parameter of type OID " + std::to_string(client_oid), "0A000");
-  }
-  if (!wire) wire = wire_of_kind(p.type);
-  if (wire) {
+  const auto inferred = type_info(p.type).oid;
+  // Unspecified and unknown: the bytes are the inferred type's.
+  const auto client = client_oid == 0 || client_oid == 705 ? inferred : client_oid;
+  check_readable(client, inferred);
+  if (auto wire = wire_of_oid(client)) {
     Reader r{bytes};
-    auto text = wire_text(*wire, r);
+    auto text = wire_text(*wire, r, p.type);
     if (!r.s.empty()) throw TextError("incorrect binary data format", "22P03");
     return from_text(text, p);
   }
-  switch (p.type.kind) {
-    case SqlKind::Bytea: return from_text(hex_text(bytes), p);
-    case SqlKind::Jsonb: {
-      if (client_oid == kJsonOid) return from_text(bytes, p);
+  switch (family_of_oid(client)) {
+    case Family::Bytea: {
+      Bytes out;
+      out.reserve(bytes.size());
+      for (auto c : bytes) out.push_back(static_cast<std::byte>(c));
+      return out;
+    }
+    case Family::Json: {
+      if (client == kJsonOid) return from_text(bytes, p);
       if (bytes.empty()) throw TextError("insufficient data left in message", "08P01");
       if (bytes.front() != 1) {
         throw TextError("unsupported jsonb version number " + std::to_string(static_cast<unsigned char>(bytes.front())),
@@ -348,25 +435,21 @@ auto from_binary(std::string_view bytes, const ParamInfo& p, std::int32_t client
       }
       return from_text(bytes.substr(1), p);
     }
-    case SqlKind::Text:
-    case SqlKind::Varchar:
-    case SqlKind::Char:
-    case SqlKind::Name:
-    case SqlKind::SmallInt:
-    case SqlKind::Integer:
-    case SqlKind::BigInt:
-    case SqlKind::Real:
-    case SqlKind::Double:
-    case SqlKind::Boolean:
-    case SqlKind::Decimal:
-    case SqlKind::Numeric:
-    case SqlKind::Timestamp:
-    case SqlKind::TimestampTz:
-    case SqlKind::Date:
-    case SqlKind::Time:
-    case SqlKind::TimeTz: break;
+    case Family::String:
+      // namerecv refuses what namein would truncate.
+      if (client == 19 && bytes.size() >= 64) throw TextError("identifier too long", "42622");
+      return from_text(bytes, p);  // textrecv's bytes
+    case Family::Bool:
+    case Family::Integer:
+    case Family::Float:
+    case Family::Numeric:
+    case Family::Date:
+    case Family::Time:
+    case Family::TimeTz:
+    case Family::Timestamp:
+    case Family::Other: break;  // read by wire above, or refused by check_readable
   }
-  return from_text(bytes, p);  // the string types: textrecv's bytes
+  throw TextError("binary format is not supported for a parameter of type " + oid_name(client), "0A000");
 }
 
 auto to_binary(const Value& v, SqlType t) -> std::string {

@@ -34,7 +34,7 @@ In:
 
 Out, each refused with a stated error rather than half-supported: SSL and
 GSSAPI encryption, every authentication method but trust, binary format
-(but for parameters of text, varchar, bytea and jsonb),
+for a type the layer has none of (*Binary format*),
 `COPY`, the function-call protocol, `SET`, `SHOW` and `RESET` of any
 parameter but the transaction modes' and `client_encoding`'s (*Run-time
 parameters*), SQL
@@ -999,6 +999,23 @@ decodes the bytes:
   (`jsonb_design.md`, *Wire format*).
 - **Any other OID**: 0A000, and so is a jsonb path's `text[]`.
 
+The client's type and the layer's are then reconciled as PostgreSQL 17
+casts one to the other when Parse types the parameter and the statement
+coerces it:
+- the same family (integers, floats, strings, datetimes of one kind), or
+  one number to another, or `date` to `timestamp`: converted as the cast
+  does. A float into an integer rounds half to even (`2.5` is 2), past the
+  range 22003; a `float8` into `numeric` keeps 15 significant digits and a
+  `float4` 6 (`0.1::float4` is 0.1, not 0.100000001); a `float4` into
+  `float8` widens exactly; a `numeric` into an integer rounds half away
+  from zero, and its NaN or an infinity is 0A000.
+- another pair is refused, as PostgreSQL's coercion is: 42804 (`text`
+  into an integer, `jsonb` or `bytea`, a number into `boolean`), or 0A000
+  where PostgreSQL would take it by an I/O cast only in an assignment (a
+  number or datetime into a string, `time` into `timestamp`).
+- A binary `name` of 64 bytes or more is 42622 `identifier too long`, as
+  `namerecv` says.
+
 The receive functions' own errors are PostgreSQL 17's:
 - fewer bytes than the type needs: 08P01 `insufficient data left in
   message`;
@@ -1475,7 +1492,12 @@ No microbenchmarks: the gate's numbers are HammerDB's.
 - A binary `timestamp`, `timestamptz` or `date` infinity is `22007`, as
   its text is: the layer stores no infinities.
 - `DECLARE … BINARY CURSOR` is `0A000`; binary results come only from
-  `Bind`'s result formats.
+  `Bind`'s result formats. A `FETCH`'s Bind checks its result format count
+  against the cursor's columns (08P01), as a select's does.
+- A number or datetime sent in binary into a string parameter is 0A000:
+  PostgreSQL reads it by an I/O cast in an `INSERT` or `UPDATE` and refuses
+  it elsewhere (42883 in an operator), and the layer does not tell the two
+  apart.
 - A compared or added `DECIMAL` parameter finer than its column's scale is
   `22P02`; `NaN` is `22003` (stored by PostgreSQL), and so is a compared
   NaN or infinity, parameter or constant (PostgreSQL compares it and

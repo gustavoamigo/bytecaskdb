@@ -1253,15 +1253,20 @@ private:
     ~FormatScope() { s.result_formats_.clear(); }
   };
 
+  // More than one format code must name every column (PortalSetResultFormat).
+  static void check_result_format_count(std::size_t formats, std::size_t columns) {
+    if (formats > 1 && formats != columns) {
+      throw SessionError("bind message has " + std::to_string(formats) + " result formats but query has " +
+                             std::to_string(columns) + " columns",
+                         "08P01");
+    }
+  }
+
   // Column i's format: the portal's being described or run, else text.
   [[nodiscard]] auto result_format(std::size_t i, std::size_t columns) const -> std::int16_t {
     if (result_formats_.empty()) return 0;
     if (result_formats_.size() == 1) return result_formats_.front();
-    if (result_formats_.size() != columns) {
-      throw SessionError("bind message has " + std::to_string(result_formats_.size()) + " result formats but query has " +
-                             std::to_string(columns) + " columns",
-                         "08P01");
-    }
+    check_result_format_count(result_formats_.size(), columns);
     return result_formats_[i];
   }
 
@@ -2263,12 +2268,7 @@ private:
       if (code != 0 && code != 1) throw SessionError("unsupported format code: " + std::to_string(code), "22023");
       out.result_formats.push_back(code);
     }
-    if (out.result_formats.size() > 1 && p.record && returns_rows(*p.record) &&
-        out.result_formats.size() != p.record->columns.size()) {
-      throw SessionError("bind message has " + std::to_string(out.result_formats.size()) +
-                             " result formats but query has " + std::to_string(p.record->columns.size()) + " columns",
-                         "08P01");
-    }
+    if (auto columns = result_column_count(p)) check_result_format_count(out.result_formats.size(), *columns);
     forget_closed_cursors();
     if (!portal.empty() && (portals_.contains(portal) || cursors_.contains(portal))) {
       throw SessionError("portal \"" + portal + "\" already exists", "42P03");
@@ -2280,6 +2280,22 @@ private:
   // A SELECT, or a write with RETURNING: its rows are described and sent.
   static auto returns_rows(const StatementRecord& r) -> bool {
     return !r.ddl && (r.command == Command::Select || !r.columns.empty());
+  }
+
+  // How many columns a portal of p returns, known at Bind: none for a
+  // statement that returns no rows (a DECLARE, MOVE or CLOSE among them,
+  // whose format count PostgreSQL ignores), and none for a FETCH of a cursor
+  // not open yet, which fails when it runs.
+  auto result_column_count(const Prepared& p) -> std::optional<std::size_t> {
+    if (p.kind == Classified::Kind::Stats) return stats_columns().size();
+    if (p.kind == Classified::Kind::Show) return show_columns(*p.variable).size();
+    if (p.kind == Classified::Kind::Cursor) {
+      const auto* f = std::get_if<ast::FetchCursor>(&*p.cursor);
+      auto cols = f != nullptr && !f->move ? cursor_columns(f->name) : std::nullopt;
+      return cols ? std::optional{cols->size()} : std::nullopt;
+    }
+    if (p.record && returns_rows(*p.record)) return p.record->columns.size();
+    return std::nullopt;
   }
 
   void describe_result(const Prepared& p) {
