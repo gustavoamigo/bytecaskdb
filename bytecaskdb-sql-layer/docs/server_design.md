@@ -34,7 +34,7 @@ In:
 
 Out, each refused with a stated error rather than half-supported: SSL and
 GSSAPI encryption, every authentication method but trust, binary format
-(but for parameters of text, varchar, bytea and jsonb),
+for a type the layer has none of (*Binary format*),
 `COPY`, the function-call protocol, `SET`, `SHOW` and `RESET` of any
 parameter but the transaction modes' and `client_encoding`'s (*Run-time
 parameters*), SQL
@@ -712,10 +712,16 @@ the server adds:
     version. `ParameterDescription`, the parameter count and each value's
     text input come from the record, as PostgreSQL keeps the types it
     fixed at Parse.
-  - Every format must be text, else `0A000`.
+  - Each parameter's format is text (0) or binary (1), else `22023`; a
+    format count neither 0, 1 nor the parameter count is `08P01`.
   - The value count must be the statement's parameter count, else `08P01`.
   - A length of -1 is NULL; any other value is read by `pg_text` as its
-    parameter's type.
+    parameter's type: text by its input function, binary as *Binary
+    format* says.
+  - Result formats are kept with the portal: none (all text), one for every
+    column, or one per column. A code other than 0 and 1 is `22023`, and a
+    count other than 0, 1 or the record's column count `08P01`, as
+    PostgreSQL 17's `PortalSetResultFormat` checks them.
   - The reply is `BindComplete`. The unnamed portal is replaced, and a used
     portal name is `42P03`.
 - **`Describe 'S'`** replies with `ParameterDescription` (each parameter's
@@ -724,7 +730,8 @@ the server adds:
   - the column's name;
   - table and column 0;
   - the type's OID, length and modifier;
-  - format 0.
+  - the column's format: 0 for `Describe 'S'`, and for `Describe 'P'`
+    the format the portal's `Bind` asked for.
 
   The column types are known before the statement runs (*What it uses from the embedded API*, 2): both
   Describes check the record where they run, as Bind does, and describe
@@ -947,6 +954,84 @@ are:
 Other datetime forms (`now`, `epoch`, `infinity`, a time zone, names of
 months) are `22007`. That is a known
 difference: the driver writes ISO.
+
+## Binary format
+
+Rust's `postgres` and `tokio-postgres` send every parameter in binary
+(`ToSql::encode_format` is binary) and ask for every result column in
+binary; Go's lib/pq asks for binary results of integer and bytea columns
+(#929). The layer reads and writes each type's binary form as PostgreSQL
+17's receive and send functions do (#946, L1).
+
+**Results.** A column asked for in binary is sent as its type's send
+function writes it:
+
+| Type | Bytes |
+|---|---|
+| `SMALLINT`, `INTEGER`, `BIGINT` | the integer, 2, 4 or 8 bytes, big-endian |
+| `REAL`, `DOUBLE PRECISION` | IEEE 754, 4 or 8 bytes, big-endian |
+| `BOOLEAN` | one byte, 1 or 0 |
+| `TEXT`, `VARCHAR(n)`, `CHAR(n)` (padded), `NAME` | the text's UTF-8 bytes |
+| `BYTEA` | the bytes |
+| `DECIMAL(p, s)`, `numeric` | `numeric_send`: digit count, weight, sign, display scale (each 2 bytes), then base-10000 digits, leading and trailing zero digits dropped |
+| `TIMESTAMP`, `TIMESTAMPTZ` | microseconds since 2000-01-01 00:00 UTC, 8 bytes |
+| `DATE` | days since 2000-01-01, 4 bytes |
+| `TIME` | microseconds since midnight, 8 bytes |
+| `TIME WITH TIME ZONE` | microseconds, 8 bytes, then the zone in seconds west of UTC, 4 bytes |
+| `jsonb` | the version byte 1, then `jsonb_out`'s text |
+
+Each is computed from the value's text output, or from the integer the layer
+already holds, so a binary result can never disagree with the text one.
+
+**Parameters.** A binary parameter is decoded to the text of its value and
+then read by the parameter type's input function, exactly as the same value
+sent as text. Checks, rounding and range errors are the text path's: an
+`int8` past an `INTEGER` column is 22003, and a `float8` into a
+`NUMERIC(6, 2)` rounds as an assignment does. Which receive function
+decodes the bytes:
+- **Parse gave the parameter a type of fixed layout** (`int2`, `int4`,
+  `int8`, `float4`, `float8`, `bool`, `numeric`, `date`, `time`, `timetz`,
+  `timestamp`, `timestamptz`): that type's, because the client wrote the
+  bytes as that type.
+- **Parse gave none (OID 0), a string type, `bytea`, `json` or `jsonb`**:
+  the inferred type's. A string type's bytes are its text, as `textrecv`
+  reads them; `bytea`'s and `jsonb`'s are as stage 1b reads them
+  (`jsonb_design.md`, *Wire format*).
+- **Any other OID**: 0A000, and so is a jsonb path's `text[]`.
+
+The client's type and the layer's are then reconciled as PostgreSQL 17
+casts one to the other when Parse types the parameter and the statement
+coerces it:
+- the same family (integers, floats, strings, datetimes of one kind), or
+  one number to another, or `date` to `timestamp`: converted as the cast
+  does. A float into an integer rounds half to even (`2.5` is 2), past the
+  range 22003; a `float8` into `numeric` keeps 15 significant digits and a
+  `float4` 6 (`0.1::float4` is 0.1, not 0.100000001); a `float4` into
+  `float8` widens exactly; a `numeric` into an integer rounds half away
+  from zero, and its NaN or an infinity is 0A000.
+- another pair is refused, as PostgreSQL's coercion is: 42804 (`text`
+  into an integer, `jsonb` or `bytea`, a number into `boolean`), or 0A000
+  where PostgreSQL would take it by an I/O cast only in an assignment (a
+  number or datetime into a string, `time` into `timestamp`).
+- A binary `name` of 64 bytes or more is 42622 `identifier too long`, as
+  `namerecv` says.
+
+The receive functions' own errors are PostgreSQL 17's:
+- fewer bytes than the type needs: 08P01 `insufficient data left in
+  message`;
+- bytes left over: 22P03 `incorrect binary data format`;
+- `numeric_recv`: a digit past 9999, an unknown sign, a display scale past
+  its mask or a digit count past 3000 are 22P03;
+- `time_recv` and `timetz_recv`: a time outside a day is 22008, a zone past
+  ±15:59:59 22009.
+
+A binary `timestamptz` is UTC, the session's only `TimeZone`. So it is read
+as the same instant into a `timestamptz` and as its UTC wall clock into a
+`timestamp`, as PostgreSQL casts it.
+
+This replaces `jsonb_design.md` Q3's "binary results stay refused", which
+was decided for Mattermost's lib/pq DSN; Campfire's Rust driver needs both
+directions.
 
 ## Errors
 
@@ -1399,8 +1484,20 @@ No microbenchmarks: the gate's numbers are HammerDB's.
 - Parameter OIDs from the client are not used, but to read a binary jsonb
   parameter the client typed json (OID 114) as json's form
   (`jsonb_design.md`, stage 1b).
-- Binary format is `0A000` for results, and for parameters of any type but
-  text, varchar, bytea and jsonb (`jsonb_design.md`, stage 1b).
+- A binary parameter is read by the OID Parse gave it only when that names
+  a type of fixed layout; otherwise it is read as the type the layer
+  inferred, as a text parameter is. An `int8` parameter compared with an
+  `INTEGER` column is checked as `INTEGER` (22003 past its range), where
+  PostgreSQL compares across the two types and finds no row.
+- A binary `timestamp`, `timestamptz` or `date` infinity is `22007`, as
+  its text is: the layer stores no infinities.
+- `DECLARE … BINARY CURSOR` is `0A000`; binary results come only from
+  `Bind`'s result formats. A `FETCH`'s Bind checks its result format count
+  against the cursor's columns (08P01), as a select's does.
+- A number or datetime sent in binary into a string parameter is 0A000:
+  PostgreSQL reads it by an I/O cast in an `INSERT` or `UPDATE` and refuses
+  it elsewhere (42883 in an operator), and the layer does not tell the two
+  apart.
 - A compared or added `DECIMAL` parameter finer than its column's scale is
   `22P02`; `NaN` is `22003` (stored by PostgreSQL), and so is a compared
   NaN or infinity, parameter or constant (PostgreSQL compares it and

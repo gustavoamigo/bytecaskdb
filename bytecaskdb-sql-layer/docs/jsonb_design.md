@@ -1686,6 +1686,9 @@ Answered by the owner on 2026-11-21. The design above follows them.
 - **Q3. Binary wire format: as recommended.** Accepted for parameters of
   jsonb, json, text, varchar and bytea in stage 1b, because Mattermost's
   DSN sets `binary_parameters=yes`. Binary results stay refused.
+  Superseded for results and the other types by `server_design.md`,
+  *Binary format* (#946, L1): Rust's drivers ask for binary in both
+  directions.
 - **Q4. GIN indexes: next phase.** Refused (0A000) in these stages;
   *Next phase of jsonb*.
 - **Q5. Runtime errors carry their SQLSTATE: as recommended.** The

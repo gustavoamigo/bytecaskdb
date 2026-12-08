@@ -519,17 +519,180 @@ def test_an_error_discards_messages_up_to_sync(server):
     table(c)  # the session goes on
 
 
-def test_binary_format_and_a_row_limit_are_refused(server):
-    """Binary parameters of other types than text, varchar, bytea and jsonb,
-    binary results, and a row limit stay 0A000."""
+def test_a_row_limit_and_binary_parameters_of_other_types_are_refused(server):
+    """A row limit stays 0A000; so does a binary parameter the client typed
+    as a type the server has no receive function for (uuid), or a jsonb
+    path's text[]."""
     c = connect(server)
     table(c)
-    c.send(parse("SELECT v FROM t WHERE k = $1"), bind([struct.pack("!i", 1)], formats=[1]), SYNC)
-    assert states(c.until_ready()) == ["0A000"]
-    c.send(parse("SELECT v FROM t WHERE k = $1"), bind(["1"], results=[1]), SYNC)
-    assert states(c.until_ready()) == ["0A000"]
     c.send(parse("SELECT v FROM t WHERE k = $1"), bind(["1"]), execute(max_rows=1), SYNC)
     assert states(c.until_ready()) == ["0A000"]
+    c.send(parse("SELECT v FROM t WHERE k = $1", types=[2950]), bind([bytes(16)], formats=[1]), SYNC)
+    assert states(c.until_ready()) == ["0A000"]
+    q(c, "CREATE TABLE jp (k INTEGER PRIMARY KEY, j JSONB)")
+    c.send(parse("SELECT k FROM jp WHERE j #> $1 IS NULL"), bind([b"\0" * 12], formats=[1]), SYNC)
+    assert states(c.until_ready()) == ["0A000"]
+
+
+# Each type's binary form, as PostgreSQL 17's send function writes it (its
+# *send(value) in SQL), with the value's text.
+BINARY_FORMS = [
+    ("SMALLINT", "-2", b"\xff\xfe"),
+    ("INTEGER", "2147483647", b"\x7f\xff\xff\xff"),
+    ("BIGINT", "-9223372036854775808", b"\x80\x00\x00\x00\x00\x00\x00\x00"),
+    ("REAL", "1.5", b"?\xc0\x00\x00"),
+    ("DOUBLE PRECISION", "-0.1", b"\xbf\xb9\x99\x99\x99\x99\x99\x9a"),
+    ("BOOLEAN", "t", b"\x01"),
+    ("TEXT", "héllo", b"h\xc3\xa9llo"),
+    ("VARCHAR(10)", "v", b"v"),
+    ("CHAR(4)", "ab  ", b"ab  "),
+    ("BYTEA", "\\x00ff", b"\x00\xff"),
+    ("NUMERIC(12, 3)", "-12345.678", b"\x00\x03\x00\x01@\x00\x00\x03\x00\x01\t)\x1a|"),
+    ("NUMERIC(12, 3)", "0.000", b"\x00\x00\x00\x00\x00\x00\x00\x03"),
+    ("NUMERIC(12, 3)", "100000000.001", b"\x00\x04\x00\x02\x00\x00\x00\x03\x00\x01\x00\x00\x00\x00\x00\n"),
+    ("NUMERIC(4, 2)", "0.05", b"\x00\x01\xff\xff\x00\x00\x00\x02\x01\xf4"),
+    ("TIMESTAMP", "1999-12-31 23:59:59.999999", b"\xff\xff\xff\xff\xff\xff\xff\xff"),
+    ("TIMESTAMPTZ", "2026-12-08 10:00:00.000001+00", b"\x00\x03\x05\x1b,\x8f\xa8\x01"),
+    ("DATE", "1970-01-01", b"\xff\xff\xd53"),
+    ("TIME", "23:59:59.000005", b"\x00\x00\x00\x14\x1d\xc8\x1d\xc5"),
+    ("TIME WITH TIME ZONE", "01:02:03-05:30", b"\x00\x00\x00\x00\xdd\xe8x\xc0\x00\x00MX"),
+    ("JSONB", '{"a": [1, null]}', b'\x01{"a": [1, null]}'),
+    ("NAME", "nm", b"nm"),
+]
+
+
+def raw_columns(messages) -> list[list[bytes | None]]:
+    """DataRows' columns as their bytes."""
+    rows = []
+    for k, b in messages:
+        if k != b"D":
+            continue
+        (n,) = struct.unpack("!h", b[:2])
+        b, row = b[2:], []
+        for _ in range(n):
+            (length,) = struct.unpack("!i", b[:4])
+            row.append(None if length < 0 else b[4:4 + length])
+            b = b[4 + max(length, 0):]
+        rows.append(row)
+    return rows
+
+
+def test_binary_results_and_parameters_of_every_type(server):
+    """docs/server_design.md, *Binary format*: a result column asked for in
+    binary is its type's send function's bytes, and a binary parameter is
+    read by its receive function, as PostgreSQL 17's. Rust's postgres and
+    tokio-postgres ask for both."""
+    c = connect(server)
+    for i, (type_, text, wire) in enumerate(BINARY_FORMS):
+        q(c, f"CREATE TABLE b{i} (k INTEGER PRIMARY KEY, v {type_})")
+        assert states(run(c, f"INSERT INTO b{i} VALUES (1, $1)", [text])) == [], type_
+        # Results: one format for all columns, and one each.
+        c.send(parse(f"SELECT v, k FROM b{i}"), bind([], results=[1]), describe("P"), execute(), SYNC)
+        out = c.until_ready()
+        assert raw_columns(out) == [[wire, b"\x00\x00\x00\x01"]], type_
+        described = next(b for k, b in out if k == b"T")
+        assert described.endswith(b"\x00\x01"), type_  # RowDescription names the format asked for
+        c.send(parse(f"SELECT k, v FROM b{i}"), bind([], results=[0, 1]), execute(), SYNC)
+        assert raw_columns(c.until_ready()) == [[b"1", wire]], type_
+        # Parameters: the same bytes in, typed by the server (OID 0), read back as text.
+        c.send(parse(f"INSERT INTO b{i} VALUES (2, $1)"), bind([wire], formats=[1]), execute(), SYNC)
+        assert states(c.until_ready()) == [], type_
+        assert data(q(c, f"SELECT v FROM b{i} ORDER BY k")) == [[text], [text]], type_
+    # A NULL is NULL in either format.
+    c.send(parse("SELECT NULL::integer"), bind([], results=[1]), execute(), SYNC)
+    assert raw_columns(c.until_ready()) == [[None]]
+
+
+def test_binary_parameters_are_read_by_the_client_s_type(server):
+    """A binary parameter's bytes mean what the client typed them as: an
+    int8 for an INTEGER column is read as int8recv reads it, then checked as
+    the column's type, as an assignment cast checks it."""
+    c = connect(server)
+    q(c, "CREATE TABLE ct (k INTEGER PRIMARY KEY, n NUMERIC(6, 2), ts TIMESTAMP)")
+    c.send(parse("INSERT INTO ct VALUES ($1, $2, $3)", types=[20, 701, 1184]),
+           bind([struct.pack("!q", 7), struct.pack("!d", 2.345), struct.pack("!q", 0)], formats=[1]), execute(), SYNC)
+    assert states(c.until_ready()) == []
+    assert data(q(c, "SELECT k, n, ts FROM ct")) == [["7", "2.35", "2000-01-01 00:00:00"]]
+    for raw, state in ((struct.pack("!q", 1 << 40), "22003"),   # past INTEGER
+                       (struct.pack("!i", 7), "08P01"),          # too short for int8
+                       (struct.pack("!q", 7) + b"x", "22P03")):  # bytes left over
+        c.send(parse("SELECT k FROM ct WHERE k = $1", types=[20]), bind([raw], formats=[1]), execute(), SYNC)
+        assert states(c.until_ready()) == [state], raw
+    # numeric_recv's checks: a digit past 9999, and an unknown sign.
+    for raw in (struct.pack("!hhHHh", 1, 0, 0, 0, 10000), struct.pack("!hhHH", 0, 0, 0x1234, 0)):
+        c.send(parse("SELECT k FROM ct WHERE n = $1"), bind([raw], formats=[1]), execute(), SYNC)
+        assert states(c.until_ready()) == ["22P03"], raw
+    # A result format code other than 0 and 1, and a count that is neither 1 nor the columns'.
+    c.send(parse("SELECT k, n FROM ct"), bind([], results=[2]), SYNC)
+    assert states(c.until_ready()) == ["22023"]
+    c.send(parse("SELECT k, n FROM ct"), bind([], results=[1, 1, 1]), SYNC)
+    assert states(c.until_ready()) == ["08P01"]
+
+
+def test_binary_parameters_are_converted_as_postgresql_casts_them(server):
+    """A binary float or numeric for another numeric type is converted as
+    PostgreSQL 17's cast converts it, not by its shortest text: a float4
+    widens exactly, a float8 into a numeric keeps 15 digits, a float rounds
+    to even and a numeric half away from zero into an integer."""
+    c = connect(server)
+    q(c, "CREATE TABLE cv (k INTEGER PRIMARY KEY, i INTEGER, n NUMERIC, d DOUBLE PRECISION)")
+    c.send(parse("INSERT INTO cv VALUES (1, $1, $2, $3)", types=[701, 701, 700]),
+           bind([struct.pack("!d", 2.5), struct.pack("!d", 0.30000000000000004), struct.pack("!f", 1.1)],
+                formats=[1]), execute(), SYNC)
+    assert states(c.until_ready()) == []
+    numeric = {7.5: struct.pack("!hhHhhh", 2, 0, 0, 1, 7, 5000), -7.5: struct.pack("!hhHhhh", 2, 0, 0x4000, 1, 7, 5000),
+               0.5: struct.pack("!hhHhh", 1, -1, 0, 1, 5000), 99.5: struct.pack("!hhHhhh", 2, 0, 0, 1, 99, 5000)}
+    for k, (value, raw) in enumerate(numeric.items(), start=2):
+        c.send(parse(f"INSERT INTO cv (k, i) VALUES ({k}, $1)", types=[1700]), bind([raw], formats=[1]), execute(), SYNC)
+        assert states(c.until_ready()) == [], value
+    assert data(q(c, "SELECT k, i, n, d FROM cv ORDER BY k")) == [
+        ["1", "2", "0.3", "1.100000023841858"],
+        ["2", "8", None, None], ["3", "-8", None, None], ["4", "1", None, None], ["5", "100", None, None],
+    ]
+    # A float past the integer's range, and a numeric NaN, as PostgreSQL refuses them.
+    for oid, raw, state in ((701, struct.pack("!d", 3e9), "22003"), (1700, struct.pack("!hhHh", 0, 0, 0xC000, 0), "0A000")):
+        c.send(parse("INSERT INTO cv (k, i) VALUES (9, $1)", types=[oid]), bind([raw], formats=[1]), execute(), SYNC)
+        assert states(c.until_ready()) == [state], oid
+
+
+def test_binary_parameters_of_another_family_are_refused(server):
+    """The bytes of a type the client named are never read as another
+    type's layout: a string for a number is 42804, as PostgreSQL refuses
+    it; a number for a string, which PostgreSQL assigns by its text in an
+    INSERT only, is 0A000. A name longer than 63 bytes is namerecv's 42622."""
+    c = connect(server)
+    q(c, "CREATE TABLE fam (k INTEGER PRIMARY KEY, s TEXT, j JSONB, b BYTEA, nm NAME)")
+    for sql, oid, raw, state in (
+            ("INSERT INTO fam (k) VALUES ($1)", 25, b"abcd", "42804"),
+            ("INSERT INTO fam (k, j) VALUES (1, $1)", 25, b'{"a": 1}', "42804"),
+            ("INSERT INTO fam (k, b) VALUES (1, $1)", 25, b"ab", "42804"),
+            ("SELECT k FROM fam WHERE k = $1", 16, b"\x01", "42804"),
+            ("INSERT INTO fam (k, s) VALUES (1, $1)", 23, struct.pack("!i", 7), "0A000"),
+            ("INSERT INTO fam (k, nm) VALUES (1, $1)", 19, b"n" * 64, "42622")):
+        c.send(parse(sql, types=[oid]), bind([raw], formats=[1]), execute(), SYNC)
+        assert states(c.until_ready()) == [state], (sql, oid)
+    c.send(parse("INSERT INTO fam (k, nm) VALUES (1, $1)", types=[19]), bind([b"n" * 63], formats=[1]), execute(), SYNC)
+    assert states(c.until_ready()) == []
+    assert data(q(c, "SELECT nm FROM fam")) == [["n" * 63]]
+
+
+def test_a_fetch_checks_its_result_formats_at_bind(server):
+    """PortalSetResultFormat checks a FETCH's format count against its
+    cursor's columns at Bind, before the cursor moves; a DECLARE, MOVE or
+    CLOSE returns no rows, so its count is not checked."""
+    c = connect(server)
+    table(c)
+    q(c, "INSERT INTO t VALUES (1, 10), (2, 20)")
+    c.send(parse("DECLARE c CURSOR FOR SELECT k, v FROM t ORDER BY k"), bind([], results=[1, 1, 1]), execute(), SYNC)
+    assert states(c.until_ready()) == []
+    c.send(parse("FETCH 1 FROM c"), bind([], results=[1, 1, 1]), execute(), SYNC)
+    assert states(c.until_ready()) == ["08P01"]
+    c.send(parse("FETCH 1 FROM c"), bind([], results=[0, 1]), execute(), SYNC)
+    assert raw_columns(c.until_ready()) == [[b"1", struct.pack("!q", 10)]]  # the first row: the refused FETCH moved nothing
+    c.send(parse("MOVE 1 IN c"), bind([], results=[1, 1, 1]), execute(), SYNC)
+    assert states(c.until_ready()) == []
+    c.send(parse("CLOSE c"), bind([], results=[1, 1, 1]), execute(), SYNC)
+    assert states(c.until_ready()) == []
 
 
 def test_binary_parameters_of_text_varchar_bytea_and_jsonb(server):
@@ -1589,6 +1752,46 @@ def test_text_forms_match_postgresql(server, sql_type, forms):
                 return ("refused", e.sqlstate)
             cur = conn.execute(f"SELECT v FROM {name} WHERE k = %t", (k,))
             return ("text", cur.pgresult.get_value(0, 0), cur.pgresult.ftype(0))
+
+        for k, form in enumerate(forms):
+            assert outcome(ours, k, form) == outcome(pg, k, form), f"{sql_type} {form!r}"
+    finally:
+        pg.execute(f"DROP TABLE IF EXISTS {name}")
+        pg.close()
+        ours.close()
+
+
+@pytest.mark.parametrize("sql_type, forms", TEXT_FORMS, ids=[t for t, _ in TEXT_FORMS])
+def test_binary_forms_match_postgresql(server, sql_type, forms):
+    """Every value TEXT_FORMS stores, sent back in binary (its send
+    function's bytes) and read in again in binary (its receive function),
+    is PostgreSQL 17's (docs/server_design.md, *Binary format*)."""
+    import psycopg
+
+    dsn = os.environ.get("BYTECASK_SQL_ORACLE")
+    if not dsn:
+        pytest.skip("BYTECASK_SQL_ORACLE is not set: no PostgreSQL to compare with")
+    pg = psycopg.connect(dsn, autocommit=True, prepare_threshold=None)
+    ours = psycopg.connect(server.dsn(), autocommit=True, prepare_threshold=None)
+    name = "binary_" + sql_type.split("(")[0].replace(" ", "_")
+    try:
+        pg.execute(f"DROP TABLE IF EXISTS {name}")
+        for conn in (pg, ours):
+            conn.execute(f"CREATE TABLE {name} (k BIGINT PRIMARY KEY, v {sql_type})")
+
+        def outcome(conn, k, form):
+            try:
+                conn.execute(f"INSERT INTO {name} VALUES (%t, %t)", (k, form))
+            except psycopg.Error as e:
+                return ("refused", e.sqlstate)
+            sent = conn.pgconn.exec_params(f"SELECT v FROM {name} WHERE k = {k}".encode(), [], result_format=1)
+            wire = sent.get_value(0, 0)
+            back = conn.pgconn.exec_params(f"INSERT INTO {name} VALUES ({k + 1000}, $1)".encode(), [wire],
+                                           param_formats=[1])
+            if back.status != psycopg.pq.ExecStatus.COMMAND_OK:
+                return ("binary", wire, "refused", back.error_field(psycopg.pq.DiagnosticField.SQLSTATE))
+            text = conn.execute(f"SELECT v FROM {name} WHERE k = %t", (k + 1000,)).pgresult.get_value(0, 0)
+            return ("binary", wire, text)
 
         for k, form in enumerate(forms):
             assert outcome(ours, k, form) == outcome(pg, k, form), f"{sql_type} {form!r}"
