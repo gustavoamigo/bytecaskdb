@@ -115,7 +115,7 @@ Notes on each:
   a comparison whose operand is the same expression; `LIKE 'x%'` on it is a
   range, as on a column.
 - **2e.** A delete of a parent row deletes its children in the same
-  statement and batch, recursively, with PG's order of checks. Was phase 5;
+  statement and batch, recursively (`foreign_keys_design.md`). Was phase 5;
   moved here because a schema without it would keep orphans PostgreSQL
   deletes.
 
