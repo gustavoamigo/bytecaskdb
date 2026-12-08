@@ -1,7 +1,7 @@
 /* SPDX-License-Identifier: MIT
    Copyright (c) 2026 Gustavo Amigo
 
-   bc_plan.h — the plan API of docs/plan_api_design.md (revision 26). A plan is
+   bc_plan.h — the plan API of docs/plan_api_design.md (revision 27). A plan is
    a function in a restricted subset of C that calls these functions and
    nothing else. Declarations are the document's, verbatim; bc_db, bc_catalog
    and bc_params are opaque here and built by the runtime
@@ -759,25 +759,33 @@ double    bc_agg_f64(bc_ctx *, bc_group, uint32_t slot);
 bc_view   bc_agg_bytes(bc_ctx *, bc_group, uint32_t slot);  /* a copy that lives until the step ends */
 bool      bc_agg_null(bc_ctx *, bc_group, uint32_t slot);   /* no value folded in: SUM, MIN, MAX, AVG are NULL */
 
-/* Writes: rows, with every index entry the runtime derives from them */
-void bc_insert(bc_ctx *, uint32_t table, bc_view row);
+/* Writes: rows, with every index entry the runtime derives from them. `partial_in` and its kin give
+   the row's membership in the table's partial indexes, which only the plan can evaluate: bit k is
+   whether the predicate of the table's k-th partial index, in index order, is true of the row (0
+   for a table with none). A row has an entry only in a partial index it is in; a bit past the
+   table's partial indexes is BC_E_HANDLE. A plan that writes a table names each of its partial
+   indexes among the objects it reads, so one the plan does not know makes it incompatible. A
+   delete removes the row's entry from every index. */
+void bc_insert(bc_ctx *, uint32_t table, bc_view row, uint64_t partial_in);
 /* INSERT … ON CONFLICT DO NOTHING: the row, inserted as bc_insert inserts it, unless its key under
    `arbiter` is taken, when nothing is written and it returns false. `arbiter` is the table (its
    primary key), one of its unique indexes, or BC_ARBITER_ANY (the primary key and every unique
-   index); a named one stands for every unique key over its columns, as a set. Taken: a row this execution wrote has the key, or the view holds it and this execution
+   index the row is in); a named one stands for every unique key over its columns, as a set, of
+   every row, and a named partial index for itself. Taken: a row this execution wrote has the key, or the view holds it and this execution
    did not vacate it. Deciding takes no claim (at SERIALIZABLE each arbiter key it probes is
    a read), and an arbiter key the row takes is no insert claim: a concurrent commit of the key is BC_CONFLICT. A key of another unique index is checked
    as bc_insert checks it (BC_C_UNIQUE). False, too, once an error is set. */
 #define BC_ARBITER_ANY UINT32_C(0xFFFFFFFF)
-bool bc_insert_on_conflict(bc_ctx *, uint32_t table, bc_view row, uint32_t arbiter);
+bool bc_insert_on_conflict(bc_ctx *, uint32_t table, bc_view row, uint32_t arbiter, uint64_t partial_in);
 /* INSERT … ON CONFLICT DO UPDATE: as bc_insert_on_conflict, but where the row's key under
    `arbiter` is taken, *existing is the row the view holds at that key, of the primary key first,
    then of the unique indexes in their order: the row the plan then updates with bc_update. A key a
    row this execution wrote holds, or one a row it wrote held in the view and kept, is
    BC_E_CARDINALITY: one statement affects a row once. A key its writes vacated is free. *existing is the empty view when the row is inserted or an
    error is set. */
-bool bc_insert_or_existing(bc_ctx *, uint32_t table, bc_view row, uint32_t arbiter, bc_view *existing);
-void bc_update(bc_ctx *, uint32_t table, bc_view old, bc_view row);
+bool bc_insert_or_existing(bc_ctx *, uint32_t table, bc_view row, uint32_t arbiter, uint64_t partial_in,
+                           bc_view *existing);
+void bc_update(bc_ctx *, uint32_t table, bc_view old, bc_view row, uint64_t old_in, uint64_t new_in);
 void bc_delete(bc_ctx *, uint32_t table, bc_view old);
 void bc_del_range(bc_ctx *, uint32_t table, bc_view lo, bc_view hi);
 

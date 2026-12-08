@@ -69,7 +69,7 @@ void insert_jt(bc_ctx* cx) {
   bc_row_set_param(cx, r, kKCol, 0);
   bc_row_set_param(cx, r, kJCol, 1);
   bc_row_set_param(cx, r, kSCol, 2);
-  bc_insert(cx, g_jt, bc_row_end(cx, r));
+  bc_insert(cx, g_jt, bc_row_end(cx, r), 0);
 }
 
 // SELECT j FROM jt ORDER BY k, as bc_emit_jsonb of bc_col_jsonb.
@@ -143,7 +143,7 @@ void copy_j(bc_ctx* cx) {
   bc_view old = bc_get(cx, bc_key_end(cx, kd), &found);
   bc_row r = bc_row_from(cx, g_jt, old);
   bc_row_set_jsonb(cx, r, kJCol, bc_col_jsonb(cx, src, kJCol));
-  bc_update(cx, g_jt, old, bc_row_end(cx, r));
+  bc_update(cx, g_jt, old, bc_row_end(cx, r), 0, 0);
 }
 
 // Forged handles: a node read as bytes, bytes read as a node.
@@ -181,7 +181,7 @@ void bytes_into_jsonb_col(bc_ctx* cx) {
   bc_row r = bc_row_begin(cx, g_jt);
   bc_row_set_i64(cx, r, kKCol, 9);
   bc_row_set_bytes(cx, r, kJCol, bc_param_bytes(cx, 0));
-  bc_insert(cx, g_jt, bc_row_end(cx, r));
+  bc_insert(cx, g_jt, bc_row_end(cx, r), 0);
 }
 // A node kept past its row's step: stale.
 void node_past_its_step(bc_ctx* cx) {

@@ -63,6 +63,7 @@ inline constexpr SqlState kDependentObjectsStillExist{"2BP01"};
 inline constexpr SqlState kUndefinedParameter{"42P02"};
 inline constexpr SqlState kDuplicateFunction{"42723"};  // also a procedure
 inline constexpr SqlState kInvalidFunctionDefinition{"42P13"};
+inline constexpr SqlState kInvalidObjectDefinition{"42P17"};
 inline constexpr SqlState kNullValueNotAllowed{"22004"};
 inline constexpr SqlState kNoDataFound{"P0002"};   // STRICT: no row
 inline constexpr SqlState kTooManyRows{"P0003"};   // STRICT: a second row
@@ -122,7 +123,7 @@ inline constexpr SqlState kTooManyArguments{"54023"};
 [[nodiscard]] constexpr auto known_sqlstate(std::string_view code) noexcept -> std::optional<SqlState> {
   for (auto s : {kSyntaxError, kFeatureNotSupported, kNumericValueOutOfRange, kDivisionByZero, kNotNullViolation, kUniqueViolation, kGroupingError,
                  kDatatypeMismatch, kUndefinedFunction, kAmbiguousFunction, kUndefinedColumn, kUndefinedTable, kUndefinedObject,
-                 kDuplicateColumn, kDuplicateTable, kDuplicateObject, kAmbiguousColumn, kDuplicateAlias, kIndeterminateDatatype, kAmbiguousParameter, kWrongObjectType, kInvalidColumnReference, kInvalidForeignKey, kDependentObjectsStillExist, kUndefinedParameter, kDuplicateFunction, kInvalidFunctionDefinition, kNullValueNotAllowed, kNoDataFound, kTooManyRows,
+                 kDuplicateColumn, kDuplicateTable, kDuplicateObject, kAmbiguousColumn, kDuplicateAlias, kIndeterminateDatatype, kAmbiguousParameter, kWrongObjectType, kInvalidColumnReference, kInvalidForeignKey, kDependentObjectsStillExist, kUndefinedParameter, kDuplicateFunction, kInvalidFunctionDefinition, kInvalidObjectDefinition, kNullValueNotAllowed, kNoDataFound, kTooManyRows,
                  kInvalidTextRepresentation, kStringDataRightTruncation, kInvalidDatetimeFormat,
                  kDatetimeFieldOverflow, kInvalidTimeZoneDisplacement, kCharacterNotInRepertoire, kInvalidParameterValue, kInvalidEscapeSequence, kSubstringError, kCannotCoerce,
                  kInvalidRowCountInLimit, kInvalidRowCountInOffset, kReservedName, kInvalidGrantOperation,

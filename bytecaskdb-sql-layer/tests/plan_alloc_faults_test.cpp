@@ -42,7 +42,7 @@ void insert_row(bc_ctx* cx) {
   bc_row_set_param(cx, r, kIdCol, 0);
   bc_row_set_param(cx, r, kNameCol, 1);
   bc_row_set_param(cx, r, kQtyCol, 2);
-  bc_insert(cx, kTbl, bc_row_end(cx, r));
+  bc_insert(cx, kTbl, bc_row_end(cx, r), 0);
 }
 // SELECT id, name, qty FROM t WHERE id = $1: bc_emit_col.
 void emit_row(bc_ctx* cx) {
@@ -72,7 +72,7 @@ void bump_qty(bc_ctx* cx) {
   if (!found) return;
   bc_row r = bc_row_from(cx, kTbl, old);
   bc_row_set_i64(cx, r, kQtyCol, bc_add_bigint(cx, bc_col_i64(cx, old, kQtyCol), 1, kTbl));
-  bc_update(cx, kTbl, old, bc_row_end(cx, r));
+  bc_update(cx, kTbl, old, bc_row_end(cx, r), 0, 0);
 }
 // UPDATE t SET qty = qty + $2 WHERE id = $1: past BIGINT, the range error.
 void add_to_qty(bc_ctx* cx) {
@@ -81,7 +81,7 @@ void add_to_qty(bc_ctx* cx) {
   if (!found) return;
   bc_row r = bc_row_from(cx, kTbl, old);
   bc_row_set_i64(cx, r, kQtyCol, bc_add_bigint(cx, bc_col_i64(cx, old, kQtyCol), bc_param_i64(cx, 1), kTbl));
-  bc_update(cx, kTbl, old, bc_row_end(cx, r));
+  bc_update(cx, kTbl, old, bc_row_end(cx, r), 0, 0);
 }
 // Copies past one arena chunk: the arena grows by another, freed at reset.
 void pin_many(bc_ctx* cx) {
@@ -271,16 +271,16 @@ void streamed_distinct(bc_ctx* cx) {
 void null_id_param(bc_ctx* cx) {
   bc_row r = bc_row_begin(cx, kTbl);
   bc_row_set_param(cx, r, kIdCol, 0);
-  bc_insert(cx, kTbl, bc_row_end(cx, r));
+  bc_insert(cx, kTbl, bc_row_end(cx, r), 0);
 }
 void null_id_set(bc_ctx* cx) {
   bc_row r = bc_row_begin(cx, kTbl);
   bc_row_set_null(cx, r, kIdCol);
-  bc_insert(cx, kTbl, bc_row_end(cx, r));
+  bc_insert(cx, kTbl, bc_row_end(cx, r), 0);
 }
 void id_unset(bc_ctx* cx) {
   bc_row r = bc_row_begin(cx, kTbl);
-  bc_insert(cx, kTbl, bc_row_end(cx, r));
+  bc_insert(cx, kTbl, bc_row_end(cx, r), 0);
 }
 
 }  // namespace

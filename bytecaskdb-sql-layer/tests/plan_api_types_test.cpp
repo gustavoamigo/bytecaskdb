@@ -84,7 +84,7 @@ void insert_t(bc_ctx* cx) {
     bc_row_set_bytes(cx, rb, kNameCol, bc_param_bytes(cx, 1));
   }
   bc_row_set_i64(cx, rb, kQtyCol, bc_param_i64(cx, 2));
-  bc_insert(cx, kTbl, bc_row_end(cx, rb));
+  bc_insert(cx, kTbl, bc_row_end(cx, rb), 0);
 }
 
 void seed_t(Fixture& f) {
@@ -229,7 +229,7 @@ void unique_insert(bc_ctx* cx) {
   ++g_runs;
   bc_row rb = bc_row_begin(cx, kTbl);
   bc_row_set_i64(cx, rb, kIdCol, bc_param_i64(cx, 0));
-  bc_insert(cx, kTbl, bc_row_end(cx, rb));
+  bc_insert(cx, kTbl, bc_row_end(cx, rb), 0);
   bc_emit_count(cx, 1);
 }
 
@@ -241,7 +241,7 @@ void raise_then_write(bc_ctx* cx) {
   bc_raise(cx, BC_C_NOT_NULL, 7);
   bc_row rb = bc_row_begin(cx, kTbl);
   bc_row_set_i64(cx, rb, kIdCol, 99);
-  bc_insert(cx, kTbl, bc_row_end(cx, rb));  // dropped: the error is sticky
+  bc_insert(cx, kTbl, bc_row_end(cx, rb), 0);  // dropped: the error is sticky
   bc_emit_count(cx, 1);
 }
 }  // namespace
@@ -346,7 +346,7 @@ void insert_m(bc_ctx* cx) {
   bc_row_set_param(cx, rb, kKCol, 0);
   bc_row_set_param(cx, rb, kXCol, 1);
   bc_row_set_param(cx, rb, kBCol, 2);
-  bc_insert(cx, kM, bc_row_end(cx, rb));
+  bc_insert(cx, kM, bc_row_end(cx, rb), 0);
 }
 
 // SELECT x, b FROM m WHERE k = $1, through bc_emit_col.
@@ -806,7 +806,7 @@ void del_foreign_bound(bc_ctx* cx) { bc_del_range(cx, kTbl, bc_empty(cx), bc_key
 void insert_id(bc_ctx* cx) {
   bc_row rb = bc_row_begin(cx, kTbl);
   bc_row_set_param(cx, rb, kIdCol, 1);
-  bc_insert(cx, kTbl, bc_row_end(cx, rb));
+  bc_insert(cx, kTbl, bc_row_end(cx, rb), 0);
 }
 void guard_empty_range(bc_ctx* cx) {
   bc_view k = bc_key_params(cx, kTbl, 0, 1);

@@ -18,6 +18,6 @@ void plan(bc_ctx *cx) {
   bc_row r = bc_row_from(cx, TBL_8, old);
   bc_row_set_param(cx, r, COL_8_16, 0);
   bc_row_set_param(cx, r, COL_8_20, 1);
-  bc_update(cx, TBL_8, old, bc_row_end(cx, r));
+  bc_update(cx, TBL_8, old, bc_row_end(cx, r), 0, 0);
   bc_emit_count(cx, 1);
 }

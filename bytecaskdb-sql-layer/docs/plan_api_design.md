@@ -1,6 +1,9 @@
 # Plan API: a physical algebra for generated plans
 
-Status: **built**, revision 26 (revision 26 with jsonb's comparison and
+Status: **built**, revision 27 (revision 27 with partial indexes: the
+membership masks of `bc_insert`, `bc_insert_on_conflict`,
+`bc_insert_or_existing` and `bc_update` (*Partial indexes* below);
+revision 26 with jsonb's comparison and
 order, `bc_jsonb_cmp`, `bc_sort_key_jsonb` and `bc_sub_has_jsonb`, and
 `bc_sort_key_col` of a jsonb column (`jsonb_design.md`, stage 2, *jsonb
 comparison and order in the plan API* below); revision 25 with jsonb's containment,
@@ -1289,10 +1292,10 @@ compiled is maintained by it, and `bc_ctx_commit`'s guard on the table's
 catalog record makes a commit that raced a `CREATE INDEX` a conflict.
 
 ```c
-void    bc_insert(bc_ctx *, uint32_t table, bc_view row);
-bool    bc_insert_on_conflict(bc_ctx *, uint32_t table, bc_view row, uint32_t arbiter);  /* or BC_ARBITER_ANY */
-bool    bc_insert_or_existing(bc_ctx *, uint32_t table, bc_view row, uint32_t arbiter, bc_view *existing);
-void    bc_update(bc_ctx *, uint32_t table, bc_view old, bc_view row);
+void    bc_insert(bc_ctx *, uint32_t table, bc_view row, uint64_t partial_in);
+bool    bc_insert_on_conflict(bc_ctx *, uint32_t table, bc_view row, uint32_t arbiter, uint64_t partial_in);  /* or BC_ARBITER_ANY */
+bool    bc_insert_or_existing(bc_ctx *, uint32_t table, bc_view row, uint32_t arbiter, uint64_t partial_in, bc_view *existing);
+void    bc_update(bc_ctx *, uint32_t table, bc_view old, bc_view row, uint64_t old_in, uint64_t new_in);
 void    bc_delete(bc_ctx *, uint32_t table, bc_view old);
 void    bc_del_range(bc_ctx *, uint32_t table, bc_view lo, bc_view hi);
 ```
@@ -1339,6 +1342,36 @@ commit a conflict, and the skip stands (owner decision, a known difference
 from PostgreSQL, whose `READ COMMITTED` and `REPEATABLE READ` insert the row: test "plan writes:
 a conflicting row a concurrent commit deletes is still skipped (a known
 difference)").
+
+#### Partial indexes
+
+A partial index (`catalog_design.md`, *Partial indexes*) holds a row only
+when its predicate is true of it, and only a plan can evaluate the
+predicate. So each insert and update takes the row's membership: bit k of
+`partial_in` (and of `old_in` and `new_in`, the row as read and as written)
+is whether the predicate of the table's k-th partial index, in its index
+order, is true; a table with none takes 0. The runtime writes and checks an
+entry only for an index the row is in: an insert writes it where the bit is
+set, and checks uniqueness and the arbiters among those rows alone; an
+update deletes the old entry where `old_in` has the bit, writes the new one
+where `new_in` has it, and checks a unique key the row enters or whose
+prefix changed. A delete, which takes no mask, deletes the row's entry from
+every index, so a partial index the row was not in gets a delete of an
+absent key. A bit past the table's partial indexes is `BC_E_HANDLE`.
+
+A named arbiter of every row stands for the unique keys of every row over
+its columns; a named partial index stands for itself, since the binder
+chose it by its predicate. `BC_ARBITER_ANY` covers each unique index the
+row is in.
+
+A write plan names each partial index of its table among the objects it
+reads (`bc_schema_ref::objects_read`), and `bc_ctx_run` refuses a plan that
+writes a table with a partial index it does not name as incompatible
+(`BC_E_LAYOUT`, `BC_L_INCOMPATIBLE`): it was compiled before the index and
+never evaluates its predicate. An index of every row needs no such rule,
+since the runtime derives its entries alone (test: "plan writes: a partial
+index holds the rows its mask says and checks uniqueness among them alone").
+Revision 27.
 
 Raw `bc_put` and `bc_del` are gone from the language. The plan's keyspace
 holds rows and index entries, and both are written only through the calls

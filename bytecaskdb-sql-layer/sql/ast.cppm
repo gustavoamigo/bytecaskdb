@@ -382,6 +382,7 @@ struct CreateIndex {
   std::vector<IndexColumnAst> columns;
   bool unique{false};
   std::int32_t pos{-1};
+  std::string predicate;  // a partial index's WHERE, as written; empty for none
 };
 
 struct DropTable {
@@ -423,6 +424,7 @@ struct Insert {
     std::vector<std::string> columns;
     std::int32_t pos{-1};
     std::shared_ptr<const std::vector<Assignment>> update;
+    std::shared_ptr<const std::vector<Compare>> where;  // the target's WHERE, its conjuncts; null for none
   };
   std::optional<OnConflict> on_conflict;
   // Written through a view WITH CHECK OPTION: each WHERE conjunct a view of

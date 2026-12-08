@@ -196,6 +196,18 @@ Anything else is refused (*What the search refuses*).
   covered column is read from the entry's key wherever a row's would be.
   A scan of the whole primary key by equality is the point lookup, not
   built twice.
+- **A partial index** (`catalog_design.md`, *Partial indexes*) is a path
+  only for a table whose `logical::Get` names it. The binder names it when
+  each conjunct of its predicate, bound as a `WHERE` of the table, is one
+  of the statement's own conjuncts on that table: the same tree, each
+  constant of equal value (`Binder::usable_partial`). A row the index
+  lacks fails that conjunct, so the scan loses no row the statement
+  returns. The conjuncts compared are the `WHERE`'s and an inner join's
+  `ON`; a table an outer join NULL-extends reads no partial index. A
+  parameter (`d = $1`) or a clock reading matches nothing, and nothing is
+  proved by implication (`d = 0` does not make `d >= 0` hold), as
+  PostgreSQL's `predtest.c` would: such a statement scans another path,
+  with the same rows. An `UPDATE` or `DELETE` uses its `WHERE` the same way.
 - **A full scan** of the primary key when nothing bounds the table, costed
   at the table's rows: ordinary costing, not a refusal (#533). A full scan
   of an index only where its order gives the `ORDER BY` (its NULLs placed

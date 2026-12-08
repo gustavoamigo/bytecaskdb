@@ -1066,15 +1066,23 @@ auto create_table(const PgQuery__CreateStmt* s, std::int32_t pos, std::string_vi
   return t;
 }
 
-auto create_index(const PgQuery__IndexStmt* s, std::int32_t pos) -> CreateIndex {
-  if (s->where_clause != nullptr || s->n_index_including_params != 0 || empty(s->idxname) || s->primary ||
+auto index_predicate(const std::string& text) -> std::string;
+
+// `text` is the statement's: a partial index's WHERE is kept as its text,
+// which the binder binds (docs/catalog_design.md, *Partial indexes*).
+auto create_index(const PgQuery__IndexStmt* s, std::int32_t pos, const std::string& text) -> CreateIndex {
+  if (s->n_index_including_params != 0 || empty(s->idxname) || s->primary ||
       s->isconstraint || s->concurrent || s->if_not_exists || s->nulls_not_distinct ||
       (!empty(s->access_method) && std::string_view{s->access_method} != "btree")) {
-    reject("only a named index on plain columns is supported (no WHERE, INCLUDE, CONCURRENTLY, IF NOT EXISTS, "
+    reject("only a named index on plain columns is supported (no INCLUDE, CONCURRENTLY, IF NOT EXISTS, "
            "NULLS NOT DISTINCT or access method)",
            s->relation->location);
   }
-  CreateIndex ix{s->idxname, relation(s->relation), {}, s->unique != 0, pos};
+  CreateIndex ix{s->idxname, relation(s->relation), {}, s->unique != 0, pos, {}};
+  if (s->where_clause != nullptr) {
+    ix.predicate = index_predicate(text);
+    if (ix.predicate.empty()) reject("an index's WHERE whose text cannot be read", s->relation->location);
+  }
   for (std::size_t i = 0; i < s->n_index_params; ++i) {
     const auto* e = s->index_params[i]->index_elem;
     if (empty(e->name) || e->expr != nullptr || e->n_collation != 0 || e->n_opclass != 0) {
@@ -1368,8 +1376,11 @@ auto on_conflict(const PgQuery__OnConflictClause* c) -> Insert::OnConflict {
   const auto* infer = c->infer;
   if (infer == nullptr) return out;
   if (!empty(infer->conname)) reject("ON CONFLICT ON CONSTRAINT is not supported yet", infer->location, kFeatureNotSupported);
+  // Its WHERE infers a partial unique index whose predicate it contains.
   if (infer->where_clause != nullptr) {
-    reject("ON CONFLICT with a WHERE on its target is not supported yet", infer->location, kFeatureNotSupported);
+    std::vector<Compare> conjuncts;
+    where(infer->where_clause, conjuncts);
+    out.where = std::make_shared<const std::vector<Compare>>(std::move(conjuncts));
   }
   for (std::size_t i = 0; i < infer->n_index_elems; ++i) {
     const auto* e = infer->index_elems[i]->index_elem;
@@ -2342,6 +2353,35 @@ auto element_ranges(const std::string& text, std::size_t count) -> std::vector<s
   return out;
 }
 
+// The text of CREATE INDEX's WHERE: from the token after its WHERE, the
+// one outside parentheses, to the statement's last token, comments and a
+// closing semicolon left out. Empty when the scan cannot give it.
+auto index_predicate(const std::string& text) -> std::string {
+  TokenScan scan{text};
+  if (scan.tree == nullptr) return {};
+  const std::span<PgQuery__ScanToken* const> tokens{scan.tree->tokens, scan.tree->n_tokens};
+  auto ignored = [](const PgQuery__ScanToken* t) {
+    return t->token == PG_QUERY__TOKEN__SQL_COMMENT || t->token == PG_QUERY__TOKEN__C_COMMENT ||
+           t->token == PG_QUERY__TOKEN__ASCII_59;
+  };
+  auto depth = 0;
+  for (std::size_t i = 0; i < tokens.size(); ++i) {
+    const auto token = tokens[i]->token;
+    if (token == PG_QUERY__TOKEN__ASCII_40) ++depth;
+    if (token == PG_QUERY__TOKEN__ASCII_41) --depth;
+    if (token != PG_QUERY__TOKEN__WHERE || depth != 0) continue;
+    auto first = i + 1;
+    while (first < tokens.size() && ignored(tokens[first])) ++first;
+    auto last = tokens.size();
+    while (last > first && ignored(tokens[last - 1])) --last;
+    if (first == last) return {};
+    auto from = static_cast<std::size_t>(tokens[first]->start);
+    auto to = static_cast<std::size_t>(tokens[last - 1]->end);
+    return text.substr(from, to - from);
+  }
+  return {};
+}
+
 // The bytes of a protobuf-c message's member at `offset`: protobuf-c's
 // descriptors name members by offset into the C struct, the one way to walk
 // a tree of any message type.
@@ -2500,7 +2540,8 @@ auto schema_element(PgQuery__Node* n, const std::string& schema, const std::stri
     place(view.view, rv->location);
     out.statement = std::move(view);
   } else if (n->node_case == PG_QUERY__NODE__NODE_INDEX_STMT) {
-    auto index = create_index(n->index_stmt, pos);
+    auto element = range.second > range.first ? text.substr(range.first, range.second - range.first) : std::string{};
+    auto index = create_index(n->index_stmt, pos, element);
     place(index.table, n->index_stmt->relation->location);
     out.statement = std::move(index);
   } else if (n->node_case == PG_QUERY__NODE__NODE_GRANT_STMT) {
@@ -2766,7 +2807,7 @@ auto parse(std::string_view sql) -> Statement {
   const auto* n = raw->stmt;
   auto pos = raw->stmt_location;
   if (n->node_case == PG_QUERY__NODE__NODE_CREATE_STMT) return create_table(n->create_stmt, pos, sql);
-  if (n->node_case == PG_QUERY__NODE__NODE_INDEX_STMT) return create_index(n->index_stmt, pos);
+  if (n->node_case == PG_QUERY__NODE__NODE_INDEX_STMT) return create_index(n->index_stmt, pos, text);
   if (n->node_case == PG_QUERY__NODE__NODE_DROP_STMT) return drop(n->drop_stmt, pos);
   if (n->node_case == PG_QUERY__NODE__NODE_ALTER_TABLE_STMT) return alter_table(n->alter_table_stmt, pos, sql);
   if (n->node_case == PG_QUERY__NODE__NODE_VIEW_STMT) {
