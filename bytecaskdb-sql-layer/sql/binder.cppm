@@ -61,9 +61,11 @@ struct ParamInfo {
 // when it was compiled (docs/frontend_design.md, *The time*).
 // The session functions are such constants too: their slots are filled with
 // the session's user, the database's name or the schema (Kind::User,
-// Catalog, Schema), so a cached plan serves every session.
+// Catalog, Schema), so a cached plan serves every session. A Snapshot slot,
+// pg_current_snapshot()::text, is filled by the runtime instead, from the
+// snapshot each run reads (bc_params::snapshot_slots).
 struct ClockSlot {
-  enum class Kind { Date, Time, Timestamp, TimestampTz, User, Catalog, Schema, TimeTz };
+  enum class Kind { Date, Time, Timestamp, TimestampTz, User, Catalog, Schema, TimeTz, Snapshot };
   std::uint32_t slot;  // index into Bound::fixed
   Kind kind;
   std::uint8_t precision;  // fractional digits of a time or timestamp, 0 to 6
@@ -3184,6 +3186,12 @@ public:
   // (CURRENT_USER, …): a constant slot the runtime fills with the
   // statement's time, or the session's name, on every run.
   auto clock(const ast::Expr& e) -> logical::Output {
+    if (e.func == "pg_current_snapshot") {
+      auto type = SqlType{SqlKind::Text};
+      auto expr = fixed(clock_placeholder(type), type);
+      clocks_.push_back({expr.param - own_params_, ClockSlot::Kind::Snapshot, 0});
+      return {std::move(expr), e.column};
+    }
     auto fn = clock_fn(e.func, e.pos);
     // PostgreSQL warns and uses 6 for a larger precision.
     auto precision = static_cast<std::uint8_t>(e.constant < 0 || e.constant > 6 ? 6 : e.constant);

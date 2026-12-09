@@ -737,7 +737,7 @@ struct CursorState {
   [[nodiscard]] auto plan() const -> const Statement::Compiled& { return compiled.get(); }
   // The plan's parameters as bound at open: the caller's, the statement's
   // constants and the clocks at the transaction's time.
-  std::vector<Value> values;
+  bc_params values;
   bc_overlay* overlay{nullptr};  // the transaction's writes as of open, released at close
   // Where the cursor stands: 0 before the first row, the row's number on a
   // row, `total + 1` after the last. `total` is the result's size once a run
@@ -1621,7 +1621,7 @@ private:
   // What the plan's parameters are bound to: the caller's, a NAME's cut to
   // its 63 bytes, then the statement's constants, with the time's and the
   // session's slots filled from `r`.
-  static auto plan_params(const Compiled& c, const std::vector<Value>& params, const Reading& r) -> std::vector<Value>;
+  static auto plan_params(const Compiled& c, const std::vector<Value>& params, const Reading& r) -> bc_params;
   static auto results(bc_ctx* cx, const Compiled& c, Rows out) -> Rows;
   static auto padded(const std::vector<std::uint32_t>& pads, std::vector<Value> values) -> std::vector<Value>;
   // CREATE TABLE AS's query, of a constant whose folding threw `error`:
@@ -3003,6 +3003,7 @@ static auto clock_value(const bound::ClockSlot& k, const Reading& r) -> Value {
     case bound::ClockSlot::Kind::User: return text(r.user.empty() ? name_of(kBootstrapUser) : name_of(r.user));
     case bound::ClockSlot::Kind::Catalog: return text(r.database);
     case bound::ClockSlot::Kind::Schema: return text("public");  // the one schema, until schemas exist
+    case bound::ClockSlot::Kind::Snapshot: return Value{};  // the runtime's (bc_params::snapshot_slots)
     case bound::ClockSlot::Kind::Date:
     case bound::ClockSlot::Kind::Time:
     case bound::ClockSlot::Kind::TimeTz:
@@ -3024,8 +3025,9 @@ static auto clock_value(const bound::ClockSlot& k, const Reading& r) -> Value {
   return Value{rounded};
 }
 
-auto Database::plan_params(const Compiled& c, const std::vector<Value>& params, const Reading& r) -> std::vector<Value> {
-  auto out = params;
+auto Database::plan_params(const Compiled& c, const std::vector<Value>& params, const Reading& r) -> bc_params {
+  bc_params bp{params, {}};
+  auto& out = bp.values;
   // A parameter typed name is cut to its 63 bytes, as PostgreSQL's namein
   // reads one: a key or a comparison sees what a NAME column stores.
   for (std::size_t i = 0; i < params.size() && i < c.params.size(); ++i) {
@@ -3041,8 +3043,12 @@ auto Database::plan_params(const Compiled& c, const std::vector<Value>& params, 
     if (d != nullptr && c.param_sql[i] && c.param_sql[i]->kind == SqlKind::Real) *d = float_rounding(*d);
   }
   out.insert(out.end(), c.fixed.begin(), c.fixed.end());
-  for (const auto& k : c.clocks) out[params.size() + k.slot] = clock_value(k, r);
-  return out;
+  for (const auto& k : c.clocks) {
+    auto slot = params.size() + k.slot;
+    out[slot] = clock_value(k, r);
+    if (k.kind == bound::ClockSlot::Kind::Snapshot) bp.snapshot_slots.push_back(narrow<std::uint32_t>(slot));
+  }
+  return bp;
 }
 
 auto Database::budget_for(const ExecutionOptions& opts) const noexcept -> bc_budget {
@@ -3063,7 +3069,7 @@ auto Database::run_auto(bc_ctx* cx, const std::function<std::shared_ptr<const Co
   refuse_serializable_on_follower(opts.isolation, *db_);
   auto c = plan();
   check_params(*c, params);
-  bp.values = plan_params(*c, params, reading(now_us, opts.user));
+  bp = plan_params(*c, params, reading(now_us, opts.user));
   bc_ctx_set_isolation(cx, runtime_isolation(opts.isolation));
   auto r = bc_execute(cx, c->code->fn(), &c->ref, &bp, budget, sync_commits_, kMaxRetries);
   // bc_ctx_run checks the plan against the catalog it pinned. A DDL that
@@ -3074,7 +3080,7 @@ auto Database::run_auto(bc_ctx* cx, const std::function<std::shared_ptr<const Co
     bc_ctx_reset(cx);
     c = plan();
     check_params(*c, params);
-    bp.values = plan_params(*c, params, reading(now_us, opts.user));
+    bp = plan_params(*c, params, reading(now_us, opts.user));
     r = bc_execute(cx, c->code->fn(), &c->ref, &bp, budget, sync_commits_, kMaxRetries);
   }
   if (r == BC_CONFLICT) {
@@ -3092,7 +3098,7 @@ auto Database::run_auto(bc_ctx* cx, const std::function<std::shared_ptr<const Co
 auto Database::run_txn(bc_ctx* cx, const Compiled& c, const std::vector<Value>& params, bc_txn* txn,
                        const Reading& r, const ExecutionOptions& opts, WindowRows* window, RowWindow range) -> Rows {
   check_params(c, params);
-  bc_params bp{plan_params(c, params, r)};
+  auto bp = plan_params(c, params, r);
   bc_ctx_begin_txn(cx, txn, &bp, budget_for(opts));
   if (window != nullptr) bc_ctx_window(cx, range.skip, range.limit);
   bc_ctx_run(cx, c.code->fn(), &c.ref);
@@ -3114,11 +3120,10 @@ auto Database::run_txn(bc_ctx* cx, const Compiled& c, const std::vector<Value>& 
 auto Database::run_pinned(bc_ctx* cx, bc_txn* txn, const CursorState& cursor, RowWindow range, WindowRows& out,
                           const ExecutionOptions& opts) -> Rows {
   const auto& c = cursor.plan();
-  bc_params bp;
+  auto bp = cursor.values;
   bc_ctx_begin_txn(cx, txn, &bp, budget_for(opts));
   bc_ctx_use_overlay(cx, cursor.overlay);
   bc_ctx_window(cx, range.skip, range.limit);
-  bp.values = cursor.values;
   // The transaction's pin is the one the plan was verified against at open
   // (a pin blocks a re-pin), and bc_ctx_run verifies it again.
   bc_ctx_run(cx, c.code->fn(), &c.ref);
@@ -3133,10 +3138,9 @@ auto Database::run_held(const CursorState& cursor, RowWindow range, WindowRows& 
   const auto& c = cursor.plan();
   auto* cx = acquire_context();
   try {
-    bc_params bp;
+    auto bp = cursor.values;
     bc_ctx_begin_hold(cx, cursor.hold, &bp, budget_for(opts));
     bc_ctx_window(cx, range.skip, range.limit);
-    bp.values = cursor.values;
     bc_ctx_run(cx, c.code->fn(), &c.ref);
     if (bc_error(cx) != BC_OK) throw_context_error(cx);
     out.position = bc_ctx_emitted(cx);
@@ -3328,7 +3332,7 @@ auto Database::run_procedure(const CompiledProcedure& p, const Procedure& def, c
     std::vector<Value> params;
     for (auto v : gen.stmts[k].param_vars) params.push_back(px.slots.values.at(v));
     check_params(c, params);
-    bp.values = plan_params(c, params, reading(h.started_us, h.user));
+    bp = plan_params(c, params, reading(h.started_us, h.user));
     bc_ctx_begin_txn(sx, h.txn, &bp, budget);
 #ifdef BYTECASK_SQL_TESTING
     if (after_txn_pin_) after_txn_pin_();
@@ -4835,7 +4839,7 @@ auto Database::alternatives_for_testing(std::string_view sql, const std::vector<
     link(c);
     auto* cx = acquire_context();
     try {
-      bc_params bp{plan_params(c, params, reading(clock_now(), {}))};
+      auto bp = plan_params(c, params, reading(clock_now(), {}));
       auto r = bc_execute(cx, c.code->fn(), &c.ref, &bp, budget_, sync_commits_, kMaxRetries);
       if (r == BC_CONFLICT) throw ExecError::conflicted("conflict: a guard failed on every attempt");
       if (r == BC_FAILED) throw_context_error(cx);

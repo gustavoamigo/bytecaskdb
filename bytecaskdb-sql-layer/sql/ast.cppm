@@ -162,7 +162,8 @@ struct Expr {
   // output column, "" for the others, named by `func`. A
   // session function (current_user, current_role, user, session_user,
   // current_catalog, current_schema) is a Clock too, of no precision: a
-  // value read when the statement runs.
+  // value read when the statement runs. So is pg_current_snapshot()::text,
+  // `func` and `column` "pg_current_snapshot".
 };
 
 // One conjunct of a WHERE clause: two expressions compared; or, as a

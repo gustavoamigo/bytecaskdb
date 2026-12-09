@@ -71,6 +71,11 @@ struct bc_catalog {
 
 struct bc_params {
   std::vector<bc_value> values;
+  // The parameters that read the context's snapshot, pg_current_snapshot()'s
+  // (docs/frontend_design.md, *pg_current_snapshot()*): passed as NULL and
+  // set by each bc_ctx_begin* to the text of the snapshot it reads, so that
+  // every attempt of a retried statement reads its own.
+  std::vector<std::uint32_t> snapshot_slots;
 };
 
 // A running procedure (docs/procedures_design.md, *The statement
