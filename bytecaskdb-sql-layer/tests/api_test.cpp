@@ -5627,6 +5627,63 @@ TEST_CASE("embedded API: a NAME column cuts a value to 63 bytes at a character b
   CHECK(text(*db, "SELECT v FROM t WHERE k = 'bob'") == V{"3"});
 }
 
+TEST_CASE("embedded API: pg_current_snapshot()::text is the snapshot the statement reads, moved by every commit",
+          "[sql][api][snapshot]") {
+  sql_test::TempDir dir{"api_current_snapshot"};
+  auto db = Database::open(dir.path());
+  auto sqlstate_of = [](Database& d, std::string_view q) -> std::string {
+    try {
+      (void)d.execute(std::string{q});
+    } catch (const std::exception& e) {
+      return std::string{sqlstate(e)};
+    }
+    return "ok";
+  };
+  const auto sql = std::string{"SELECT pg_current_snapshot()::text"};
+  auto snapshot = [&](auto& on) { return to_text(on.execute(sql).rows.at(0).at(0), SqlType{SqlKind::Text}); };
+  auto r = db->execute(sql);
+  CHECK(r.columns == std::vector<std::string>{"pg_current_snapshot"});
+  CHECK(r.types == std::vector<SqlType>{SqlType{SqlKind::Text}});
+  // xmin:xmax: with no transaction in progress, as PostgreSQL writes a
+  // pg_snapshot; the same until a commit, and different after one.
+  auto before = snapshot(*db);
+  CHECK(before.ends_with(":"));
+  CHECK(before.substr(0, before.find(':')) + ":" + before.substr(0, before.find(':')) + ":" == before);
+  CHECK(snapshot(*db) == before);
+  (void)db->execute("CREATE TABLE t (id INTEGER PRIMARY KEY)");
+  auto created = snapshot(*db);
+  CHECK(created != before);
+  (void)db->execute("SELECT * FROM t");
+  CHECK(snapshot(*db) == created);
+  (void)db->execute("INSERT INTO t VALUES (1)");
+  auto inserted = snapshot(*db);
+  CHECK(inserted != created);
+  CHECK(db->execute("SELECT 'x' || pg_catalog.pg_current_snapshot()::pg_catalog.text").rows.size() == 1);
+  // A transaction reads one snapshot: its value stays while others commit,
+  // and a cursor of it reads the same.
+  {
+    auto txn = db->begin();
+    auto mine = snapshot(txn);
+    CHECK(mine == inserted);
+    (void)db->execute("INSERT INTO t VALUES (2)");
+    CHECK(snapshot(txn) == mine);
+    auto c = txn.open_cursor(db->prepare(sql), {}, Holdability::Hold);
+    CHECK(txn.commit() == CommitOutcome::Committed);
+    (void)db->execute("INSERT INTO t VALUES (3)");
+    CHECK(to_text(c.fetch(1).rows.at(0).at(0), SqlType{SqlKind::Text}) == mine);
+  }
+  CHECK(snapshot(*db) != inserted);
+  // No pg_snapshot type: the call is taken only as a cast to text, and
+  // refused anywhere else as a function the layer lacks.
+  CHECK(sqlstate_of(*db, "SELECT pg_current_snapshot()") == "42601");
+  CHECK(sqlstate_of(*db, "SELECT pg_current_snapshot()::varchar") == "42601");
+  // Nor yet assigned by an INSERT or compared in a WHERE.
+  CHECK(sqlstate_of(*db, "CREATE TABLE s (v TEXT PRIMARY KEY)") == "ok");
+  CHECK(sqlstate_of(*db, "SELECT v FROM s WHERE v = pg_current_snapshot()::text") == "42601");
+  CHECK(sqlstate_of(*db, "INSERT INTO s VALUES (pg_current_snapshot()::text)") == "42601");
+  CHECK(sqlstate_of(*db, "SELECT v FROM s WHERE pg_current_snapshot()::text = v") == "42601");
+}
+
 TEST_CASE("embedded API: CURRENT_USER and its kin, CURRENT_CATALOG and CURRENT_SCHEMA are NAMEs read on each run",
           "[sql][api][name]") {
   sql_test::TempDir dir{"api_session_fns"};

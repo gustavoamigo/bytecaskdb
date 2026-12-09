@@ -322,6 +322,10 @@ public:
     // A second independent handle on the same frozen state (a refcount
     // increment). Reads what this one reads; outlives it and the DB.
     [[nodiscard]] auto clone() const -> Snapshot;
+    // The highest sequence of a write this snapshot shows (CommitResult's
+    // sequence), 0 if it shows none. Rises with every commit while the DB
+    // is open; a reopen may restart it lower.
+    [[nodiscard]] auto sequence() const noexcept -> std::uint64_t;
     [[nodiscard]] auto get(const ReadOptions& opts,
                            BytesView key, Bytes& out) const -> bool;
     [[nodiscard]] auto contains_key(const ReadOptions& opts,

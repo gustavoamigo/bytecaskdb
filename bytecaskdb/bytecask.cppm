@@ -2054,6 +2054,12 @@ public:
     return Snapshot{state_, limits_};
   }
 
+  // The highest sequence of a write this snapshot shows, 0 if it shows none.
+  // No disk I/O.
+  [[nodiscard]] auto sequence() const noexcept -> std::uint64_t {
+    return state_->next_seq - 1;
+  }
+
   // Returns true if key exists in this snapshot. No disk I/O.
   [[nodiscard]] auto contains_key(const ReadOptions& opts,
                                   BytesView key) const -> bool;

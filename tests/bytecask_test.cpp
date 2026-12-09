@@ -5466,6 +5466,32 @@ TEST_CASE("Snapshot clone reads what the original reads, and outlives it",
   CHECK(snapshot_text(again) == "a=1;b=2;");
 }
 
+TEST_CASE("Snapshot sequence is the last commit it shows",
+          "[snapshot]") {
+  TempDir td;
+  auto db = bytecask::DB::open(td.path / "db");
+  CHECK(db.snapshot().sequence() == 0);
+
+  auto first = db.put({}, to_bytes("a"), to_bytes("1"));
+  auto snap = db.snapshot();
+  CHECK(snap.sequence() == first.sequence);
+
+  // A batch's sequence is its last entry's; the older snapshot is frozen.
+  bytecask::WritePlan plan;
+  plan.put(to_bytes("b"), to_bytes("2"));
+  plan.put(to_bytes("c"), to_bytes("3"));
+  auto batch = db.apply_batch({}, std::move(plan));
+  REQUIRE(batch);
+  CHECK(db.snapshot().sequence() == batch->sequence);
+  CHECK(snap.sequence() == first.sequence);
+  CHECK(snap.clone().sequence() == first.sequence);
+
+  auto gone = db.del({}, to_bytes("a"));
+  REQUIRE(gone);
+  CHECK(db.snapshot().sequence() == gone->sequence);
+  CHECK(gone->sequence > batch->sequence);
+}
+
 TEST_CASE("Snapshot clone survives close, rotation, vacuum and reopen",
           "[snapshot][clone][vacuum][close]") {
   TempDir td;

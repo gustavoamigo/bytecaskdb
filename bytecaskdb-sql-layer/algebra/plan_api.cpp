@@ -3569,6 +3569,21 @@ void bc_ctx_begin_frame(bc_ctx* cx, const bc_params* params, bc_budget budget) {
 
 namespace {
 
+[[nodiscard]] auto set_sub_param(bc_ctx* cx, std::uint32_t i, Datum d) -> bool;
+
+// pg_current_snapshot() as PostgreSQL's pg_snapshot text, xmin:xmax:xip: the
+// engine's commit sequence stands for the transaction id, xmax one past the
+// last commit `snap` shows, and no transaction in progress below it.
+void set_snapshot_params(bc_ctx* cx, const bytecask::Snapshot& snap) {
+  if (cx->params == nullptr) return;
+  for (auto i : cx->params->snapshot_slots) {
+    auto xmax = std::to_string(snap.sequence() + 1);
+    auto text = xmax + ":" + xmax + ":";
+    auto bytes = std::as_bytes(std::span{text});
+    if (!set_sub_param(cx, i, Bytes(bytes.begin(), bytes.end()))) return;
+  }
+}
+
 auto proc_failed(const bc_proc* px) -> bool { return px->error != nullptr || !px->frame->ok(); }
 
 // The hook's exception is the procedure's error; the frame fails so that
@@ -3630,6 +3645,7 @@ void bc_ctx_begin(bc_ctx* cx, const bc_params* params, bc_budget budget) {
   cx->cat = cx->pinned.get();
   cx->snap.emplace(std::move(p.snap));
   cx->set_view(&*cx->snap);
+  set_snapshot_params(cx, *cx->snap);
   BC_GUARD_END(cx)
 }
 
@@ -3759,6 +3775,7 @@ void bc_ctx_begin_txn(bc_ctx* cx, bc_txn* txn, const bc_params* params, bc_budge
   cx->pinned = txn->catalog;
   cx->cat = cx->pinned.get();
   cx->set_view(&*txn->snap);
+  set_snapshot_params(cx, *txn->snap);
   cx->overlay = txn->overlay.get();
   // Its reads join the transaction's read set: those of a procedure's
   // statements too, which run without bc_ctx_run.
@@ -4222,6 +4239,7 @@ void bc_ctx_begin_hold(bc_ctx* cx, const bc_hold* hold, const bc_params* params,
   cx->pinned = hold->pinned;
   cx->cat = cx->pinned.get();
   cx->set_view(&hold->snap);
+  set_snapshot_params(cx, hold->snap);
   cx->overlay = hold->view.get();
   BC_GUARD_END(cx)
 }
