@@ -1594,6 +1594,14 @@ export struct RecoveryResult {
 // examined and are always kept; a tombstone that stops being needed after
 // open is dropped only after the next one.
 //
+// The tombstone at `horizon` itself is kept too, needed or not. It is the
+// highest sequence on disk at open, and open reported it durable: dropped
+// before anything newer is durable, a later open would find a lower highest
+// sequence, report a lower durable_sequence() and assign that sequence
+// again. Any other entry vacuum drops is a dead Put, whose superseder is
+// newer and made durable before the commit, or a tombstone below `horizon`,
+// so an entry at or above `horizon` stays on disk.
+//
 // Every entry carries its own sequence, so a sequence names one tombstone
 // exactly: the set holds 8 bytes per needed tombstone, and nothing for the
 // tombstones that can go.
@@ -1603,7 +1611,7 @@ export struct NeededTombstones {
   std::vector<std::uint64_t> sequences; // sorted, unique
 
   [[nodiscard]] auto droppable(std::uint64_t seq) const -> bool {
-    return seq <= horizon && !std::ranges::binary_search(sequences, seq);
+    return seq < horizon && !std::ranges::binary_search(sequences, seq);
   }
 };
 

@@ -4597,6 +4597,52 @@ TEST_CASE("vacuum drops a tombstone no older file needs",
   CHECK(get_str(db, to_bytes("b")) == std::string(200, 'b'));
 }
 
+// #949: the newest file ends in a tombstone that only shadows a Put in its
+// own file, so it is droppable, and it holds the highest sequence open found.
+// Dropping it takes that sequence off the disk: the next open would report a
+// lower durable_sequence() and give the sequence to a new write. The chaos
+// rig found it under a power cut that lost every write since; a clean close
+// loses it the same way.
+TEST_CASE("vacuum keeps the tombstone holding the highest sequence",
+          "[vacuum][tombstone]") {
+  const auto range = GENERATE(false, true);
+  const auto power_cut = GENERATE(false, true);
+  CAPTURE(range, power_cut);
+  bytecask::testing::ScopedPageCacheModel cache;
+  TempDir td;
+  const auto dir = td.path / "db";
+  const auto after_cut = td.path / "after_cut";
+  {
+    auto db = bytecask::DB::open(dir);
+    db.put({}, to_bytes("b"), to_bytes(std::string(200, 'b')));
+    seal(db);
+    db.put({}, to_bytes("a"), to_bytes(std::string(100, 'a')));
+    if (range)
+      db.del_range({}, to_bytes("a"), to_bytes("a0"));
+    else
+      (void)db.del({}, to_bytes("a"));
+  }
+  std::uint64_t durable = 0;
+  {
+    // Open seals the file ending in the tombstone; its dead Put makes it a
+    // candidate.
+    auto db = bytecask::DB::open(dir);
+    durable = db.durable_sequence();
+    REQUIRE(db.vacuum({.fragmentation_threshold = 0.0}));
+    CHECK(tombstones_dropped(db) == 0);
+    if (power_cut) {
+      // An unsynced write a power cut loses: nothing newer is durable.
+      db.put({.sync = false}, to_bytes("c"), to_bytes("c"));
+      cache.model.copy_device(dir, after_cut);
+    }
+  }
+  auto db = bytecask::DB::open(power_cut ? after_cut : dir);
+  CHECK(db.durable_sequence() >= durable);
+  CHECK(db.put({}, to_bytes("d"), to_bytes("d")).sequence > durable);
+  CHECK_FALSE(db.contains_key({}, to_bytes("a")));
+  CHECK(get_str(db, to_bytes("b")) == std::string(200, 'b'));
+}
+
 // Once the older Put is compacted away, the next open finds the tombstone
 // no longer needed and a later compaction of its file drops it.
 TEST_CASE("vacuum drops a tombstone after the Put it hid is gone",
@@ -5040,7 +5086,8 @@ TEST_CASE("vacuum keeps tombstones above retain_after",
     seal(db);
   }
   // Recovery decides at open which tombstones may go: these hide only Puts
-  // in their own file, so all six may.
+  // in their own file, so all six may, but for the last: it holds the highest
+  // sequence open found, which vacuum keeps on disk (#949).
   auto db = bytecask::DB::open(dir);
   while (db.vacuum({.fragmentation_threshold = 0.0, .retain_after = retain})) {
   }
@@ -5049,7 +5096,7 @@ TEST_CASE("vacuum keeps tombstones above retain_after",
   // Without the restriction they go.
   while (db.vacuum({.fragmentation_threshold = 0.0})) {
   }
-  CHECK(db.stats().at("bytecask.vacuum_tombstones_dropped") == 6);
+  CHECK(db.stats().at("bytecask.vacuum_tombstones_dropped") == 5);
 }
 
 TEST_CASE("vacuum is not stalled by a file whose dead entries are all above "
