@@ -1,0 +1,27 @@
+Vacuum drops the tombstone at the highest sequence open found when nothing
+needs it. If nothing newer is durable, the next open finds a lower highest
+sequence: durable_sequence() goes backwards and the sequence is assigned
+again. Reverts #949's fix.
+It takes the newest file at open to end in a droppable tombstone, a vacuum
+of it before any newer write is synced, and a power cut, so every life ends
+in a power cut:
+Budget: 10
+Disable: sigkill,clean,read_eio,meta_eio,short,enospc,erofs,latency,stall,rlimit_as,rlimit_nofile
+The nightly found it once in 40 minutes under ASan with every hazard (run
+49714761395): rare.
+Expected: caught (rare).
+Guarded-by: "vacuum keeps the tombstone holding the highest sequence"
+
+diff --git a/bytecaskdb/internals.cppm b/bytecaskdb/internals.cppm
+index f69133a..0739a43 100644
+--- a/bytecaskdb/internals.cppm
++++ b/bytecaskdb/internals.cppm
+@@ -1611,7 +1611,7 @@ export struct NeededTombstones {
+   std::vector<std::uint64_t> sequences; // sorted, unique
+ 
+   [[nodiscard]] auto droppable(std::uint64_t seq) const -> bool {
+-    return seq < horizon && !std::ranges::binary_search(sequences, seq);
++    return seq <= horizon && !std::ranges::binary_search(sequences, seq);
+   }
+ };
+ 
