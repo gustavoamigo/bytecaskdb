@@ -435,6 +435,11 @@ public:
   // reference count. Throws std::bad_alloc only for the handle itself.
   [[nodiscard]] auto clone() const -> Snapshot;
 
+  // The highest sequence of a write this snapshot shows (CommitResult's
+  // sequence), 0 if it shows none. A snapshot taken after a later commit
+  // returns more, while the DB stays open.
+  [[nodiscard]] auto sequence() const noexcept -> std::uint64_t;
+
   [[nodiscard]] auto get(const ReadOptions& opts,
                          BytesView key,
                          Bytes& out) const -> bool;

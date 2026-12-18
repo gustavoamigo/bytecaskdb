@@ -241,6 +241,26 @@ auto type_ast(const PgQuery__TypeName* tn, std::string name, std::int32_t pos, T
 
 auto expr(const PgQuery__Node* n) -> Expr;
 
+// Whether a call is name() or pg_catalog.name(): no arguments, and none of
+// an aggregate's or a window's clauses.
+auto plain_call(const PgQuery__FuncCall* f) -> bool {
+  return f->n_args == 0 && (f->n_funcname == 1 || (f->n_funcname == 2 && str(f->funcname[0]) == "pg_catalog")) &&
+         !f->agg_star && !f->agg_distinct && f->n_agg_order == 0 && f->agg_filter == nullptr && f->over == nullptr &&
+         !f->agg_within_group && !f->func_variadic;
+}
+
+// pg_current_snapshot()::text, read as a Clock of its text: the layer has no
+// pg_snapshot type, so the call is taken only as a cast to text
+// (docs/frontend_design.md, *pg_current_snapshot()*).
+auto snapshot_text(const PgQuery__TypeCast* c, const ColumnDefAst& type) -> bool {
+  if (type.type != "text" || !type.typmods.empty() || !(type.type_schema.empty() || type.type_schema == "pg_catalog")) {
+    return false;
+  }
+  if (c->arg == nullptr || c->arg->node_case != PG_QUERY__NODE__NODE_FUNC_CALL) return false;
+  const auto* f = c->arg->func_call;
+  return plain_call(f) && str(f->funcname[f->n_funcname - 1]) == "pg_current_snapshot";
+}
+
 // The clock or session function a call of no arguments spells, or null.
 auto call_clock(std::string_view name) -> const char* {
   if (name == "now") return "current_timestamp";
@@ -406,10 +426,7 @@ auto expr(const PgQuery__Node* n) -> Expr {
     // now(), current_database() and current_schema() are CURRENT_TIMESTAMP,
     // CURRENT_CATALOG and CURRENT_SCHEMA spelled as calls, named as
     // PostgreSQL names the call.
-    if (auto clock = call_clock(name); clock != nullptr && f->n_args == 0 &&
-        (f->n_funcname == 1 || (f->n_funcname == 2 && str(f->funcname[0]) == "pg_catalog")) && !f->agg_star &&
-        !f->agg_distinct && f->n_agg_order == 0 && f->agg_filter == nullptr && f->over == nullptr && !f->agg_within_group &&
-        !f->func_variadic) {
+    if (auto clock = call_clock(name); clock != nullptr && plain_call(f)) {
       Expr e{Expr::Kind::Clock, {}, 0, nullptr, nullptr, f->location};
       e.func = clock;
       e.column = name;
@@ -540,6 +557,13 @@ auto expr(const PgQuery__Node* n) -> Expr {
       return e;
     }
     auto type = type_ast(c->type_name, "", c->location);
+    if (snapshot_text(c, type)) {
+      Expr e{Expr::Kind::Clock, {}, 0, nullptr, nullptr, c->arg->func_call->location};
+      e.func = "pg_current_snapshot";
+      e.column = "pg_current_snapshot";
+      e.constant = -1;
+      return e;
+    }
     Expr e{Expr::Kind::Cast, {}, 0, nullptr, nullptr, c->location};
     e.cast_type = std::move(type.type);
     e.cast_typmods = std::move(type.typmods);

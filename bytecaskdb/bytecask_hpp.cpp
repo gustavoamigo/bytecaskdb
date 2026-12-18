@@ -437,6 +437,10 @@ Snapshot& Snapshot::operator=(Snapshot&&) noexcept = default;
 Snapshot::Snapshot(std::unique_ptr<Impl> impl) noexcept
     : impl_{std::move(impl)} {}
 
+auto Snapshot::sequence() const noexcept -> std::uint64_t {
+  return impl_->snap.sequence();
+}
+
 auto Snapshot::clone() const -> Snapshot {
   return translate_exceptions([&] {
     return Snapshot{std::make_unique<Impl>(impl_->snap.clone())};

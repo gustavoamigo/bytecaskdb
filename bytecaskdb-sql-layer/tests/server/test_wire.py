@@ -3132,6 +3132,29 @@ def test_session_functions_are_the_startup_user_and_the_served_database_as_names
     assert data(run(c, "SELECT u, i FROM n WHERE k = $1", ["y"])) == [["wire", "3"]]
 
 
+def test_current_snapshot_moves_with_every_commit(server):
+    """pg_current_snapshot()::text, as an application reads it to learn that
+    another connection committed: text (OID 25), the same until a commit by
+    anyone, and one value through a transaction block."""
+    c, other = connect(server), connect(server)
+    sql = "SELECT pg_current_snapshot()::text"
+    c.send(parse(sql, "s"), describe("S", "s"), SYNC)
+    assert row_description(c.until_ready()[2][1]) == [("pg_current_snapshot", 25)]
+    first = data(run(c, sql))[0][0]
+    xmax = first.split(":")[0]
+    assert first == f"{xmax}:{xmax}:"
+    assert data(run(c, sql))[0][0] == first
+    q(other, "CREATE TABLE snap (k INTEGER PRIMARY KEY)")
+    created = data(run(c, sql))[0][0]
+    assert created != first
+    q(c, "BEGIN ISOLATION LEVEL REPEATABLE READ")
+    assert data(run(c, sql))[0][0] == created
+    q(other, "INSERT INTO snap VALUES (1)")
+    assert data(run(c, sql))[0][0] == created
+    q(c, "COMMIT")
+    assert data(run(c, sql))[0][0] != created
+
+
 def test_a_parsed_statement_keeps_its_parameter_types(server):
     """$1 fixed as int4 at Parse: a Bind after the column became a DATE is
     42883, as PostgreSQL's revalidation reports it, while a Simple Query of

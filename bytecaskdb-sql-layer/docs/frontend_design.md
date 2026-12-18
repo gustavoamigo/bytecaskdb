@@ -1627,6 +1627,37 @@ the word, as PostgreSQL names them. `current_database()` and
   such a `DEFAULT`; `SET ROLE` and `SET SESSION AUTHORIZATION` (as every
   `SET` the layer lacks). `SYSTEM_USER` is not taken (42601).
 
+### pg_current_snapshot()
+
+`pg_current_snapshot()::text` (or `CAST(… AS text)`, either name
+schema-qualified by `pg_catalog`) is the snapshot the statement reads, as
+PostgreSQL's `pg_snapshot` text `xmin:xmax:xip`. The engine has no
+transaction ids, so its commit sequence stands for them: `xmax` is one past
+the last commit the snapshot shows (`Snapshot::sequence()`, engine
+`docs/bytecask_design.md`, *`Snapshot::sequence()`*), `xmin` equals it,
+and the list of transactions in progress is empty (`42:42:`). An
+application that compares two readings to learn whether anything committed
+in between (Campfire's response cache, #946) gets PostgreSQL's answer: the
+value is the same while nothing commits and changes when anything does,
+DDL included. A transaction reads one snapshot, so every reading in it,
+and in a cursor it declared, held or not, is the same.
+- **Bound per run, by the runtime.** The parser takes the call only under
+  a cast to `text` and gives the binder a `Clock` named
+  `pg_current_snapshot`, typed `text`, named `pg_current_snapshot` as
+  PostgreSQL names the column. Its slot (`bound::ClockSlot::Kind::Snapshot`)
+  is passed as `NULL` and listed in `bc_params::snapshot_slots`; each
+  `bc_ctx_begin*` sets it, as a subquery's hidden parameter is set, from
+  the snapshot the context reads. A retried autocommit statement reads a
+  new snapshot on each attempt, and its value with it.
+- **Where it goes:** a select-list value and the expressions a select list
+  takes. **Refused** with 42601, as a function the layer lacks: the call
+  alone or under another cast (`pg_snapshot` is not a type the layer has),
+  assigned by `INSERT` or `UPDATE`, compared in a `WHERE`, as a `DEFAULT`,
+  and the functions that take a `pg_snapshot` (`pg_snapshot_xmin`,
+  `pg_visible_in_snapshot`, …). The values are
+  ordered within one open of the database, not across a reopen, which may
+  start the sequence lower.
+
 ### Expressions over columns
 
 A select-list item that is not a column, a constant, an aggregate or a
