@@ -15315,7 +15315,10 @@ TEST_CASE("pipeline: many concurrent sync writers, every commit durable and "
 TEST_CASE("location tokens: plans checked and applied by location commit and "
           "conflict exactly as by key", "[model][location]") {
   const auto seed = GENERATE(1u, 2u, 3u, 4u, 5u);
-  CAPTURE(seed);
+  // On a read point a plan is resolved against the published state, and
+  // nothing holds the state it was read at: vacuum gives its files' ids back.
+  const auto point = GENERATE(false, true);
+  CAPTURE(seed, point);
   TempDir td;
   const bytecask::Options opts{.max_file_bytes = 8 * 1024};
   auto a = bytecask::DB::open(td.path / "a", opts);
@@ -15357,8 +15360,13 @@ TEST_CASE("location tokens: plans checked and applied by location commit and "
         const auto i = static_cast<std::ptrdiff_t>(rng() % snaps.size());
         auto pair = std::move(snaps[static_cast<std::size_t>(i)]);
         snaps.erase(snaps.begin() + i);
-        pa.emplace(std::move(pair.first));
-        pb.emplace(std::move(pair.second));
+        if (point) {
+          pa.emplace(pair.first.sequence(), pair.first.marker());
+          pb.emplace(pair.second.sequence(), pair.second.marker());
+        } else {
+          pa.emplace(std::move(pair.first));
+          pb.emplace(std::move(pair.second));
+        }
       } else {
         pa.emplace();
         pb.emplace();
@@ -15389,6 +15397,7 @@ TEST_CASE("location tokens: plans checked and applied by location commit and "
         REQUIRE(ra->sequence == rb->sequence);
         ++commits;
       } else {
+        REQUIRE(ra.error() == rb.error());
         ++conflicts;
       }
     }
@@ -16624,19 +16633,129 @@ TEST_CASE("prepared validation: an answer nothing has touched since is used",
   CHECK(db.test_prepared_disagreements_ == 0);
 }
 
+// docs/bytecask_design.md, *Checked and applied by location* and *Validated
+// before the section*: a plan on a read point is resolved and validated on
+// its writer's thread, as a plan on a snapshot is.
+TEST_CASE("prepared validation: a plan on a read point uses an answer nothing "
+          "has touched since",
+          "[bytecask][prepared_validation][read_sequence][concurrency]") {
+  TempDir td;
+  // Room for a few deletes only.
+  auto db = bytecask::DB::open(td.path / "db", {.max_delete_log_bytes = 1000});
+  for (const auto *k : {"update", "erase", "guard"})
+    (void)db.put({.sync = false}, to_bytes(k), to_bytes("v"));
+  allocate_recent_writes(db);
+  {
+    // Registers the range guard's prefix length: the first guard over a
+    // length is checked in the section.
+    bytecask::WritePlan first{db.snapshot()};
+    first.ensure_range_unchanged(to_bytes("r/"), to_bytes("r0"));
+    first.put(to_bytes("other"), to_bytes("v"));
+    REQUIRE(db.apply_batch({.sync = false}, std::move(first)));
+  }
+  const auto on_read_point = [&] {
+    const auto snap = db.snapshot();
+    bytecask::WritePlan plan{snap.sequence(), snap.marker()};
+    plan.ensure_unchanged(to_bytes("guard"));
+    plan.ensure_unchanged(to_bytes("never"));
+    plan.ensure_range_unchanged(to_bytes("r/"), to_bytes("r0"));
+    plan.put(to_bytes("update"), to_bytes("mine"));
+    plan.put(to_bytes("insert"), to_bytes("mine"));
+    plan.del(to_bytes("erase"));
+    return plan;
+  };
+  std::int64_t prepared = 0;
+  SECTION("unrelated writes and deletes leave it standing") {
+    const auto r = commit_after(db, on_read_point(), [&] {
+      (void)db.put({.sync = false}, to_bytes("other"), to_bytes("v"));
+      // Enough to drop the log's horizon past the plan's read: the answer
+      // was given while the log still held every delete it needed.
+      for (int i = 0; i < 40; ++i) {
+        const auto k = std::format("other{}", i);
+        (void)db.put({.sync = false}, to_bytes(k), to_bytes("v"));
+        (void)db.del({.sync = false}, to_bytes(k));
+      }
+      prepared = validation_stat(db, "prepared");
+    });
+    REQUIRE(r.has_value());
+    CHECK(validation_stat(db, "prepared") == prepared + 1);
+    CHECK(get_str(db, to_bytes("update")) == "mine");
+    CHECK(get_str(db, to_bytes("insert")) == "mine");
+    CHECK_FALSE(db.contains_key({}, to_bytes("erase")));
+  }
+  // Absent at the read point and now: only the delete says it changed.
+  SECTION("a written key put and deleted again since is a change") {
+    const auto r = commit_after(db, on_read_point(), [&] {
+      (void)db.put({.sync = false}, to_bytes("insert"), to_bytes("v"));
+      (void)db.del({.sync = false}, to_bytes("insert"));
+      prepared = validation_stat(db, "prepared");
+    });
+    REQUIRE_FALSE(r.has_value());
+    CHECK(r.error() == bytecask::PlanRefusal::Conflict);
+    CHECK(validation_stat(db, "prepared") == prepared);
+  }
+  SECTION("a range delete over a key it read is a change") {
+    const auto r = commit_after(db, on_read_point(), [&] {
+      db.del_range({.sync = false}, to_bytes("never"), to_bytes("nevers"));
+      prepared = validation_stat(db, "prepared");
+    });
+    REQUIRE_FALSE(r.has_value());
+    CHECK(r.error() == bytecask::PlanRefusal::Conflict);
+    CHECK(validation_stat(db, "prepared") == prepared);
+  }
+  CHECK(db.test_prepared_disagreements_ == 0);
+}
+
+// docs/bytecask_design.md, *File id reuse*: a location names its record only
+// while something holds the file. A plan on a read point holds no state of
+// its own; apply_batch holds the one its keys were resolved in.
+TEST_CASE("File ids: applying a plan on a read point holds the files its keys "
+          "were resolved in",
+          "[bytecask][limits][file_ids][read_sequence][concurrency]") {
+  TempDir td;
+  auto db = bytecask::DB::open(td.path / "db", {.max_file_bytes = 256});
+  seal_open_marker(db);
+  auto &ids = db.test_file_id_pool();
+  const std::string v1(300, '1');
+  const std::string v2(300, '2');
+  db.put({}, to_bytes("a"), to_bytes(v1));  // sealed in a file of its own
+  auto plan = [&] {
+    const auto snap = db.snapshot();
+    return bytecask::WritePlan{snap.sequence(), snap.marker()};
+  }();
+  plan.put(to_bytes("a"), to_bytes("3"));
+  std::uint32_t left = 0;
+  const auto r = commit_after(db, std::move(plan), [&] {
+    db.put({}, to_bytes("a"), to_bytes(v2));
+    left = ids.left();
+    REQUIRE(db.vacuum({.fragmentation_threshold = 0.0}));  // removes v1's file
+    release_old_states(db);
+    CHECK(ids.left() == left);
+  });
+  REQUIRE_FALSE(r.has_value());
+  CHECK(r.error() == bytecask::PlanRefusal::Conflict);
+  release_old_states(db);
+  CHECK(ids.left() == left + 1);
+  CHECK(get_str(db, to_bytes("a")) == v2);
+}
+
 #ifndef __EMSCRIPTEN__  // commit_as_group starts threads
 // Groups of plans with guards (absent, present, unchanged, ranges over one
 // prefix and ranges that are not), deletes and range deletes, against a model
 // that decides each outcome from the keys' live sequences and those each
-// plan's snapshot saw, counting the slots before it in its group. The
-// prepared answer and the section's must agree on every plan, and both must
-// have decided some.
+// plan's snapshot saw, counting the slots before it in its group. On a read
+// point a delete since that named a key, or a key of a range, is a change
+// too (CONTRACT.md, *Isolation is what the plan guards*). The prepared answer
+// and the section's must agree on every plan, and both must have decided
+// some.
 TEST_CASE("prepared validation: groups of guarded plans commit and conflict "
           "as the model says", "[model][prepared_validation][concurrency]") {
-  const auto [seed, prepare, two_pass] =
-      GENERATE(std::tuple{1u, true, false}, std::tuple{2u, true, false},
-               std::tuple{3u, true, true}, std::tuple{4u, false, false});
-  CAPTURE(seed, prepare, two_pass);
+  const auto [seed, prepare, two_pass, point] = GENERATE(
+      std::tuple{1u, true, false, false}, std::tuple{2u, true, false, false},
+      std::tuple{3u, true, true, false}, std::tuple{4u, false, false, false},
+      std::tuple{5u, true, false, true}, std::tuple{6u, true, false, true},
+      std::tuple{7u, false, false, true});
+  CAPTURE(seed, prepare, two_pass, point);
   TempDir td;
   auto db = bytecask::DB::open(td.path / "db");
   db.test_two_pass_ = two_pass;
@@ -16662,6 +16781,13 @@ TEST_CASE("prepared validation: groups of guarded plans commit and conflict "
     std::map<std::string, std::uint64_t> seen;
   };
   std::vector<Snap> snaps;
+  // Every delete committed: a key as the range holding only it.
+  struct Named {
+    std::string from;
+    std::string to;
+    std::uint64_t seq;
+  };
+  std::vector<Named> deletes;
   enum class Kind { kPut, kDel, kDelRange, kAbsent, kPresent, kUnchanged, kRange };
   struct Op {
     Kind kind;
@@ -16685,10 +16811,15 @@ TEST_CASE("prepared validation: groups of guarded plans commit and conflict "
     std::vector<bytecask::WritePlan> plans;
     std::vector<std::vector<Op>> ops(n);
     std::vector<std::map<std::string, std::uint64_t>> seen(n);
+    std::vector<std::uint64_t> read_at(n);
     for (std::size_t p = 0; p < n; ++p) {
       const auto i = rng() % snaps.size();
       seen[p] = std::move(snaps[i].seen);
-      plans.emplace_back(std::move(snaps[i].snap));
+      read_at[p] = snaps[i].snap.sequence();
+      if (point)
+        plans.emplace_back(read_at[p], snaps[i].snap.marker());
+      else
+        plans.emplace_back(std::move(snaps[i].snap));
       snaps.erase(snaps.begin() + static_cast<std::ptrdiff_t>(i));
       auto &plan = plans.back();
       std::set<std::string> guarded;
@@ -16759,15 +16890,23 @@ TEST_CASE("prepared validation: groups of guarded plans commit and conflict "
         return std::ranges::any_of(
             keys, [&](const std::string &k) { return live(k) != at_snap(k); });
       };
+      const auto deleted_since = [&](const std::string &f,
+                                     const std::string &t) {
+        return point && std::ranges::any_of(deletes, [&](const Named &d) {
+                 return d.seq > read_at[p] && d.from < t && f < d.to;
+               });
+      };
       const bool conflict = std::ranges::any_of(ops[p], [&](const Op &op) {
         switch (op.kind) {
         case Kind::kPut:
         case Kind::kDel:
         case Kind::kUnchanged:
-          return live(op.from) != at_snap(op.from);
+          return live(op.from) != at_snap(op.from) ||
+                 deleted_since(op.from, op.from + '\0');
         case Kind::kDelRange:
         case Kind::kRange:
-          return range_changed(op.from, op.to);
+          return range_changed(op.from, op.to) ||
+                 deleted_since(op.from, op.to);
         case Kind::kAbsent:
           return live(op.from) != 0;
         case Kind::kPresent:
@@ -16791,10 +16930,10 @@ TEST_CASE("prepared validation: groups of guarded plans commit and conflict "
           model[op.from] = {op.value, next_seq++};
         } else if (op.kind == Kind::kDel) {
           model.erase(op.from);
-          ++next_seq;
+          deletes.push_back({op.from, op.from + '\0', next_seq++});
         } else if (op.kind == Kind::kDelRange) {
           model.erase(model.lower_bound(op.from), model.lower_bound(op.to));
-          ++next_seq;
+          deletes.push_back({op.from, op.to, next_seq++});
         }
       }
       if (written > 1) ++next_seq;  // BulkEnd

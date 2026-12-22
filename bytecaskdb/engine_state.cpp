@@ -350,11 +350,12 @@ auto TransientEngineState::check_plan(const CheckedHead<KeyDir> &head,
     }
 
     // 3. Implicit W-W check on all write keys. A key the head still maps to
-    // the snapshot's record is unchanged: a location names one record, at or
-    // below the base. Asking by location reads nothing; only a key that
-    // moved, or a plan with no locations, is looked up by key. Skipped with
-    // defer_puts, set only for a plan of snapshot puts alone, whose checks
-    // apply_puts_checked makes in the descents that apply them.
+    // the record it was resolved to (WritePlan::resolve_entries) is
+    // unchanged: a location names one record, at or below the base. Asking
+    // by location reads nothing; only a key that moved, or was not resolved,
+    // is looked up by key. Skipped with defer_puts, set only for a plan of
+    // snapshot puts alone, whose checks apply_puts_checked makes in the
+    // descents that apply them.
     const auto point_change = [&](std::size_t i, const Bytes &key) {
       const std::span<const std::byte> key_span{key};
       const auto &at = plan.resolved_entry(i);
@@ -384,21 +385,29 @@ auto TransientEngineState::check_plan(const CheckedHead<KeyDir> &head,
   return Verdict::Holds;
 }
 
-void WritePlan::resolve_snapshot_entries() {
-  const auto *b = std::get_if<SnapshotBase>(&base_);
-  if (!b) return;
-  const auto &s = *b->snap.state_;
-  snap_entries_.clear();
-  snap_entries_.reserve(writes_.size());
+void WritePlan::resolve_entries(const EngineState &published) {
+  if (!has_base()) return;
+  const auto *snapshot = std::get_if<SnapshotBase>(&base_);
+  const auto &s = snapshot ? *snapshot->snap.state_ : published;
+  // The published state may be newer than a read point. An entry above it is
+  // a change since, not a location the check may take for unchanged. (Of
+  // another history: the marker refuses the plan before any location is
+  // asked.)
+  const auto newest = snapshot ? KeyDirEntry::kMaxSequence
+                               : std::get<SequenceBase>(base_).read_seq;
+  resolved_.clear();
+  resolved_.reserve(writes_.size());
   for (const auto &w : writes_) {
     std::visit(
         [&](const auto &op) {
           using T = std::decay_t<decltype(op)>;
           if constexpr (std::is_same_v<T, PointPut> ||
                         std::is_same_v<T, PointDel>) {
-            snap_entries_.push_back(kd_get(s.key_dir, op.key, s.kd_ctx()));
+            auto entry = kd_get(s.key_dir, op.key, s.kd_ctx());
+            if (entry && entry->sequence() > newest) entry.reset();
+            resolved_.push_back(entry);
           } else {
-            snap_entries_.emplace_back();
+            resolved_.emplace_back();
           }
         },
         w);
@@ -456,7 +465,6 @@ void WritePlan::prepare_validation(const EngineState &p,
   // section's answer (settle_unappended). A range delete changes keys the
   // table cannot name.
   if (writes_.empty() || has_range_delete()) return;
-  if (std::holds_alternative<SequenceBase>(base_)) return;
   // The same check the section makes, deferring the same writes to the
   // descents that apply them.
   const auto defer = TransientEngineState::can_apply_puts_checked(*this);
@@ -532,7 +540,7 @@ void WritePlan::prepare_paths(const EngineState &head,
 
 auto WritePlan::snapshot_entry(std::size_t i, BytesView key) const
     -> std::optional<KeyDirEntry> {
-  if (i < snap_entries_.size()) return snap_entries_[i];
+  if (i < resolved_.size()) return resolved_[i];
   const auto &s = *std::get<SnapshotBase>(base_).snap.state_;
   return kd_get(s.key_dir, key, s.kd_ctx());
 }
@@ -700,7 +708,7 @@ auto TransientEngineState::can_apply_puts_checked(const WritePlan &plan)
   } else {
     if (!std::holds_alternative<WritePlan::SnapshotBase>(plan.base_) ||
         plan.writes_.empty() ||
-        plan.snap_entries_.size() != plan.writes_.size())
+        plan.resolved_.size() != plan.writes_.size())
       return false;
     return std::ranges::all_of(plan.writes_, [](const WritePlan::WriteOp &w) {
       return std::holds_alternative<WritePlan::PointPut>(w);

@@ -386,7 +386,7 @@ auto DB::apply_batch(WriteOptions opts, WritePlan plan)
 #ifdef BYTECASK_TESTING
   if (!test_resolve_by_key_)
 #endif
-    slot.plan.resolve_snapshot_entries();
+    slot.plan.resolve_entries(*published);
   {
     // One head for the paths and the validation, and the generation read
     // before it: a head the engine goes back from later carries the old

@@ -127,7 +127,7 @@ public:
 
 private:
   std::optional<std::uint64_t> read_seq_;
-  std::optional<Snapshot> snap_;           // only until resolve_snapshot_entries
+  std::optional<Snapshot> snap_;           // only until resolve_entries
   std::vector<WriteOp> writes_;            // PointPut | PointDel | RangeDel
   std::map<Bytes, KeyGuard> guards_;       // one precondition per key
   std::vector<RangeGuard> range_guards_;
@@ -172,7 +172,7 @@ Writes and point guards are stored separately: writes in a vector, in the order 
 
 ### Conflict check
 
-Before the plan joins a batch, `apply_batch` looks up each written key in the plan's snapshot, if it was built from one, on the caller's thread (`WritePlan::resolve_snapshot_entries`). The check runs in the write path's serial section under `write_mu_`, against the prepared head: every write already accepted, including those whose `fdatasync` is still in flight. Plans in one batch are checked one after another, so each sees the writes of the plans before it.
+Before the plan joins a batch, `apply_batch` looks up each written key on the caller's thread (`WritePlan::resolve_entries`): in the plan's snapshot, or for a plan on a read point in the published state. The check runs in the write path's serial section under `write_mu_`, against the prepared head: every write already accepted, including those whose `fdatasync` is still in flight. Plans in one batch are checked one after another, so each sees the writes of the plans before it.
 
 ```
 // Under write_mu_. "head" is the prepared state. What changed(K) and

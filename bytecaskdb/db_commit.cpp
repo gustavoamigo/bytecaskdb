@@ -74,8 +74,10 @@ auto DB::execute_slot(TransientEngineState &t, EngineSlot &slot,
 #ifdef BYTECASK_TESTING
   if (prepared) {
     std::uint64_t ignored = 0;
-    if (t.validate_preconditions(slot.plan, deletes_, ignored, checked) !=
-        Verdict::Holds)
+    // TooOld is no disagreement: the log may have dropped, since, a delete it
+    // still held when the answer was prepared.
+    if (t.validate_preconditions(slot.plan, deletes_, ignored, checked) ==
+        Verdict::Conflict)
       test_prepared_disagreements_.fetch_add(1, std::memory_order_relaxed);
   }
 #endif

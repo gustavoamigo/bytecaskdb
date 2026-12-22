@@ -2447,22 +2447,26 @@ private:
     g.precondition = pre;
   }
 
-  // Looks up each point write's key in the snapshot, on the caller's
-  // thread, before the plan joins a batch: under the write lock the check
-  // and the update then find the key by the location found here, without
-  // reading its record (docs/unsynced_commit_design.md, D3). A plan without
-  // a snapshot has nothing to resolve and goes by key.
-  void resolve_snapshot_entries();
+  // Looks up each point write's key on the caller's thread, before the plan
+  // joins a batch: under the write lock the check and the update then find
+  // the key by the location found here, without reading its record
+  // (docs/unsynced_commit_design.md, D3). A snapshot plan looks in its
+  // snapshot; a plan on a read point, which holds no state, in `published`,
+  // where it takes an entry at or below the read point only. A location names
+  // its record only while something holds the file (file ids are reused), so
+  // the caller holds `published` until the plan is applied. A plan without a
+  // base has nothing to resolve and goes by key.
+  void resolve_entries(const EngineState &published);
   // The snapshot's entry for write i: resolved earlier, or looked up now.
   // Only for a plan built from a snapshot.
   [[nodiscard]] auto snapshot_entry(std::size_t i, BytesView key) const
       -> std::optional<KeyDirEntry>;
-  // The resolved snapshot entry for write i, if resolution ran and the key
-  // was present: the location the check, an update or an erase can go by.
+  // The entry write i was resolved to, if resolution ran and found the key:
+  // the location the check, an update or an erase can go by.
   [[nodiscard]] auto resolved_entry(std::size_t i) const
       -> const std::optional<KeyDirEntry> & {
     static const std::optional<KeyDirEntry> kNone;
-    return i < snap_entries_.size() ? snap_entries_[i] : kNone;
+    return i < resolved_.size() ? resolved_[i] : kNone;
   }
 
   // Finds, in `head`, where each point write's key goes, on the caller's
@@ -2482,9 +2486,11 @@ private:
   // holds without a check. A range guard is probed by a prefix every key in
   // its range starts with (probe_prefix_length). A plan with no writes or a
   // range delete, a range guard whose keys share no prefix, or an answer
-  // other than "holds" is left for the section to validate, and so is a
-  // plan on a read point. An answer that read something has the table
-  // allocated here, outside the lock. `deletes` answers for a read point.
+  // other than "holds" is left for the section to validate. An answer that
+  // read something has the table allocated here, outside the lock. `deletes`
+  // answers for a read point: every group in a head was recorded there before
+  // the head was installed, and what it drops later cannot unsettle an answer
+  // it gave.
   void prepare_validation(const EngineState &p, std::uint64_t generation,
                           RecentWrites &recent, const DeleteLog &deletes);
   // Calls f(key) for each point write's key, in order.
@@ -2521,8 +2527,8 @@ private:
   std::vector<WriteOp> writes_;
   std::map<Bytes, KeyGuard> guards_;
   std::vector<RangeGuard> range_guards_;
-  // Parallel to writes_ once resolve_snapshot_entries ran; empty otherwise.
-  std::vector<std::optional<KeyDirEntry>> snap_entries_;
+  // Parallel to writes_ once resolve_entries ran; empty otherwise.
+  std::vector<std::optional<KeyDirEntry>> resolved_;
   // Parallel to writes_ once prepare_paths ran; empty otherwise.
   std::vector<PreparedPath> paths_;
   std::uint64_t paths_generation_{0};
