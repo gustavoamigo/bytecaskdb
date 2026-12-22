@@ -24,6 +24,7 @@
 #include <vector>
 
 import bytecask;
+import bytecask.util;
 
 namespace {
 
@@ -273,6 +274,50 @@ TEST_CASE("staged removals: a group is logged in sequence order, not key order",
   CHECK(log.removed(b("a"), 20, 100) == true);
 }
 
+TEST_CASE("point removals: a key is told from another with its hash",
+          "[delete_log]") {
+  // The table finds a delete by the key's hash; the key decides.
+  bytecask::PointRemovals points;
+  CHECK(points.empty());
+  CHECK_FALSE(points.removed(b("k"), 0, 100));
+  points.push({std::byte{'j'}}, bytecask::key_hash(b("k")), 10);
+  CHECK_FALSE(points.removed(b("k"), 0, 100));
+  points.push({std::byte{'k'}}, bytecask::key_hash(b("k")), 20);
+  CHECK(points.removed(b("k"), 0, 100));
+  CHECK_FALSE(points.removed(b("k"), 0, 20));
+}
+
+TEST_CASE("point removals: a range query finds the one delete it covers, at any place in the list",
+          "[delete_log]") {
+  // Keys in an order unlike their sequence order, across several blocks,
+  // with the oldest part of a block dropped.
+  constexpr std::uint64_t kCount = 1000;
+  const auto name = [](std::uint64_t seq) {
+    return std::format("k{:04d}", seq * 7919 % 10'000);
+  };
+  bytecask::PointRemovals points;
+  for (std::uint64_t seq = 1; seq <= kCount; ++seq) {
+    const auto k = name(seq);
+    points.push({b(k).begin(), b(k).end()}, bytecask::key_hash(b(k)), seq);
+  }
+  constexpr std::uint64_t kDropped = 200;
+  for (std::uint64_t i = 1; i <= kDropped; ++i) {
+    CHECK(points.oldest_seq() == i);
+    const auto k = name(i);
+    CHECK(std::ranges::equal(points.pop_oldest(), b(k)));
+  }
+  for (std::uint64_t seq = 1; seq <= kCount; ++seq) {
+    const auto from = name(seq);
+    const auto to = from + "~";
+    INFO(seq);
+    const auto held = seq > kDropped;
+    CHECK(points.removed(b(from), 0, kCount + 1) == held);
+    CHECK(points.removed_in(b(from), b(to), 0, kCount + 1) == held);
+    CHECK_FALSE(points.removed_in(b(from), b(to), seq, kCount + 1));
+    CHECK_FALSE(points.removed_in(b(from), b(to), 0, seq));
+  }
+}
+
 TEST_CASE("range segments: a stamp covers its keys and replaces older stamps where it lies",
           "[delete_log]") {
   bytecask::RangeSegments segs;
@@ -344,19 +389,25 @@ TEST_CASE("delete log: answers like a list of every delete, whatever the budget"
     return d.to.empty() ? from <= d.from && d.from < to
                         : d.from < to && from < d.to;
   };
-  const auto budget = GENERATE(std::size_t{300}, std::size_t{2000}, kBig);
+  // The budgets hold from two or three deletes to several full blocks of
+  // point deletes (PointRemovals), so blocks fill, are dropped in part, and
+  // their ring wraps.
+  const auto budget = GENERATE(std::size_t{300}, std::size_t{2000},
+                               std::size_t{40'000}, kBig);
   std::mt19937_64 rng{budget};
   const auto pick = [&] {
-    return std::string{keys[std::uniform_int_distribution<std::size_t>{
+    std::string k{keys[std::uniform_int_distribution<std::size_t>{
         0, keys.size() - 1}(rng)]};
+    if (rng() % 2 == 0) k += static_cast<char>('0' + rng() % 10);
+    return k;
   };
   bytecask::DeleteLog log{budget};
   std::vector<Delete> all;
   std::vector<std::uint64_t> boundaries;  // each group's next sequence
   std::uint64_t seq = 0;
   std::uint64_t last_gap = 0;  // the newest sequence no group recorded
-  for (int group = 0; group < 400; ++group) {
-    if (rng() % 10 == 0) {
+  for (int group = 0; group < 1500; ++group) {
+    if (rng() % 300 == 0) {
       // Sequences assigned elsewhere (an ingest, a marker): the log never
       // sees them, and cannot answer across them.
       seq += std::uniform_int_distribution<std::uint64_t>{1, 3}(rng);

@@ -13,12 +13,14 @@
 // for every key it names, present or not: a `del_range` costs one entry
 // whatever it covers.
 //
-// Lookups cost the deletes that matter to the key or range asked about:
-// point deletes are indexed by (key, sequence), range deletes by a map of
+// Every delete is logged under the DB's write lock, so logging one and
+// dropping the oldest search nothing: point deletes sit in a ring in sequence
+// order, found by a hash of the key, and in sorted blocks for range queries
+// (PointRemovals). Range deletes, which are rare, are indexed by a map of
 // disjoint key segments each stamped with the latest range delete that
-// covered it (RangeSegments). A queue per kind keeps sequence order for
-// dropping the oldest, and, for ranges, for the rare query against a state
-// older than the newest range delete over a key (the `below` bound).
+// covered it (RangeSegments), plus a queue in sequence order for dropping the
+// oldest and for the rare query against a state older than the newest range
+// delete over a key (the `below` bound).
 //
 // The log trusts only the sequences it was handed. Every write group calls
 // record() with its sequence range, deletes or not. A sequence the log never
@@ -44,15 +46,17 @@ module;
 #include <cstdint>
 #include <deque>
 #include <iterator>
+#include <limits>
 #include <map>
 #include <mutex>
+#include <numeric>
 #include <optional>
-#include <set>
 #include <span>
-#include <tuple>
+#include <utility>
 #include <vector>
 
 export module bytecask.delete_log;
+import bytecask.util;
 
 namespace bytecask {
 
@@ -200,6 +204,201 @@ private:
   std::size_t bytes_{0};
 };
 
+// Point deletes in sequence order, oldest first. push() and pop_oldest()
+// touch a fixed number of places whatever the size, apart from the doubling
+// that amortises to one move per push, and the sort of each block of kBlock
+// as it fills.
+//
+// A delete's id is its position since the first one pushed; its slot is
+// id mod the capacity, a power of two.
+//  - By key: a hash table of chains, newest first, linked by id. A chain
+//    ends at the first id already dropped, so dropping the oldest unlinks
+//    nothing, and at the first sequence at or below the one asked about, so a
+//    lookup walks only what is newer.
+//  - By key range: each full block of kBlock ids carries its order by key.
+//    A range query searches the blocks newer than the sequence asked about,
+//    and scans the two that are partial (being filled, or being dropped).
+export class PointRemovals {
+public:
+  // seq is above every sequence pushed before. On failure nothing changed.
+  void push(LogBytes key, std::uint64_t hash, std::uint64_t seq) {
+    if (size() == slots_.size()) grow();
+    auto &s = slots_[at(end_)];
+    s.key = std::move(key);
+    s.hash = hash;
+    s.seq = seq;
+    link(end_);
+    ++end_;
+    if (end_ % kBlock == 0 && live(end_ - kBlock)) sort_block(end_ - kBlock);
+  }
+
+  // Drops the oldest delete and returns its key. Not empty.
+  auto pop_oldest() noexcept -> LogBytes {
+    return std::exchange(slots_[at(begin_++)].key, LogBytes{});
+  }
+
+  [[nodiscard]] auto empty() const noexcept -> bool { return begin_ == end_; }
+  [[nodiscard]] auto oldest_seq() const noexcept -> std::uint64_t {
+    return slots_[at(begin_)].seq;
+  }
+
+  // Whether a delete above read_seq and below `below` named key.
+  [[nodiscard]] auto removed(ByteView key, std::uint64_t read_seq,
+                             std::uint64_t below) const -> bool {
+    if (empty()) return false;
+    const auto hash = key_hash(key);
+    for (auto next = heads_[hash & mask()]; next > begin_;) {
+      const auto &s = slots_[at(next - 1)];
+      if (s.seq <= read_seq) return false;
+      if (s.hash == hash && s.seq < below && std::ranges::equal(s.key, key))
+        return true;
+      next = s.older;
+    }
+    return false;
+  }
+
+  // Whether such a delete named a key in [from, to).
+  [[nodiscard]] auto removed_in(ByteView from, ByteView to,
+                                std::uint64_t read_seq,
+                                std::uint64_t below) const -> bool {
+    for (auto end = end_; end > begin_;) {
+      if (slots_[at(end - 1)].seq <= read_seq) return false;
+      const auto start = (end - 1) / kBlock * kBlock;
+      const auto found = end - start == kBlock && live(start)
+                             ? block_has(start, from, to, read_seq, below)
+                             : scan_has(std::max(start, begin_), end, from, to,
+                                        read_seq, below);
+      if (found) return true;
+      end = start;
+    }
+    return false;
+  }
+
+  // Calls f(key, hash, seq) for each delete, oldest first, handing over its
+  // key, and leaves the list empty. If f throws, the rest is dropped too.
+  template <typename F> void drain(F &&f) {
+    auto taken = std::exchange(*this, PointRemovals{});
+    for (auto id = taken.begin_; id < taken.end_; ++id) {
+      auto &s = taken.slots_[taken.at(id)];
+      f(s.key, s.hash, s.seq);
+    }
+  }
+
+  // Frees every delete and the memory that held them.
+  void clear() noexcept { *this = PointRemovals{}; }
+
+  // The cost of a delete beyond its key's bytes, for the log's budget: its
+  // slot, chain head and place in a block, with room for the capacity being
+  // a power of two.
+  static constexpr std::size_t kEntryBytes = 96;
+
+private:
+  static constexpr std::uint64_t kBlock = 128;
+
+  struct Slot {
+    LogBytes key;
+    std::uint64_t hash{0};
+    std::uint64_t seq{0};
+    std::uint64_t older{0};  // the chain's next id + 1; 0 at its end
+  };
+
+  [[nodiscard]] auto size() const noexcept -> std::uint64_t {
+    return end_ - begin_;
+  }
+  [[nodiscard]] auto mask() const noexcept -> std::uint64_t {
+    return slots_.size() - 1;
+  }
+  [[nodiscard]] auto at(std::uint64_t id) const noexcept -> std::size_t {
+    return static_cast<std::size_t>(id & mask());
+  }
+  [[nodiscard]] auto live(std::uint64_t id) const noexcept -> bool {
+    return id >= begin_;
+  }
+
+  void link(std::uint64_t id) noexcept {
+    auto &s = slots_[at(id)];
+    s.older = std::exchange(heads_[s.hash & mask()], id + 1);
+  }
+
+  void sort_block(std::uint64_t start) noexcept {
+    const auto first = order_.begin() + static_cast<std::ptrdiff_t>(at(start));
+    const auto last = first + static_cast<std::ptrdiff_t>(kBlock);
+    std::iota(first, last, std::uint8_t{0});
+    // Equal keys keep any order: a query looks at each.
+    std::sort(first, last, [&](std::uint8_t a, std::uint8_t b) {
+      return byte_less(slots_[at(start + a)].key, slots_[at(start + b)].key);
+    });
+  }
+
+  [[nodiscard]] static auto matches(const Slot &s, std::uint64_t read_seq,
+                                    std::uint64_t below) noexcept -> bool {
+    return s.seq > read_seq && s.seq < below;
+  }
+
+  // A full block whose ids are all live, by its order.
+  [[nodiscard]] auto block_has(std::uint64_t start, ByteView from, ByteView to,
+                               std::uint64_t read_seq,
+                               std::uint64_t below) const -> bool {
+    const auto slot = [&](std::uint8_t i) -> const Slot & {
+      return slots_[at(start + i)];
+    };
+    const auto order = std::span{order_}.subspan(at(start), kBlock);
+    auto it = std::ranges::lower_bound(
+        order, from, byte_less,
+        [&](std::uint8_t i) { return ByteView{slot(i).key}; });
+    for (; it != order.end(); ++it) {
+      const auto &s = slot(*it);
+      if (!byte_less(s.key, to)) return false;
+      if (matches(s, read_seq, below)) return true;
+    }
+    return false;
+  }
+
+  [[nodiscard]] auto scan_has(std::uint64_t first, std::uint64_t end,
+                              ByteView from, ByteView to,
+                              std::uint64_t read_seq,
+                              std::uint64_t below) const -> bool {
+    for (auto id = first; id < end; ++id) {
+      const auto &s = slots_[at(id)];
+      if (matches(s, read_seq, below) && key_in_range(s.key, from, to))
+        return true;
+    }
+    return false;
+  }
+
+  // Doubles the capacity. Allocates everything before it moves anything.
+  void grow() {
+    static_assert(kBlock <= std::size_t{1} << 8);  // order_ holds offsets
+    PointRemovals next;
+    const auto capacity = std::max(kMinCapacity, slots_.size() * 2);
+    next.slots_.resize(capacity);
+    next.heads_.resize(capacity);
+    if (capacity >= kBlock) next.order_.resize(capacity);
+    next.begin_ = begin_;
+    next.end_ = end_;
+    for (auto id = begin_; id < end_; ++id) {
+      next.slots_[next.at(id)] = std::move(slots_[at(id)]);
+      next.link(id);
+    }
+    for (auto start = (begin_ + kBlock - 1) / kBlock * kBlock;
+         start + kBlock <= end_; start += kBlock) {
+      std::copy_n(order_.begin() + static_cast<std::ptrdiff_t>(at(start)),
+                  kBlock,
+                  next.order_.begin() +
+                      static_cast<std::ptrdiff_t>(next.at(start)));
+    }
+    *this = std::move(next);
+  }
+
+  static constexpr std::size_t kMinCapacity = 16;
+
+  std::vector<Slot> slots_;
+  std::vector<std::uint64_t> heads_;  // by hash: the newest id + 1; 0 for none
+  std::vector<std::uint8_t> order_;   // each full block's offsets, by key
+  std::uint64_t begin_{0};            // the oldest id held
+  std::uint64_t end_{0};              // the next id
+};
+
 export class DeleteLog;
 
 // The deletes one group's slots applied so far, indexed for the checks of
@@ -210,7 +409,7 @@ export class DeleteLog;
 export class StagedRemovals {
 public:
   void add_key(ByteView key, std::uint64_t seq) {
-    keys_.insert_or_assign(LogBytes{key.begin(), key.end()}, seq);
+    keys_.push(LogBytes{key.begin(), key.end()}, key_hash(key), seq);
     last_seq_ = seq;
   }
   void add_range(ByteView from, ByteView to, std::uint64_t seq) {
@@ -223,24 +422,21 @@ public:
 
   // Whether a staged delete names key.
   [[nodiscard]] auto removes(ByteView key) const -> bool {
-    if (keys_.contains(key)) return true;
+    if (keys_.removed(key, 0, kNoBound)) return true;
     return segments_.latest_at(key) != 0;
   }
 
   // Whether a staged delete names a key in [from, to).
   [[nodiscard]] auto removes_any_in(ByteView from, ByteView to) const -> bool {
-    const auto it = keys_.lower_bound(from);
-    if (it != keys_.end() && byte_less(it->first, to)) return true;
+    if (keys_.removed_in(from, to, 0, kNoBound)) return true;
     return segments_.any_overlapping(from, to,
                                      [](std::uint64_t) { return true; });
   }
 
 private:
   friend class DeleteLog;
-  // Each key's latest staged delete: an earlier one in the same group adds
-  // nothing, since a state the log is checked against holds the whole group
-  // or none of it.
-  std::map<LogBytes, std::uint64_t, ByteLess> keys_;
+  static constexpr auto kNoBound = std::numeric_limits<std::uint64_t>::max();
+  PointRemovals keys_;
   std::vector<RangeRemoval> ranges_;  // ascending sequence, for the log
   RangeSegments segments_;            // ranges_, for lookups
   std::uint64_t last_seq_{0};         // 0: nothing staged
@@ -290,7 +486,7 @@ public:
                              std::uint64_t below) const -> std::optional<bool> {
     std::lock_guard<std::mutex> lk{mu_};
     if (!answers_locked(read_seq, below)) return std::nullopt;
-    if (key_removed_locked(key, read_seq, below)) return true;
+    if (keys_.removed(key, read_seq, below)) return true;
     // The key's latest range delete answers alone unless it is at or above
     // `below`; then an earlier one may still fall in the window.
     const auto latest = segments_.latest_at(key);
@@ -301,19 +497,14 @@ public:
   }
 
   // Whether a delete above read_seq and below `below` named a key in
-  // [from, to); nullopt below the horizon, as for removed(). The cost is the
-  // deletes logged inside the range, not every delete since read_seq.
+  // [from, to); nullopt below the horizon, as for removed().
   [[nodiscard]] auto removed_in(ByteView from, ByteView to,
                                 std::uint64_t read_seq,
                                 std::uint64_t below) const
       -> std::optional<bool> {
     std::lock_guard<std::mutex> lk{mu_};
     if (!answers_locked(read_seq, below)) return std::nullopt;
-    for (auto it = by_key_.lower_bound(KeyProbe{from, 0}); it != by_key_.end();
-         ++it) {
-      if (!byte_less(*it->key, to)) break;
-      if (it->seq > read_seq && it->seq < below) return true;
-    }
+    if (keys_.removed_in(from, to, read_seq, below)) return true;
     auto range_past_below = false;
     const auto in_window = [&](std::uint64_t seq) {
       if (seq >= below) {
@@ -344,45 +535,8 @@ public:
   }
 
 private:
-  // Each logged key and how many of the logged point deletes name it.
-  using Keys = std::map<LogBytes, std::uint64_t, ByteLess>;
-  // One point delete, by (key, sequence): the key's bytes live in keys_.
-  struct KeySeq {
-    const LogBytes *key;
-    std::uint64_t seq;
-  };
-  struct KeyProbe {
-    ByteView key;
-    std::uint64_t seq;
-  };
-  struct KeySeqLess {
-    using is_transparent = void;
-    static auto parts(const KeySeq &k) -> std::pair<ByteView, std::uint64_t> {
-      return {*k.key, k.seq};
-    }
-    static auto parts(const KeyProbe &k) -> std::pair<ByteView, std::uint64_t> {
-      return {k.key, k.seq};
-    }
-    template <typename A, typename B>
-    auto operator()(const A &a, const B &b) const -> bool {
-      const auto [ak, as] = parts(a);
-      const auto [bk, bs] = parts(b);
-      if (byte_less(ak, bk)) return true;
-      if (byte_less(bk, ak)) return false;
-      return as < bs;
-    }
-  };
-  struct KeyRemoval {
-    std::uint64_t seq;
-    Keys::iterator key;  // map iterators stay valid until their node is erased
-  };
-
-  // Rough cost of each record beyond its key or bound bytes, for the
-  // max_bytes budget: a key's map node; a point delete's index node and
-  // queue slot; a range's queue slot. A range's segments are counted by
-  // RangeSegments.
-  static constexpr std::size_t kNodeBytes = 64;
-  static constexpr std::size_t kKeyRemovalBytes = 64;
+  // Rough cost of a range delete beyond its bounds, for the max_bytes budget:
+  // its queue slot. Its segments are counted by RangeSegments.
   static constexpr std::size_t kRangeBytes = 64;
 
   [[nodiscard]] auto bytes_locked() const noexcept -> std::size_t {
@@ -400,39 +554,18 @@ private:
   }
 
   void record_locked(StagedRemovals &staged) {
-    // The group's point deletes join order_ in sequence order; the staged map
-    // holds them in key order. Each staged node moves into keys_, so a key
-    // is copied once per delete, when it is staged.
-    std::vector<KeyRemoval> group;
-    group.reserve(staged.keys_.size());
-    while (!staged.keys_.empty()) {
-      auto node = staged.keys_.extract(staged.keys_.begin());
-      const auto seq = node.mapped();
-      const auto key_bytes = node.key().size();
-      node.mapped() = 0;
-      const auto placed = keys_.insert(std::move(node));
-      if (placed.inserted) bytes_ += key_bytes + kNodeBytes;
-      ++placed.position->second;
-      by_key_.insert(KeySeq{&placed.position->first, seq});
-      group.push_back({seq, placed.position});
-      bytes_ += kKeyRemovalBytes;
-    }
-    std::ranges::sort(group, {}, &KeyRemoval::seq);
-    order_.insert(order_.end(), group.begin(), group.end());
+    // Each staged key moves into the log: it is copied once, when staged.
+    staged.keys_.drain([&](LogBytes &key, std::uint64_t hash,
+                           std::uint64_t seq) {
+      const auto size = key.size();
+      keys_.push(std::move(key), hash, seq);
+      bytes_ += size + PointRemovals::kEntryBytes;
+    });
     for (auto &r : staged.ranges_) {
       segments_.stamp(r.from, r.to, r.seq);
       bytes_ += r.from.size() + r.to.size() + kRangeBytes;
       ranges_.push_back(std::move(r));
     }
-  }
-
-  // The key's first logged delete above read_seq answers: it is the only
-  // one that can fall in (read_seq, below).
-  auto key_removed_locked(ByteView key, std::uint64_t read_seq,
-                          std::uint64_t below) const -> bool {
-    const auto it = by_key_.upper_bound(KeyProbe{key, read_seq});
-    if (it == by_key_.end()) return false;
-    return std::ranges::equal(*it->key, key) && it->seq < below;
   }
 
   // Walks the range deletes in (read_seq, below), newest first: only for a
@@ -455,9 +588,9 @@ private:
   void drop_oldest_locked() noexcept {
     if (ranges_.empty()) {
       drop_oldest_key_locked();
-    } else if (order_.empty()) {
+    } else if (keys_.empty()) {
       drop_oldest_range_locked();
-    } else if (order_.front().seq < ranges_.front().seq) {
+    } else if (keys_.oldest_seq() < ranges_.front().seq) {
       drop_oldest_key_locked();
     } else {
       drop_oldest_range_locked();
@@ -465,15 +598,8 @@ private:
   }
 
   void drop_oldest_key_locked() noexcept {
-    const auto r = order_.front();
-    order_.pop_front();
-    by_key_.erase(by_key_.find(KeySeq{&r.key->first, r.seq}));
-    bytes_ -= kKeyRemovalBytes;
-    horizon_ = std::max(horizon_, r.seq);
-    if (--r.key->second == 0) {
-      bytes_ -= r.key->first.size() + kNodeBytes;
-      keys_.erase(r.key);
-    }
+    horizon_ = std::max(horizon_, keys_.oldest_seq());
+    bytes_ -= keys_.pop_oldest().size() + PointRemovals::kEntryBytes;
   }
 
   void drop_oldest_range_locked() noexcept {
@@ -485,8 +611,6 @@ private:
   }
 
   void clear_locked(std::uint64_t latest) noexcept {
-    order_.clear();
-    by_key_.clear();
     keys_.clear();
     ranges_.clear();
     segments_.clear();
@@ -501,13 +625,7 @@ private:
   // The last sequence of the unbroken run record() was handed; 0 before the
   // first group.
   std::uint64_t recorded_through_{0};
-  // Each logged key, owning its bytes.
-  Keys keys_;
-  // Every point delete by (key, sequence), for lookups by key or key range.
-  std::set<KeySeq, KeySeqLess> by_key_;
-  // Every point delete in sequence order, for dropping the oldest; several
-  // may name one key.
-  std::deque<KeyRemoval> order_;
+  PointRemovals keys_;
   // Every range delete in sequence order, for dropping the oldest.
   std::deque<RangeRemoval> ranges_;
   // ranges_ as segments, for lookups.

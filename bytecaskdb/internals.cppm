@@ -423,13 +423,6 @@ export [[nodiscard]] inline auto probe_prefix_length(
   return best != 0 ? best : longest;
 }
 
-// A key's hash for RecentWrites.
-export [[nodiscard]] inline auto key_hash(std::span<const std::byte> key) noexcept
-    -> std::uint64_t {
-  return std::hash<std::string_view>{}(
-      std::string_view{reinterpret_cast<const char *>(key.data()), key.size()});
-}
-
 // ---------------------------------------------------------------------------
 // RecentWrites — which keys the head has written since a given sequence, as
 // far as a fixed table can tell. A slot per key hash holds the highest

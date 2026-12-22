@@ -11,6 +11,7 @@ module;
 #include <cstdlib>
 #include <crc32c/crc32c.h>
 #include <format>
+#include <functional>
 #include <span>
 #include <stdexcept>
 #include <string_view>
@@ -31,6 +32,14 @@ constexpr auto narrow(From value) -> To {
     throw std::runtime_error{"narrowing conversion out of range"};
   }
   return static_cast<To>(value);
+}
+
+// A key's hash for the in-memory tables that find a key by it
+// (RecentWrites, PointRemovals). Not stable across builds: never stored.
+export [[nodiscard]] inline auto key_hash(std::span<const std::byte> key) noexcept
+    -> std::uint64_t {
+  return std::hash<std::string_view>{}(
+      std::string_view{reinterpret_cast<const char *>(key.data()), key.size()});
 }
 
 // Unrecoverable invariant violation: prints msg to stderr and aborts.
