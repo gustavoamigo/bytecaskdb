@@ -203,7 +203,7 @@ public:
                              const std::optional<KeyDirEntry> &cur,
                              std::size_t /*write_index*/) const -> Change {
     if (cur) return change_if(cur->sequence() > read_seq_);
-    if (head_.staged && head_.staged->removes(key)) return Change::Changed;
+    if (head_.staged.removes(key)) return Change::Changed;
     return change_of(deletes_.removed(key, read_seq_, head_.base_seq));
   }
 
@@ -224,7 +224,7 @@ public:
     // no entry to carry a sequence, so a retry has to see the head's latest.
     // rests_on is set only on Changed, as SnapshotCheck sets it.
     const auto change =
-        head_.staged && head_.staged->removes_any_in(from, to)
+        head_.staged.removes_any_in(from, to)
             ? Change::Changed
             : change_of(deletes_.removed_in(from, to, read_seq_,
                                             head_.base_seq));
@@ -243,7 +243,7 @@ auto TransientEngineState::validate_preconditions(
     const WritePlan &plan, const DeleteLog &deletes, std::uint64_t &rests_on,
     bool defer_puts) const -> Verdict {
   const CheckedHead<KeyDirTransient> head{
-      key_dir_, kd_ctx(), next_seq_, change_markers_.get(), &removed_,
+      key_dir_, kd_ctx(), next_seq_, change_markers_.get(), removed_,
       base_seq_};
   return check_preconditions(head, plan, deletes, rests_on, defer_puts);
 }
@@ -492,8 +492,11 @@ void WritePlan::prepare_validation(const EngineState &p,
                         narrow<std::uint32_t>(len)});
   }
   std::uint64_t ignored = 0;
+  // A published state stages nothing: its deletes are all in the log. An
+  // empty set allocates nothing.
+  const StagedRemovals none_staged;
   const TransientEngineState::CheckedHead<KeyDirTree> head{
-      p.key_dir, p.kd_ctx(), p.next_seq, p.change_markers.get(), nullptr,
+      p.key_dir, p.kd_ctx(), p.next_seq, p.change_markers.get(), none_staged,
       p.next_seq};
   if (TransientEngineState::check_preconditions(head, *this, deletes, ignored,
                                                 defer) !=

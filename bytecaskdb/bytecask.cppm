@@ -804,9 +804,10 @@ private:
     KeyDirCtx ctx;
     std::uint64_t next_seq;
     const std::vector<ChangeMarker> *change_markers;
-    // The deletes a transient staged since base_seq; null for a head, whose
-    // deletes are all in the DeleteLog. base_seq is next_seq there.
-    const StagedRemovals *staged;
+    // The deletes a transient staged since base_seq; an empty set for a
+    // head, whose deletes are all in the DeleteLog. base_seq is next_seq
+    // there.
+    const StagedRemovals &staged;
     std::uint64_t base_seq;
   };
   // What changed since a plan's base, one class per base (engine_state.cpp).
