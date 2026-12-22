@@ -16,7 +16,11 @@
 //   commit_probe <dir> <threads> <seconds> [key=value ...]
 //
 // Keys (defaults): keys=2000000 reads=10 updates=10 inserts=12 vsize=120
-// spin_us=300 sleep_us=300 file_mb=64 sync_ms=1000 warm_s=2 pool_mb=4096.
+// spin_us=300 sleep_us=300 file_mb=64 sync_ms=1000 warm_s=2 pool_mb=4096
+// dels=0 point=0.
+// dels: each transaction also deletes that many of the oldest rows its thread
+// inserted. point=1 commits each plan on the snapshot's read point (its
+// sequence and marker) instead of on the snapshot.
 // With spin_us=0 sleep_us=0 reads=0 inserts=0 updates=1 it measures a bare
 // unsynced write, where a lone writer's commit latency dominates.
 //
@@ -82,6 +86,8 @@ auto main(int argc, char **argv) -> int {
   const auto reads = arg(kv, "reads", 10);
   const auto updates = arg(kv, "updates", 10);
   const auto inserts = arg(kv, "inserts", 12);
+  const auto dels = arg(kv, "dels", 0);
+  const bool point = arg(kv, "point", 0) != 0;
   const auto vsize = static_cast<std::size_t>(arg(kv, "vsize", 120));
   const auto spin_us = arg(kv, "spin_us", 300);
   const auto sleep_us = arg(kv, "sleep_us", 300);
@@ -120,6 +126,7 @@ auto main(int argc, char **argv) -> int {
       std::mt19937_64 rng(static_cast<std::uint64_t>(t) * 7919 + 1);
       std::uniform_int_distribution<std::uint64_t> pick(0, keys - 1);
       std::uint64_t next_insert = 0;
+      std::uint64_t next_delete = 0;
       bytecask::Bytes out;
       const bytecask::ReadOptions ro{.verify_checksums = false};
       while (!stop.load(std::memory_order_relaxed)) {
@@ -127,10 +134,13 @@ auto main(int argc, char **argv) -> int {
         if (sleep_us > 0) std::this_thread::sleep_for(std::chrono::microseconds(sleep_us));
         auto snap = db.snapshot();
         for (long r = 0; r < reads; ++r) (void)snap.get(ro, as_view(key_of(pick(rng))), out);
-        bytecask::WritePlan plan{std::move(snap)};
+        auto plan = point ? bytecask::WritePlan{snap.sequence(), snap.marker()}
+                          : bytecask::WritePlan{std::move(snap)};
         for (long u = 0; u < updates; ++u) plan.put(as_view(key_of(pick(rng))), as_view(val));
         for (long n = 0; n < inserts; ++n)
           plan.put(as_view(std::format("o:{:03}:{:012}", t, next_insert++)), as_view(val));
+        for (long d = 0; d < dels && next_delete + 1000 < next_insert; ++d)
+          plan.del(as_view(std::format("o:{:03}:{:012}", t, next_delete++)));
         if (db.apply_batch({.sync = false}, std::move(plan)))
           commits.fetch_add(1, std::memory_order_relaxed);
         else
