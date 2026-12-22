@@ -35,10 +35,11 @@
 // horizon.
 //
 // Thread-safety: record is called under the DB's write lock; the queries run
-// there and, for a plan that appended nothing, on its writer thread against
-// the published state (DB::settle_unappended). An internal mutex serialises
-// the two, and each query answers under one hold of it. StagedRemovals is
-// not thread-safe: it belongs to one TransientEngineState.
+// there and on writer threads outside it: before the lock, on the head
+// (WritePlan::prepare_validation), and, for a plan that appended nothing,
+// after it on the published state (DB::settle_unappended). An internal mutex
+// serialises them, and each query answers under one hold of it.
+// StagedRemovals is not thread-safe: it belongs to one TransientEngineState.
 
 module;
 #include <algorithm>
@@ -238,6 +239,11 @@ public:
   }
 
   [[nodiscard]] auto empty() const noexcept -> bool { return begin_ == end_; }
+  // Deletes there is room for: what the memory held follows, since dropping
+  // a delete frees its key and not its slot.
+  [[nodiscard]] auto capacity() const noexcept -> std::size_t {
+    return slots_.size();
+  }
   [[nodiscard]] auto oldest_seq() const noexcept -> std::uint64_t {
     return slots_[at(begin_)].seq;
   }
@@ -469,7 +475,6 @@ public:
       } catch (...) {
         clear_locked(last);
       }
-      while (bytes_locked() > max_bytes_) drop_oldest_locked();
     }
     staged.keys_.clear();
     staged.ranges_.clear();
@@ -513,6 +518,9 @@ public:
       }
       return seq > read_seq;
     };
+    // Without a range delete since read_seq no segment can match, and a wide
+    // range would walk every one of them to find that out.
+    if (ranges_.empty() || ranges_.back().seq <= read_seq) return false;
     if (segments_.any_overlapping(from, to, in_window)) return true;
     if (!range_past_below) return false;
     return any_range_locked(read_seq, below, [&](const RangeRemoval &r) {
@@ -532,6 +540,11 @@ public:
   [[nodiscard]] auto bytes() const -> std::size_t {
     std::lock_guard<std::mutex> lk{mu_};
     return bytes_locked();
+  }
+  // Point deletes there is room for (PointRemovals::capacity).
+  [[nodiscard]] auto point_capacity() const -> std::size_t {
+    std::lock_guard<std::mutex> lk{mu_};
+    return keys_.capacity();
   }
 
 private:
@@ -553,6 +566,9 @@ private:
     return below <= recorded_through_ + 1 || read_seq + 1 >= below;
   }
 
+  // Trims to the budget after each delete, not once at the end: the ring
+  // never shrinks, so a group larger than the budget would leave the memory
+  // it needed for the whole group allocated.
   void record_locked(StagedRemovals &staged) {
     // Each staged key moves into the log: it is copied once, when staged.
     staged.keys_.drain([&](LogBytes &key, std::uint64_t hash,
@@ -560,12 +576,18 @@ private:
       const auto size = key.size();
       keys_.push(std::move(key), hash, seq);
       bytes_ += size + PointRemovals::kEntryBytes;
+      trim_locked();
     });
     for (auto &r : staged.ranges_) {
       segments_.stamp(r.from, r.to, r.seq);
       bytes_ += r.from.size() + r.to.size() + kRangeBytes;
       ranges_.push_back(std::move(r));
+      trim_locked();
     }
+  }
+
+  void trim_locked() noexcept {
+    while (bytes_locked() > max_bytes_) drop_oldest_locked();
   }
 
   // Walks the range deletes in (read_seq, below), newest first: only for a

@@ -168,6 +168,52 @@ TEST_CASE("delete log: past its budget the oldest delete goes first, point or ra
   }
 }
 
+// include/bytecask.hpp, Options::max_delete_log_bytes: "Most bytes the log of
+// recent deletes holds", so a group larger than that must not leave the
+// memory the whole group needs allocated.
+TEST_CASE("delete log: a group larger than the budget leaves no more room than the budget needs",
+          "[delete_log]") {
+  bytecask::DeleteLog one_by_one{10'000};
+  for (std::uint64_t i = 1; i <= 5000; ++i)
+    del(one_by_one, std::format("k{:04}", i), i);
+
+  bytecask::DeleteLog log{10'000};
+  bytecask::StagedRemovals staged;
+  for (std::uint64_t i = 1; i <= 5000; ++i)
+    staged.add_key(b(std::format("k{:04}", i)), i);
+  record_through(log, staged, 5000);
+
+  CHECK(log.point_capacity() == one_by_one.point_capacity());
+  CHECK(log.point_capacity() < 5000);
+  // What it kept is what recording the deletes one at a time keeps.
+  CHECK(log.bytes() == one_by_one.bytes());
+  CHECK(log.horizon() == one_by_one.horizon());
+  CHECK(log.removed(b("k5000"), 4999, 5001) == true);
+}
+
+// A group's range deletes join the log after its point deletes, whatever
+// their sequences: the budget still drops the oldest of both.
+TEST_CASE("delete log: a group of dels and del_ranges larger than the budget keeps its newest",
+          "[delete_log]") {
+  bytecask::DeleteLog one_by_one{2'000};
+  bytecask::DeleteLog log{2'000};
+  bytecask::StagedRemovals staged;
+  for (std::uint64_t i = 1; i <= 300; ++i) {
+    const auto k = std::format("k{:04}", i);
+    if (i % 3 == 0) {
+      staged.add_range(b(k), b(k + "~"), i);
+      del_range(one_by_one, k, k + "~", i);
+    } else {
+      staged.add_key(b(k), i);
+      del(one_by_one, k, i);
+    }
+  }
+  record_through(log, staged, 300);
+  CHECK(log.bytes() == one_by_one.bytes());
+  CHECK(log.horizon() == one_by_one.horizon());
+  CHECK(log.removed(b("k0300"), 299, 301) == true);
+}
+
 TEST_CASE("delete log: with no budget nothing is kept and every delete raises the horizon",
           "[delete_log]") {
   bytecask::DeleteLog log{0};

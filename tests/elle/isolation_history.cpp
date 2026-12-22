@@ -36,10 +36,10 @@
 //              between its error and the degrade, the window of #672.
 //
 // --plan-base sequence builds guarded and unguarded plans on the snapshot's
-// sequence, WritePlan(snap.sequence()), instead of on the snapshot: the same
-// expectations, checked by sequences and the engine's delete log. A plan the
-// engine refuses as TooOld (a resume() since its read) is a failed
-// transaction, as a conflict is.
+// read point, WritePlan(snap.sequence(), snap.marker()), instead of on the
+// snapshot: the same expectations, checked by sequences and the engine's
+// delete log. A plan the engine refuses as TooOld is a failed transaction,
+// as a conflict is.
 //
 // Nemeses, drawn from the seed: a vacuum thread over small files, and a
 // client that fails its own fdatasync through the fault injector, degrading

@@ -1949,8 +1949,9 @@ private:
   // Keys recent writes removed, for checking plans by read sequence.
   // Recorded by execute_group under write_mu_ once a group is appended, with
   // the group's sequence range; a sequence assigned anywhere else is a gap
-  // the log answers no plan across. settle_unappended reads it without
-  // write_mu_: its own mutex is what makes that safe.
+  // the log answers no plan across. prepare_validation and
+  // settle_unappended read it without write_mu_: its own mutex is what makes
+  // that safe.
   DeleteLog deletes_;
   mutable Counters counters_;
   // Bookmarks for changes_since to enter a file near from_sequence (#443).

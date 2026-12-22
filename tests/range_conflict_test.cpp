@@ -23,11 +23,9 @@
 //   same group  one batch in the same group commit as the plan, applied to
 //               the pipeline head but not yet published
 //   vacuum      published, then vacuum relocates keys: no change by itself
-//   resume      the last write's fdatasync fails, resume() replays it; a
-//               plan built from a read point before resume() conflicts on a
-//               present key that changed and is otherwise refused as TooOld
-//               (resume() reset the delete log its range check needs); one
-//               built from a snapshot is checked as usual
+//   resume      the last write's fdatasync fails, resume() replays it. Its
+//               group was appended, so the delete log holds it: both bases
+//               answer as for a published write
 
 #include <algorithm>
 #include <expected>

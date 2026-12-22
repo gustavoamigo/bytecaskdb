@@ -227,6 +227,31 @@ TEST_CASE("a promotion or a leader's open writes a change marker, and nothing el
   CHECK(change_marker_bytes(reopened) == 3 * kMarkerBytes);
 }
 
+// CONTRACT.md, "Every open as a leader starts a new history": the marker is
+// durable before the open returns, in an empty database and in one with a
+// history.
+TEST_CASE("a leader's open makes its change marker durable before it returns",
+          "[replication][change_marker][fsyncgate]") {
+  TempDir td;
+  const auto dir = td.path / "db";
+  for (const auto *cut : {"cut_of_first_open", "cut_of_reopen"}) {
+    INFO(cut);
+    bytecask::testing::ScopedPageCacheModel cache;
+    std::vector<ChangeMarker> opened;
+    {
+      auto db = bytecask::DB::open(dir);
+      opened = markers(db);
+      cache.model.copy_device(dir, td.path / cut);  // power cut
+      db.put({.sync = true}, to_bytes("k"), to_bytes("v"));
+    }
+    auto recovered = bytecask::DB::open(td.path / cut, follower_opts());
+    CHECK(markers(recovered) == opened);
+  }
+  // A marker that cannot be synced fails the open.
+  bytecask::testing::ScopedFaultInjector fi{"io_data_file_sync"};
+  CHECK_THROWS_AS(bytecask::DB::open(td.path / "other"), std::system_error);
+}
+
 // CONTRACT.md, "Every open as a leader starts a new history": a node opened
 // as a leader holds a history of its own from its first sequence, so it
 // cannot follow another leader, even if it never wrote and stepped down at

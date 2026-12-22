@@ -197,8 +197,10 @@ struct VacuumOptions {
 ```cpp
 class WritePlan {
 public:
-    WritePlan();                         // snapshot-less: only ensure_present/ensure_absent available
+    WritePlan();                         // no base: only ensure_present/ensure_absent available
     explicit WritePlan(Snapshot snap);   // snapshot embedded; all guards available
+    // A read point, Snapshot::sequence() and marker(): no snapshot held; all guards available
+    WritePlan(std::uint64_t read_sequence, ChangeMarker marker, SizeLimits limits = {});
 
     WritePlan(const WritePlan&)            = delete;
     WritePlan& operator=(const WritePlan&) = delete;
@@ -211,10 +213,10 @@ public:
 
     void ensure_present(BytesView key);                         // guard: key must exist
     void ensure_absent(BytesView key);                          // guard: key must be absent
-    void ensure_unchanged(BytesView key);                       // guard: key unchanged since snapshot
+    void ensure_unchanged(BytesView key);                       // guard: key unchanged since the plan's base
     void ensure_range_unchanged(BytesView from, BytesView to);  // guard: no key change in [from, to); from >= to throws
 
-    [[nodiscard]] auto has_snapshot() const noexcept -> bool;
+    [[nodiscard]] auto read_sequence() const noexcept -> std::optional<std::uint64_t>;
     [[nodiscard]] auto empty() const noexcept -> bool;
 
 private:
@@ -229,7 +231,7 @@ private:
 };
 ```
 
-**Rationale:** `WritePlan` unifies unconditional writes and conditional (guarded) writes into a single type consumed by `apply_batch`. When constructed without a snapshot, it behaves as a simple unconditional batch. When constructed with a snapshot, guards and implicit W-W checks are available. `WritePlan` is move-only and single-use; `DB::apply_batch` consumes it by move. A plan may come to at most `kMaxBatchBytes` (1 GiB) on disk.
+**Rationale:** `WritePlan` unifies unconditional writes and conditional (guarded) writes into a single type consumed by `apply_batch`. When constructed without a base, it behaves as a simple unconditional batch. When constructed with one, a snapshot or a read point, guards and implicit W-W checks are available. `WritePlan` is move-only and single-use; `DB::apply_batch` consumes it by move. A plan may come to at most `kMaxBatchBytes` (1 GiB) on disk.
 
 ---
 

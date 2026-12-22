@@ -348,7 +348,7 @@ class ChangeMarker(NamedTuple):
     id: int
 
 
-ORIGIN_MARKER = ChangeMarker(0, 0)  # the history before any promotion
+ORIGIN_MARKER = ChangeMarker(0, 0)  # the history before any marker
 _MARKER_ID = struct.Struct("<Q")  # a CHANGE_MARKER entry's value
 
 
