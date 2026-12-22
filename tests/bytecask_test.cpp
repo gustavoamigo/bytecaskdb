@@ -16739,6 +16739,30 @@ TEST_CASE("File ids: applying a plan on a read point holds the files its keys "
   CHECK(get_str(db, to_bytes("a")) == v2);
 }
 
+// docs/bytecask_design.md, *Checked and applied by location*: only a plan on
+// a read point keeps the published state it was given. Any other write holds
+// none while it waits for its batch.
+TEST_CASE("File ids: a write without a read point holds no state while it "
+          "waits",
+          "[bytecask][limits][file_ids][concurrency]") {
+  TempDir td;
+  auto db = bytecask::DB::open(td.path / "db", {.max_file_bytes = 256});
+  seal_open_marker(db);
+  auto &ids = db.test_file_id_pool();
+  db.put({}, to_bytes("a"), to_bytes(std::string(300, '1')));
+  bytecask::WritePlan plan;
+  plan.put(to_bytes("b"), to_bytes("mine"));
+  const auto r = commit_after(db, std::move(plan), [&] {
+    db.put({}, to_bytes("a"), to_bytes(std::string(300, '2')));
+    const auto left = ids.left();
+    REQUIRE(db.vacuum({.fragmentation_threshold = 0.0}));
+    release_old_states(db);
+    CHECK(ids.left() == left + 1);
+  });
+  REQUIRE(r.has_value());
+  CHECK(get_str(db, to_bytes("b")) == "mine");
+}
+
 #ifndef __EMSCRIPTEN__  // commit_as_group starts threads
 // Groups of plans with guards (absent, present, unchanged, ranges over one
 // prefix and ranges that are not), deletes and range deletes, against a model

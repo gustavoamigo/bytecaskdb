@@ -2455,9 +2455,11 @@ private:
   // snapshot; a plan on a read point, which holds no state, in `published`,
   // where it takes an entry at or below the read point only. A location names
   // its record only while something holds the file (file ids are reused), so
-  // the caller holds `published` until the plan is applied. A plan without a
-  // base has nothing to resolve and goes by key.
-  void resolve_entries(const EngineState &published);
+  // such a plan keeps `published`. Any other plan lets it go here: a writer
+  // holding a state while it waits for its batch delays freeing what later
+  // versions replaced. A plan without a base has nothing to resolve and goes
+  // by key.
+  void resolve_entries(std::shared_ptr<const EngineState> published);
   // The snapshot's entry for write i: resolved earlier, or looked up now.
   // Only for a plan built from a snapshot.
   [[nodiscard]] auto snapshot_entry(std::size_t i, BytesView key) const
@@ -2530,6 +2532,9 @@ private:
   std::vector<RangeGuard> range_guards_;
   // Parallel to writes_ once resolve_entries ran; empty otherwise.
   std::vector<std::optional<KeyDirEntry>> resolved_;
+  // The state a plan on a read point was resolved in, which keeps the files
+  // resolved_ names; null for any other plan.
+  std::shared_ptr<const EngineState> resolved_in_;
   // Parallel to writes_ once prepare_paths ran; empty otherwise.
   std::vector<PreparedPath> paths_;
   std::uint64_t paths_generation_{0};

@@ -360,7 +360,7 @@ static thread_local LastSyncedReturn last_synced_return{};
 // thin wrappers that construct a WritePlan and delegate here.
 auto DB::apply_batch(WriteOptions opts, WritePlan plan)
     -> std::expected<CommitResult, PlanRefusal> {
-  const auto published = load_state();
+  auto published = load_state();
   if (auto refusal = write_refusal(*published)) {
     std::rethrow_exception(refusal);
   }
@@ -384,9 +384,11 @@ auto DB::apply_batch(WriteOptions opts, WritePlan plan)
   slot.opts = opts;
   slot.sync = opts.sync;
 #ifdef BYTECASK_TESTING
-  if (!test_resolve_by_key_)
+  if (test_resolve_by_key_)
+    published.reset();
+  else
 #endif
-    slot.plan.resolve_entries(*published);
+    slot.plan.resolve_entries(std::move(published));
   {
     // One head for the paths and the validation, and the generation read
     // before it: a head the engine goes back from later carries the old

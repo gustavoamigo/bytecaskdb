@@ -385,10 +385,11 @@ auto TransientEngineState::check_plan(const CheckedHead<KeyDir> &head,
   return Verdict::Holds;
 }
 
-void WritePlan::resolve_entries(const EngineState &published) {
+void WritePlan::resolve_entries(std::shared_ptr<const EngineState> published) {
   if (!has_base()) return;
   const auto *snapshot = std::get_if<SnapshotBase>(&base_);
-  const auto &s = snapshot ? *snapshot->snap.state_ : published;
+  if (!snapshot) resolved_in_ = std::move(published);
+  const auto &s = snapshot ? *snapshot->snap.state_ : *resolved_in_;
   // The published state may be newer than a read point. An entry above it is
   // a change since, not a location the check may take for unchanged. (Of
   // another history: the marker refuses the plan before any location is
