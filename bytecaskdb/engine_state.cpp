@@ -9,6 +9,7 @@ module;
 #include <cstddef>
 #include <cstdint>
 #include <iterator>
+#include <limits>
 #include <memory>
 #include <optional>
 #include <span>
@@ -33,7 +34,7 @@ TransientEngineState::TransientEngineState(
     std::size_t scratch_bytes)
     : key_dir_{std::move(key_dir)}, files_{std::move(files)},
       file_stats_{std::move(file_stats)}, active_file_id_{active_file_id},
-      next_seq_{next_seq},
+      next_seq_{next_seq}, base_seq_{next_seq},
       durable_seq_{durable_seq}, sync_requested_seq_{sync_requested_seq},
       mode_{mode}, degraded_{degraded},
       degraded_reason_{std::move(degraded_reason)},
@@ -78,160 +79,336 @@ void TransientEngineState::apply_change_marker(std::uint64_t sequence,
   append_marker({sequence, id});
 }
 
+namespace {
+// The write index SnapshotCheck::changed takes for a guard's key, which no
+// write of the plan names.
+constexpr std::size_t kGuard = std::numeric_limits<std::size_t>::max();
+
+// What a check class answers for a key or a range. Unknown: the answer
+// needs deletes the log no longer holds, and the plan is TooOld.
+enum class Change : std::uint8_t { Unchanged, Changed, Unknown };
+
+auto change_if(bool changed) noexcept -> Change {
+  return changed ? Change::Changed : Change::Unchanged;
+}
+
+// The delete log's answer: no answer when the read point is below its
+// horizon.
+auto change_of(std::optional<bool> removed) noexcept -> Change {
+  if (!removed) return Change::Unknown;
+  return change_if(*removed);
+}
+} // namespace
+
+// A plan without a base: only ensure_present and ensure_absent, which
+// check_plan answers from the head alone. It has no unchanged guards or
+// range guards (refused at build time) and no W-W check.
+class TransientEngineState::NoBaseCheck {
+public:
+  static constexpr bool kHasBase = false;
+  [[nodiscard]] static auto admit() noexcept -> Verdict { return Verdict::Holds; }
+};
+
+// A plan built from a snapshot: a key changed if the snapshot and the head
+// disagree on its entry's sequence, absent in both being agreement.
+template <typename KeyDir>
+class TransientEngineState::SnapshotCheck {
+public:
+  static constexpr bool kHasBase = true;
+  SnapshotCheck(const CheckedHead<KeyDir> &head, const WritePlan &plan,
+                const EngineState &snap) noexcept
+      : head_{head}, plan_{plan}, snap_{snap} {}
+
+  [[nodiscard]] static auto admit() noexcept -> Verdict { return Verdict::Holds; }
+
+  // write_index is the key's write in the plan, or kGuard for a guard's key.
+  [[nodiscard]] auto changed(std::span<const std::byte> key,
+                             const std::optional<KeyDirEntry> &cur,
+                             std::size_t write_index) const -> Change {
+    const auto then = write_index == kGuard
+                          ? kd_get(snap_.key_dir, key, snap_.kd_ctx())
+                          : plan_.snapshot_entry(write_index, key);
+    return change_if(sequence_or_zero(then) != sequence_or_zero(cur));
+  }
+
+  [[nodiscard]] auto range_changed(std::span<const std::byte> from,
+                                   std::span<const std::byte> to,
+                                   std::uint64_t &rests_on) const -> Change {
+    // Keys changed or inserted since the snapshot: present in the head with
+    // a sequence the snapshot does not hold for them. A key vacuum
+    // relocated keeps its sequence, so it is not a change.
+    for (auto it = kd_lower_bound(head_.key_dir, from, head_.ctx);
+         it != std::default_sentinel; ++it) {
+      auto [key_span, entry] = *it;
+      if (Key{key_span} >= Key{to}) break;
+      const auto then = kd_get(snap_.key_dir, key_span, snap_.kd_ctx());
+      if (entry.sequence() != sequence_or_zero(then)) {
+        rests_on = entry.sequence();
+        return Change::Changed;
+      }
+    }
+    // Keys deleted since the snapshot, by del or by a range tombstone:
+    // present in the snapshot, absent from the head. They leave no entry to
+    // carry a sequence, so a retry has to see the head's latest.
+    for (auto it = kd_lower_bound(snap_.key_dir, from, snap_.kd_ctx());
+         it != std::default_sentinel; ++it) {
+      auto [key_span, entry] = *it;
+      if (Key{key_span} >= Key{to}) break;
+      if (!kd_get(head_.key_dir, key_span, head_.ctx)) {
+        rests_on = head_.next_seq - 1;
+        return Change::Changed;
+      }
+    }
+    return Change::Unchanged;
+  }
+
+private:
+  static auto sequence_or_zero(const std::optional<KeyDirEntry> &e) noexcept
+      -> std::uint64_t {
+    return e ? e->sequence() : 0;
+  }
+  const CheckedHead<KeyDir> &head_;
+  const WritePlan &plan_;
+  const EngineState &snap_;
+};
+
+// A plan built from a read point (R, M). It must have been read on this
+// history: M is the head's marker at R, and R below the head's next
+// sequence. Then a present key changed if its entry is above R; an absent
+// one if a delete since R named it, staged by this transient's earlier
+// slots or logged in `deletes`. Only that last question needs the log to
+// cover R.
+template <typename KeyDir>
+class TransientEngineState::SequenceCheck {
+public:
+  static constexpr bool kHasBase = true;
+  SequenceCheck(const CheckedHead<KeyDir> &head, std::uint64_t read_seq,
+                ChangeMarker marker, const DeleteLog &deletes) noexcept
+      : head_{head}, read_seq_{read_seq}, marker_{marker}, deletes_{deletes} {}
+
+  // A sequence names a state only within one history: a crash or a
+  // failover gives the same sequences to other writes.
+  [[nodiscard]] auto admit() const -> Verdict {
+    if (read_seq_ >= head_.next_seq) return Verdict::TooOld;
+    if (marker_at(head_.change_markers, read_seq_) != marker_)
+      return Verdict::TooOld;
+    return Verdict::Holds;
+  }
+
+  // A present key changed if its entry is newer: nothing but a write gives
+  // an entry a sequence, and vacuum keeps it. An absent one changed if a
+  // delete since named it: a del of it or a del_range over it, whether or
+  // not it was present then.
+  [[nodiscard]] auto changed(std::span<const std::byte> key,
+                             const std::optional<KeyDirEntry> &cur,
+                             std::size_t /*write_index*/) const -> Change {
+    if (cur) return change_if(cur->sequence() > read_seq_);
+    if (head_.staged.removes(key)) return Change::Changed;
+    return change_of(deletes_.removed(key, read_seq_, head_.base_seq));
+  }
+
+  [[nodiscard]] auto range_changed(std::span<const std::byte> from,
+                                   std::span<const std::byte> to,
+                                   std::uint64_t &rests_on) const -> Change {
+    // Keys changed or inserted since R: present with a newer entry.
+    for (auto it = kd_lower_bound(head_.key_dir, from, head_.ctx);
+         it != std::default_sentinel; ++it) {
+      auto [key_span, entry] = *it;
+      if (Key{key_span} >= Key{to}) break;
+      if (entry.sequence() > read_seq_) {
+        rests_on = entry.sequence();
+        return Change::Changed;
+      }
+    }
+    // Keys a delete since R named, by del or by a range delete. They leave
+    // no entry to carry a sequence, so a retry has to see the head's latest.
+    // rests_on is set only on Changed, as SnapshotCheck sets it.
+    const auto change =
+        head_.staged.removes_any_in(from, to)
+            ? Change::Changed
+            : change_of(deletes_.removed_in(from, to, read_seq_,
+                                            head_.base_seq));
+    if (change == Change::Changed) rests_on = head_.next_seq - 1;
+    return change;
+  }
+
+private:
+  const CheckedHead<KeyDir> &head_;
+  std::uint64_t read_seq_;
+  ChangeMarker marker_;
+  const DeleteLog &deletes_;
+};
+
 auto TransientEngineState::validate_preconditions(
-    const WritePlan &plan, std::uint64_t &rests_on, bool defer_puts) const
-    -> bool {
-  return check_preconditions(key_dir_, kd_ctx(), next_seq_, plan, rests_on,
-                             defer_puts);
+    const WritePlan &plan, const DeleteLog &deletes, std::uint64_t &rests_on,
+    bool defer_puts) const -> Verdict {
+  const CheckedHead<KeyDirTransient> head{
+      key_dir_, kd_ctx(), next_seq_, change_markers_.get(), removed_,
+      base_seq_};
+  return check_preconditions(head, plan, deletes, rests_on, defer_puts);
 }
 
 template <typename KeyDir>
 auto TransientEngineState::check_preconditions(
-    const KeyDir &key_dir, const KeyDirCtx &ctx, std::uint64_t next_seq,
-    const WritePlan &plan, std::uint64_t &rests_on, bool defer_puts) -> bool {
-  const auto *snap_state =
-      plan.snap_ ? plan.snap_->state_.get() : nullptr;
+    const CheckedHead<KeyDir> &head, const WritePlan &plan,
+    const DeleteLog &deletes, std::uint64_t &rests_on, bool defer_puts)
+    -> Verdict {
+  return std::visit(
+      [&](const auto &base) {
+        using B = std::decay_t<decltype(base)>;
+        if constexpr (std::is_same_v<B, WritePlan::NoBase>) {
+          return check_plan(head, plan, NoBaseCheck{}, rests_on, defer_puts);
+        } else if constexpr (std::is_same_v<B, WritePlan::SnapshotBase>) {
+          return check_plan(
+              head, plan,
+              SnapshotCheck<KeyDir>{head, plan, *base.snap.state_}, rests_on,
+              defer_puts);
+        } else {
+          return check_plan(
+              head, plan,
+              SequenceCheck<KeyDir>{head, base.read_seq, base.marker, deletes},
+              rests_on, defer_puts);
+        }
+      },
+      plan.base_);
+}
+
+namespace {
+auto verdict_of(Change c) noexcept -> TransientEngineState::Verdict {
+  switch (c) {
+  case Change::Unchanged:
+    return TransientEngineState::Verdict::Holds;
+  case Change::Changed:
+    return TransientEngineState::Verdict::Conflict;
+  case Change::Unknown:
+    return TransientEngineState::Verdict::TooOld;
+  }
+  return TransientEngineState::Verdict::TooOld;
+}
+} // namespace
+
+template <typename KeyDir, typename Check>
+auto TransientEngineState::check_plan(const CheckedHead<KeyDir> &head,
+                                      const WritePlan &plan,
+                                      const Check &check,
+                                      std::uint64_t &rests_on,
+                                      bool defer_puts) -> Verdict {
+  if (const auto v = check.admit(); v != Verdict::Holds) return v;
   // The head's latest sequence: what an outcome rests on when the entry it
   // read has no sequence of its own (deleted, or absent).
-  const auto head_latest = next_seq - 1;
-  const auto read_seq = [&](const std::optional<KeyDirEntry> &cur) {
+  const auto head_latest = head.next_seq - 1;
+  const auto read_seq_of = [&](const std::optional<KeyDirEntry> &cur) {
     return cur ? cur->sequence() : head_latest;
   };
   const auto lost = [&](const std::optional<KeyDirEntry> &cur) {
-    rests_on = read_seq(cur);
-    return false;
+    rests_on = read_seq_of(cur);
+    return Verdict::Conflict;
   };
   std::uint64_t held_on = 0;
 
   // 1. Point guards.
   for (const auto &[key, guard] : plan.guards_) {
     const std::span<const std::byte> key_span{key};
-    const auto cur_entry = kd_get(key_dir, key_span, ctx);
+    const auto cur_entry = kd_get(head.key_dir, key_span, head.ctx);
 
     switch (guard.precondition) {
     case WritePlan::Precondition::MustExist:
       if (!cur_entry) return lost(std::nullopt);
-      held_on = std::max(held_on, read_seq(cur_entry));
+      held_on = std::max(held_on, read_seq_of(cur_entry));
       break;
     case WritePlan::Precondition::MustBeAbsent:
       if (cur_entry) return lost(cur_entry);
-      held_on = std::max(held_on, read_seq(cur_entry));
+      held_on = std::max(held_on, read_seq_of(cur_entry));
       break;
-    case WritePlan::Precondition::MustBeUnchanged: {
-      // ensure_unchanged already enforced snap_ is present at build time.
-      const auto snap_entry = kd_get(snap_state->key_dir, key_span, snap_state->kd_ctx());
-      const std::uint64_t snap_seq = snap_entry ? snap_entry->sequence() : 0;
-      const std::uint64_t cur_seq = cur_entry ? cur_entry->sequence() : 0;
-      if (cur_seq != snap_seq) return lost(cur_entry);
-      held_on = std::max(held_on, read_seq(cur_entry));
+    case WritePlan::Precondition::MustBeUnchanged:
+      // ensure_unchanged refuses a plan without a base at build time.
+      if constexpr (Check::kHasBase) {
+        switch (check.changed(key_span, cur_entry, kGuard)) {
+        case Change::Unchanged:
+          break;
+        case Change::Changed:
+          return lost(cur_entry);
+        case Change::Unknown:
+          return Verdict::TooOld;
+        }
+        held_on = std::max(held_on, read_seq_of(cur_entry));
+      }
       break;
-    }
     case WritePlan::Precondition::None:
       break;
     }
   }
 
-  // 2. Range guards (only present when snap_ is set — enforced at build time).
-  // One that holds read keys absent from both states too, which have no
-  // sequence: it rests on the head's latest.
-  for (const auto &rg : plan.range_guards_) {
-    if (range_changed(key_dir, ctx, next_seq, *snap_state, rg.from, rg.to,
-                      rests_on))
-      return false;
-    held_on = head_latest;
-  }
+  if constexpr (Check::kHasBase) {
+    // 2. Range guards. One that holds read keys absent from both states too,
+    // which have no sequence: it rests on the head's latest.
+    for (const auto &rg : plan.range_guards_) {
+      if (const auto v = verdict_of(check.range_changed(rg.from, rg.to, rests_on));
+          v != Verdict::Holds)
+        return v;
+      held_on = head_latest;
+    }
 
-  // 3. Implicit W-W check on all write keys (only when snapshot present).
-  // defer_puts is set only for a plan of puts alone, whose checks
-  // apply_puts_checked makes in the descents that apply them.
-  if (snap_state && !defer_puts) {
-    // The key changed since the snapshot unless the head maps it to the
-    // snapshot's record, or it is absent from both. The head is asked by
-    // location first, which reads nothing; only a key that moved is read,
-    // to tell a changed key from one vacuum relocated.
-    const auto point_conflict = [&](std::size_t i, const Bytes &key) {
+    // 3. Implicit W-W check on all write keys. A key the head still maps to
+    // the record it was resolved to (WritePlan::resolve_entries) is
+    // unchanged: a location names one record, at or below the base. Asking
+    // by location reads nothing; only a key that moved, or was not resolved,
+    // is looked up by key. Skipped with defer_puts, set only for a plan of
+    // snapshot puts alone, whose checks apply_puts_checked makes in the
+    // descents that apply them.
+    const auto point_change = [&](std::size_t i, const Bytes &key) {
       const std::span<const std::byte> key_span{key};
-      const auto snap_entry = plan.snapshot_entry(i, key_span);
-      if (snap_entry && kd_holds(key_dir, key_span, *snap_entry)) return false;
-      const auto cur_entry = kd_get(key_dir, key_span, ctx);
-      const bool appeared = !snap_entry && cur_entry;
-      const bool deleted = snap_entry && !cur_entry;
-      const bool modified = snap_entry && cur_entry &&
-                            cur_entry->sequence() != snap_entry->sequence();
-      if (!(appeared || deleted || modified)) return false;
-      rests_on = read_seq(cur_entry);
-      return true;
+      const auto &at = plan.resolved_entry(i);
+      if (at && kd_holds(head.key_dir, key_span, *at)) return Change::Unchanged;
+      const auto cur_entry = kd_get(head.key_dir, key_span, head.ctx);
+      const auto c = check.changed(key_span, cur_entry, i);
+      if (c == Change::Changed) rests_on = read_seq_of(cur_entry);
+      return c;
     };
-    for (std::size_t i = 0; i < plan.writes_.size(); ++i) {
-      bool has_conflict = false;
-      std::visit(
-          [&](const auto &op) -> void {
+    const auto to_check = defer_puts ? std::size_t{0} : plan.writes_.size();
+    for (std::size_t i = 0; i < to_check; ++i) {
+      const auto c = std::visit(
+          [&](const auto &op) -> Change {
             using T = std::decay_t<decltype(op)>;
-            if constexpr (std::is_same_v<T, WritePlan::PointPut> ||
-                          std::is_same_v<T, WritePlan::PointDel>) {
-              has_conflict = point_conflict(i, op.key);
-            } else if constexpr (std::is_same_v<T, WritePlan::RangeDel>) {
-              has_conflict = range_changed(key_dir, ctx, next_seq, *snap_state,
-                                           op.from, op.to, rests_on);
+            if constexpr (std::is_same_v<T, WritePlan::RangeDel>) {
+              return check.range_changed(op.from, op.to, rests_on);
+            } else {
+              return point_change(i, op.key);
             }
           },
           plan.writes_[i]);
-      if (has_conflict) return false;
+      if (const auto v = verdict_of(c); v != Verdict::Holds) return v;
     }
   }
 
   rests_on = held_on;
-  return true;
+  return Verdict::Holds;
 }
 
-template <typename KeyDir>
-auto TransientEngineState::range_changed(
-    const KeyDir &key_dir, const KeyDirCtx &ctx, std::uint64_t next_seq,
-    const EngineState &snap, std::span<const std::byte> from,
-    std::span<const std::byte> to, std::uint64_t &rests_on) -> bool {
-  // Keys changed or inserted since the snapshot: present in the head with a
-  // sequence the snapshot does not hold for them. A key vacuum relocated
-  // keeps its sequence, so it is not a change.
-  for (auto it = kd_lower_bound(key_dir, from, ctx);
-       it != std::default_sentinel; ++it) {
-    auto [key_span, entry] = *it;
-    if (Key{key_span} >= Key{to}) break;
-    const auto snap_entry = kd_get(snap.key_dir, key_span, snap.kd_ctx());
-    const std::uint64_t snap_seq = snap_entry ? snap_entry->sequence() : 0;
-    if (entry.sequence() != snap_seq) {
-      rests_on = entry.sequence();
-      return true;
-    }
-  }
-  // Keys deleted since the snapshot, by del or by a range tombstone: present
-  // in the snapshot, absent from the head. They leave no entry to carry a
-  // sequence, so a retry has to see the head's latest.
-  for (auto it = kd_lower_bound(snap.key_dir, from, snap.kd_ctx());
-       it != std::default_sentinel; ++it) {
-    auto [key_span, entry] = *it;
-    if (Key{key_span} >= Key{to}) break;
-    if (!kd_get(key_dir, key_span, ctx)) {
-      rests_on = next_seq - 1;
-      return true;
-    }
-  }
-  return false;
-}
-
-void WritePlan::resolve_snapshot_entries() {
-  if (!snap_) return;
-  const auto &s = *snap_->state_;
-  snap_entries_.clear();
-  snap_entries_.reserve(writes_.size());
+void WritePlan::resolve_entries(std::shared_ptr<const EngineState> published) {
+  if (!has_base()) return;
+  const auto *snapshot = std::get_if<SnapshotBase>(&base_);
+  if (!snapshot) resolved_in_ = std::move(published);
+  const auto &s = snapshot ? *snapshot->snap.state_ : *resolved_in_;
+  // The published state may be newer than a read point. An entry above it is
+  // a change since, not a location the check may take for unchanged. (Of
+  // another history: the marker refuses the plan before any location is
+  // asked.)
+  const auto newest = snapshot ? KeyDirEntry::kMaxSequence
+                               : std::get<SequenceBase>(base_).read_seq;
+  resolved_.clear();
+  resolved_.reserve(writes_.size());
   for (const auto &w : writes_) {
     std::visit(
         [&](const auto &op) {
           using T = std::decay_t<decltype(op)>;
           if constexpr (std::is_same_v<T, PointPut> ||
                         std::is_same_v<T, PointDel>) {
-            snap_entries_.push_back(kd_get(s.key_dir, op.key, s.kd_ctx()));
+            auto entry = kd_get(s.key_dir, op.key, s.kd_ctx());
+            if (entry && entry->sequence() > newest) entry.reset();
+            resolved_.push_back(entry);
           } else {
-            snap_entries_.emplace_back();
+            resolved_.emplace_back();
           }
         },
         w);
@@ -256,7 +433,8 @@ auto is_prefix_range(std::span<const std::byte> from,
 
 void WritePlan::prepare_validation(const EngineState &p,
                                    std::uint64_t generation,
-                                   RecentWrites &recent) {
+                                   RecentWrites &recent,
+                                   const DeleteLog &deletes) {
   auto &c = checks_;
   c.held = false;
   c.hashed = false;
@@ -291,11 +469,11 @@ void WritePlan::prepare_validation(const EngineState &p,
   // The same check the section makes, deferring the same writes to the
   // descents that apply them.
   const auto defer = TransientEngineState::can_apply_puts_checked(*this);
-  c.writes_checked = !snap_ || !defer;
+  c.writes_checked = !has_base() || !defer;
   // A plan with no guard and no write-write check left to make (no
   // snapshot, or puts the descents check) has nothing to read: it holds
   // whatever happens, so no check is made and nothing is probed.
-  const auto checks_writes_at_p = snap_ && !defer;
+  const auto checks_writes_at_p = has_base() && !defer;
   if (guards_.empty() && range_guards_.empty() && !checks_writes_at_p) {
     c.held = true;
     return;
@@ -315,8 +493,15 @@ void WritePlan::prepare_validation(const EngineState &p,
                         narrow<std::uint32_t>(len)});
   }
   std::uint64_t ignored = 0;
-  if (!TransientEngineState::check_preconditions(
-          p.key_dir, p.kd_ctx(), p.next_seq, *this, ignored, defer))
+  // A published state stages nothing: its deletes are all in the log. An
+  // empty set allocates nothing.
+  const StagedRemovals none_staged;
+  const TransientEngineState::CheckedHead<KeyDirTree> head{
+      p.key_dir, p.kd_ctx(), p.next_seq, p.change_markers.get(), none_staged,
+      p.next_seq};
+  if (TransientEngineState::check_preconditions(head, *this, deletes, ignored,
+                                                defer) !=
+      TransientEngineState::Verdict::Holds)
     return;
   c.probes.reserve(guards_.size() + writes_.size());
   for (const auto &[key, guard] : guards_) {
@@ -359,8 +544,8 @@ void WritePlan::prepare_paths(const EngineState &head,
 
 auto WritePlan::snapshot_entry(std::size_t i, BytesView key) const
     -> std::optional<KeyDirEntry> {
-  if (i < snap_entries_.size()) return snap_entries_[i];
-  const auto &s = *snap_->state_;
+  if (i < resolved_.size()) return resolved_[i];
+  const auto &s = *std::get<SnapshotBase>(base_).snap.state_;
   return kd_get(s.key_dir, key, s.kd_ctx());
 }
 
@@ -467,6 +652,7 @@ void TransientEngineState::apply_writes(
                   entry_size(key_span.size(), existing->value_size());
               file_stats_.patch(existing->file_id(), {.live_removed = dec});
             }
+            removed_.add_key(key_span, next_seq_);
             const auto del_sz = entry_size(key_span.size(), 0);
             file_stats_.patch(active_file_id_, {.total_added = del_sz, .tombstone_added = del_sz});
             ++next_seq_;
@@ -491,8 +677,10 @@ void TransientEngineState::apply_writes(
               to_erase.emplace_back(key_span);
             }
             for (const auto &k : to_erase) {
-              (void)kd_erase(key_dir_, std::span<const std::byte>{k}, kd_ctx());
+              const std::span<const std::byte> k_span{k};
+              (void)kd_erase(key_dir_, k_span, kd_ctx());
             }
+            removed_.add_range(from_span, to_span, next_seq_);
 
             const auto rd_sz = entry_size(op.from.size(), op.to.size());
             file_stats_.patch(active_file_id_, {.total_added = rd_sz, .tombstone_added = rd_sz});
@@ -522,8 +710,9 @@ auto TransientEngineState::can_apply_puts_checked(const WritePlan &plan)
   if constexpr (!kKeyDirReadsKeys) {
     return false;
   } else {
-    if (!plan.snap_ || plan.writes_.empty() ||
-        plan.snap_entries_.size() != plan.writes_.size())
+    if (!std::holds_alternative<WritePlan::SnapshotBase>(plan.base_) ||
+        plan.writes_.empty() ||
+        plan.resolved_.size() != plan.writes_.size())
       return false;
     return std::ranges::all_of(plan.writes_, [](const WritePlan::WriteOp &w) {
       return std::holds_alternative<WritePlan::PointPut>(w);

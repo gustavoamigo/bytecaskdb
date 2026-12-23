@@ -56,7 +56,7 @@ class EntryType(enum.Enum):
     BulkEnd = ...
     RangeDel = ...
     ChangeMarker = ...
-    """A promotion: key empty, value = the marker's 8-byte little-endian id."""
+    """A leader's open or a promotion: key empty, value = the marker's 8-byte little-endian id."""
 
 class IoBackend(enum.Enum):
     """Selects how data files are read.
@@ -208,8 +208,8 @@ class ChangeIterator:
 # ---------------------------------------------------------------------------
 
 class ChangeMarker:
-    """The identity of a history from a promotion on: the ``ChangeMarker``
-    entry's own sequence and a random id.
+    """The identity of a history from a leader's open or a promotion on: the
+    ``ChangeMarker`` entry's own sequence and a random id.
 
     A node's marker at a sequence is its last marker at or below it,
     ``ORIGIN_MARKER`` if it holds none. Two nodes with the same marker at a
@@ -225,15 +225,15 @@ class ChangeMarker:
 
     @property
     def id(self) -> int:
-        """The random 64-bit id the promotion drew; 0 for ``ORIGIN_MARKER``."""
+        """The random 64-bit id the entry holds; 0 for ``ORIGIN_MARKER``."""
         ...
 
     def __eq__(self, other: object) -> bool: ...
     def __hash__(self) -> int: ...
 
 ORIGIN_MARKER: ChangeMarker
-"""The history before any promotion: the marker at every position of a
-database that was never promoted. Equal to ``ChangeMarker(0, 0)``."""
+"""The history before any marker: the marker at every position of a
+database that holds none. Equal to ``ChangeMarker(0, 0)``."""
 
 class ChangeHeader:
     """Where a slice of a history starts: the source's marker at
@@ -598,9 +598,11 @@ class DB:
         follower promoted appends a ``ChangeMarker`` entry at the next
         sequence and syncs it before the mode changes; the first write after
         a promotion takes the sequence after the marker's. Leader to Leader
-        writes nothing: reopening a follower in Leader mode is not a
-        promotion. A failed write or sync raises and leaves the mode; so
-        does a promotion on a degraded engine (``DbDegraded``).
+        writes nothing. An open in Leader mode appends a ``ChangeMarker``
+        too, so a node opened as a leader cannot follow another one: open a
+        follower with ``initial_mode=Mode.Follower``. A failed write or sync
+        raises and leaves the mode; so does a promotion on a degraded engine
+        (``DbDegraded``).
         """
         ...
 

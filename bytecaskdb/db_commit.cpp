@@ -10,6 +10,7 @@ module;
 #include <cstddef>
 #include <cstdint>
 #include <exception>
+#include <expected>
 #include <filesystem>
 #include <format>
 #include <memory>
@@ -30,9 +31,9 @@ namespace bytecask {
 // to place keys and check guards. A slot that succeeds leaves its entries in
 // scratch.entries, the group's list; every buffer it uses is scratch's.
 // running_offset is advanced by the total byte size of entries produced.
-// Returns false on validation failure (slot.result set to nullopt). durable
-// is left false on success; execute_slots fills it in once the batch's
-// durability is known.
+// Returns false on validation failure (slot.result set to the refusal).
+// durable is left false on success; execute_slots fills it in once the
+// batch's durability is known.
 auto DB::execute_slot(TransientEngineState &t, EngineSlot &slot,
                       CommitScratch &scratch, std::uint64_t &running_offset,
                       bool can_rotate) -> bool {
@@ -43,9 +44,16 @@ auto DB::execute_slot(TransientEngineState &t, EngineSlot &slot,
   }
 
   std::uint64_t rests_on = 0;
-  const auto conflict = [&] {
+  using Verdict = TransientEngineState::Verdict;
+  // A plan that does not hold leaves the slot refused.
+  const auto refuse = [&](Verdict verdict) {
+    if (verdict == Verdict::TooOld) {
+      // Nothing the head holds decides it, so there is nothing to wait for.
+      slot.result = std::unexpected{PlanRefusal::TooOld};
+      return false;
+    }
     slot.rests_on = rests_on;
-    slot.result = std::nullopt;
+    slot.result = std::unexpected{PlanRefusal::Conflict};
     return false;
   };
   // A plan of snapshot puts is checked by the descents that apply it; any
@@ -66,12 +74,18 @@ auto DB::execute_slot(TransientEngineState &t, EngineSlot &slot,
 #ifdef BYTECASK_TESTING
   if (prepared) {
     std::uint64_t ignored = 0;
-    if (!t.validate_preconditions(slot.plan, ignored, checked))
+    // TooOld is no disagreement: the log may have dropped, since, a delete it
+    // still held when the answer was prepared.
+    if (t.validate_preconditions(slot.plan, deletes_, ignored, checked) ==
+        Verdict::Conflict)
       test_prepared_disagreements_.fetch_add(1, std::memory_order_relaxed);
   }
 #endif
-  if (!prepared && !t.validate_preconditions(slot.plan, rests_on, checked))
-    return conflict();
+  if (!prepared) {
+    const auto verdict =
+        t.validate_preconditions(slot.plan, deletes_, rests_on, checked);
+    if (verdict != Verdict::Holds) return refuse(verdict);
+  }
 
   // The slot's entries go straight into the group's list, and leave it
   // again unless the slot is applied: a slot that fails writes nothing.
@@ -135,7 +149,9 @@ auto DB::execute_slot(TransientEngineState &t, EngineSlot &slot,
     // rests_on exactly as before, then apply it.
     if (checked) {
       counters_.write_check_fallbacks.fetch_add(1, std::memory_order_relaxed);
-      if (!t.validate_preconditions(slot.plan, rests_on)) return conflict();
+      const auto verdict =
+          t.validate_preconditions(slot.plan, deletes_, rests_on);
+      if (verdict != Verdict::Holds) return refuse(verdict);
     }
     t.apply_writes(slot.plan, offsets);
   }
@@ -320,6 +336,11 @@ auto DB::execute_group(std::span<Slot *> batch) -> std::size_t {
     }
     return batch.size();
   }
+  // The group's removals are in the file: from here it is published, or the
+  // engine refuses writes until resume(). Before the append, a failure drops
+  // the transient and the removals with it; its sequences, if resume()
+  // replays them, are a gap the log never recorded.
+  deletes_.record(t.staged_removals(), current->next_seq, batch_max_seq);
 
   try {
 #ifdef BYTECASK_TESTING
@@ -688,10 +709,20 @@ void DB::settle_unappended(const EngineSlot &slot) const {
   if (slot.rests_on == 0) return;
   const auto published = load_state();
   if (published->next_seq > slot.rests_on) return;
-  const auto holds = published->transient().validate_preconditions(slot.plan);
-  if (holds == slot.result.has_value()) return;
+  // TooOld here means the published state can no longer tell (more deletes
+  // since dropped the ones the head read): that is no confirmation, so the
+  // slot waits like on any disagreement. Returning instead would answer from
+  // a write whose flush may still fail.
+  const auto verdict =
+      published->transient().validate_preconditions(slot.plan, deletes_);
+  const auto same =
+      slot.result ? verdict == TransientEngineState::Verdict::Holds
+                  : verdict == TransientEngineState::Verdict::Conflict;
+  if (same) return;
   wait_published(slot.rests_on);
-  if (load_state()->next_seq > slot.rests_on) return;
+  const auto after = load_state();
+  if (after->next_seq > slot.rests_on) return;
+  if (after->closed) throw DbClosed{};
   throw DbDegraded{degraded_reason()};
 }
 
