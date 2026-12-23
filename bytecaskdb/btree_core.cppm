@@ -1020,8 +1020,9 @@ protected:
   }
 
   // Inserts (key, child) at entry position `pos` of the inner node `node`,
-  // which may be foreign. Shrinks the prefix, compacts, or splits as needed.
+  // which the session owns. Shrinks the prefix, compacts, or splits as needed.
   auto place(N *node, std::uint32_t pos, Bytes key, N *child) -> Result {
+    assert(owns(node));
     // A node emptied down to its first child shares nothing: a rebuild below
     // would drop its prefix (pack) after `suf` had been cut to it, and store
     // the separator without its first bytes.
@@ -1039,11 +1040,8 @@ protected:
     // below measure against what the rebuild will produce, or insert_entry
     // writes past the end of the node.
     if (node->free_bytes() >= need) {
-      node = own(node);  // a foreign node with dead bytes is compacted here
-      if (node->free_bytes() >= need) {
-        node->insert_entry(pos, suf, child);
-        return {node, nullptr, true, true};
-      }
+      node->insert_entry(pos, suf, child);
+      return {node, nullptr, true, true};
     }
     if (node->packed_bytes(node->prefix_len) + need <= kBTreeNodeBytes) {
       note_transition(Transition::kCompaction);

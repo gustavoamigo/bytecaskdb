@@ -8180,37 +8180,54 @@ TEST_CASE("resume() with live snapshot on degraded DB",
 // Clearing the range empties nodes down to one child in the same batch that
 // then fills them again; a separator placed in such a node used to lose the
 // prefix the node shared, and get() took the wrong leaf for the keys behind
-// it until the next open. Long keys that share much and differ late make the
-// separators long and the nodes full, which is what it took.
+// it. A reopen found them again, unless a vacuum had run: vacuum asks the key
+// directory whether a record is live, took theirs for dead and dropped them.
+// Long keys that share much and differ late make the separators long and the
+// nodes full, which is what it took.
 TEST_CASE("DB apply_batch: a range cleared and refilled in one batch is all "
           "readable",
           "[bytecask][batch]") {
   TempDir td;
+  const bytecask::Options opts{.max_file_bytes = 64 * 1024};
   std::vector<std::string> keys;
   for (int i = 0; i < 3000; ++i)
     keys.push_back(std::format("{}{:03}{}{:04}", std::string(60, 'p'), i / 160,
                                std::string(200, 'q'), i));
+  std::vector<std::string> values(keys.size(), "v1");
   const auto check = [&](const bytecask::DB &db) {
     bytecask::Bytes out;
-    std::size_t missing = 0;
-    for (const auto &k : keys)
-      if (!db.get({}, to_bytes(k), out)) ++missing;
-    CHECK(missing == 0);
+    std::size_t wrong = 0;
+    for (std::size_t i = 0; i < keys.size(); ++i)
+      if (!db.get({}, to_bytes(keys[i]), out) || to_string(out) != values[i])
+        ++wrong;
+    REQUIRE(wrong == 0);
   };
   {
-    auto db = bytecask::DB::open(td.path / "db");
+    auto db = bytecask::DB::open(td.path / "db", opts);
     bytecask::WritePlan fill;
-    for (const auto &k : keys) fill.put(to_bytes(k), to_bytes("v1"));
+    for (std::size_t i = 0; i < keys.size(); ++i)
+      fill.put(to_bytes(keys[i]), to_bytes(values[i]));
     REQUIRE(db.apply_batch({.sync = false}, std::move(fill)));
     check(db);
     bytecask::WritePlan refill;
     refill.del_range(to_bytes(keys[40]), to_bytes(keys[2960]));
-    for (std::size_t i = 40; i < 2960; ++i)
-      refill.put(to_bytes(keys[i]), to_bytes("v2"));
+    for (std::size_t i = 40; i < 2960; ++i) {
+      values[i] = "v2";
+      refill.put(to_bytes(keys[i]), to_bytes(values[i]));
+    }
     REQUIRE(db.apply_batch({.sync = false}, std::move(refill)));
     check(db);
+    // Kill half of the refilled records, so vacuum has their file to compact.
+    for (std::size_t i = 0; i < keys.size(); i += 2) {
+      values[i] = "v3";
+      db.put({.sync = false}, to_bytes(keys[i]), to_bytes(values[i]));
+    }
+    REQUIRE(db.vacuum({.fragmentation_threshold = 0.1}));
+    while (db.vacuum({.fragmentation_threshold = 0.1})) {
+    }
+    check(db);
   }
-  check(bytecask::DB::open(td.path / "db"));
+  check(bytecask::DB::open(td.path / "db", opts));
 }
 
 // ---------------------------------------------------------------------------

@@ -141,27 +141,37 @@ auto bit_key(std::mt19937_64 &rng) -> std::string {
   return k;
 }
 
-// Blind-tree nodes alive outside the test when it starts — an engine built on
-// the blind tree keeps them, e.g. the state a thread's read cache still holds
-// after its DB closed — so the counts below are relative to them.
-auto foreign_nodes() -> std::int64_t {
+// Blind-tree nodes alive outside the test when it starts, and those of them
+// parked — an engine built on the blind tree keeps them, e.g. the state a
+// thread's read cache still holds after its DB closed — so the counts below
+// are relative to them. The counts span every leaf size, parked_nodes() one.
+struct ForeignNodes {
+  std::int64_t alive;
+  std::int64_t parked;
+};
+
+auto foreign_nodes() -> ForeignNodes {
   auto &acc = bytecask::btree_detail::btree_accounting<BlindRef>();
-  return acc.allocated.load() - acc.freed.load() -
-         static_cast<std::int64_t>(SmallTree::parked_nodes().size());
+  const auto small = static_cast<std::int64_t>(SmallTree::parked_nodes().size());
+  return {.alive = acc.allocated.load() - acc.freed.load() - small,
+          .parked = acc.retired.load() - small};
 }
 
-// Every node this test allocated is reachable from one of `trees` or parked.
+// Every node this test allocated is reachable from one of `trees` or parked,
+// and the running count of retired nodes agrees with what is parked.
 template <typename T = SmallTree>
-void check_accounting(std::int64_t foreign,
+void check_accounting(const ForeignNodes &foreign,
                       std::initializer_list<const T *> trees) {
   std::set<const void *> seen;
   for (const auto *t : trees)
     seen.merge(nodes_of(*t));
-  for (const auto *n : T::parked_nodes())
-    seen.insert(n);
+  const auto parked = T::parked_nodes();
+  seen.insert(parked.begin(), parked.end());
   auto &acc = bytecask::btree_detail::btree_accounting<BlindRef>();
-  CHECK(acc.allocated.load() - acc.freed.load() - foreign ==
+  CHECK(acc.allocated.load() - acc.freed.load() - foreign.alive ==
         static_cast<std::int64_t>(seen.size()));
+  CHECK(acc.retired.load() - foreign.parked ==
+        static_cast<std::int64_t>(parked.size()));
 }
 
 } // namespace
@@ -532,6 +542,11 @@ TEST_CASE("blind tree model: validate rejects every single-point corruption",
         rejected([&] { inner->slots()[i] ^= kHeadBit; },
                  [&] { inner->slots()[i] ^= kHeadBit; });
       }
+
+      // A heap that runs past the node, so its free bytes wrap around.
+      const auto floor = inner->heap_floor;
+      rejected([&] { inner->heap_floor = inner->capacity + 1; },
+               [&] { inner->heap_floor = floor; });
 
       // Two separators out of order.
       if (inner->count >= 2) {
@@ -1451,7 +1466,7 @@ TEST_CASE("blind tree: chain contract and retraction", "[blind]") {
     // Everything alive is reachable from t1 or head, the two live versions,
     // not from the 2,000 superseded paths in between.
     auto &acc = bytecask::btree_detail::btree_accounting<BlindRef>();
-    CHECK(acc.allocated.load() - acc.freed.load() - foreign <=
+    CHECK(acc.allocated.load() - acc.freed.load() - foreign.alive <=
           static_cast<std::int64_t>(nodes_of(t1).size() +
                                     nodes_of(head).size()));
     check_accounting(foreign, {&t1, &head});
@@ -1551,8 +1566,10 @@ TEST_CASE("blind tree free rule: a node is parked exactly while a live "
     INFO("step " << step << ", " << live.size() << " live versions");
     REQUIRE(std::ranges::all_of(
         parked, [&](const void *n) { return reached.contains(n); }));
-    REQUIRE(acc.allocated.load() - acc.freed.load() - foreign ==
+    REQUIRE(acc.allocated.load() - acc.freed.load() - foreign.alive ==
             static_cast<std::int64_t>(reached.size() + parked_before.size()));
+    REQUIRE(acc.retired.load() - foreign.parked ==
+            static_cast<std::int64_t>(parked.size() + parked_before.size()));
     const std::set<const void *> still_parked{parked.begin(), parked.end()};
     for (const auto *n : held)
       ++(still_parked.contains(n) ? handed_on : freed_at_death);

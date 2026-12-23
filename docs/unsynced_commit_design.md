@@ -158,9 +158,7 @@ In `oltp_write_only` three of four written rows are updates or a delete, so
 most key-directory reads leave the serial section. For a plan without a
 snapshot (plain `put`/`del`), nothing changes.
 
-Scope: blind key directory only; the keyed trees read nothing to validate or
-place a key and keep today's code. Point writes only; range deletes and
-range guards keep today's checks.
+Scope: point writes only; range deletes and range guards keep today's checks.
 
 ### D4 — Publish the state without the global mutex pool (T4; D2's foundation)
 

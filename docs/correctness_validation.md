@@ -2681,7 +2681,7 @@ the soak (#170); the vacuum one is fixed by #171:
 | A rotating batch quiesced behind another writer's failed flush and published its own state over the degrade, leaving `flush_error_` set under a healthy state | every later sync write got the stale I/O error back; a conflicting `apply_batch` waited forever for entries nothing would publish | `pipeline: rotation behind a failed flush stays degraded` |
 | `vacuum` dropped every file with no live keys without a scan — tombstones included, which never count as live | a key deleted by a tombstone in that file came back at the next open, from a Put in an older file | fixed separately in #171 (#166), which the process-crash harness above (#93, #172) found at the same time; its tests cover it |
 | B+ tree `place()` judged room in an oversized leaf by its capacity, then compacted it into a node sized back down to 4 KiB | heap overflow, then a corrupt key directory (4 KiB keys through `del_range`) | its test went with the keyed leaves; `blind tree model: separators near the node size` puts oversized inner nodes through the same code |
-| B+ tree `pack()` took an emptied inner node's prefix from an entry it did not have | garbage prefix, then a crash on the next rebuild | `blind tree model: separators near the node size` |
+| B+ tree `pack()` took an emptied inner node's prefix from an entry it did not have | garbage prefix, then a crash on the next rebuild | none fails without the fix today: `place()` no longer trusts the prefix of a node with no entries (below), which hides it. `blind tree model: separators near the node size` puts emptied nodes through the same code |
 | `degraded_transitions` counted only degrades published through the checked `store_state`; a failed flush, append or rotation sync publishes directly | the counter read 44 after 166 degrades | assertions added to the flush-failure pipeline tests |
 | The active file's logical end was stored and loaded relaxed, but `fetch_record` (new with #160) reads past the record it wants up to that end — into buffer-pool frame bytes a concurrent append is writing | a data race: the blind tree confirms every lookup by reading its record, so every `get` against a busy active file raced the appender | `io_backend=BufferPool: reads of the active file race no append` |
 
@@ -2696,8 +2696,10 @@ the prefix of an inner node emptied down to its first child, then rebuilt the
 node, which drops the prefix of a node with no entries: the separator lost
 its first bytes and keys behind it were routed to the wrong leaf. One
 `WritePlan` that cleared a range and filled it again could make `get` miss
-keys that iteration still returned, until the next open; the data files were
-never affected. The model had not reached it because it erased keys at
+keys that iteration still returned. A reopen found them again, unless vacuum
+had run first: vacuum asks the key directory whether a record is live, took
+theirs for dead, and left them out of the compacted file, so those keys were
+lost for good. The model had not reached it because it erased keys at
 random, which seldom leaves an inner node with no separators and room only
 after a rebuild. It now erases runs of neighbours and writes them back.
 Tests: `blind tree model: separators near the node size`, `DB apply_batch: a
