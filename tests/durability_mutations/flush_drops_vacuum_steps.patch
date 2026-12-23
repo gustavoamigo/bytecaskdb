@@ -1,0 +1,19 @@
+A flush does not publish a head that only moved keys for a vacuum, so the
+next write barrier resets the head and drops the steps (#337).
+Guarded-by: "a barrier between the steps of a vacuum loses none of them"
+
+diff --git a/bytecaskdb/db_commit.cpp b/bytecaskdb/db_commit.cpp
+index 978216bd..3cf2dc51 100644
+--- a/bytecaskdb/db_commit.cpp
++++ b/bytecaskdb/db_commit.cpp
+@@ -487,9 +487,7 @@ void DB::flush_pending() {
+   // nothing but asks for one: the entries it covers may all be published
+   // already, by flushes that did not sync them. Keys vacuum moved have no
+   // sequence either, and a barrier would drop a head left unpublished.
+-  if (head->next_seq <= published->next_seq && !need_sync &&
+-      head->vacuum_copy == published->vacuum_copy)
+-    return;
++  if (head->next_seq <= published->next_seq && !need_sync) return;
+ 
+   if (need_sync) {
+ #ifdef BYTECASK_TESTING

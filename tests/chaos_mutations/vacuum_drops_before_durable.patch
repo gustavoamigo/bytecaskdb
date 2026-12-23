@@ -12,18 +12,20 @@ Expected: caught (rare).
 Guarded-by: "vacuum does not drop a durable record that only an unsynced write supersedes"
 
 diff --git a/bytecaskdb/db_vacuum.cpp b/bytecaskdb/db_vacuum.cpp
-index f21ae69..ca9b815 100644
+index bfe2cdde..63d4c49b 100644
 --- a/bytecaskdb/db_vacuum.cpp
 +++ b/bytecaskdb/db_vacuum.cpp
-@@ -218,11 +218,6 @@ void DB::vacuum_commit(std::uint32_t old_file_id,
-   // unlinked, but what superseded it may be a sync=false write a crash can
-   // still lose, taking the key's last durable value with it (#245). So
-   // everything the scan saw becomes durable before the source can go.
--  if (t.durable_seq() < decided_at) {
--    // A sync after a failed one proves nothing (#231).
--    if (refused(*current)) throw DbDegraded{degraded_reason()};
--    sync_active_file(t, current, "vacuum");
--  }
-   t.apply_vacuum(old_file_id, scan, std::move(new_sealed_file));
+@@ -246,12 +246,7 @@ auto DB::vacuum_scan_and_copy(
+ void DB::vacuum_make_durable(const EngineState &snap) {
+   const auto decided_at = snap.next_seq > 0 ? snap.next_seq - 1 : 0;
+   auto current = load_state_for_write();
+-  if (current->durable_seq >= decided_at) return;
+-  // A sync after a failed one proves nothing (#231).
+-  if (refused(*current)) throw DbDegraded{degraded_reason()};
+-  auto t = current->transient();
+-  sync_active_file(t, current, "vacuum");
+-  store_state(current, std::move(t).persistent());
++  std::ignore = decided_at;
+ }
  
-   store_state(current, std::move(t).persistent());
+ void DB::vacuum_publish_drop(const std::shared_ptr<const EngineState> &current,
