@@ -1,0 +1,18 @@
+A first write that runs out of memory between publishing the state that names
+its new file and appending its change marker leaves the engine healthy: the
+next write finds an active file, takes its marker for written, and starts no
+history (#748).
+Guarded-by: "alloc sweep: first write"
+
+diff --git a/bytecaskdb/db_commit.cpp b/bytecaskdb/db_commit.cpp
+index af8dc291..f8d60946 100644
+--- a/bytecaskdb/db_commit.cpp
++++ b/bytecaskdb/db_commit.cpp
+@@ -241,7 +241,6 @@ auto DB::execute_group(std::span<Slot *> batch) -> std::size_t {
+     DB &db;
+     bool owed{false};
+     ~OwedMarker() {
+-      if (owed) db.refuse_writes();
+     }
+   } marker{*this};
+   if (!published->active_file_id) {

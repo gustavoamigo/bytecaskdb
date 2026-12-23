@@ -1,0 +1,18 @@
+A promotion whose fdatasync fails publishes its undurable change marker in the
+degraded state, so close() reports a lost write nobody made and resume()
+refuses for good once the kernel has evicted the marker's page (#748).
+Guarded-by: "a first write or promotion that fails leaves its marker unacknowledged"
+
+diff --git a/bytecaskdb/db_degraded.cpp b/bytecaskdb/db_degraded.cpp
+index 8151341d..d7705ca8 100644
+--- a/bytecaskdb/db_degraded.cpp
++++ b/bytecaskdb/db_degraded.cpp
+@@ -39,7 +39,7 @@ void DB::sync_active_file(TransientEngineState &t,
+     // Not t: what it holds past current, a promotion's marker, no caller was
+     // promised, and a published sequence that is not durable reads as an
+     // acknowledged write lost.
+-    degrade_from(current, [&] {
++    degrade_transient(t, current, [&] {
+       return std::format(
+           "{} fdatasync failed on '{}': writes acknowledged without sync are "
+           "not confirmed durable. Call resume() to recover.",

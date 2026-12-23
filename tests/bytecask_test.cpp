@@ -424,9 +424,9 @@ TEST_CASE("state consistency rejects an entry outside its file's extent",
   auto bad = good;
   {
     auto t = bad.file_stats.transient();
-    auto fs = *t.get(bad.active_file_id);
+    auto fs = *t.get(*bad.active_file_id);
     fs.total_bytes = 1;
-    t.set(bad.active_file_id, fs);
+    t.set(*bad.active_file_id, fs);
     bad.file_stats = std::move(t).persistent();
   }
   bool threw = false;
@@ -1286,18 +1286,19 @@ namespace {
 
 constexpr std::uint64_t kEntry = 23;  // 15 header + 2 key + 2 value + 4 CRC
 
-// An open in Leader mode appends a ChangeMarker to its fresh active file.
-// The tests below lay out files entry by entry: after the open they call
-// seal_open_marker, which seals that marker in a file of its own, and they
-// leave marker-only files out of data_files_by_sequence.
+// A leader's first write after an open creates the active file and puts a
+// ChangeMarker ahead of itself. The tests below lay out files entry by entry:
+// after the open they call seal_open_marker, which seals that marker in a file
+// of its own, and they leave marker-only files out of data_files_by_sequence.
 void seal_open_marker(bytecask::DB &db) {
+  bytecask::testing::write_open_marker(db);
   (void)db.create_manifest();  // seals the active file, the marker alone
 }
 constexpr std::uint64_t kMarkerFileBytes =
     bytecask::change_marker_size(bytecask::EntryType::ChangeMarker);
 
 // Data files ordered by the sequence of their first record, but for files
-// holding only an open's ChangeMarker.
+// holding only a ChangeMarker.
 auto data_files_by_sequence(const std::filesystem::path &dir)
     -> std::vector<std::filesystem::path> {
   std::vector<std::pair<std::uint64_t, std::filesystem::path>> files;
@@ -3408,7 +3409,7 @@ TEST_CASE("FileStats: put tracks live_bytes and total_bytes",
 
   const auto expected = esize("k1", "v1") + esize("k2", "val2");
   CHECK(fs.live_bytes == expected);
-  CHECK(fs.total_bytes == kOpenMarkerBytes + expected);  // and the open's marker
+  CHECK(fs.total_bytes == kOpenMarkerBytes + expected);  // and the marker
 }
 
 // ---------------------------------------------------------------------------
@@ -3470,7 +3471,7 @@ TEST_CASE("FileStats: apply_batch tracks stats with bulk markers",
   const auto &fs = stats.begin()->second;
 
   const auto bulk_marker_size = bytecask::kHeaderSize + bytecask::kCrcSize;
-  const auto expected_total = kOpenMarkerBytes +      // the open's marker
+  const auto expected_total = kOpenMarkerBytes +      // the marker
                               bulk_marker_size * 2 + // BulkBegin + BulkEnd
                               esize("a", "va") + esize("b", "vb");
   CHECK(fs.live_bytes == esize("a", "va") + esize("b", "vb"));
@@ -3539,7 +3540,7 @@ TEST_CASE("FileStats: fragmentation computation", "[bytecask][filestats]") {
   REQUIRE(stats.size() == 1);
   const auto &fs = stats.begin()->second;
 
-  // 3 entries on disk, 2 live, after the open's marker (kept, not live).
+  // 3 entries on disk, 2 live, after the marker (kept, not live).
   const auto one_entry = esize("k1", "value");
   CHECK(fs.live_bytes == 2 * one_entry);
   CHECK(fs.change_marker_bytes == kOpenMarkerBytes);
@@ -3887,7 +3888,7 @@ TEST_CASE("recovery checks the layout of a hint file's sorted run",
   }
   const auto hint = only_hint(dir);
   const auto written = read_hint(hint);
-  // The head (the open's ChangeMarker, both batch markers, then the range
+  // The head (the ChangeMarker, both batch markers, then the range
   // tombstone) and the run: a, then b's Delete before its older Put.
   using bytecask::EntryType;
   REQUIRE(written.size() == 7);
@@ -4244,8 +4245,8 @@ TEST_CASE("recovery keeps the full file over a copy of its prefix",
         // Copy the active file's first ten entries: its logical size, not
         // its preallocated one.
         const auto s = db.engine_state();
-        const auto &active = **s->files.get(s->active_file_id);
-        const auto len = s->file_stats.get(s->active_file_id)->total_bytes;
+        const auto &active = **s->files.get(s->active_file_id.value());
+        const auto len = s->file_stats.get(s->active_file_id.value())->total_bytes;
         std::ifstream in{active.path(), std::ios::binary};
         std::string bytes(len, '\0');
         in.read(bytes.data(), static_cast<std::streamsize>(len));
@@ -4689,7 +4690,7 @@ TEST_CASE("vacuum drops a tombstone after the Put it hid is gone",
   const auto dir = td.path / "db";
   {
     auto db = bytecask::DB::open(dir);
-    seal(db);  // the open's ChangeMarker, kept for ever, in a file of its own
+    seal_open_marker(db);  // kept for ever, in a file of its own
     db.put({}, to_bytes("a"), to_bytes("old"));
     seal(db);  // A: only a
     db.put({}, to_bytes("x"), to_bytes("1"));
@@ -5097,7 +5098,7 @@ TEST_CASE("vacuum keeps dead entries above retain_after", "[vacuum][retain]") {
     while (db.vacuum({.fragmentation_threshold = 0.0, .retain_after = retain})) {
     }
     CHECK(db.stats().at("bytecask.vacuum_bytes_reclaimed") > 0);
-    // Dropped at or below retain_after, kept above it. (The open's marker,
+    // Dropped at or below retain_after, kept above it. (The marker,
     // sequence 1, is kept for ever.)
     const auto kept = stream_sequences(db, 0);
     CHECK(std::ranges::find(kept, first_put) == kept.end());
@@ -5170,7 +5171,7 @@ TEST_CASE("vacuum is not stalled by a file whose dead entries are all above "
   // File 2 is the more fragmented but has nothing vacuum may drop; file 1
   // is compacted instead.
   CHECK(db.vacuum({.fragmentation_threshold = 0.0, .retain_after = retain}));
-  // a0's first write went; the open's marker before it is kept for ever.
+  // a0's first write went; the marker before it is kept for ever.
   const auto after = stream_sequences(db, 0);
   CHECK(std::ranges::find(after, a0_first) == after.end());
   CHECK(after.front() == 1);
@@ -5463,7 +5464,7 @@ TEST_CASE("vacuum unlinks stale file immediately, snapshot reads via open fd",
   auto db_path = td.path / "db";
   auto db = bytecask::DB::open(db_path, {.max_file_bytes = 1});
 
-  // The open's marker shares the first file with this put, so v1 below
+  // The marker shares the first file with this put, so v1 below
   // gets a file of its own, which vacuum can remove whole.
   db.put({}, to_bytes("other"), to_bytes("x"));
   db.put({}, to_bytes("k"), to_bytes("v1"));
@@ -6993,7 +6994,7 @@ TEST_CASE("resume() recovers from degraded state", "[degraded][resume]") {
   TempDir td;
 
   // max_file_bytes=60 triggers rotation once the file reaches 60 bytes.
-  // The open's marker is 27 bytes, each entry here 23 (15 hdr + 4 crc +
+  // The marker is 27 bytes, each entry here 23 (15 hdr + 4 crc +
   // 2 key + 2 value). With k1 the file holds 50; k2 pushes it to 73,
   // triggering rotation.
   bytecask::DB db = bytecask::DB::open(td.path / "db", {.max_file_bytes = 60});
@@ -7063,10 +7064,11 @@ TEST_CASE("directory sync: a failed sync at rotation degrades before the new "
                               {"k1", "v1"}, {"k2", "v2"}, {"k3", "v3"}});
 }
 
-TEST_CASE("directory sync: a failed sync in resume() stays degraded",
+TEST_CASE("directory sync: a failed sync at the first write after resume() "
+          "degrades before the new file takes it",
           "[dir_sync][degraded][resume]") {
   // As in "resume() recovers from degraded state": k2 crosses the 60-byte
-  // threshold.
+  // threshold. resume() seals its file and leaves the next to the next write.
   TempDir td;
   auto db = bytecask::DB::open(td.path / "db", {.max_file_bytes = 60});
   db.put({.sync = true}, to_bytes("k1"), to_bytes("v1"));
@@ -7076,11 +7078,14 @@ TEST_CASE("directory sync: a failed sync in resume() stays degraded",
                       std::system_error);
   }
   REQUIRE(db.is_degraded());
+  REQUIRE_NOTHROW(db.resume());
   {
-    bytecask::testing::ScopedFaultInjector fi{"io_dir_sync_resume"};
-    REQUIRE_THROWS_AS(db.resume(), std::system_error);
+    bytecask::testing::ScopedFaultInjector fi{"io_dir_sync_open"};
+    REQUIRE_THROWS_AS(db.put({.sync = true}, to_bytes("k3"), to_bytes("lost")),
+                      std::system_error);
   }
   CHECK(db.is_degraded());
+  CHECK_FALSE(db.contains_key({}, to_bytes("k3")));
   REQUIRE_NOTHROW(db.resume());
   CHECK_FALSE(db.is_degraded());
   REQUIRE_NOTHROW(db.put({.sync = true}, to_bytes("k3"), to_bytes("v3")));
@@ -7088,9 +7093,9 @@ TEST_CASE("directory sync: a failed sync in resume() stays degraded",
                               {"k1", "v1"}, {"k2", "v2"}, {"k3", "v3"}});
 }
 
-TEST_CASE("directory sync: open fails when the active file's entry cannot be "
-          "synced",
-          "[dir_sync][recovery]") {
+TEST_CASE("directory sync: a failed sync at the first write degrades before "
+          "the new file takes it",
+          "[dir_sync][degraded]") {
   TempDir td;
   const auto db_path = td.path / "db";
   {
@@ -7098,9 +7103,14 @@ TEST_CASE("directory sync: open fails when the active file's entry cannot be "
     db.put({.sync = true}, to_bytes("k1"), to_bytes("v1"));
   }
   {
+    auto db = bytecask::DB::open(db_path);
     bytecask::testing::ScopedFaultInjector fi{"io_dir_sync_open"};
-    REQUIRE_THROWS_AS(bytecask::DB::open(db_path), std::system_error);
+    REQUIRE_THROWS_AS(db.put({.sync = true}, to_bytes("k2"), to_bytes("v2")),
+                      std::system_error);
+    CHECK(db.is_degraded());
+    CHECK_FALSE(db.contains_key({}, to_bytes("k2")));
   }
+  // The file the failed write left behind, empty, is recovered like any other.
   auto db = bytecask::DB::open(db_path);
   CHECK(collect_kv(db) ==
         std::map<std::string, std::string>{{"k1", "v1"}});
@@ -7362,7 +7372,7 @@ auto degrade_with_unsynced_batch(bytecask::DB &db,
                       std::system_error);
   }
   REQUIRE(db.is_degraded());
-  // The file's first record is the open's ChangeMarker; the callers index
+  // The file's first record is the ChangeMarker; the callers index
   // the writes after it.
   auto offsets = raw_entry_offsets(active_data_file(dir));
   REQUIRE_FALSE(offsets.empty());
@@ -7727,7 +7737,7 @@ TEST_CASE("create_manifest whose fdatasync fails degrades, and a power cut "
     durable = db.durable_sequence();
     cache.model.copy_device(dir, after_cut);  // power cut
   }
-  // k{i} was written at sequence i + 2, after the open's marker.
+  // k{i} was written at sequence i + 2, after the marker.
   auto db = bytecask::DB::open(after_cut);
   for (int i = 0; i <= kUnsyncedPuts; ++i) {
     if (static_cast<std::uint64_t>(i) + 2 > durable) break;
@@ -7752,7 +7762,7 @@ TEST_CASE("create_manifest after resume() from its failed fdatasync makes "
     }
     REQUIRE_NOTHROW(db.resume());
     const auto manifest = db.create_manifest();
-    // The open's marker, then kUnsyncedPuts + 1 puts.
+    // The marker, then kUnsyncedPuts + 1 puts.
     CHECK(manifest.through_sequence == static_cast<std::uint64_t>(kUnsyncedPuts + 2));
     cache.model.copy_device(dir, after_cut);  // power cut
   }
@@ -7775,13 +7785,13 @@ TEST_CASE("vacuum does not drop a durable record that only an unsynced write "
       TempDir td;
       const auto dir = td.path / "db";
       const auto after_cut = td.path / "after_cut";
-      // The open's marker is sealed in a file of its own. Two 25-byte
+      // The marker is sealed in a file of its own. Two 25-byte
       // entries fill the next file and seal it. The 23-byte overwrites stay
       // below the limit, so no rotation syncs them.
       const bytecask::Options opts{.max_file_bytes = 50};
       {
         auto db = bytecask::DB::open(dir, opts);
-        seal(db);
+        seal_open_marker(db);
         db.put({.sync = true}, to_bytes("k0"), to_bytes("v_k0"));
         db.put({.sync = true}, to_bytes("k1"), to_bytes("v_k1"));
         if (whole_file)
@@ -7810,7 +7820,7 @@ TEST_CASE("vacuum whose fdatasync fails degrades, keeps the source file, and "
   const bytecask::Options opts{.max_file_bytes = 50};  // as above
   {
     auto db = bytecask::DB::open(dir, opts);
-    seal(db);  // the open's marker in a file of its own, as above
+    seal_open_marker(db);  // in a file of its own, as above
     db.put({.sync = true}, to_bytes("k0"), to_bytes("v_k0"));
     db.put({.sync = true}, to_bytes("k1"), to_bytes("v_k1"));
     db.put({.sync = false}, to_bytes("k0"), to_bytes("n0"));
@@ -9741,10 +9751,9 @@ TEST_CASE("durable_sequence reflects sync writes", "[durable_seq]") {
   TempDir td;
   auto db = bytecask::DB::open(td.path / "db");
 
-  // Fresh DB with no writes: durable_seq is the open's own marker, synced
-  // before open returns (sequence 1; next_seq starts at 1).
+  // Fresh DB with no writes: nothing is durable, and the open wrote nothing.
   const auto opened = db.durable_sequence();
-  CHECK(opened == 1);
+  CHECK(opened == 0);
 
   // NoSync write — must NOT advance durable_seq.
   db.put({.sync = false}, to_bytes("k1"), to_bytes("v1"));
@@ -9754,7 +9763,7 @@ TEST_CASE("durable_sequence reflects sync writes", "[durable_seq]") {
   // (group commit: the sync also confirms the earlier nosync entry).
   db.put({.sync = true}, to_bytes("k2"), to_bytes("v2"));
   auto seq_after_sync = db.durable_sequence();
-  CHECK(seq_after_sync >= opened + 2);
+  CHECK(seq_after_sync == 3);  // the ChangeMarker, k1, k2
 }
 
 // ---------------------------------------------------------------------------
@@ -9762,16 +9771,14 @@ TEST_CASE("durable_sequence reflects sync writes", "[durable_seq]") {
 // ---------------------------------------------------------------------------
 TEST_CASE("durable_sequence stays at zero for nosync-only writes",
           "[durable_seq]") {
-  // "Zero" past the open's own marker, which the open synced.
   TempDir td;
   auto db = bytecask::DB::open(td.path / "db");
-  const auto opened = db.durable_sequence();
 
   for (int i = 0; i < 10; ++i) {
     db.put({.sync = false}, to_bytes(std::format("k{}", i)),
            to_bytes(std::format("v{}", i)));
   }
-  CHECK(db.durable_sequence() == opened);
+  CHECK(db.durable_sequence() == 0);
 }
 
 // ---------------------------------------------------------------------------
@@ -9784,7 +9791,7 @@ TEST_CASE("durable_sequence returns immediately for reached targets",
 
   db.put({.sync = true}, to_bytes("k1"), to_bytes("v1"));
   auto baseline = db.durable_sequence();
-  REQUIRE(baseline >= 2);  // the open's marker, then k1
+  REQUIRE(baseline >= 2);  // the marker, then k1
 
   auto start = std::chrono::steady_clock::now();
   // min_sequence = 0: always trivially reached.
@@ -9801,7 +9808,7 @@ TEST_CASE("durable_sequence returns immediately for reached targets",
 TEST_CASE("durable_sequence long-poll wakes on sync write", "[durable_seq][concurrency]") {
   TempDir td;
   auto db = bytecask::DB::open(td.path / "db");
-  const auto target = db.durable_sequence() + 1;  // past the open's marker
+  const std::uint64_t target = 2;  // k1, after the ChangeMarker
 
   std::atomic<std::uint64_t> polled_seq{0};
   std::thread poller{[&] {
@@ -9827,8 +9834,7 @@ TEST_CASE("durable_sequence long-poll times out on idle DB", "[durable_seq]") {
   TempDir td;
   auto db = bytecask::DB::open(td.path / "db");
 
-  // The target past the open's marker is never reached — nothing is
-  // written.
+  // The target is never reached — nothing is written.
   const auto target = db.durable_sequence() + 1;
   auto start = std::chrono::steady_clock::now();
   auto seq = db.durable_sequence(target, std::chrono::milliseconds{50});
@@ -9842,7 +9848,7 @@ TEST_CASE("durable_sequence with no timeout returns an unreached target at once"
           "[durable_seq]") {
   TempDir td;
   auto db = bytecask::DB::open(td.path / "db");
-  const auto opened = db.durable_sequence();  // the open's own marker
+  const auto opened = db.durable_sequence();
   const auto start = std::chrono::steady_clock::now();
   CHECK(db.durable_sequence(opened + 1, std::chrono::milliseconds{0}) == opened);
   CHECK(std::chrono::steady_clock::now() - start <
@@ -9853,7 +9859,7 @@ TEST_CASE("durable_sequence wakes a waiter when the DB closes",
           "[durable_seq][concurrency]") {
   TempDir td;
   auto db = bytecask::DB::open(td.path / "db");
-  const auto target = db.durable_sequence() + 1;  // past the open's marker
+  const auto target = db.durable_sequence() + 1;
   std::latch parked{1};
   std::atomic<bool> signalled{false};
   db.test_in_sequence_wait_ = [&] {
@@ -10044,6 +10050,7 @@ TEST_CASE("CommitResult sequence equals BulkEnd sequence for multi-op batch",
 TEST_CASE("CommitResult del of absent key returns nullopt", "[commit_result]") {
   TempDir td;
   auto db = bytecask::DB::open(td.path / "db");
+  db.put({}, to_bytes("k"), to_bytes("v"));  // a first call appends a marker
 
   auto before = db.durable_sequence();
   auto result = db.del({}, to_bytes("nonexistent"));
@@ -10313,7 +10320,7 @@ TEST_CASE("read point: one read on another history is refused as TooOld",
           "[apply_batch][read_sequence]") {
   // A sequence names a state only within one history. Two copies of one
   // database stand in for a crash or a failover: each starts its own
-  // history at open, and writes other things under the same sequences
+  // history at its first write, and writes other things under the same sequences
   // (CONTRACT.md, "A plan on a read point that cannot be checked").
   TempDir td;
   const auto dir_a = td.path / "a";
@@ -10367,23 +10374,29 @@ TEST_CASE("read point: one read on another history is refused as TooOld",
   }
 }
 
-TEST_CASE("read point: every open as a leader starts a new history",
+TEST_CASE("read point: a leader's first write after an open starts a new history",
           "[apply_batch][read_sequence][replication]") {
-  // CONTRACT.md, "Every open as a leader starts a new history".
+  // CONTRACT.md, "A leader's first write starts a new history".
   TempDir td;
   const auto dir = td.path / "db";
   bytecask::ChangeMarker first;
   {
-    auto db = bytecask::DB::open(dir);  // empty: it gets a marker too
+    auto db = bytecask::DB::open(dir);
+    CHECK(db.snapshot().marker() == bytecask::kOriginMarker);
+    CHECK(db.snapshot().sequence() == 0);
+    const auto r = db.put({}, to_bytes("k"), to_bytes("v0"));
     first = db.snapshot().marker();
     CHECK(first != bytecask::kOriginMarker);
-    CHECK(first.since_sequence == db.snapshot().sequence());
-    db.put({}, to_bytes("k"), to_bytes("v0"));
+    CHECK(first.since_sequence == r.sequence - 1);
+    db.put({}, to_bytes("k"), to_bytes("v1"));
+    CHECK(db.snapshot().marker() == first);  // the first write's alone
     db.close();
   }
   bytecask::ChangeMarker second;
   {
     auto db = bytecask::DB::open(dir);
+    CHECK(db.snapshot().marker() == first);  // nothing written, same history
+    db.put({}, to_bytes("k"), to_bytes("v2"));
     second = db.snapshot().marker();
     CHECK(second != first);
     CHECK(second.since_sequence > first.since_sequence);
@@ -10391,7 +10404,7 @@ TEST_CASE("read point: every open as a leader starts a new history",
   }
   {
     auto db = bytecask::DB::open(dir, {.initial_mode = bytecask::Mode::Follower});
-    CHECK(db.snapshot().marker() == second);  // a follower's open writes none
+    CHECK(db.snapshot().marker() == second);
     db.close();
   }
 }
@@ -10443,21 +10456,24 @@ TEST_CASE("read point: only a check that needs the delete log is too old for it"
       auto db = bytecask::DB::open(dir);
       db.put({}, to_bytes("k"), to_bytes("v0"));
       read = read_point(db);
+      db.put({}, to_bytes("other"), to_bytes("x"));
       db.close();
     }
     auto db = bytecask::DB::open(dir);
     check_read(db, read);
   }
-  SECTION("read before a promotion") {
-    // The promotion's marker takes a sequence no write group assigned: the
-    // log cannot tell what changed across it.
+  SECTION("read before an ingest") {
+    // The ingest's sequences were assigned by no write group of this
+    // database: the log cannot tell what changed across them.
     auto db = bytecask::DB::open(dir, {.initial_mode = bytecask::Mode::Follower});
     const auto k = to_bytes("k");
     const auto v0 = to_bytes("v0");
     const std::vector<bytecask::DataEntryView> slice{
-        {1, bytecask::EntryType::Put, k, v0}};
-    db.ingest(bytecask::ChangeHeader{}, slice);
+        {1, bytecask::EntryType::Put, k, v0},
+        {2, bytecask::EntryType::Put, to_bytes("other"), v0}};
+    db.ingest(bytecask::ChangeHeader{}, std::span{slice}.first(1));
     const auto read = read_point(db);
+    db.ingest(bytecask::ChangeHeader{}, slice);
     db.set_mode(bytecask::Mode::Leader);
     // Before any write group: the state checked reaches past every
     // sequence the log recorded.
@@ -10664,9 +10680,9 @@ TEST_CASE("vacuum drops batch when all entries are stale",
   TempDir td;
   auto db_path = td.path / "db";
   auto db = bytecask::DB::open(db_path, {.max_file_bytes = 1});
-  // The open's ChangeMarker, kept for ever, in a file of its own, so the
-  // batch's file can go whole.
-  seal(db);
+  // The ChangeMarker, kept for ever, in a file of its own, so the batch's
+  // file can go whole.
+  seal_open_marker(db);
 
   // Write a batch.
   {
@@ -10714,7 +10730,7 @@ TEST_CASE("vacuum drops batch when all entries are stale",
 TEST_CASE("single write sets min_sequence and max_sequence",
           "[file_stats_seq]") {
   TempDir td;
-  auto db = bytecask::DB::open(td.path);  // the open's marker: 1
+  auto db = bytecask::DB::open(td.path);  // the marker: 1
   db.put({.sync = true}, to_bytes("k1"), to_bytes("v1"));  // 2
 
   auto stats = db.file_stats();
@@ -10726,7 +10742,7 @@ TEST_CASE("single write sets min_sequence and max_sequence",
 
 TEST_CASE("multiple writes update sequence range", "[file_stats_seq]") {
   TempDir td;
-  auto db = bytecask::DB::open(td.path);  // the open's marker: 1
+  auto db = bytecask::DB::open(td.path);  // the marker: 1
   db.put({.sync = true}, to_bytes("k1"), to_bytes("v1"));
   db.put({.sync = true}, to_bytes("k2"), to_bytes("v2"));
   db.put({.sync = true}, to_bytes("k3"), to_bytes("v3"));
@@ -10740,7 +10756,7 @@ TEST_CASE("multiple writes update sequence range", "[file_stats_seq]") {
 
 TEST_CASE("batch write covers marker sequences", "[file_stats_seq]") {
   TempDir td;
-  auto db = bytecask::DB::open(td.path);  // the open's marker: 1
+  auto db = bytecask::DB::open(td.path);  // the marker: 1
   // 3-op batch: BulkBegin(2), Put(3), Put(4), Put(5), BulkEnd(6)
   bytecask::WritePlan plan;
   plan.put(to_bytes("k1"), to_bytes("v1"));
@@ -10772,18 +10788,19 @@ TEST_CASE("a write after a restart does not reuse a batch marker's sequence",
     batch_end = r->sequence;  // the BulkEnd's
   }
   auto db = bytecask::DB::open(td.path);
-  // The reopen's own marker takes the sequence after the BulkEnd's.
-  CHECK(db.durable_sequence() == batch_end + 1);
+  // The marker ahead of the first write takes the sequence after the
+  // BulkEnd's.
+  CHECK(db.durable_sequence() == batch_end);
+  CHECK(db.put({.sync = true}, to_bytes("k3"), to_bytes("v3")).sequence ==
+        batch_end + 2);
   CHECK(db.snapshot().marker().since_sequence == batch_end + 1);
-  CHECK(db.put({.sync = true}, to_bytes("k3"), to_bytes("v3")).sequence >
-        batch_end + 1);
 }
 
 TEST_CASE("rotation preserves sealed file bounds and resets new",
           "[file_stats_seq]") {
   TempDir td;
   auto db = bytecask::DB::open(td.path, {.max_file_bytes = 1});
-  // The open's marker (1) and the first write (2) go to file 1; rotation
+  // The marker (1) and the first write (2) go to file 1; rotation
   // triggered.
   db.put({.sync = true}, to_bytes("k1"), to_bytes("v1"));
   // Second write goes to a new active file.
@@ -10869,7 +10886,7 @@ TEST_CASE("recovery reconstructs min_max sequences", "[file_stats_seq]") {
 
 TEST_CASE("nosync writes track sequences", "[file_stats_seq]") {
   TempDir td;
-  auto db = bytecask::DB::open(td.path);  // the open's marker: 1
+  auto db = bytecask::DB::open(td.path);  // the marker: 1
   db.put({.sync = false}, to_bytes("k1"), to_bytes("v1"));
   db.put({.sync = false}, to_bytes("k2"), to_bytes("v2"));
 
@@ -10915,9 +10932,9 @@ TEST_CASE("empty db manifest", "[manifest]") {
 
   auto manifest = db.create_manifest();
 
-  // No writes — through_sequence is the open's own marker.
-  CHECK(manifest.through_sequence == db.snapshot().marker().since_sequence);
-  CHECK(manifest.through_sequence == 1);
+  // No writes, so no files.
+  CHECK(manifest.through_sequence == 0);
+  CHECK(manifest.files.empty());
 
   // Snapshot has no keys.
   bytecask::Bytes out;
@@ -11221,9 +11238,8 @@ TEST_CASE("iterators advance by post-increment as by pre-increment",
   // calls them.
   TempDir td;
   auto db = bytecask::DB::open(td.path / "db");
-  // The open's own marker is the history's first entry; the walk below
-  // starts after it.
-  const auto opened = db.durable_sequence();
+  // The marker is the history's first entry; the walk below starts after it.
+  const std::uint64_t opened = 1;
   for (const auto *k : {"a", "b", "c"}) db.put({}, to_bytes(k), to_bytes(k));
 
   auto keys = db.keys_from({});
@@ -11259,7 +11275,7 @@ TEST_CASE("changes_since stops at the snapshot's durable sequence",
           "[replication]") {
   TempDir td;
   auto db = bytecask::DB::open(td.path / "db");
-  const auto opened = db.durable_sequence();  // the open's own marker
+  const std::uint64_t opened = 1;  // the ChangeMarker
   const auto synced = db.put({.sync = true}, to_bytes("a"), to_bytes("1"));
   const auto unsynced = db.put({.sync = false}, to_bytes("b"), to_bytes("2"));
   REQUIRE_FALSE(unsynced.durable);
@@ -11529,7 +11545,7 @@ TEST_CASE("ingest with batches: BulkBegin/BulkEnd preserved", "[replication]") {
                      bytecask::Bytes{e.key.begin(), e.key.end()},
                      bytecask::Bytes{e.value.begin(), e.value.end()}});
   }
-  // Verify BulkBegin and BulkEnd are present, after the open's own marker.
+  // Verify BulkBegin and BulkEnd are present, after the marker.
   REQUIRE(owned.size() == 6);
   REQUIRE(owned.front().entry_type == bytecask::EntryType::ChangeMarker);
   REQUIRE(owned[1].entry_type == bytecask::EntryType::BulkBegin);
@@ -12599,7 +12615,7 @@ TEST_CASE("ingest refuses a slice that ends inside an atomic batch",
   std::vector<bytecask::DataEntryView> views;
   for (const auto &o : owned)
     views.push_back({o.sequence, o.entry_type, o.key, o.value});
-  // The open's own marker, BulkBegin, 6 puts, BulkEnd.
+  // The marker, BulkBegin, 6 puts, BulkEnd.
   REQUIRE(views.size() == 9);
   REQUIRE(views.front().entry_type == bytecask::EntryType::ChangeMarker);
   const auto head = std::span{views}.first(5);
@@ -12695,8 +12711,9 @@ TEST_CASE("Limits: ingest takes the last packable sequence and refuses the "
     CHECK_FALSE(db.is_degraded());
     CHECK(get_str(db, k) == "v");
   }
-  // Reopened as a leader, whose open writes no marker past the last
-  // sequence, a write needs the next sequence and is refused before it appends, leaving the engine healthy.
+  // Reopened as a leader, whose first write appends no marker past the last
+  // sequence, a write needs the next sequence and is refused before it
+  // appends, leaving the engine healthy.
   auto db = bytecask::DB::open(dir);
   CHECK(get_str(db, to_bytes("k")) == "v");
   CHECK(db.durable_sequence() == E::kMaxSequence);
@@ -12760,12 +12777,14 @@ TEST_CASE("Limits: ingest refuses a slice that needs a file id it does not "
   auto db = bytecask::DB::open(td.path / "db",
                                {.max_file_bytes = 256,
                                 .initial_mode = bytecask::Mode::Follower});
-  db.test_set_next_file_id(E::kMaxFileId + 1);
   const std::string big(300, 'b');
   const auto k = to_bytes("k");
   const std::array slice{
       bytecask::DataEntryView{1, bytecask::EntryType::Put, k, to_bytes("v")},
       bytecask::DataEntryView{2, bytecask::EntryType::Put, k, to_bytes(big)}};
+  // One id left: enough for the file the first entry goes in, but the second
+  // needs one after it.
+  db.test_set_next_file_id(E::kMaxFileId);
 
   const auto bytes_before = data_file_bytes(td.path / "db");
   CHECK_THROWS_WITH(db.ingest({}, slice),
@@ -12778,8 +12797,8 @@ TEST_CASE("Limits: ingest refuses a slice that needs a file id it does not "
   CHECK(db.durable_sequence() == 1);
 }
 
-TEST_CASE("Limits: resume without a file id leaves the engine degraded and "
-          "untouched", "[bytecask][limits]") {
+TEST_CASE("Limits: resume needs no file id; the write after it does",
+          "[bytecask][limits]") {
   using E = bytecask::KeyDirEntry;
   TempDir td;
   const auto dir = td.path / "db";
@@ -12793,11 +12812,16 @@ TEST_CASE("Limits: resume without a file id leaves the engine degraded and "
     }
     REQUIRE(db.is_degraded());
     db.test_set_next_file_id(E::kMaxFileId + 1);
+    REQUIRE_NOTHROW(db.resume());
+    CHECK_FALSE(db.is_degraded());
     const auto bytes_before = data_file_bytes(dir);
-    CHECK_THROWS_WITH(db.resume(),
+    const auto files_before = db.file_stats().size();
+    // Refused before any I/O, with the engine still healthy.
+    CHECK_THROWS_WITH(db.put({}, to_bytes("c"), to_bytes("3")),
                       Catch::Matchers::ContainsSubstring("exhausted"));
-    CHECK(db.is_degraded());
+    CHECK_FALSE(db.is_degraded());
     CHECK(data_file_bytes(dir) == bytes_before);
+    CHECK(db.file_stats().size() == files_before);
     CHECK(get_str(db, to_bytes("a")) == "1");
   }
   auto db = bytecask::DB::open(dir);
@@ -12943,7 +12967,7 @@ TEST_CASE("File ids: a file that reuses an id never reads the buffer pool "
   const std::string a1(300, '1');
   const std::string a2(300, '2');
   const std::string e(300, 'e');
-  const auto first = db.engine_state()->active_file_id;
+  const auto first = db.engine_state()->active_file_id.value();
   db.put({}, to_bytes("a"), to_bytes(a1));  // file `first`: [a1]
   auto snap = std::make_optional(db.snapshot());
   db.put({}, to_bytes("d"), to_bytes("small"));
@@ -13101,29 +13125,36 @@ TEST_CASE("Limits: a batch split by the writev byte limit round-trips",
 // stats() — operational counters
 // ---------------------------------------------------------------------------
 
-TEST_CASE("stats: fresh DB has zero counters and one open file",
+TEST_CASE("stats: fresh DB has zero counters and no open file",
           "[bytecask][stats]") {
   TempDir td;
   auto db = bytecask::DB::open(td.path);
   auto s = db.stats();
-  // All but the open's own ChangeMarker: one record, one fdatasync.
-  CHECK(s.at("bytecask.bytes_written") ==
-        static_cast<std::int64_t>(kOpenMarkerBytes));
+  CHECK(s.at("bytecask.bytes_written") == 0);
   CHECK(s.at("bytecask.group_writer_batches") == 0);
   CHECK(s.at("bytecask.group_writer_coalesced") == 0);
   CHECK(s.at("bytecask.group_writer_busy_us") == 0);
-  CHECK(s.at("bytecask.fsyncs") == 1);
+  CHECK(s.at("bytecask.fsyncs") == 0);
   CHECK(s.at("bytecask.disk_reads") == 0);
   CHECK(s.at("bytecask.disk_read_bytes") == 0);
   CHECK(s.at("bytecask.crc_failures") == 0);
   CHECK(s.at("bytecask.io_errors") == 0);
   CHECK(s.at("bytecask.degraded_transitions") == 0);
   CHECK(s.at("bytecask.degraded") == 0);
-  // Fresh DB: recovery found no files, but we opened one active file.
+  // Fresh DB: recovery found no files, and the first write makes the first.
   CHECK(s.at("bytecask.recovery_files") == 0);
   CHECK(s.at("bytecask.recovery_keys") == 0);
+  CHECK(s.at("bytecask.files_opened") == 0);
+  CHECK(s.at("bytecask.open_files") == 0);
+
+  // The first write: one file, and one fdatasync for its marker and itself.
+  db.put({.sync = true}, to_bytes("k"), to_bytes("v"));
+  s = db.stats();
   CHECK(s.at("bytecask.files_opened") == 1);
   CHECK(s.at("bytecask.open_files") == 1);
+  CHECK(s.at("bytecask.fsyncs") == 1);
+  CHECK(s.at("bytecask.bytes_written") ==
+        static_cast<std::int64_t>(kOpenMarkerBytes + esize("k", "v")));
 }
 
 TEST_CASE("stats: write counters increment on put",
@@ -13225,6 +13256,62 @@ TEST_CASE("stats: file_rotations increments", "[bytecask][stats]") {
   auto s = db.stats();
   CHECK(s.at("bytecask.file_rotations") > 0);
   CHECK(s.at("bytecask.files_opened") > 1);
+}
+
+// docs/bytecask_design.md, "Operational Counters": bytecask.io_errors counts
+// the I/O failures callers were thrown, on the replication calls too.
+TEST_CASE("stats: a failed ingest, promotion or manifest counts one I/O error",
+          "[bytecask][stats][replication]") {
+  using bytecask::Mode;
+  const std::string big(300, 'b');
+  // Past the 256-byte threshold: the slice ends in a rotation.
+  const std::array slice{bytecask::DataEntryView{
+      1, bytecask::EntryType::Put, to_bytes("k"), to_bytes(big)}};
+  const auto ingest = [&](bytecask::DB &db) { db.ingest({}, slice); };
+  const auto promote = [](bytecask::DB &db) { db.set_mode(Mode::Leader); };
+  const auto put = [&](bytecask::DB &db) {
+    promote(db);
+    db.put({.sync = false}, to_bytes("k"), to_bytes("v"));
+  };
+  const auto manifest = [](bytecask::DB &db) { (void)db.create_manifest(); };
+  // 229 bytes of slice and the 27 of the marker reach the threshold.
+  const std::string near(229 - esize("k", ""), 'n');
+  const std::array near_slice{bytecask::DataEntryView{
+      1, bytecask::EntryType::Put, to_bytes("k"), to_bytes(near)}};
+  const auto ingest_near = [&](bytecask::DB &db) { db.ingest({}, near_slice); };
+  const auto nothing = [](bytecask::DB &) {};
+
+  struct Case {
+    const char *name;
+    std::function<void(bytecask::DB &)> before;
+    std::function<void(bytecask::DB &)> run;
+    const char *fault;
+  };
+  const std::vector<Case> cases{
+      {"ingest, append", nothing, ingest, "io_data_file_append"},
+      {"ingest, rotation sync", nothing, ingest, "io_data_file_sync"},
+      {"ingest, next file", nothing, ingest, "io_rotate_file_creation"},
+      {"ingest, final sync", nothing, ingest_near, "io_data_file_sync"},
+      {"promotion, append", ingest_near, promote, "io_data_file_append"},
+      {"promotion, sync", ingest_near, promote, "io_data_file_sync"},
+      {"promotion, next file", ingest_near, promote, "io_rotate_file_creation"},
+      {"manifest, sync", put, manifest, "io_data_file_sync"},
+      {"manifest, next file", put, manifest, "io_rotate_file_creation"},
+  };
+  for (const auto &c : cases) {
+    INFO(c.name);
+    TempDir td;
+    auto db = bytecask::DB::open(
+        td.path, {.max_file_bytes = 256, .initial_mode = Mode::Follower});
+    c.before(db);
+    REQUIRE(db.stats().at("bytecask.io_errors") == 0);
+    {
+      bytecask::testing::ScopedFaultInjector fi{c.fault};
+      CHECK_THROWS_AS(c.run(db), std::system_error);
+    }
+    CHECK(db.is_degraded());
+    CHECK(db.stats().at("bytecask.io_errors") == 1);
+  }
 }
 
 TEST_CASE("stats: all expected keys are present in dump",
@@ -14208,7 +14295,7 @@ TEST_CASE("closing a DB releases the state every thread's read cache holds",
     {
       const auto s = db.engine_state();
       state = s;
-      active = *s->files.get(s->active_file_id);
+      active = *s->files.get(s->active_file_id.value());
     }
 
     SECTION("by close()") {
@@ -14589,6 +14676,8 @@ TEST_CASE("write paths: a plan prepared in a head that resume() dropped "
       (void)db.put({.sync = false}, to_bytes(k), to_bytes("v0"));
       expected[k] = "v0";
     }
+    // The first write's own path went stale when it created the file.
+    const auto stale = path_stat(db, "stale");
     FlushGate in_sync;
     db.test_before_flush_sync_ = in_sync.hook();
     std::thread failing([&] {
@@ -14624,7 +14713,7 @@ TEST_CASE("write paths: a plan prepared in a head that resume() dropped "
     db.test_after_prepare_ = nullptr;
     REQUIRE(degraded);
     REQUIRE(result.has_value());
-    CHECK(path_stat(db, "stale") == 1);
+    CHECK(path_stat(db, "stale") == stale + 1);
     CHECK(path_stat(db, "replayed") == replayed);
     expected["k0100"] = "v1";
     expected["k0103"] = "v1";
@@ -15952,7 +16041,7 @@ TEST_CASE("commit group: a slot that fails leaves no entry in the group's "
     CHECK(r[0]->sequence == a);
     CHECK(r[2]->sequence == a + 4);  // BulkBegin, c1, c2, BulkEnd
     using enum bytecask::EntryType;
-    REQUIRE(seed.sequence == 2);  // after the open's ChangeMarker
+    REQUIRE(seed.sequence == 2);  // after the ChangeMarker
     const std::vector<LoggedEntry> expected{
         {1, ChangeMarker, ""},
         {seed.sequence, Put, "k"},  {a, Put, "k"},
@@ -16027,7 +16116,7 @@ TEST_CASE("commit group: groups of plans commit, conflict and recover as the "
     const auto value = [&] {
       return std::string(1 + rng() % 120, static_cast<char>('a' + rng() % 26));
     };
-    // The open's ChangeMarker takes the first sequence.
+    // The ChangeMarker takes the first sequence.
     log.push_back({1, ChangeMarker, ""});
     std::uint64_t next_seq = 2;
     const auto put_outside = [&](const std::string &k, const std::string &v) {
@@ -17846,13 +17935,13 @@ TEST_CASE("pipeline: publishing a key outside its file's stats degrades the "
   auto stats = bad->file_stats.transient();
   std::string reason;
   SECTION("a file with no stats") {
-    stats.erase(bad->active_file_id);
+    stats.erase(*bad->active_file_id);
     reason = "has no file_stats";
   }
   SECTION("a key past the file's committed extent") {
-    auto fs = *stats.get(bad->active_file_id);
+    auto fs = *stats.get(*bad->active_file_id);
     fs.total_bytes = 0;
-    stats.set(bad->active_file_id, fs);
+    stats.set(*bad->active_file_id, fs);
     reason = "committed extent";
   }
   bad->file_stats = std::move(stats).persistent();

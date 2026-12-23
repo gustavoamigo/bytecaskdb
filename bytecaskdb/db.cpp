@@ -29,7 +29,7 @@ module bytecask;
 
 namespace bytecask {
 
-// Opens dir, runs recovery, creates initial active data file.
+// Opens dir and runs recovery. The first write creates the active file.
 // Throws std::system_error if the directory cannot be prepared.
 DB::DB(std::filesystem::path dir, Options opts)
     : dir_{std::move(dir)}, rotation_threshold_{opts.max_file_bytes},
@@ -139,18 +139,8 @@ DB::DB(std::filesystem::path dir, Options opts)
         static_cast<std::int64_t>(s.key_dir.size());
     // Count files opened during recovery.
     counters_.files_opened.store(file_count, std::memory_order_relaxed);
-    auto active_id = reserve_file_id();
-    s.active_file_id = active_id->id();
-    auto new_active = create_active_file(std::move(active_id), "io_dir_sync_open");
-    if (pool_) pool_->set_active_file(new_active->serial());
-    // +1 for the new active file.
-    counters_.files_opened.fetch_add(1, std::memory_order_relaxed);
-    auto files_t = s.files.transient();
-    files_t.set(s.active_file_id, new_active);
-    s.files = std::move(files_t).persistent();
-    auto fstats_t = s.file_stats.transient();
-    fstats_t.set(s.active_file_id, FileStats{});
-    s.file_stats = std::move(fstats_t).persistent();
+    // No active file: the first write creates it (open_active_file), so an
+    // open that writes nothing adds nothing to the directory.
     auto initial = std::make_shared<EngineState>(std::move(s));
     // Every recovered entry is durable: sealed files were synced whole
     // before they were sealed, and recovery_prepare_files rewrote and synced
@@ -162,12 +152,6 @@ DB::DB(std::filesystem::path dir, Options opts)
     if (test_before_validate_) test_before_validate_(*initial);
 #endif
     validate_state_consistency(*initial);
-    // The marker is appended to a state that passed, and the state it
-    // makes is checked before it is published.
-    if (initial->mode == Mode::Leader) {
-      initial = with_open_marker(*initial);
-      validate_state_consistency(*initial);
-    }
     store_initial_state(std::move(initial));
   } catch (...) {
     ::close(lock_fd_);
@@ -214,9 +198,9 @@ void DB::close() {
             t.durable_seq(), current->degraded_reason)});
       }
       try {
-        t.active_file().shrink_to_fit();
+        if (t.has_active_file()) t.active_file().shrink_to_fit();
       } catch (...) {}
-    } else {
+    } else if (t.has_active_file()) {
       try {
         t.active_file().sync();
         counters_.fsyncs.fetch_add(1, std::memory_order_relaxed);
@@ -351,8 +335,11 @@ auto DB::apply_batch(WriteOptions opts, WritePlan plan)
         plan.write_bytes(), max_batch_bytes())};
   }
   // With sync, even an empty plan goes through the pipeline: it returns once
-  // every earlier write is durable (see execute_slots).
-  if (plan.empty() && !opts.sync) {
+  // every earlier write is durable (see execute_slots). With no active file
+  // no earlier write returned since the open or the last resume(), and what
+  // those recovered is durable: a host that syncs on a timer must not have
+  // the pipeline create the file of a database nobody writes.
+  if (plan.empty() && (!opts.sync || !published->active_file_id)) {
     return CommitResult{.sequence = 0, .durable = true};
   }
 

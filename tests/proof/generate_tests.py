@@ -87,6 +87,11 @@ def gen_setup(state: StateShape) -> str:
         )
     else:
         lines.append("    auto db = bytecask::DB::open(dir);")
+    if state.num_keys == 0:
+        # The ChangeMarker a leader's first write puts ahead of itself comes
+        # with the setup's writes in every other state. The write of an empty
+        # database under a fault is tests/first_write_test.cpp's.
+        lines.append("    write_open_marker(db);")
     for i in range(state.num_keys):
         lines.append(
             f'    db.put({{.sync = false}}, to_bytes("k{i}"), to_bytes("v{i}"));'
@@ -528,6 +533,7 @@ using bytecask::testing::capture_baseline;
 using bytecask::testing::ExpectedDelta;
 using bytecask::testing::to_bytes;
 using bytecask::testing::to_string;
+using bytecask::testing::write_open_marker;
 
 struct TempDir {
   std::filesystem::path path;

@@ -36,7 +36,10 @@ void DB::sync_active_file(TransientEngineState &t,
     counters_.fsyncs.fetch_add(1, std::memory_order_relaxed);
   } catch (...) {
     counters_.io_errors.fetch_add(1, std::memory_order_relaxed);
-    degrade_transient(t, current, [&] {
+    // Not t: what it holds past current, a promotion's marker, no caller was
+    // promised, and a published sequence that is not durable reads as an
+    // acknowledged write lost.
+    degrade_from(current, [&] {
       return std::format(
           "{} fdatasync failed on '{}': writes acknowledged without sync are "
           "not confirmed durable. Call resume() to recover.",
@@ -55,42 +58,7 @@ void DB::deem_as_degraded(std::string reason) {
   durable_cv_.notify_all();
 }
 
-void DB::resume() {
-  if (auto s = load_state(); s->closed) {
-    throw DbClosed{};
-  } else if (!refused(*s)) {
-    return;
-  }
-
-  WriteBarrier barrier{*this};
-  auto current = load_state_for_write();
-  if (current->closed) throw DbClosed{};
-  if (!refused(*current)) return;  // re-check under lock
-
-  // The failed flush left one or two heads derived from the published
-  // state alive in head_. The key directory derives a version only from
-  // the end of its chain, so drop them now — ~FlushRole would only do it at
-  // the end of the barrier — and the resumed state is derived from the
-  // published one with those heads already reclaimed.
-  store_head(current);
-  // Writers preparing their write paths hold the head they loaded outside
-  // write_mu_, so a head built on the failed flush can outlive the store
-  // above for the length of one prepare, and until it is gone the published
-  // state cannot be derived from. Wait for them however long they take:
-  // writers are refused at entry while the engine is degraded, so no new
-  // holder appears, and each lets go without resume(), write_mu_ or the
-  // flush role (see "Holders of the head" in docs/bytecask_design.md).
-  while (current->key_dir.has_successor())
-    std::this_thread::sleep_for(std::chrono::microseconds{50});
-
-  // resume() seals the active file like a rotation does.
-  wait_for_hint_backlog();
-
-  auto t = current->transient();
-  // resume() seals the active file and needs an id for the next one; without
-  // it nothing is touched and the engine stays degraded until a reopen.
-  if (file_ids_left() == 0) throw file_ids_exhausted();
-  const auto old_file_id = t.active_file_id();
+void DB::seal_recovered_active_file(TransientEngineState &t) {
   auto &file = t.active_file();
 
   // The degrade may be a failed fdatasync, which on Linux leaves the pages
@@ -150,7 +118,7 @@ void DB::resume() {
     // end of the last committed entry or batch before it; whether that is
     // a torn tail to trim or damage to refuse is decided below.
   }
-  const auto active_stats = current->file_stats.get(old_file_id);
+  const auto active_stats = t.file_stats_.get(t.active_file_id());
   const auto published_extent = active_stats ? active_stats->total_bytes : 0;
   // resume() trims what a failed write left behind: bytes appended but never
   // published. Everything below the published extent was acknowledged, and a
@@ -195,20 +163,50 @@ void DB::resume() {
   // whose .hint already exists).
   dispatch_hint(read_only_old);
 
-  // Create the new active file (may throw → stays degraded).
-#ifdef BYTECASK_TESTING
-  FAULT_INJECTION(io_resume_file_creation);
-#endif
-  auto new_file = create_active_file(reserve_file_id(), "io_dir_sync_resume");
-  const auto new_file_serial = new_file->serial();
-
-  // Build and publish new state. Replay scanned entries into key_dir so that
-  // entries on disk but not yet in EngineState become visible.
-  t.apply_resume(old_file_id, committed, valid_offset);
-  t.apply_rotate_file(std::move(read_only_old), std::move(new_file));
-  if (pool_) pool_->set_active_file(new_file_serial);
+  // Build the new state. Replay scanned entries into key_dir so that entries
+  // on disk but not yet in EngineState become visible. The file is sealed
+  // and none takes its place: the next write creates one, as after an open.
+  t.apply_resume(t.active_file_id(), committed, valid_offset);
+  t.apply_seal_active_file(std::move(read_only_old));
   // Every entry replayed was read after rewrite_durably synced it.
   t.apply_sync(t.next_seq() > 0 ? t.next_seq() - 1 : 0);
+}
+
+void DB::resume() {
+  if (auto s = load_state(); s->closed) {
+    throw DbClosed{};
+  } else if (!refused(*s)) {
+    return;
+  }
+
+  WriteBarrier barrier{*this};
+  auto current = load_state_for_write();
+  if (current->closed) throw DbClosed{};
+  if (!refused(*current)) return;  // re-check under lock
+
+  // The failed flush left one or two heads derived from the published
+  // state alive in head_. The key directory derives a version only from
+  // the end of its chain, so drop them now — ~FlushRole would only do it at
+  // the end of the barrier — and the resumed state is derived from the
+  // published one with those heads already reclaimed.
+  store_head(current);
+  // Writers preparing their write paths hold the head they loaded outside
+  // write_mu_, so a head built on the failed flush can outlive the store
+  // above for the length of one prepare, and until it is gone the published
+  // state cannot be derived from. Wait for them however long they take:
+  // writers are refused at entry while the engine is degraded, so no new
+  // holder appears, and each lets go without resume(), write_mu_ or the
+  // flush role (see "Holders of the head" in docs/bytecask_design.md).
+  while (current->key_dir.has_successor())
+    std::this_thread::sleep_for(std::chrono::microseconds{50});
+
+  // resume() seals the active file like a rotation does.
+  wait_for_hint_backlog();
+
+  auto t = current->transient();
+  // None when the first write since the open or the last resume() could not
+  // create it.
+  if (t.has_active_file()) seal_recovered_active_file(t);
   t.apply_clear_degraded();
   auto resumed = std::move(t).persistent();
 #ifdef BYTECASK_TESTING
@@ -216,6 +214,7 @@ void DB::resume() {
 #endif
   validate_state_consistency(*resumed);
   store_state(current, std::move(resumed));
+  if (pool_) pool_->set_active_file(BufferPool::kNoActiveFile);
   // The bookmarks of the file just cut all named durable units below the cut,
   // but a cache that rebuilds from a scan needs no argument to stay right.
   change_index_->clear();

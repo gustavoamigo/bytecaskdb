@@ -1,0 +1,20 @@
+A leader's first write goes into its file with no change marker ahead of it:
+the writes of two runs that reuse the same sequences, because a power cut took
+the first's, share one history, and a plan read on the lost run is taken for
+one read on the recovered database (#748).
+Guarded-by: "a power cut around the first write keeps its marker with it"
+Guarded-by: "a leader's first call to a write method creates the data file\, its marker ahead of the write"
+
+diff --git a/bytecaskdb/db_commit.cpp b/bytecaskdb/db_commit.cpp
+index af8dc291..27c7aca8 100644
+--- a/bytecaskdb/db_commit.cpp
++++ b/bytecaskdb/db_commit.cpp
+@@ -256,7 +256,7 @@ auto DB::execute_group(std::span<Slot *> batch) -> std::size_t {
+     published = load_state();
+     // Past the last packable sequence a leader can write nothing, so there
+     // is no history to start.
+-    marker.owed = published->next_seq <= KeyDirEntry::kMaxSequence;
++    // mutation: no marker ahead of the first write
+   }
+   auto current = load_head();
+ 

@@ -29,6 +29,7 @@ using bytecask::testing::assert_matches_recovery;
 using bytecask::testing::fingerprint;
 using bytecask::testing::to_bytes;
 using bytecask::testing::to_string;
+using bytecask::testing::write_open_marker;
 
 struct TempDir {
   std::filesystem::path path;
@@ -58,7 +59,7 @@ TEST_CASE("prove_resume__degrade_H__success", "[prove_resume]") {
   bytecask::testing::EngineFingerprint fp;
   {
     // Establish degrade_H: write k0, then fault on rotation after p0.
-    // The open's marker (27 bytes) and k0 (23) stay under 60; p0
+    // The marker ahead of k0 (27 bytes) and k0 (23) stay under 60; p0
     // takes the file across it.
     auto db = bytecask::DB::open(dir, {.max_file_bytes = 60});
     db.put({.sync = false}, to_bytes("k0"), to_bytes("v0"));
@@ -100,7 +101,7 @@ TEST_CASE("prove_resume__degrade_H__success", "[prove_resume]") {
   assert_matches_recovery(cut, fp);
 }
 
-TEST_CASE("prove_resume__degrade_H__file_creation_fails", "[prove_resume]") {
+TEST_CASE("prove_resume__degrade_H__next_file_creation_fails", "[prove_resume]") {
   TempDir td;
   auto dir = td.path / "db";
   bytecask::testing::ScopedPageCacheModel cache;
@@ -108,7 +109,7 @@ TEST_CASE("prove_resume__degrade_H__file_creation_fails", "[prove_resume]") {
   bytecask::testing::EngineFingerprint fp;
   {
     // Establish degrade_H: write k0, then fault on rotation after p0.
-    // The open's marker (27 bytes) and k0 (23) stay under 60; p0
+    // The marker ahead of k0 (27 bytes) and k0 (23) stay under 60; p0
     // takes the file across it.
     auto db = bytecask::DB::open(dir, {.max_file_bytes = 60});
     db.put({.sync = false}, to_bytes("k0"), to_bytes("v0"));
@@ -120,10 +121,14 @@ TEST_CASE("prove_resume__degrade_H__file_creation_fails", "[prove_resume]") {
     }
     REQUIRE(db.is_degraded());
 
-    // Phase 2: inject resume fault → resume() throws, stays degraded.
+    // Phase 2: clean resume; the next write cannot create the
+    // active file → it throws and the engine degrades again.
+    REQUIRE_NOTHROW(db.resume());
     {
-      bytecask::testing::ScopedFaultInjector fi_resume{"io_resume_file_creation"};
-      REQUIRE_THROWS_AS(db.resume(), std::system_error);
+      bytecask::testing::ScopedFaultInjector fi_next{"io_dir_sync_open"};
+      REQUIRE_THROWS_AS(
+          db.put({.sync = true}, to_bytes("n0"), to_bytes("next")),
+          std::system_error);
     }
     REQUIRE(db.is_degraded());
 
@@ -142,6 +147,7 @@ TEST_CASE("prove_resume__degrade_H__file_creation_fails", "[prove_resume]") {
       CHECK(db.get({}, to_bytes("p0"), out));
       CHECK(to_string(out) == "new0");
     }
+    CHECK_FALSE(db.contains_key({}, to_bytes("n0")));
     assert_consistent(db);
 
     // resume() and a cold open read the same bytes; they must
@@ -150,7 +156,7 @@ TEST_CASE("prove_resume__degrade_H__file_creation_fails", "[prove_resume]") {
     cache.model.copy_device(dir, cut);  // power cut
   }
   assert_hints_durable(cache.model);
-  assert_keys_recoverable(dir, {{"k0", "v0"}, {"p0", "new0"}}, {});
+  assert_keys_recoverable(dir, {{"k0", "v0"}, {"p0", "new0"}}, {"n0"});
   assert_matches_recovery(dir, fp);
   // ... and so must what the device held at the cut: resume()
   // made durable what it published.
@@ -165,7 +171,7 @@ TEST_CASE("prove_resume__degrade_H__double_resume", "[prove_resume]") {
   bytecask::testing::EngineFingerprint fp;
   {
     // Establish degrade_H: write k0, then fault on rotation after p0.
-    // The open's marker (27 bytes) and k0 (23) stay under 60; p0
+    // The marker ahead of k0 (27 bytes) and k0 (23) stay under 60; p0
     // takes the file across it.
     auto db = bytecask::DB::open(dir, {.max_file_bytes = 60});
     db.put({.sync = false}, to_bytes("k0"), to_bytes("v0"));
@@ -449,7 +455,7 @@ TEST_CASE("prove_resume__degrade_C__sync_fails", "[prove_resume]") {
   assert_matches_recovery(cut, fp);
 }
 
-TEST_CASE("prove_resume__degrade_C__file_creation_fails", "[prove_resume]") {
+TEST_CASE("prove_resume__degrade_C__next_file_creation_fails", "[prove_resume]") {
   TempDir td;
   auto dir = td.path / "db";
   bytecask::testing::ScopedPageCacheModel cache;
@@ -472,10 +478,14 @@ TEST_CASE("prove_resume__degrade_C__file_creation_fails", "[prove_resume]") {
     }
     REQUIRE(db.is_degraded());
 
-    // Phase 2: inject resume fault → resume() throws, stays degraded.
+    // Phase 2: clean resume; the next write cannot create the
+    // active file → it throws and the engine degrades again.
+    REQUIRE_NOTHROW(db.resume());
     {
-      bytecask::testing::ScopedFaultInjector fi_resume{"io_resume_file_creation"};
-      REQUIRE_THROWS_AS(db.resume(), std::system_error);
+      bytecask::testing::ScopedFaultInjector fi_next{"io_dir_sync_open"};
+      REQUIRE_THROWS_AS(
+          db.put({.sync = true}, to_bytes("n0"), to_bytes("next")),
+          std::system_error);
     }
     REQUIRE(db.is_degraded());
 
@@ -490,6 +500,7 @@ TEST_CASE("prove_resume__degrade_C__file_creation_fails", "[prove_resume]") {
     }
     CHECK_FALSE(db.contains_key({}, to_bytes("p0")));
     CHECK_FALSE(db.contains_key({}, to_bytes("p1")));
+    CHECK_FALSE(db.contains_key({}, to_bytes("n0")));
     assert_consistent(db);
 
     // resume() and a cold open read the same bytes; they must
@@ -498,7 +509,7 @@ TEST_CASE("prove_resume__degrade_C__file_creation_fails", "[prove_resume]") {
     cache.model.copy_device(dir, cut);  // power cut
   }
   assert_hints_durable(cache.model);
-  assert_keys_recoverable(dir, {{"k0", "v0"}}, {"p0", "p1"});
+  assert_keys_recoverable(dir, {{"k0", "v0"}}, {"p0", "p1", "n0"});
   assert_matches_recovery(dir, fp);
   // ... and so must what the device held at the cut: resume()
   // made durable what it published.
@@ -590,17 +601,21 @@ TEST_CASE("prove_resume__degrade_C__cascade_r2_r3", "[prove_resume]") {
     }
     REQUIRE(db.is_degraded());
 
-    // Phase 2: inject io_resume_sync → resume() throws, stays degraded.
+    // Phase 2: inject resume fault → resume() throws, stays degraded.
     {
       bytecask::testing::ScopedFaultInjector fi_resume{"io_resume_sync"};
       REQUIRE_THROWS_AS(db.resume(), std::system_error);
     }
     REQUIRE(db.is_degraded());
 
-    // Phase 3: inject io_resume_file_creation → resume() throws, stays degraded.
+    // Phase 3: clean resume; the next write cannot create the
+    // active file → it throws and the engine degrades again.
+    REQUIRE_NOTHROW(db.resume());
     {
-      bytecask::testing::ScopedFaultInjector fi_resume{"io_resume_file_creation"};
-      REQUIRE_THROWS_AS(db.resume(), std::system_error);
+      bytecask::testing::ScopedFaultInjector fi_next{"io_dir_sync_open"};
+      REQUIRE_THROWS_AS(
+          db.put({.sync = true}, to_bytes("n0"), to_bytes("next")),
+          std::system_error);
     }
     REQUIRE(db.is_degraded());
 
@@ -615,6 +630,7 @@ TEST_CASE("prove_resume__degrade_C__cascade_r2_r3", "[prove_resume]") {
     }
     CHECK_FALSE(db.contains_key({}, to_bytes("p0")));
     CHECK_FALSE(db.contains_key({}, to_bytes("p1")));
+    CHECK_FALSE(db.contains_key({}, to_bytes("n0")));
     assert_consistent(db);
 
     // resume() and a cold open read the same bytes; they must
@@ -623,7 +639,7 @@ TEST_CASE("prove_resume__degrade_C__cascade_r2_r3", "[prove_resume]") {
     cache.model.copy_device(dir, cut);  // power cut
   }
   assert_hints_durable(cache.model);
-  assert_keys_recoverable(dir, {{"k0", "v0"}}, {"p0", "p1"});
+  assert_keys_recoverable(dir, {{"k0", "v0"}}, {"p0", "p1", "n0"});
   assert_matches_recovery(dir, fp);
   // ... and so must what the device held at the cut: resume()
   // made durable what it published.
@@ -735,7 +751,7 @@ TEST_CASE("prove_resume__degrade_F__sync_fails", "[prove_resume]") {
   assert_matches_recovery(cut, fp);
 }
 
-TEST_CASE("prove_resume__degrade_F__file_creation_fails", "[prove_resume]") {
+TEST_CASE("prove_resume__degrade_F__next_file_creation_fails", "[prove_resume]") {
   TempDir td;
   auto dir = td.path / "db";
   bytecask::testing::ScopedPageCacheModel cache;
@@ -754,10 +770,14 @@ TEST_CASE("prove_resume__degrade_F__file_creation_fails", "[prove_resume]") {
     }
     REQUIRE(db.is_degraded());
 
-    // Phase 2: inject resume fault → resume() throws, stays degraded.
+    // Phase 2: clean resume; the next write cannot create the
+    // active file → it throws and the engine degrades again.
+    REQUIRE_NOTHROW(db.resume());
     {
-      bytecask::testing::ScopedFaultInjector fi_resume{"io_resume_file_creation"};
-      REQUIRE_THROWS_AS(db.resume(), std::system_error);
+      bytecask::testing::ScopedFaultInjector fi_next{"io_dir_sync_open"};
+      REQUIRE_THROWS_AS(
+          db.put({.sync = true}, to_bytes("n0"), to_bytes("next")),
+          std::system_error);
     }
     REQUIRE(db.is_degraded());
 
@@ -776,6 +796,7 @@ TEST_CASE("prove_resume__degrade_F__file_creation_fails", "[prove_resume]") {
       CHECK(db.get({}, to_bytes("p0"), out));
       CHECK(to_string(out) == "new0");
     }
+    CHECK_FALSE(db.contains_key({}, to_bytes("n0")));
     assert_consistent(db);
 
     // resume() and a cold open read the same bytes; they must
@@ -784,7 +805,7 @@ TEST_CASE("prove_resume__degrade_F__file_creation_fails", "[prove_resume]") {
     cache.model.copy_device(dir, cut);  // power cut
   }
   assert_hints_durable(cache.model);
-  assert_keys_recoverable(dir, {{"k0", "v0"}, {"p0", "new0"}}, {});
+  assert_keys_recoverable(dir, {{"k0", "v0"}, {"p0", "new0"}}, {"n0"});
   assert_matches_recovery(dir, fp);
   // ... and so must what the device held at the cut: resume()
   // made durable what it published.
@@ -876,17 +897,21 @@ TEST_CASE("prove_resume__degrade_F__cascade_r2_r3", "[prove_resume]") {
     }
     REQUIRE(db.is_degraded());
 
-    // Phase 2: inject io_resume_sync → resume() throws, stays degraded.
+    // Phase 2: inject resume fault → resume() throws, stays degraded.
     {
       bytecask::testing::ScopedFaultInjector fi_resume{"io_resume_sync"};
       REQUIRE_THROWS_AS(db.resume(), std::system_error);
     }
     REQUIRE(db.is_degraded());
 
-    // Phase 3: inject io_resume_file_creation → resume() throws, stays degraded.
+    // Phase 3: clean resume; the next write cannot create the
+    // active file → it throws and the engine degrades again.
+    REQUIRE_NOTHROW(db.resume());
     {
-      bytecask::testing::ScopedFaultInjector fi_resume{"io_resume_file_creation"};
-      REQUIRE_THROWS_AS(db.resume(), std::system_error);
+      bytecask::testing::ScopedFaultInjector fi_next{"io_dir_sync_open"};
+      REQUIRE_THROWS_AS(
+          db.put({.sync = true}, to_bytes("n0"), to_bytes("next")),
+          std::system_error);
     }
     REQUIRE(db.is_degraded());
 
@@ -905,6 +930,7 @@ TEST_CASE("prove_resume__degrade_F__cascade_r2_r3", "[prove_resume]") {
       CHECK(db.get({}, to_bytes("p0"), out));
       CHECK(to_string(out) == "new0");
     }
+    CHECK_FALSE(db.contains_key({}, to_bytes("n0")));
     assert_consistent(db);
 
     // resume() and a cold open read the same bytes; they must
@@ -913,7 +939,7 @@ TEST_CASE("prove_resume__degrade_F__cascade_r2_r3", "[prove_resume]") {
     cache.model.copy_device(dir, cut);  // power cut
   }
   assert_hints_durable(cache.model);
-  assert_keys_recoverable(dir, {{"k0", "v0"}, {"p0", "new0"}}, {});
+  assert_keys_recoverable(dir, {{"k0", "v0"}, {"p0", "new0"}}, {"n0"});
   assert_matches_recovery(dir, fp);
   // ... and so must what the device held at the cut: resume()
   // made durable what it published.
@@ -1025,7 +1051,7 @@ TEST_CASE("prove_resume__degrade_G__sync_fails", "[prove_resume]") {
   assert_matches_recovery(cut, fp);
 }
 
-TEST_CASE("prove_resume__degrade_G__file_creation_fails", "[prove_resume]") {
+TEST_CASE("prove_resume__degrade_G__next_file_creation_fails", "[prove_resume]") {
   TempDir td;
   auto dir = td.path / "db";
   bytecask::testing::ScopedPageCacheModel cache;
@@ -1044,10 +1070,14 @@ TEST_CASE("prove_resume__degrade_G__file_creation_fails", "[prove_resume]") {
     }
     REQUIRE(db.is_degraded());
 
-    // Phase 2: inject resume fault → resume() throws, stays degraded.
+    // Phase 2: clean resume; the next write cannot create the
+    // active file → it throws and the engine degrades again.
+    REQUIRE_NOTHROW(db.resume());
     {
-      bytecask::testing::ScopedFaultInjector fi_resume{"io_resume_file_creation"};
-      REQUIRE_THROWS_AS(db.resume(), std::system_error);
+      bytecask::testing::ScopedFaultInjector fi_next{"io_dir_sync_open"};
+      REQUIRE_THROWS_AS(
+          db.put({.sync = true}, to_bytes("n0"), to_bytes("next")),
+          std::system_error);
     }
     REQUIRE(db.is_degraded());
 
@@ -1066,6 +1096,7 @@ TEST_CASE("prove_resume__degrade_G__file_creation_fails", "[prove_resume]") {
       CHECK(db.get({}, to_bytes("p0"), out));
       CHECK(to_string(out) == "new0");
     }
+    CHECK_FALSE(db.contains_key({}, to_bytes("n0")));
     assert_consistent(db);
 
     // resume() and a cold open read the same bytes; they must
@@ -1074,7 +1105,7 @@ TEST_CASE("prove_resume__degrade_G__file_creation_fails", "[prove_resume]") {
     cache.model.copy_device(dir, cut);  // power cut
   }
   assert_hints_durable(cache.model);
-  assert_keys_recoverable(dir, {{"k0", "v0"}, {"p0", "new0"}}, {});
+  assert_keys_recoverable(dir, {{"k0", "v0"}, {"p0", "new0"}}, {"n0"});
   assert_matches_recovery(dir, fp);
   // ... and so must what the device held at the cut: resume()
   // made durable what it published.
@@ -1166,17 +1197,21 @@ TEST_CASE("prove_resume__degrade_G__cascade_r2_r3", "[prove_resume]") {
     }
     REQUIRE(db.is_degraded());
 
-    // Phase 2: inject io_resume_sync → resume() throws, stays degraded.
+    // Phase 2: inject resume fault → resume() throws, stays degraded.
     {
       bytecask::testing::ScopedFaultInjector fi_resume{"io_resume_sync"};
       REQUIRE_THROWS_AS(db.resume(), std::system_error);
     }
     REQUIRE(db.is_degraded());
 
-    // Phase 3: inject io_resume_file_creation → resume() throws, stays degraded.
+    // Phase 3: clean resume; the next write cannot create the
+    // active file → it throws and the engine degrades again.
+    REQUIRE_NOTHROW(db.resume());
     {
-      bytecask::testing::ScopedFaultInjector fi_resume{"io_resume_file_creation"};
-      REQUIRE_THROWS_AS(db.resume(), std::system_error);
+      bytecask::testing::ScopedFaultInjector fi_next{"io_dir_sync_open"};
+      REQUIRE_THROWS_AS(
+          db.put({.sync = true}, to_bytes("n0"), to_bytes("next")),
+          std::system_error);
     }
     REQUIRE(db.is_degraded());
 
@@ -1195,6 +1230,7 @@ TEST_CASE("prove_resume__degrade_G__cascade_r2_r3", "[prove_resume]") {
       CHECK(db.get({}, to_bytes("p0"), out));
       CHECK(to_string(out) == "new0");
     }
+    CHECK_FALSE(db.contains_key({}, to_bytes("n0")));
     assert_consistent(db);
 
     // resume() and a cold open read the same bytes; they must
@@ -1203,7 +1239,7 @@ TEST_CASE("prove_resume__degrade_G__cascade_r2_r3", "[prove_resume]") {
     cache.model.copy_device(dir, cut);  // power cut
   }
   assert_hints_durable(cache.model);
-  assert_keys_recoverable(dir, {{"k0", "v0"}, {"p0", "new0"}}, {});
+  assert_keys_recoverable(dir, {{"k0", "v0"}, {"p0", "new0"}}, {"n0"});
   assert_matches_recovery(dir, fp);
   // ... and so must what the device held at the cut: resume()
   // made durable what it published.
@@ -1219,7 +1255,7 @@ TEST_CASE("prove_resume__degrade_H_mmap__success", "[prove_resume]") {
   bytecask::testing::EngineFingerprint fp;
   {
     // Establish degrade_H: write k0, then fault on rotation after p0.
-    // The open's marker (27 bytes) and k0 (23) stay under 60; p0
+    // The marker ahead of k0 (27 bytes) and k0 (23) stay under 60; p0
     // takes the file across it.
     auto db = bytecask::DB::open(dir, {.max_file_bytes = 60, .io_backend = bytecask::IoBackend::Mmap});
     db.put({.sync = false}, to_bytes("k0"), to_bytes("v0"));
@@ -1263,7 +1299,7 @@ TEST_CASE("prove_resume__degrade_H_mmap__success", "[prove_resume]") {
 #endif  // __EMSCRIPTEN__
 
 #ifndef __EMSCRIPTEN__
-TEST_CASE("prove_resume__degrade_H_mmap__file_creation_fails", "[prove_resume]") {
+TEST_CASE("prove_resume__degrade_H_mmap__next_file_creation_fails", "[prove_resume]") {
   TempDir td;
   auto dir = td.path / "db";
   bytecask::testing::ScopedPageCacheModel cache;
@@ -1271,7 +1307,7 @@ TEST_CASE("prove_resume__degrade_H_mmap__file_creation_fails", "[prove_resume]")
   bytecask::testing::EngineFingerprint fp;
   {
     // Establish degrade_H: write k0, then fault on rotation after p0.
-    // The open's marker (27 bytes) and k0 (23) stay under 60; p0
+    // The marker ahead of k0 (27 bytes) and k0 (23) stay under 60; p0
     // takes the file across it.
     auto db = bytecask::DB::open(dir, {.max_file_bytes = 60, .io_backend = bytecask::IoBackend::Mmap});
     db.put({.sync = false}, to_bytes("k0"), to_bytes("v0"));
@@ -1283,10 +1319,14 @@ TEST_CASE("prove_resume__degrade_H_mmap__file_creation_fails", "[prove_resume]")
     }
     REQUIRE(db.is_degraded());
 
-    // Phase 2: inject resume fault → resume() throws, stays degraded.
+    // Phase 2: clean resume; the next write cannot create the
+    // active file → it throws and the engine degrades again.
+    REQUIRE_NOTHROW(db.resume());
     {
-      bytecask::testing::ScopedFaultInjector fi_resume{"io_resume_file_creation"};
-      REQUIRE_THROWS_AS(db.resume(), std::system_error);
+      bytecask::testing::ScopedFaultInjector fi_next{"io_dir_sync_open"};
+      REQUIRE_THROWS_AS(
+          db.put({.sync = true}, to_bytes("n0"), to_bytes("next")),
+          std::system_error);
     }
     REQUIRE(db.is_degraded());
 
@@ -1305,6 +1345,7 @@ TEST_CASE("prove_resume__degrade_H_mmap__file_creation_fails", "[prove_resume]")
       CHECK(db.get({}, to_bytes("p0"), out));
       CHECK(to_string(out) == "new0");
     }
+    CHECK_FALSE(db.contains_key({}, to_bytes("n0")));
     assert_consistent(db);
 
     // resume() and a cold open read the same bytes; they must
@@ -1313,7 +1354,7 @@ TEST_CASE("prove_resume__degrade_H_mmap__file_creation_fails", "[prove_resume]")
     cache.model.copy_device(dir, cut);  // power cut
   }
   assert_hints_durable(cache.model);
-  assert_keys_recoverable(dir, {{"k0", "v0"}, {"p0", "new0"}}, {}, {.io_backend = bytecask::IoBackend::Mmap});
+  assert_keys_recoverable(dir, {{"k0", "v0"}, {"p0", "new0"}}, {"n0"}, {.io_backend = bytecask::IoBackend::Mmap});
   assert_matches_recovery(dir, fp, {.io_backend = bytecask::IoBackend::Mmap});
   // ... and so must what the device held at the cut: resume()
   // made durable what it published.
@@ -1330,7 +1371,7 @@ TEST_CASE("prove_resume__degrade_H_mmap__double_resume", "[prove_resume]") {
   bytecask::testing::EngineFingerprint fp;
   {
     // Establish degrade_H: write k0, then fault on rotation after p0.
-    // The open's marker (27 bytes) and k0 (23) stay under 60; p0
+    // The marker ahead of k0 (27 bytes) and k0 (23) stay under 60; p0
     // takes the file across it.
     auto db = bytecask::DB::open(dir, {.max_file_bytes = 60, .io_backend = bytecask::IoBackend::Mmap});
     db.put({.sync = false}, to_bytes("k0"), to_bytes("v0"));
@@ -1624,7 +1665,7 @@ TEST_CASE("prove_resume__degrade_C_mmap__sync_fails", "[prove_resume]") {
 #endif  // __EMSCRIPTEN__
 
 #ifndef __EMSCRIPTEN__
-TEST_CASE("prove_resume__degrade_C_mmap__file_creation_fails", "[prove_resume]") {
+TEST_CASE("prove_resume__degrade_C_mmap__next_file_creation_fails", "[prove_resume]") {
   TempDir td;
   auto dir = td.path / "db";
   bytecask::testing::ScopedPageCacheModel cache;
@@ -1647,10 +1688,14 @@ TEST_CASE("prove_resume__degrade_C_mmap__file_creation_fails", "[prove_resume]")
     }
     REQUIRE(db.is_degraded());
 
-    // Phase 2: inject resume fault → resume() throws, stays degraded.
+    // Phase 2: clean resume; the next write cannot create the
+    // active file → it throws and the engine degrades again.
+    REQUIRE_NOTHROW(db.resume());
     {
-      bytecask::testing::ScopedFaultInjector fi_resume{"io_resume_file_creation"};
-      REQUIRE_THROWS_AS(db.resume(), std::system_error);
+      bytecask::testing::ScopedFaultInjector fi_next{"io_dir_sync_open"};
+      REQUIRE_THROWS_AS(
+          db.put({.sync = true}, to_bytes("n0"), to_bytes("next")),
+          std::system_error);
     }
     REQUIRE(db.is_degraded());
 
@@ -1665,6 +1710,7 @@ TEST_CASE("prove_resume__degrade_C_mmap__file_creation_fails", "[prove_resume]")
     }
     CHECK_FALSE(db.contains_key({}, to_bytes("p0")));
     CHECK_FALSE(db.contains_key({}, to_bytes("p1")));
+    CHECK_FALSE(db.contains_key({}, to_bytes("n0")));
     assert_consistent(db);
 
     // resume() and a cold open read the same bytes; they must
@@ -1673,7 +1719,7 @@ TEST_CASE("prove_resume__degrade_C_mmap__file_creation_fails", "[prove_resume]")
     cache.model.copy_device(dir, cut);  // power cut
   }
   assert_hints_durable(cache.model);
-  assert_keys_recoverable(dir, {{"k0", "v0"}}, {"p0", "p1"}, {.io_backend = bytecask::IoBackend::Mmap});
+  assert_keys_recoverable(dir, {{"k0", "v0"}}, {"p0", "p1", "n0"}, {.io_backend = bytecask::IoBackend::Mmap});
   assert_matches_recovery(dir, fp, {.io_backend = bytecask::IoBackend::Mmap});
   // ... and so must what the device held at the cut: resume()
   // made durable what it published.
@@ -1769,17 +1815,21 @@ TEST_CASE("prove_resume__degrade_C_mmap__cascade_r2_r3", "[prove_resume]") {
     }
     REQUIRE(db.is_degraded());
 
-    // Phase 2: inject io_resume_sync → resume() throws, stays degraded.
+    // Phase 2: inject resume fault → resume() throws, stays degraded.
     {
       bytecask::testing::ScopedFaultInjector fi_resume{"io_resume_sync"};
       REQUIRE_THROWS_AS(db.resume(), std::system_error);
     }
     REQUIRE(db.is_degraded());
 
-    // Phase 3: inject io_resume_file_creation → resume() throws, stays degraded.
+    // Phase 3: clean resume; the next write cannot create the
+    // active file → it throws and the engine degrades again.
+    REQUIRE_NOTHROW(db.resume());
     {
-      bytecask::testing::ScopedFaultInjector fi_resume{"io_resume_file_creation"};
-      REQUIRE_THROWS_AS(db.resume(), std::system_error);
+      bytecask::testing::ScopedFaultInjector fi_next{"io_dir_sync_open"};
+      REQUIRE_THROWS_AS(
+          db.put({.sync = true}, to_bytes("n0"), to_bytes("next")),
+          std::system_error);
     }
     REQUIRE(db.is_degraded());
 
@@ -1794,6 +1844,7 @@ TEST_CASE("prove_resume__degrade_C_mmap__cascade_r2_r3", "[prove_resume]") {
     }
     CHECK_FALSE(db.contains_key({}, to_bytes("p0")));
     CHECK_FALSE(db.contains_key({}, to_bytes("p1")));
+    CHECK_FALSE(db.contains_key({}, to_bytes("n0")));
     assert_consistent(db);
 
     // resume() and a cold open read the same bytes; they must
@@ -1802,7 +1853,7 @@ TEST_CASE("prove_resume__degrade_C_mmap__cascade_r2_r3", "[prove_resume]") {
     cache.model.copy_device(dir, cut);  // power cut
   }
   assert_hints_durable(cache.model);
-  assert_keys_recoverable(dir, {{"k0", "v0"}}, {"p0", "p1"}, {.io_backend = bytecask::IoBackend::Mmap});
+  assert_keys_recoverable(dir, {{"k0", "v0"}}, {"p0", "p1", "n0"}, {.io_backend = bytecask::IoBackend::Mmap});
   assert_matches_recovery(dir, fp, {.io_backend = bytecask::IoBackend::Mmap});
   // ... and so must what the device held at the cut: resume()
   // made durable what it published.
@@ -1819,7 +1870,7 @@ TEST_CASE("prove_resume__degrade_H_pool__success", "[prove_resume]") {
   bytecask::testing::EngineFingerprint fp;
   {
     // Establish degrade_H: write k0, then fault on rotation after p0.
-    // The open's marker (27 bytes) and k0 (23) stay under 60; p0
+    // The marker ahead of k0 (27 bytes) and k0 (23) stay under 60; p0
     // takes the file across it.
     auto db = bytecask::DB::open(dir, {.max_file_bytes = 60, .io_backend = bytecask::IoBackend::BufferPool, .buffer_pool = {.capacity_bytes = 1048576}});
     db.put({.sync = false}, to_bytes("k0"), to_bytes("v0"));
@@ -1863,7 +1914,7 @@ TEST_CASE("prove_resume__degrade_H_pool__success", "[prove_resume]") {
 #endif  // __EMSCRIPTEN__
 
 #ifndef __EMSCRIPTEN__
-TEST_CASE("prove_resume__degrade_H_pool__file_creation_fails", "[prove_resume]") {
+TEST_CASE("prove_resume__degrade_H_pool__next_file_creation_fails", "[prove_resume]") {
   TempDir td;
   auto dir = td.path / "db";
   bytecask::testing::ScopedPageCacheModel cache;
@@ -1871,7 +1922,7 @@ TEST_CASE("prove_resume__degrade_H_pool__file_creation_fails", "[prove_resume]")
   bytecask::testing::EngineFingerprint fp;
   {
     // Establish degrade_H: write k0, then fault on rotation after p0.
-    // The open's marker (27 bytes) and k0 (23) stay under 60; p0
+    // The marker ahead of k0 (27 bytes) and k0 (23) stay under 60; p0
     // takes the file across it.
     auto db = bytecask::DB::open(dir, {.max_file_bytes = 60, .io_backend = bytecask::IoBackend::BufferPool, .buffer_pool = {.capacity_bytes = 1048576}});
     db.put({.sync = false}, to_bytes("k0"), to_bytes("v0"));
@@ -1883,10 +1934,14 @@ TEST_CASE("prove_resume__degrade_H_pool__file_creation_fails", "[prove_resume]")
     }
     REQUIRE(db.is_degraded());
 
-    // Phase 2: inject resume fault → resume() throws, stays degraded.
+    // Phase 2: clean resume; the next write cannot create the
+    // active file → it throws and the engine degrades again.
+    REQUIRE_NOTHROW(db.resume());
     {
-      bytecask::testing::ScopedFaultInjector fi_resume{"io_resume_file_creation"};
-      REQUIRE_THROWS_AS(db.resume(), std::system_error);
+      bytecask::testing::ScopedFaultInjector fi_next{"io_dir_sync_open"};
+      REQUIRE_THROWS_AS(
+          db.put({.sync = true}, to_bytes("n0"), to_bytes("next")),
+          std::system_error);
     }
     REQUIRE(db.is_degraded());
 
@@ -1905,6 +1960,7 @@ TEST_CASE("prove_resume__degrade_H_pool__file_creation_fails", "[prove_resume]")
       CHECK(db.get({}, to_bytes("p0"), out));
       CHECK(to_string(out) == "new0");
     }
+    CHECK_FALSE(db.contains_key({}, to_bytes("n0")));
     assert_consistent(db);
 
     // resume() and a cold open read the same bytes; they must
@@ -1913,7 +1969,7 @@ TEST_CASE("prove_resume__degrade_H_pool__file_creation_fails", "[prove_resume]")
     cache.model.copy_device(dir, cut);  // power cut
   }
   assert_hints_durable(cache.model);
-  assert_keys_recoverable(dir, {{"k0", "v0"}, {"p0", "new0"}}, {}, {.io_backend = bytecask::IoBackend::BufferPool, .buffer_pool = {.capacity_bytes = 1048576}});
+  assert_keys_recoverable(dir, {{"k0", "v0"}, {"p0", "new0"}}, {"n0"}, {.io_backend = bytecask::IoBackend::BufferPool, .buffer_pool = {.capacity_bytes = 1048576}});
   assert_matches_recovery(dir, fp, {.io_backend = bytecask::IoBackend::BufferPool, .buffer_pool = {.capacity_bytes = 1048576}});
   // ... and so must what the device held at the cut: resume()
   // made durable what it published.
@@ -1930,7 +1986,7 @@ TEST_CASE("prove_resume__degrade_H_pool__double_resume", "[prove_resume]") {
   bytecask::testing::EngineFingerprint fp;
   {
     // Establish degrade_H: write k0, then fault on rotation after p0.
-    // The open's marker (27 bytes) and k0 (23) stay under 60; p0
+    // The marker ahead of k0 (27 bytes) and k0 (23) stay under 60; p0
     // takes the file across it.
     auto db = bytecask::DB::open(dir, {.max_file_bytes = 60, .io_backend = bytecask::IoBackend::BufferPool, .buffer_pool = {.capacity_bytes = 1048576}});
     db.put({.sync = false}, to_bytes("k0"), to_bytes("v0"));
@@ -2224,7 +2280,7 @@ TEST_CASE("prove_resume__degrade_C_pool__sync_fails", "[prove_resume]") {
 #endif  // __EMSCRIPTEN__
 
 #ifndef __EMSCRIPTEN__
-TEST_CASE("prove_resume__degrade_C_pool__file_creation_fails", "[prove_resume]") {
+TEST_CASE("prove_resume__degrade_C_pool__next_file_creation_fails", "[prove_resume]") {
   TempDir td;
   auto dir = td.path / "db";
   bytecask::testing::ScopedPageCacheModel cache;
@@ -2247,10 +2303,14 @@ TEST_CASE("prove_resume__degrade_C_pool__file_creation_fails", "[prove_resume]")
     }
     REQUIRE(db.is_degraded());
 
-    // Phase 2: inject resume fault → resume() throws, stays degraded.
+    // Phase 2: clean resume; the next write cannot create the
+    // active file → it throws and the engine degrades again.
+    REQUIRE_NOTHROW(db.resume());
     {
-      bytecask::testing::ScopedFaultInjector fi_resume{"io_resume_file_creation"};
-      REQUIRE_THROWS_AS(db.resume(), std::system_error);
+      bytecask::testing::ScopedFaultInjector fi_next{"io_dir_sync_open"};
+      REQUIRE_THROWS_AS(
+          db.put({.sync = true}, to_bytes("n0"), to_bytes("next")),
+          std::system_error);
     }
     REQUIRE(db.is_degraded());
 
@@ -2265,6 +2325,7 @@ TEST_CASE("prove_resume__degrade_C_pool__file_creation_fails", "[prove_resume]")
     }
     CHECK_FALSE(db.contains_key({}, to_bytes("p0")));
     CHECK_FALSE(db.contains_key({}, to_bytes("p1")));
+    CHECK_FALSE(db.contains_key({}, to_bytes("n0")));
     assert_consistent(db);
 
     // resume() and a cold open read the same bytes; they must
@@ -2273,7 +2334,7 @@ TEST_CASE("prove_resume__degrade_C_pool__file_creation_fails", "[prove_resume]")
     cache.model.copy_device(dir, cut);  // power cut
   }
   assert_hints_durable(cache.model);
-  assert_keys_recoverable(dir, {{"k0", "v0"}}, {"p0", "p1"}, {.io_backend = bytecask::IoBackend::BufferPool, .buffer_pool = {.capacity_bytes = 1048576}});
+  assert_keys_recoverable(dir, {{"k0", "v0"}}, {"p0", "p1", "n0"}, {.io_backend = bytecask::IoBackend::BufferPool, .buffer_pool = {.capacity_bytes = 1048576}});
   assert_matches_recovery(dir, fp, {.io_backend = bytecask::IoBackend::BufferPool, .buffer_pool = {.capacity_bytes = 1048576}});
   // ... and so must what the device held at the cut: resume()
   // made durable what it published.
@@ -2369,17 +2430,21 @@ TEST_CASE("prove_resume__degrade_C_pool__cascade_r2_r3", "[prove_resume]") {
     }
     REQUIRE(db.is_degraded());
 
-    // Phase 2: inject io_resume_sync → resume() throws, stays degraded.
+    // Phase 2: inject resume fault → resume() throws, stays degraded.
     {
       bytecask::testing::ScopedFaultInjector fi_resume{"io_resume_sync"};
       REQUIRE_THROWS_AS(db.resume(), std::system_error);
     }
     REQUIRE(db.is_degraded());
 
-    // Phase 3: inject io_resume_file_creation → resume() throws, stays degraded.
+    // Phase 3: clean resume; the next write cannot create the
+    // active file → it throws and the engine degrades again.
+    REQUIRE_NOTHROW(db.resume());
     {
-      bytecask::testing::ScopedFaultInjector fi_resume{"io_resume_file_creation"};
-      REQUIRE_THROWS_AS(db.resume(), std::system_error);
+      bytecask::testing::ScopedFaultInjector fi_next{"io_dir_sync_open"};
+      REQUIRE_THROWS_AS(
+          db.put({.sync = true}, to_bytes("n0"), to_bytes("next")),
+          std::system_error);
     }
     REQUIRE(db.is_degraded());
 
@@ -2394,6 +2459,7 @@ TEST_CASE("prove_resume__degrade_C_pool__cascade_r2_r3", "[prove_resume]") {
     }
     CHECK_FALSE(db.contains_key({}, to_bytes("p0")));
     CHECK_FALSE(db.contains_key({}, to_bytes("p1")));
+    CHECK_FALSE(db.contains_key({}, to_bytes("n0")));
     assert_consistent(db);
 
     // resume() and a cold open read the same bytes; they must
@@ -2402,7 +2468,7 @@ TEST_CASE("prove_resume__degrade_C_pool__cascade_r2_r3", "[prove_resume]") {
     cache.model.copy_device(dir, cut);  // power cut
   }
   assert_hints_durable(cache.model);
-  assert_keys_recoverable(dir, {{"k0", "v0"}}, {"p0", "p1"}, {.io_backend = bytecask::IoBackend::BufferPool, .buffer_pool = {.capacity_bytes = 1048576}});
+  assert_keys_recoverable(dir, {{"k0", "v0"}}, {"p0", "p1", "n0"}, {.io_backend = bytecask::IoBackend::BufferPool, .buffer_pool = {.capacity_bytes = 1048576}});
   assert_matches_recovery(dir, fp, {.io_backend = bytecask::IoBackend::BufferPool, .buffer_pool = {.capacity_bytes = 1048576}});
   // ... and so must what the device held at the cut: resume()
   // made durable what it published.
@@ -2631,7 +2697,7 @@ TEST_CASE("prove_resume__degrade_B2__sync_fails", "[prove_resume]") {
   assert_matches_recovery(cut, fp);
 }
 
-TEST_CASE("prove_resume__degrade_B2__file_creation_fails", "[prove_resume]") {
+TEST_CASE("prove_resume__degrade_B2__next_file_creation_fails", "[prove_resume]") {
   TempDir td;
   auto dir = td.path / "db";
   bytecask::testing::ScopedPageCacheModel cache;
@@ -2654,10 +2720,14 @@ TEST_CASE("prove_resume__degrade_B2__file_creation_fails", "[prove_resume]") {
     }
     REQUIRE(db.is_degraded());
 
-    // Phase 2: inject resume fault → resume() throws, stays degraded.
+    // Phase 2: clean resume; the next write cannot create the
+    // active file → it throws and the engine degrades again.
+    REQUIRE_NOTHROW(db.resume());
     {
-      bytecask::testing::ScopedFaultInjector fi_resume{"io_resume_file_creation"};
-      REQUIRE_THROWS_AS(db.resume(), std::system_error);
+      bytecask::testing::ScopedFaultInjector fi_next{"io_dir_sync_open"};
+      REQUIRE_THROWS_AS(
+          db.put({.sync = true}, to_bytes("n0"), to_bytes("next")),
+          std::system_error);
     }
     REQUIRE(db.is_degraded());
 
@@ -2671,6 +2741,7 @@ TEST_CASE("prove_resume__degrade_B2__file_creation_fails", "[prove_resume]") {
       CHECK(to_string(out) == "v0");
     }
     CHECK_FALSE(db.contains_key({}, to_bytes("p0")));
+    CHECK_FALSE(db.contains_key({}, to_bytes("n0")));
     assert_consistent(db);
 
     // resume() and a cold open read the same bytes; they must
@@ -2679,7 +2750,7 @@ TEST_CASE("prove_resume__degrade_B2__file_creation_fails", "[prove_resume]") {
     cache.model.copy_device(dir, cut);  // power cut
   }
   assert_hints_durable(cache.model);
-  assert_keys_recoverable(dir, {{"k0", "v0"}}, {"p0"});
+  assert_keys_recoverable(dir, {{"k0", "v0"}}, {"p0", "n0"});
   assert_matches_recovery(dir, fp);
   // ... and so must what the device held at the cut: resume()
   // made durable what it published.
@@ -2769,17 +2840,21 @@ TEST_CASE("prove_resume__degrade_B2__cascade_r2_r3", "[prove_resume]") {
     }
     REQUIRE(db.is_degraded());
 
-    // Phase 2: inject io_resume_sync → resume() throws, stays degraded.
+    // Phase 2: inject resume fault → resume() throws, stays degraded.
     {
       bytecask::testing::ScopedFaultInjector fi_resume{"io_resume_sync"};
       REQUIRE_THROWS_AS(db.resume(), std::system_error);
     }
     REQUIRE(db.is_degraded());
 
-    // Phase 3: inject io_resume_file_creation → resume() throws, stays degraded.
+    // Phase 3: clean resume; the next write cannot create the
+    // active file → it throws and the engine degrades again.
+    REQUIRE_NOTHROW(db.resume());
     {
-      bytecask::testing::ScopedFaultInjector fi_resume{"io_resume_file_creation"};
-      REQUIRE_THROWS_AS(db.resume(), std::system_error);
+      bytecask::testing::ScopedFaultInjector fi_next{"io_dir_sync_open"};
+      REQUIRE_THROWS_AS(
+          db.put({.sync = true}, to_bytes("n0"), to_bytes("next")),
+          std::system_error);
     }
     REQUIRE(db.is_degraded());
 
@@ -2793,6 +2868,7 @@ TEST_CASE("prove_resume__degrade_B2__cascade_r2_r3", "[prove_resume]") {
       CHECK(to_string(out) == "v0");
     }
     CHECK_FALSE(db.contains_key({}, to_bytes("p0")));
+    CHECK_FALSE(db.contains_key({}, to_bytes("n0")));
     assert_consistent(db);
 
     // resume() and a cold open read the same bytes; they must
@@ -2801,7 +2877,7 @@ TEST_CASE("prove_resume__degrade_B2__cascade_r2_r3", "[prove_resume]") {
     cache.model.copy_device(dir, cut);  // power cut
   }
   assert_hints_durable(cache.model);
-  assert_keys_recoverable(dir, {{"k0", "v0"}}, {"p0"});
+  assert_keys_recoverable(dir, {{"k0", "v0"}}, {"p0", "n0"});
   assert_matches_recovery(dir, fp);
   // ... and so must what the device held at the cut: resume()
   // made durable what it published.
@@ -3029,7 +3105,7 @@ TEST_CASE("prove_resume__degrade_B3__sync_fails", "[prove_resume]") {
   assert_matches_recovery(cut, fp);
 }
 
-TEST_CASE("prove_resume__degrade_B3__file_creation_fails", "[prove_resume]") {
+TEST_CASE("prove_resume__degrade_B3__next_file_creation_fails", "[prove_resume]") {
   TempDir td;
   auto dir = td.path / "db";
   bytecask::testing::ScopedPageCacheModel cache;
@@ -3052,10 +3128,14 @@ TEST_CASE("prove_resume__degrade_B3__file_creation_fails", "[prove_resume]") {
     }
     REQUIRE(db.is_degraded());
 
-    // Phase 2: inject resume fault → resume() throws, stays degraded.
+    // Phase 2: clean resume; the next write cannot create the
+    // active file → it throws and the engine degrades again.
+    REQUIRE_NOTHROW(db.resume());
     {
-      bytecask::testing::ScopedFaultInjector fi_resume{"io_resume_file_creation"};
-      REQUIRE_THROWS_AS(db.resume(), std::system_error);
+      bytecask::testing::ScopedFaultInjector fi_next{"io_dir_sync_open"};
+      REQUIRE_THROWS_AS(
+          db.put({.sync = true}, to_bytes("n0"), to_bytes("next")),
+          std::system_error);
     }
     REQUIRE(db.is_degraded());
 
@@ -3069,6 +3149,7 @@ TEST_CASE("prove_resume__degrade_B3__file_creation_fails", "[prove_resume]") {
       CHECK(to_string(out) == "v0");
     }
     CHECK_FALSE(db.contains_key({}, to_bytes("p0")));
+    CHECK_FALSE(db.contains_key({}, to_bytes("n0")));
     assert_consistent(db);
 
     // resume() and a cold open read the same bytes; they must
@@ -3077,7 +3158,7 @@ TEST_CASE("prove_resume__degrade_B3__file_creation_fails", "[prove_resume]") {
     cache.model.copy_device(dir, cut);  // power cut
   }
   assert_hints_durable(cache.model);
-  assert_keys_recoverable(dir, {{"k0", "v0"}}, {"p0"});
+  assert_keys_recoverable(dir, {{"k0", "v0"}}, {"p0", "n0"});
   assert_matches_recovery(dir, fp);
   // ... and so must what the device held at the cut: resume()
   // made durable what it published.
@@ -3167,17 +3248,21 @@ TEST_CASE("prove_resume__degrade_B3__cascade_r2_r3", "[prove_resume]") {
     }
     REQUIRE(db.is_degraded());
 
-    // Phase 2: inject io_resume_sync → resume() throws, stays degraded.
+    // Phase 2: inject resume fault → resume() throws, stays degraded.
     {
       bytecask::testing::ScopedFaultInjector fi_resume{"io_resume_sync"};
       REQUIRE_THROWS_AS(db.resume(), std::system_error);
     }
     REQUIRE(db.is_degraded());
 
-    // Phase 3: inject io_resume_file_creation → resume() throws, stays degraded.
+    // Phase 3: clean resume; the next write cannot create the
+    // active file → it throws and the engine degrades again.
+    REQUIRE_NOTHROW(db.resume());
     {
-      bytecask::testing::ScopedFaultInjector fi_resume{"io_resume_file_creation"};
-      REQUIRE_THROWS_AS(db.resume(), std::system_error);
+      bytecask::testing::ScopedFaultInjector fi_next{"io_dir_sync_open"};
+      REQUIRE_THROWS_AS(
+          db.put({.sync = true}, to_bytes("n0"), to_bytes("next")),
+          std::system_error);
     }
     REQUIRE(db.is_degraded());
 
@@ -3191,6 +3276,7 @@ TEST_CASE("prove_resume__degrade_B3__cascade_r2_r3", "[prove_resume]") {
       CHECK(to_string(out) == "v0");
     }
     CHECK_FALSE(db.contains_key({}, to_bytes("p0")));
+    CHECK_FALSE(db.contains_key({}, to_bytes("n0")));
     assert_consistent(db);
 
     // resume() and a cold open read the same bytes; they must
@@ -3199,7 +3285,7 @@ TEST_CASE("prove_resume__degrade_B3__cascade_r2_r3", "[prove_resume]") {
     cache.model.copy_device(dir, cut);  // power cut
   }
   assert_hints_durable(cache.model);
-  assert_keys_recoverable(dir, {{"k0", "v0"}}, {"p0"});
+  assert_keys_recoverable(dir, {{"k0", "v0"}}, {"p0", "n0"});
   assert_matches_recovery(dir, fp);
   // ... and so must what the device held at the cut: resume()
   // made durable what it published.
@@ -3299,7 +3385,7 @@ TEST_CASE("prove_resume__degrade_F_range__sync_fails", "[prove_resume]") {
   assert_matches_recovery(cut, fp);
 }
 
-TEST_CASE("prove_resume__degrade_F_range__file_creation_fails", "[prove_resume]") {
+TEST_CASE("prove_resume__degrade_F_range__next_file_creation_fails", "[prove_resume]") {
   TempDir td;
   auto dir = td.path / "db";
   bytecask::testing::ScopedPageCacheModel cache;
@@ -3322,10 +3408,14 @@ TEST_CASE("prove_resume__degrade_F_range__file_creation_fails", "[prove_resume]"
     }
     REQUIRE(db.is_degraded());
 
-    // Phase 2: inject resume fault → resume() throws, stays degraded.
+    // Phase 2: clean resume; the next write cannot create the
+    // active file → it throws and the engine degrades again.
+    REQUIRE_NOTHROW(db.resume());
     {
-      bytecask::testing::ScopedFaultInjector fi_resume{"io_resume_file_creation"};
-      REQUIRE_THROWS_AS(db.resume(), std::system_error);
+      bytecask::testing::ScopedFaultInjector fi_next{"io_dir_sync_open"};
+      REQUIRE_THROWS_AS(
+          db.put({.sync = true}, to_bytes("n0"), to_bytes("next")),
+          std::system_error);
     }
     REQUIRE(db.is_degraded());
 
@@ -3334,6 +3424,7 @@ TEST_CASE("prove_resume__degrade_F_range__file_creation_fails", "[prove_resume]"
     REQUIRE_FALSE(db.is_degraded());
     CHECK_FALSE(db.contains_key({}, to_bytes("k0")));
     CHECK_FALSE(db.contains_key({}, to_bytes("k1")));
+    CHECK_FALSE(db.contains_key({}, to_bytes("n0")));
     assert_consistent(db);
 
     // resume() and a cold open read the same bytes; they must
@@ -3342,7 +3433,7 @@ TEST_CASE("prove_resume__degrade_F_range__file_creation_fails", "[prove_resume]"
     cache.model.copy_device(dir, cut);  // power cut
   }
   assert_hints_durable(cache.model);
-  assert_keys_recoverable(dir, {}, {"k0", "k1"});
+  assert_keys_recoverable(dir, {}, {"k0", "k1", "n0"});
   assert_matches_recovery(dir, fp);
   // ... and so must what the device held at the cut: resume()
   // made durable what it published.
@@ -3422,17 +3513,21 @@ TEST_CASE("prove_resume__degrade_F_range__cascade_r2_r3", "[prove_resume]") {
     }
     REQUIRE(db.is_degraded());
 
-    // Phase 2: inject io_resume_sync → resume() throws, stays degraded.
+    // Phase 2: inject resume fault → resume() throws, stays degraded.
     {
       bytecask::testing::ScopedFaultInjector fi_resume{"io_resume_sync"};
       REQUIRE_THROWS_AS(db.resume(), std::system_error);
     }
     REQUIRE(db.is_degraded());
 
-    // Phase 3: inject io_resume_file_creation → resume() throws, stays degraded.
+    // Phase 3: clean resume; the next write cannot create the
+    // active file → it throws and the engine degrades again.
+    REQUIRE_NOTHROW(db.resume());
     {
-      bytecask::testing::ScopedFaultInjector fi_resume{"io_resume_file_creation"};
-      REQUIRE_THROWS_AS(db.resume(), std::system_error);
+      bytecask::testing::ScopedFaultInjector fi_next{"io_dir_sync_open"};
+      REQUIRE_THROWS_AS(
+          db.put({.sync = true}, to_bytes("n0"), to_bytes("next")),
+          std::system_error);
     }
     REQUIRE(db.is_degraded());
 
@@ -3441,6 +3536,7 @@ TEST_CASE("prove_resume__degrade_F_range__cascade_r2_r3", "[prove_resume]") {
     REQUIRE_FALSE(db.is_degraded());
     CHECK_FALSE(db.contains_key({}, to_bytes("k0")));
     CHECK_FALSE(db.contains_key({}, to_bytes("k1")));
+    CHECK_FALSE(db.contains_key({}, to_bytes("n0")));
     assert_consistent(db);
 
     // resume() and a cold open read the same bytes; they must
@@ -3449,7 +3545,7 @@ TEST_CASE("prove_resume__degrade_F_range__cascade_r2_r3", "[prove_resume]") {
     cache.model.copy_device(dir, cut);  // power cut
   }
   assert_hints_durable(cache.model);
-  assert_keys_recoverable(dir, {}, {"k0", "k1"});
+  assert_keys_recoverable(dir, {}, {"k0", "k1", "n0"});
   assert_matches_recovery(dir, fp);
   // ... and so must what the device held at the cut: resume()
   // made durable what it published.
@@ -3467,10 +3563,11 @@ TEST_CASE("prove_resume__degrade_F_batch__success", "[prove_resume]") {
     // the active file holds BulkBegin(2) p0(3) p1(4) BulkEnd(5) below the
     // failure point; then k0's commit sync fails at sequence 6. The
     // markers consume sequences the file's bounds have to account for.
-    // The open's ChangeMarker(1) is sealed in a file of its own first,
+    // The ChangeMarker(1) is sealed in a file of its own first,
     // so the resumed file's first entry is a batch marker.
     auto db = bytecask::DB::open(dir);
-    (void)db.create_manifest();  // seals the open's marker alone
+    write_open_marker(db);
+    (void)db.create_manifest();  // seals the marker alone
     {
       bytecask::WritePlan plan;
       plan.put(to_bytes("p0"), to_bytes("new0"));
@@ -3532,10 +3629,11 @@ TEST_CASE("prove_resume__degrade_F_batch__sync_fails", "[prove_resume]") {
     // the active file holds BulkBegin(2) p0(3) p1(4) BulkEnd(5) below the
     // failure point; then k0's commit sync fails at sequence 6. The
     // markers consume sequences the file's bounds have to account for.
-    // The open's ChangeMarker(1) is sealed in a file of its own first,
+    // The ChangeMarker(1) is sealed in a file of its own first,
     // so the resumed file's first entry is a batch marker.
     auto db = bytecask::DB::open(dir);
-    (void)db.create_manifest();  // seals the open's marker alone
+    write_open_marker(db);
+    (void)db.create_manifest();  // seals the marker alone
     {
       bytecask::WritePlan plan;
       plan.put(to_bytes("p0"), to_bytes("new0"));
@@ -3593,7 +3691,7 @@ TEST_CASE("prove_resume__degrade_F_batch__sync_fails", "[prove_resume]") {
   assert_matches_recovery(cut, fp);
 }
 
-TEST_CASE("prove_resume__degrade_F_batch__file_creation_fails", "[prove_resume]") {
+TEST_CASE("prove_resume__degrade_F_batch__next_file_creation_fails", "[prove_resume]") {
   TempDir td;
   auto dir = td.path / "db";
   bytecask::testing::ScopedPageCacheModel cache;
@@ -3604,10 +3702,11 @@ TEST_CASE("prove_resume__degrade_F_batch__file_creation_fails", "[prove_resume]"
     // the active file holds BulkBegin(2) p0(3) p1(4) BulkEnd(5) below the
     // failure point; then k0's commit sync fails at sequence 6. The
     // markers consume sequences the file's bounds have to account for.
-    // The open's ChangeMarker(1) is sealed in a file of its own first,
+    // The ChangeMarker(1) is sealed in a file of its own first,
     // so the resumed file's first entry is a batch marker.
     auto db = bytecask::DB::open(dir);
-    (void)db.create_manifest();  // seals the open's marker alone
+    write_open_marker(db);
+    (void)db.create_manifest();  // seals the marker alone
     {
       bytecask::WritePlan plan;
       plan.put(to_bytes("p0"), to_bytes("new0"));
@@ -3622,10 +3721,14 @@ TEST_CASE("prove_resume__degrade_F_batch__file_creation_fails", "[prove_resume]"
     }
     REQUIRE(db.is_degraded());
 
-    // Phase 2: inject resume fault → resume() throws, stays degraded.
+    // Phase 2: clean resume; the next write cannot create the
+    // active file → it throws and the engine degrades again.
+    REQUIRE_NOTHROW(db.resume());
     {
-      bytecask::testing::ScopedFaultInjector fi_resume{"io_resume_file_creation"};
-      REQUIRE_THROWS_AS(db.resume(), std::system_error);
+      bytecask::testing::ScopedFaultInjector fi_next{"io_dir_sync_open"};
+      REQUIRE_THROWS_AS(
+          db.put({.sync = true}, to_bytes("n0"), to_bytes("next")),
+          std::system_error);
     }
     REQUIRE(db.is_degraded());
 
@@ -3650,6 +3753,7 @@ TEST_CASE("prove_resume__degrade_F_batch__file_creation_fails", "[prove_resume]"
       CHECK(db.get({}, to_bytes("k0"), out));
       CHECK(to_string(out) == "v0");
     }
+    CHECK_FALSE(db.contains_key({}, to_bytes("n0")));
     assert_consistent(db);
 
     // resume() and a cold open read the same bytes; they must
@@ -3658,7 +3762,7 @@ TEST_CASE("prove_resume__degrade_F_batch__file_creation_fails", "[prove_resume]"
     cache.model.copy_device(dir, cut);  // power cut
   }
   assert_hints_durable(cache.model);
-  assert_keys_recoverable(dir, {{"p0", "new0"}, {"p1", "new1"}, {"k0", "v0"}}, {});
+  assert_keys_recoverable(dir, {{"p0", "new0"}, {"p1", "new1"}, {"k0", "v0"}}, {"n0"});
   assert_matches_recovery(dir, fp);
   // ... and so must what the device held at the cut: resume()
   // made durable what it published.
@@ -3676,10 +3780,11 @@ TEST_CASE("prove_resume__degrade_F_batch__double_resume", "[prove_resume]") {
     // the active file holds BulkBegin(2) p0(3) p1(4) BulkEnd(5) below the
     // failure point; then k0's commit sync fails at sequence 6. The
     // markers consume sequences the file's bounds have to account for.
-    // The open's ChangeMarker(1) is sealed in a file of its own first,
+    // The ChangeMarker(1) is sealed in a file of its own first,
     // so the resumed file's first entry is a batch marker.
     auto db = bytecask::DB::open(dir);
-    (void)db.create_manifest();  // seals the open's marker alone
+    write_open_marker(db);
+    (void)db.create_manifest();  // seals the marker alone
     {
       bytecask::WritePlan plan;
       plan.put(to_bytes("p0"), to_bytes("new0"));
@@ -3764,10 +3869,11 @@ TEST_CASE("prove_resume__degrade_F_batch__cascade_r2_r3", "[prove_resume]") {
     // the active file holds BulkBegin(2) p0(3) p1(4) BulkEnd(5) below the
     // failure point; then k0's commit sync fails at sequence 6. The
     // markers consume sequences the file's bounds have to account for.
-    // The open's ChangeMarker(1) is sealed in a file of its own first,
+    // The ChangeMarker(1) is sealed in a file of its own first,
     // so the resumed file's first entry is a batch marker.
     auto db = bytecask::DB::open(dir);
-    (void)db.create_manifest();  // seals the open's marker alone
+    write_open_marker(db);
+    (void)db.create_manifest();  // seals the marker alone
     {
       bytecask::WritePlan plan;
       plan.put(to_bytes("p0"), to_bytes("new0"));
@@ -3782,17 +3888,21 @@ TEST_CASE("prove_resume__degrade_F_batch__cascade_r2_r3", "[prove_resume]") {
     }
     REQUIRE(db.is_degraded());
 
-    // Phase 2: inject io_resume_sync → resume() throws, stays degraded.
+    // Phase 2: inject resume fault → resume() throws, stays degraded.
     {
       bytecask::testing::ScopedFaultInjector fi_resume{"io_resume_sync"};
       REQUIRE_THROWS_AS(db.resume(), std::system_error);
     }
     REQUIRE(db.is_degraded());
 
-    // Phase 3: inject io_resume_file_creation → resume() throws, stays degraded.
+    // Phase 3: clean resume; the next write cannot create the
+    // active file → it throws and the engine degrades again.
+    REQUIRE_NOTHROW(db.resume());
     {
-      bytecask::testing::ScopedFaultInjector fi_resume{"io_resume_file_creation"};
-      REQUIRE_THROWS_AS(db.resume(), std::system_error);
+      bytecask::testing::ScopedFaultInjector fi_next{"io_dir_sync_open"};
+      REQUIRE_THROWS_AS(
+          db.put({.sync = true}, to_bytes("n0"), to_bytes("next")),
+          std::system_error);
     }
     REQUIRE(db.is_degraded());
 
@@ -3817,6 +3927,7 @@ TEST_CASE("prove_resume__degrade_F_batch__cascade_r2_r3", "[prove_resume]") {
       CHECK(db.get({}, to_bytes("k0"), out));
       CHECK(to_string(out) == "v0");
     }
+    CHECK_FALSE(db.contains_key({}, to_bytes("n0")));
     assert_consistent(db);
 
     // resume() and a cold open read the same bytes; they must
@@ -3825,7 +3936,7 @@ TEST_CASE("prove_resume__degrade_F_batch__cascade_r2_r3", "[prove_resume]") {
     cache.model.copy_device(dir, cut);  // power cut
   }
   assert_hints_durable(cache.model);
-  assert_keys_recoverable(dir, {{"p0", "new0"}, {"p1", "new1"}, {"k0", "v0"}}, {});
+  assert_keys_recoverable(dir, {{"p0", "new0"}, {"p1", "new1"}, {"k0", "v0"}}, {"n0"});
   assert_matches_recovery(dir, fp);
   // ... and so must what the device held at the cut: resume()
   // made durable what it published.

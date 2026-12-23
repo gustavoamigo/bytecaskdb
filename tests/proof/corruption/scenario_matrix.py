@@ -22,8 +22,8 @@
 # 2-byte keys and 2-byte values every entry is 23 bytes, so entry i begins at
 # 23*i and each field sits at a fixed offset inside it.
 #
-# Every open as a leader appends a ChangeMarker before it returns (CONTRACT.md,
-# "Every open as a leader starts a new history"): 15 bytes of header, an empty
+# A leader's first write appends a ChangeMarker ahead of itself (CONTRACT.md,
+# "A leader's first write starts a new history"): 15 bytes of header, an empty
 # key, an 8-byte id and a 4-byte CRC. The DB under test is opened on an empty
 # directory, so its data file begins with that marker and entry i begins at
 # OPEN_MARKER_BYTES + 23*i. The marker stays outside the damage: a cold open
@@ -38,7 +38,7 @@ from typing import Generator, List, Tuple
 # 15 header + 2 key + 2 value + 4 crc
 ENTRY_BYTES = 23
 MARKER_BYTES = 19  # header + crc, no key or value
-# The open's ChangeMarker: header + 8-byte id + crc.
+# The ChangeMarker: header + 8-byte id + crc.
 OPEN_MARKER_BYTES = 15 + 8 + 4
 
 
@@ -57,7 +57,7 @@ class CorruptField(Enum):
 
 
 class Position(Enum):
-    FIRST = "first"      # entry 0 — the scan parses only the open's marker
+    FIRST = "first"      # entry 0 — the scan parses only the marker
     MIDDLE = "middle"    # entry 2
     LAST = "last"        # entry 5, the final entry
     IN_BATCH = "in_batch"  # an entry between BulkBegin and BulkEnd

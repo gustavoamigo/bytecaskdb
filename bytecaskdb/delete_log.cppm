@@ -23,11 +23,11 @@
 // delete over a key (the `below` bound).
 //
 // The log trusts only the sequences it was handed. Every write group calls
-// record() with its sequence range, deletes or not. A sequence the log never
-// saw (an open's or a promotion's marker, an ingest, a group resume()
-// replayed without its record) may have removed keys it does not hold, so
-// it is a gap: a plan read below one is too old. No other path has to tell
-// the log anything.
+// record() with its sequence range, deletes or not, and so does the append of
+// a change marker. A sequence the log never saw (an ingest, a group resume()
+// replayed without its record) may have removed keys it does not hold, so it
+// is a gap: a plan read below one is too old. No other path has to tell the
+// log anything.
 //
 // In memory only: the data files are the record. Bounded by max_bytes: past
 // it the oldest deletes are dropped and the horizon rises to the newest

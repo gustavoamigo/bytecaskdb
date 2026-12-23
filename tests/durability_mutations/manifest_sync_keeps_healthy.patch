@@ -5,17 +5,16 @@ writes a power cut then loses. Reverts #282 (#281).
 Guarded-by: "create_manifest whose fdatasync fails degrades\, and a power cut keeps everything below durable_sequence"
 
 diff --git a/bytecaskdb/db_replication.cpp b/bytecaskdb/db_replication.cpp
-index dcda96c..cd37595 100644
+index 3b6205fb..99b7f76e 100644
 --- a/bytecaskdb/db_replication.cpp
 +++ b/bytecaskdb/db_replication.cpp
-@@ -136,8 +136,9 @@ auto DB::create_manifest() -> FileManifest {
+@@ -189,7 +189,8 @@ void DB::seal_for_manifest(const std::shared_ptr<const EngineState> &current) {
  
-     // Make every entry durable before sealing. A failure degrades: the pages
-     // it left clean are written by no later fdatasync (#231, #281).
--    sync_active_file(t, current, "create_manifest");
-+    t.active_file().sync();
-     const auto max_seq = t.next_seq() > 0 ? t.next_seq() - 1 : 0;
-+    t.apply_sync(max_seq);
+   // Make every entry durable before sealing. A failure degrades: the pages
+   // it left clean are written by no later fdatasync (#231, #281).
+-  sync_active_file(t, current, "create_manifest");
++  t.active_file().sync();
++  t.apply_sync(t.next_seq() > 0 ? t.next_seq() - 1 : 0);
  
-     // Seal active file, dispatch hint generation, open new active.
-     PreparedRotation rotation;
+   // Seal active file, dispatch hint generation, open new active.
+   PreparedRotation rotation;

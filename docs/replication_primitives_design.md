@@ -130,7 +130,7 @@ Before anything is written, `ingest` checks that the slice continues this node's
 - The source's marker at X — the last `ChangeMarker` entry in the slice at or below X, or `header.marker` — must be this node's marker at X. Two nodes with the same marker at X hold the same history up to it, so a different one means the histories diverged at a promotion, a **fork**: `DbChangeMarkerMismatch`. X stops at the slice's last sequence because the slice says nothing past it, and at P because the slice is skipped as duplicates up to there. An empty slice is checked at `from_sequence`: a follower ahead of its source on another history is caught by the slice that carries nothing.
 - A slice not strictly increasing above `from_sequence`, or holding a `ChangeMarker` inside a batch, with a key or without its 8-byte id, is malformed: `std::invalid_argument`.
 
-The remedy for a fork is a re-bootstrap from the source's manifest; the engine never repairs or truncates. Every leader open and every promotion appends a marker, so two leaders' histories differ from their first sequence on. Two histories that hold no marker (databases written by a version that wrote none at open) carry the origin marker on both sides and cannot be told apart.
+The remedy for a fork is a re-bootstrap from the source's manifest; the engine never repairs or truncates. A leader's first write after an open or a `resume()` appends a marker, and so does every promotion, so two leaders' histories differ from their first write on. Two histories that hold no marker (databases written by a version that wrote none) carry the origin marker on both sides and cannot be told apart.
 
 **`durable_sequence()`** returns the last ingested sequence — identical semantics on both leader and follower. On the leader it reflects the latest write; on the follower it reflects the last `ingest`. External code does not need to know which mode it's talking to. The orchestrator compares `leader.durable_sequence()` and `follower.durable_sequence()` to measure replication lag.
 
@@ -164,7 +164,7 @@ void set_mode(Mode mode);
 auto mode() const -> Mode;
 ```
 
-**Promotion:** switch from `Follower` to `Leader`. The engine appends a `ChangeMarker` entry at the next sequence — a random 64-bit id that, with the entry's sequence, names the history from here on — and `fdatasync`s it before the mode changes; the first write takes the sequence after the marker's. `changes_since` carries the marker to the followers, which store it. A failed append or sync degrades the engine and leaves the mode; a degraded follower cannot be promoted (`DbDegraded`); a promotion that would need a sequence past the packable limit is refused like a write. `set_mode(Mode::Leader)` on a leader writes nothing. Every open in Leader mode appends a marker too, through the same append and `fdatasync`: a crash loses the writes above the durable sequence, and the reopened leader hands their sequences out again, so its writes from that open on sit under a marker of their own. A follower that pulled from it before the crash holds only durable writes, which the crash kept, so it goes on pulling and receives the new marker with the rest (#397). An open in Follower mode writes no marker.
+**Promotion:** switch from `Follower` to `Leader`. The engine appends a `ChangeMarker` entry at the next sequence — a random 64-bit id that, with the entry's sequence, names the history from here on — and `fdatasync`s it before the mode changes; the first write takes the sequence after the marker's. `changes_since` carries the marker to the followers, which store it. A failed append or sync degrades the engine and leaves the mode; a degraded follower cannot be promoted (`DbDegraded`); a promotion that would need a sequence past the packable limit is refused like a write. `set_mode(Mode::Leader)` on a leader writes nothing. A leader's first write after an open or a `resume()` is preceded by a marker too, through the same append, which the write's own `fdatasync` covers: a crash loses the writes above the durable sequence, and the reopened leader hands their sequences out again, so what it writes after that open sits under a marker of its own. A follower that pulled from it before the crash holds only durable writes, which the crash kept, so it goes on pulling and receives the new marker with the rest (#397). An open writes no marker (`bytecask_design.md`, *The active file is created by the first write*).
 
 ---
 
@@ -245,7 +245,7 @@ This changes the on-disk layout of vacuumed files: they now contain `BulkBegin`/
 3. Leader ships sealed data files + hint files to follower
    (vacuum must not run during transfer — see vacuum coordination above)
 4. Follower opens ByteCaskDB with Mode::Follower over received files
-   (DB::open() creates a new active file as usual — needed for ingest and eventual promotion)
+   (DB::open() creates no file; the first ingest, or a promotion, creates the active one)
 5. Recovery rebuilds key directory from hint files
    (follower.durable_sequence() == manifest.through_sequence after recovery)
 6. Proceed to Phase 2

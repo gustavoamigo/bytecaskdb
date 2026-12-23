@@ -7,8 +7,8 @@ export interface Disposable {
   [Symbol.dispose](): void;
 }
 
-// 'changeMarker' starts a history: the entry a leader's open appends, and a
-// follower when it becomes leader. Its key is empty and its value the marker's 8-byte little-endian id.
+// 'changeMarker' starts a history: the entry a leader's first write after an
+// open or a resume() appends ahead of itself, and a follower when it becomes leader. Its key is empty and its value the marker's 8-byte little-endian id.
 export type EntryType = 'put' | 'delete' | 'bulkBegin' | 'bulkEnd' | 'rangeDel' | 'changeMarker';
 
 // The `code` on every error either backend throws.
@@ -106,7 +106,7 @@ export interface DataEntry {
   value: Uint8Array;
 }
 
-// The identity of a history from a leader's open or a promotion on: the changeMarker entry's own
+// The identity of a history from a leader's first write after an open or a resume(), or a promotion, on: the changeMarker entry's own
 // sequence and its random id. A node's marker at a sequence is its last marker
 // at or below it, ORIGIN_MARKER if it holds none. Two nodes with the same
 // marker at a sequence hold the same history up to it.

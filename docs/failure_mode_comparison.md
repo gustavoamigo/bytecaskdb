@@ -33,7 +33,7 @@ The commit primitive and visibility gate determine what "partial write" and
 | **B3** — all bytes on disk, valid CRC, error returned | Throws; degrades unconditionally. A best-effort sync before degrading maximises the chance that page-cache bytes reach durable storage, so `resume()` can replay valid committed entries. | Treated as B1 at write time (poison); valid CRC record replayed in `kPointInTimeRecovery` | Treated as B1 (poison); valid record replayed on recovery | `PAGER_ERROR` at write time; if commit frame present, full transaction replayed from WAL | Data-page: error returned, no poison; on next open, committed meta found and replayed | Treated as B1 (panic); valid CRC → record replayed during `__wt_log_scan` |
 | **F** — commit `fdatasync` fails (bytes in page cache, not confirmed durable) | **Throws, degraded (`DbDegraded`)**; key changes not published; `next_lsn` advanced past consumed LSNs; `resume()` required before further writes. If page-cache bytes survive to `resume()`, the write is committed at that point. | `SyncInternal` fails → `SetBGError(kHardError+)`; write not visible (sync precedes sequence publish); `DB::Resume()` or close+reopen | `logfile_->Sync()` fails → `bg_error_` permanently set; write not visible; must close+reopen | `PAGER_ERROR`; recoverable within same connection; under `NORMAL` sync, per-commit sync is deferred | `MDB_FDATASYNC` failure → meta write blocked → transaction aborted; likely `MDB_FATAL_ERROR`; close+reopen | `ENOTSUP` silently disables dirty sync; other errors propagated; log server error → panic |
 | **G** — post-write rotation `fdatasync` fails | **Throws, degraded (`DbDegraded`)**; key changes not published; `next_lsn` advanced; `resume()` required before further writes. | `SwitchMemtable` sync failure → `SetBGError(Corruption)` → close+reopen required | Old `logfile_->Close()` failure → `bg_error_` permanently set; close+reopen | Checkpoint sync failure: `SQLITE_IOERR`; connection remains open; pager error state, recoverable | N/A — no log rotation | Rotation sync failure: propagated error; subsequent write on stalled file → `WT_RET_PANIC` |
-| **H** — active file sealed, new file creation fails | Degrade (`DbDegraded`); `resume()` creates new active file without restart | Before any writes: recoverable per-write error. After committed writes: `SetBGError(Corruption)` → close+reopen | New log creation fails: recoverable (file number reclaimed). Old log close fails: permanent poison | WAL created once at mode activation; creation failure → mode reverts to prior journaling; not analogous | N/A — single-file environment | File creation: propagated error, no immediate panic; after ~10K yield attempts: `EBUSY`; subsequent write failure → panic |
+| **H** — active file sealed, new file creation fails | Degrade (`DbDegraded`); after `resume()`, without a restart, the next write creates a new active file | Before any writes: recoverable per-write error. After committed writes: `SetBGError(Corruption)` → close+reopen | New log creation fails: recoverable (file number reclaimed). Old log close fails: permanent poison | WAL created once at mode activation; creation failure → mode reverts to prior journaling; not analogous | N/A — single-file environment | File creation: propagated error, no immediate panic; after ~10K yield attempts: `EBUSY`; subsequent write failure → panic |
 
 ---
 
@@ -53,7 +53,7 @@ bytes. Continuing to accept writes in this state would leave data on disk
 that recovery could replay, but that is invisible to the in-memory state —
 a divergence. `resume()` scans the active file, replays any valid committed
 entries (including any F/G bytes that survived in the page cache), and
-creates a fresh active file. If the page-cache bytes survive to `resume()`,
+seals it; the next write creates a fresh one. If the page-cache bytes survive to `resume()`,
 they are committed at that point.
 
 LevelDB permanently latches `bg_error_`; RocksDB sets `kHardError`
@@ -128,8 +128,8 @@ LevelDB distinguishes within the same rotation event: failing to create the
 failing to *close* the old file permanently poisons the DB. ByteCaskDB's class
 H follows the same conservative logic — when the active file is sealed but the
 new file cannot be created, the sealed file cannot accept further appends.
-ByteCaskDB degrades rather than permanently blocking: `resume()` creates a
-fresh active file and restores writes without a restart.
+ByteCaskDB degrades rather than permanently blocking: `resume()` restores
+writes without a restart, and the next one creates a fresh active file.
 
 ### 6. Recovery mode configurability
 

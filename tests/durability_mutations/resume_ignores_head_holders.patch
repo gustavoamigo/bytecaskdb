@@ -4,10 +4,10 @@ refuses the derivation, and resume() fails with a logic error (#754).
 Guarded-by: "resume: waits for a writer still holding a head built on the failed write"
 
 diff --git a/bytecaskdb/db_degraded.cpp b/bytecaskdb/db_degraded.cpp
-index fb989e60..d9da1412 100644
+index 8d2a83d1..f9e945e9 100644
 --- a/bytecaskdb/db_degraded.cpp
 +++ b/bytecaskdb/db_degraded.cpp
-@@ -80,8 +80,6 @@ void DB::resume() {
+@@ -194,8 +194,6 @@ void DB::resume() {
    // writers are refused at entry while the engine is degraded, so no new
    // holder appears, and each lets go without resume(), write_mu_ or the
    // flush role (see "Holders of the head" in docs/bytecask_design.md).

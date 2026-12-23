@@ -207,7 +207,7 @@ auto DB::recovery_prepare_files(EngineState &s)
     }
   }
   std::ranges::sort(data_paths);
-  // Each data file takes an id, and the new active file one more.
+  // Each data file takes an id.
   if (data_paths.size() > KeyDirEntry::kMaxFileId) {
     throw std::runtime_error{std::format(
         "DB::open: '{}' holds {} data files; at most {} can be opened",

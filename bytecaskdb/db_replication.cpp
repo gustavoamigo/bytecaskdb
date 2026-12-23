@@ -18,6 +18,7 @@ module;
 #include <span>
 #include <stdexcept>
 #include <string>
+#include <string_view>
 #include <tuple>
 #include <utility>
 #include <vector>
@@ -26,10 +27,7 @@ module bytecask;
 
 namespace bytecask {
 
-namespace {
-
-// A ChangeMarker's id: 64 random bits, from the entropy source, like the
-// file stem's salt. Two promotions anywhere must not share one.
+// 64 random bits, from the entropy source, like the file stem's salt.
 auto random_marker_id() -> std::uint64_t {
 #pragma clang diagnostic push
 #pragma clang diagnostic ignored "-Wexit-time-destructors"
@@ -39,31 +37,70 @@ auto random_marker_id() -> std::uint64_t {
   return (static_cast<std::uint64_t>(rd()) << 32) | rd();
 }
 
-} // namespace
-
-auto DB::append_change_marker(TransientEngineState &t) -> ChangeMarker {
+void DB::append_promotion_marker(
+    TransientEngineState &t,
+    const std::shared_ptr<const EngineState> &current) {
   const ChangeMarker marker{t.next_seq(), random_marker_id()};
-  std::ignore = t.active_file().append_entry(
-      marker.since_sequence, EntryType::ChangeMarker, {},
-      encode_marker_id(marker.id));
-  return marker;
-}
-
-auto DB::with_open_marker(const EngineState &s)
-    -> std::shared_ptr<EngineState> {
-  auto t = s.transient();
-  // Past the last packable sequence the engine can write nothing, so no
-  // later write can reuse a sequence and there is no history to start.
-  if (t.next_seq() > KeyDirEntry::kMaxSequence) return std::move(t).persistent();
-  const auto marker = append_change_marker(t);
-  t.active_file().sync();
-  counters_.fsyncs.fetch_add(1, std::memory_order_relaxed);
-  t.apply_change_marker(marker.since_sequence, marker.id);
-  t.apply_sync(marker.since_sequence);
+  auto &file = t.active_file();
+  try {
+    std::ignore =
+        file.append_entry(marker.since_sequence, EntryType::ChangeMarker, {},
+                          encode_marker_id(marker.id));
+  } catch (...) {
+    const auto ex = std::current_exception();
+    try { file.sync(); } catch (...) {}
+    counters_.io_errors.fetch_add(1, std::memory_order_relaxed);
+    degrade_from(current, "set_mode(Leader) marker append IO error: call "
+                          "resume() to recover.");
+    std::rethrow_exception(ex);
+  }
+  // From here the marker is in the file. A failure that left the engine
+  // healthy would have the next marker appended under the same sequence, so
+  // writes are refused until resume() reconciles the file, as after any
+  // append (#364).
+  try {
+    t.apply_change_marker(marker.since_sequence, marker.id);
+  } catch (...) {
+    refuse_writes();
+    throw;
+  }
   counters_.bytes_written.fetch_add(
       static_cast<std::int64_t>(change_marker_size(EntryType::ChangeMarker)),
       std::memory_order_relaxed);
-  return std::move(t).persistent();
+  // A marker removes nothing: told to the delete log, its sequence is no gap
+  // there, and a plan read just below it can still be checked.
+  deletes_.record(t.staged_removals(), marker.since_sequence,
+                  marker.since_sequence);
+}
+
+void DB::open_active_file() {
+  const auto current = load_state_for_write();
+  if (current->active_file_id) return;
+  auto id = reserve_file_id();
+  std::shared_ptr<WritableDataFile> file;
+  try {
+    file = create_active_file(std::move(id), "io_dir_sync_open");
+  } catch (...) {
+    counters_.io_errors.fetch_add(1, std::memory_order_relaxed);
+    degrade_from(current, "the active file could not be created: call "
+                          "resume() to recover.");
+    throw;
+  }
+  auto t = current->transient();
+  const auto serial = file->serial();
+  t.apply_open_active_file(std::move(file));
+  const auto opened = std::move(t).persistent();
+  // Once the state naming the file is published a leader's next group takes
+  // its marker for written, so a failure refuses writes: resume() seals the
+  // file, and the next write starts over.
+  try {
+    store_state(current, opened);
+    if (pool_) pool_->set_active_file(serial);
+    counters_.files_opened.fetch_add(1, std::memory_order_relaxed);
+  } catch (...) {
+    refuse_writes();
+    throw;
+  }
 }
 
 void DB::set_mode(Mode mode) {
@@ -71,24 +108,26 @@ void DB::set_mode(Mode mode) {
   auto current = load_state_for_write();
   if (current->closed) throw DbClosed{};
   if (mode == current->mode) return;
-  auto t = current->transient();
   // A leader stepping down makes every write it acknowledged durable, and
   // so shippable: changes_since stops at durable_sequence, and a sync=false
   // write left above it would never reach the next leader, which then
   // reuses its sequence. Only a leader can hold such a write: ingest syncs
   // before it publishes.
-  const auto last_seq = t.next_seq() > 0 ? t.next_seq() - 1 : 0;
   if (mode == Mode::Follower) {
+    auto t = current->transient();
+    const auto last_seq = t.next_seq() > 0 ? t.next_seq() - 1 : 0;
     if (!refused(*current) && t.durable_seq() < last_seq) {
       sync_active_file(t, current, "set_mode(Follower)");
     }
+    t.apply_set_mode(mode);
+    store_state(current, std::move(t).persistent());
   } else {
     // A promotion. The marker names the history from here on, so it has to
     // be on disk before any write of the new leader is, and the mode must
     // not change without it: a degraded engine cannot write it and stays a
     // follower (#397).
     if (refused(*current)) throw DbDegraded{degraded_reason()};
-    const auto seq = t.next_seq();
+    const auto seq = current->next_seq;
     // The marker is a write: past the last packable sequence it is refused
     // as a write is, and the engine stays a healthy follower.
     if (seq > KeyDirEntry::kMaxSequence) {
@@ -97,31 +136,15 @@ void DB::set_mode(Mode mode) {
           "limit of {}",
           seq, KeyDirEntry::kMaxSequence)};
     }
-    auto &file = t.active_file();
-    ChangeMarker marker;
+    open_active_file();
+    current = load_state_for_write();
+    auto t = current->transient();
+    append_promotion_marker(t, current);
+    // From here a failure that no handler degrades for refuses writes, as
+    // append_promotion_marker's own do: the marker is in the file.
     try {
-      marker = append_change_marker(t);
-    } catch (...) {
-      auto ex = std::current_exception();
-      try { file.sync(); } catch (...) {}
-      degrade_from(current,
-                   "set_mode(Leader) marker append IO error: call resume() to "
-                   "recover.");
-      std::rethrow_exception(ex);
-    }
-    // From here the marker is in the file. A failure below that no handler
-    // degrades for — an allocation, typically — would leave a healthy
-    // follower whose next promotion appends a second marker under the same
-    // sequence, so writes are refused until resume() reconciles the file, as
-    // after any append (#364).
-    try {
-      t.apply_change_marker(marker.since_sequence, marker.id);
-      counters_.bytes_written.fetch_add(
-          static_cast<std::int64_t>(
-              change_marker_size(EntryType::ChangeMarker)),
-          std::memory_order_relaxed);
-      // Publishes t degraded, marker included, on failure: the entry is in
-      // the file, and resume() finds it there either way.
+      // On failure the marker stays unpublished, in the file, where resume()
+      // finds it if it can be read back.
       sync_active_file(t, current, "set_mode(Leader)");
       if (t.is_rotation_needed(rotation_threshold_) &&
           file_ids_left() > 0) {
@@ -129,6 +152,7 @@ void DB::set_mode(Mode mode) {
         try {
           rotation = prepare_rotation(t);
         } catch (...) {
+          counters_.io_errors.fetch_add(1, std::memory_order_relaxed);
           degrade_transient(t, current,
                             "set_mode(Leader) rotation file creation failed: "
                             "call resume().");
@@ -142,9 +166,36 @@ void DB::set_mode(Mode mode) {
       refuse_writes();
       throw;
     }
-    return;
   }
-  t.apply_set_mode(mode);
+}
+
+void DB::seal_for_manifest(const std::shared_ptr<const EngineState> &current) {
+  auto t = current->transient();
+
+  // Make every entry durable before sealing. A failure degrades: the pages
+  // it left clean are written by no later fdatasync (#231, #281).
+  sync_active_file(t, current, "create_manifest");
+
+  // Seal active file, dispatch hint generation, open new active.
+  PreparedRotation rotation;
+  try {
+    rotation = prepare_rotation(t);
+  } catch (...) {
+    counters_.io_errors.fetch_add(1, std::memory_order_relaxed);
+    degrade_transient(t, current,
+                      "create_manifest rotation failed: active file is "
+                      "sealed but new file could not be created. Call "
+                      "resume() to recover.");
+    throw;
+  }
+  try {
+    finish_rotation(t, std::move(rotation));
+  } catch (...) {
+    // The active file is sealed on disk and t half rotated: refused, so
+    // nothing is appended to the sealed file before resume().
+    refuse_writes();
+    throw;
+  }
   store_state(current, std::move(t).persistent());
 }
 
@@ -158,35 +209,10 @@ auto DB::create_manifest() -> FileManifest {
     if (current->closed) throw DbClosed{};
     if (refused(*current)) throw DbDegraded{degraded_reason()};
 
-    auto t = current->transient();
-
-    // Make every entry durable before sealing. A failure degrades: the pages
-    // it left clean are written by no later fdatasync (#231, #281).
-    sync_active_file(t, current, "create_manifest");
-    const auto max_seq = t.next_seq() > 0 ? t.next_seq() - 1 : 0;
-
-    // Seal active file, dispatch hint generation, open new active.
-    PreparedRotation rotation;
-    try {
-      rotation = prepare_rotation(t);
-    } catch (...) {
-      degrade_transient(t, current,
-                        "create_manifest rotation failed: active file is "
-                        "sealed but new file could not be created. Call "
-                        "resume() to recover.");
-      throw;
-    }
-    try {
-      finish_rotation(t, std::move(rotation));
-    } catch (...) {
-      // The active file is sealed on disk and t half rotated: refused, so
-      // nothing is appended to the sealed file before resume().
-      refuse_writes();
-      throw;
-    }
-
-    through_seq = max_seq;
-    store_state(current, std::move(t).persistent());
+    through_seq = current->next_seq > 0 ? current->next_seq - 1 : 0;
+    // Without an active file every file is sealed, and everything in them is
+    // durable: nothing was written since the open or the last resume().
+    if (current->active_file_id) seal_for_manifest(current);
 
     // Capture the published state under write_mu_ and the flush role —
     // nothing can be appended or published in between, so the snapshot
@@ -200,7 +226,7 @@ auto DB::create_manifest() -> FileManifest {
   // Build manifest from sealed files, in log order: files hold disjoint
   // sequence ranges, so by first sequence. Ids are reused, and a name orders
   // files only to the second. A file holding no sequenced entry (min_sequence
-  // 0, such as the empty active file resume() seals) has no place in the log
+  // 0, such as an empty active file resume() seals) has no place in the log
   // and comes first, by name so the order is deterministic.
   std::vector<std::pair<std::uint64_t, FileInfo>> ordered;
   for (const auto [file_id, file_ptr] : manifest_state->files) {
@@ -260,6 +286,7 @@ void DB::ingest_rotate(TransientEngineState &t,
     t.active_file().sync();
     t.apply_sync(t.next_seq() - 1);
   } catch (...) {
+    counters_.io_errors.fetch_add(1, std::memory_order_relaxed);
     degrade_from(current,
                  "ingest rotation fdatasync failed: call resume() to recover.");
     throw;
@@ -268,6 +295,7 @@ void DB::ingest_rotate(TransientEngineState &t,
   try {
     rotation = prepare_rotation(t);
   } catch (...) {
+    counters_.io_errors.fetch_add(1, std::memory_order_relaxed);
     degrade_from(current,
                  "ingest post-rotation file creation failed: call resume().");
     throw;
@@ -396,8 +424,6 @@ void DB::ingest(const ChangeHeader &header,
         at, source.since_sequence, source.id, mine.since_sequence, mine.id)};
   }
 
-  auto t = current->transient();
-
   // Filter: skip already-ingested entries (idempotency).
   auto remaining = entries;
   while (!remaining.empty() &&
@@ -409,21 +435,27 @@ void DB::ingest(const ChangeHeader &header,
   // Every file the slice will need is counted before anything is written:
   // a rotation that finds no id would fail after its file was sealed.
   {
-    std::uint32_t rotations = 0;
-    auto size = static_cast<std::uint64_t>(t.active_file().size());
+    // The active file itself, when open_active_file has yet to create it.
+    std::uint32_t files = current->active_file_id ? 0 : 1;
+    auto size = current->active_file_id
+                    ? static_cast<std::uint64_t>(current->active_file().size())
+                    : std::uint64_t{0};
     for (auto rest = remaining; !rest.empty();) {
       const auto chunk = ingest_chunk(rest, size);
       if (chunk.needs_rotation) {
-        ++rotations;
+        ++files;
         size = 0;
       } else {
         size = chunk.end_size;
       }
       rest = rest.subspan(chunk.end);
     }
-    if (size >= rotation_threshold_) ++rotations;
-    if (rotations > file_ids_left()) throw file_ids_exhausted();
+    if (size >= rotation_threshold_) ++files;
+    if (files > file_ids_left()) throw file_ids_exhausted();
   }
+  open_active_file();
+  current = load_state_for_write();
+  auto t = current->transient();
 
   // Chunk-and-rotate loop: write entries in chunks, rotating between chunks
   // at safe boundaries (never inside BulkBegin..BulkEnd).
@@ -460,6 +492,7 @@ void DB::ingest(const ChangeHeader &header,
         file.append_entries(chunk, io_offsets, scratch_bytes_);
       } catch (...) {
         auto ex = std::current_exception();
+        counters_.io_errors.fetch_add(1, std::memory_order_relaxed);
         try { file.sync(); } catch (...) {}
         degrade_from(current,
                      "ingest append IO error: call resume() to recover.");
@@ -482,6 +515,7 @@ void DB::ingest(const ChangeHeader &header,
       t.active_file().sync();
       t.apply_sync(t.next_seq() - 1);
     } catch (...) {
+      counters_.io_errors.fetch_add(1, std::memory_order_relaxed);
       degrade_from(current, "ingest fdatasync failed: call resume() to recover.");
       throw;
     }

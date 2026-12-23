@@ -7,18 +7,18 @@ Expected: caught.
 Guarded-by: "open makes a hint-less file durable before it indexes it: a process killed before its sync"
 
 diff --git a/bytecaskdb/db_recovery.cpp b/bytecaskdb/db_recovery.cpp
-index 3bffc36..7e88f7b 100644
+index fc41fa59..0244d183 100644
 --- a/bytecaskdb/db_recovery.cpp
 +++ b/bytecaskdb/db_recovery.cpp
-@@ -229,7 +229,6 @@ auto DB::recovery_prepare_files(EngineState &s)
+@@ -232,7 +232,6 @@ auto DB::recovery_prepare_files(EngineState &s)
      // durable before anything reads them — every hint-less file, since none
      // of them says which one was active.
      // No writer says where its entries end, so the whole file.
 -    if (hintless) rewrite_durably(p, std::filesystem::file_size(p));
      auto data_file =
-         openDataFileForRead(p, io_backend_, pool_, file_id);
+         openDataFileForRead(p, io_backend_, pool_, id);
  
-@@ -249,7 +248,7 @@ auto DB::recovery_prepare_files(EngineState &s)
+@@ -252,7 +251,7 @@ auto DB::recovery_prepare_files(EngineState &s)
            // Closed across the cut, so no mapping or open file spans the
            // bytes that go.
            data_file.reset();

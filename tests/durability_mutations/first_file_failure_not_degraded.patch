@@ -1,0 +1,18 @@
+A first write whose file cannot be created throws and leaves the engine
+healthy: the next write goes ahead on a disk that just failed a create or a
+directory sync, where every other failed step of a write degrades (#748).
+Guarded-by: "a first write that cannot create its file or write its marker degrades until resume()"
+
+diff --git a/bytecaskdb/db_replication.cpp b/bytecaskdb/db_replication.cpp
+index 3b6205fb..011d0be9 100644
+--- a/bytecaskdb/db_replication.cpp
++++ b/bytecaskdb/db_replication.cpp
+@@ -89,8 +89,6 @@ void DB::open_active_file() {
+     file = create_active_file(std::move(id), "io_dir_sync_open");
+   } catch (...) {
+     counters_.io_errors.fetch_add(1, std::memory_order_relaxed);
+-    degrade_from(current, "the active file could not be created: call "
+-                          "resume() to recover.");
+     throw;
+   }
+   auto t = current->transient();
