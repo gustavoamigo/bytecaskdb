@@ -1660,9 +1660,6 @@ TEST_CASE("DB recovery: open fails when the cut of a torn tail cannot be "
 TEST_CASE("DB read: a record past the end of its file names the file, the "
           "offset and the header",
           "[bytecask][corruption]") {
-  // Only the blind key directory reads whole records at open, to place keys.
-  if constexpr (!bytecask::kKeyDirReadsKeys)
-    SKIP("the key directory stores its keys and reads no record at open");
   TempDir td;
   const auto dir = td.path / "db";
   const bytecask::Options opts{.max_file_bytes = 100};
@@ -6334,10 +6331,7 @@ TEST_CASE("count_keys reads no key per counted entry", "[count_keys]") {
   REQUIRE(snap.count_keys(to_bytes("k000100"), to_bytes("k019000"), kNoLimit) ==
           18'900);
   const auto count_cost = hits() - h0;
-  if constexpr (bytecask::kKeyDirReadsKeys)
-    CHECK(count_cost <= 2 * one_key_read);
-  else
-    CHECK(count_cost == 0);
+  CHECK(count_cost <= 2 * one_key_read);
 
   // Small ranges cost no more than the keys_from walk they replace: step
   // from `from` until a key at or past `to`.
@@ -8182,18 +8176,66 @@ TEST_CASE("resume() with live snapshot on degraded DB",
   CHECK(db.contains_key({}, to_bytes("k2")));
 }
 
-// The validate_preconditions and apply_resume unit tests build an
-// EngineState by hand, with key directory entries that point at no data file.
-// A blind key directory keeps no keys: it reads them back from the data
-// files, so these states cannot be built for it. Both code paths run in the
-// blind build through the DB-level conflict and resume tests.
-#ifndef BYTECASK_KEYDIR_BLIND
+// The key directory's inner nodes hold what separates one leaf from the next.
+// Clearing the range empties nodes down to one child in the same batch that
+// then fills them again; a separator placed in such a node used to lose the
+// prefix the node shared, and get() took the wrong leaf for the keys behind
+// it. A reopen found them again, unless a vacuum had run: vacuum asks the key
+// directory whether a record is live, took theirs for dead and dropped them.
+// Long keys that share much and differ late make the separators long and the
+// nodes full, which is what it took.
+TEST_CASE("DB apply_batch: a range cleared and refilled in one batch is all "
+          "readable",
+          "[bytecask][batch]") {
+  TempDir td;
+  const bytecask::Options opts{.max_file_bytes = 64 * 1024};
+  std::vector<std::string> keys;
+  for (int i = 0; i < 3000; ++i)
+    keys.push_back(std::format("{}{:03}{}{:04}", std::string(60, 'p'), i / 160,
+                               std::string(200, 'q'), i));
+  std::vector<std::string> values(keys.size(), "v1");
+  const auto check = [&](const bytecask::DB &db) {
+    bytecask::Bytes out;
+    std::size_t wrong = 0;
+    for (std::size_t i = 0; i < keys.size(); ++i)
+      if (!db.get({}, to_bytes(keys[i]), out) || to_string(out) != values[i])
+        ++wrong;
+    REQUIRE(wrong == 0);
+  };
+  {
+    auto db = bytecask::DB::open(td.path / "db", opts);
+    bytecask::WritePlan fill;
+    for (std::size_t i = 0; i < keys.size(); ++i)
+      fill.put(to_bytes(keys[i]), to_bytes(values[i]));
+    REQUIRE(db.apply_batch({.sync = false}, std::move(fill)));
+    check(db);
+    bytecask::WritePlan refill;
+    refill.del_range(to_bytes(keys[40]), to_bytes(keys[2960]));
+    for (std::size_t i = 40; i < 2960; ++i) {
+      values[i] = "v2";
+      refill.put(to_bytes(keys[i]), to_bytes(values[i]));
+    }
+    REQUIRE(db.apply_batch({.sync = false}, std::move(refill)));
+    check(db);
+    // Kill half of the refilled records, so vacuum has their file to compact.
+    for (std::size_t i = 0; i < keys.size(); i += 2) {
+      values[i] = "v3";
+      db.put({.sync = false}, to_bytes(keys[i]), to_bytes(values[i]));
+    }
+    REQUIRE(db.vacuum({.fragmentation_threshold = 0.1}));
+    while (db.vacuum({.fragmentation_threshold = 0.1})) {
+    }
+    check(db);
+  }
+  check(bytecask::DB::open(td.path / "db", opts));
+}
+
 // ---------------------------------------------------------------------------
 // validate_preconditions unit tests
 // ---------------------------------------------------------------------------
-// These test TransientEngineState::validate_preconditions in isolation —
-// no DB, no disk I/O. We construct EngineState directly, call .transient(),
-// and verify each guard path. A test that builds its plan on a snapshot runs
+// These test TransientEngineState::validate_preconditions without a DB: each
+// builds an EngineState by hand over records it wrote (StateRecords), calls
+// .transient(), and verifies one guard path. A test that builds its plan on a snapshot runs
 // once per base (docs/bytecask_design.md, "Snapshots and conditional
 // writes"): on the snapshot, where the head and the snapshot are compared,
 // and on the snapshot's sequence alone, where a head entry above it is a
@@ -8203,35 +8245,102 @@ TEST_CASE("resume() with live snapshot on degraded DB",
 
 namespace {
 
-auto kde(std::uint64_t seq, std::uint64_t off, std::uint32_t fid,
-         std::uint32_t vsz) -> bytecask::KeyDirEntry {
-  return bytecask::KeyDirEntry::make(seq, off, fid, vsz);
-}
-
-// Builds a minimal EngineState with the given key→KeyDirEntry pairs.
-auto make_state(
-    std::initializer_list<std::pair<std::string, bytecask::KeyDirEntry>> entries)
-    -> std::shared_ptr<bytecask::EngineState> {
-  auto s = std::make_shared<bytecask::EngineState>(std::size_t{1} << 20);
-  s->active_file_id = 1;
-  s->next_seq = 100;
-  for (const auto &[k, v] : entries) {
-    s->key_dir = s->key_dir.set(to_bytes(k), v);
-  }
-  return s;
-}
-
 // A snapshot at sequence 15: every entry these tests give a snapshot is at
 // or below it, and every change a head makes since is above it.
 constexpr std::uint64_t kSnapSeq = 15;
 
-auto make_snapshot(
-    std::initializer_list<std::pair<std::string, bytecask::KeyDirEntry>> entries)
-    -> bytecask::Snapshot {
-  auto s = make_state(entries);
-  s->next_seq = kSnapSeq + 1;
-  return bytecask::Snapshot::from_state(std::move(s));
-}
+// Builds states by hand, without a DB. The key directory reads keys back from
+// the data files, so every entry a state is given is a record appended to a
+// real file.
+class StateRecords {
+public:
+  // A put of a key: the value's bytes do not matter, its size does.
+  struct Put {
+    std::uint64_t seq;
+    std::uint32_t file_id;
+    std::uint32_t value_size;
+  };
+  using Entries = std::initializer_list<std::pair<std::string, Put>>;
+
+  // The entry of `key`'s record. One put is one record: a snapshot and a
+  // head given the same put point at the same place, as they do when nothing
+  // wrote the key in between.
+  auto entry(const std::string &key, const Put &p) -> bytecask::KeyDirEntry {
+    const auto id = std::tuple{key, p.seq, p.file_id, p.value_size};
+    auto it = offsets_.find(id);
+    if (it == offsets_.end())
+      it = offsets_
+               .emplace(id, append(p.file_id, p.seq, bytecask::EntryType::Put,
+                                   key, p.value_size))
+               .first;
+    return bytecask::KeyDirEntry::make(p.seq, it->second, p.file_id,
+                                       p.value_size);
+  }
+
+  auto state(Entries entries) -> std::shared_ptr<bytecask::EngineState> {
+    auto s = std::make_shared<bytecask::EngineState>(std::size_t{1} << 20);
+    s->active_file_id = 1;
+    s->next_seq = 100;
+    // Opens file 1 as well, which apply_resume() writes entries of.
+    (void)file(1);
+    auto at = std::vector<bytecask::KeyDirEntry>{};
+    for (const auto &[k, p] : entries) at.push_back(entry(k, p));
+    auto files = s->files.transient();
+    for (const auto &[id, f] : files_) files.set(id, f);
+    s->files = std::move(files).persistent();
+    auto keys = s->key_dir.transient();
+    std::size_t i = 0;
+    for (const auto &[k, p] : entries)
+      (void)bytecask::kd_put(keys, to_bytes(k), at[i++], s->kd_ctx());
+    s->key_dir = std::move(keys).persistent();
+    return s;
+  }
+
+  auto state(Entries entries, std::map<std::uint32_t, bytecask::FileStats> stats)
+      -> std::shared_ptr<bytecask::EngineState> {
+    auto s = state(entries);
+    auto fstats_t = s->file_stats.transient();
+    for (const auto &[id, fs] : stats) fstats_t.set(id, fs);
+    s->file_stats = std::move(fstats_t).persistent();
+    return s;
+  }
+
+  auto snapshot(Entries entries) -> bytecask::Snapshot {
+    auto s = state(entries);
+    s->next_seq = kSnapSeq + 1;
+    return bytecask::Snapshot::from_state(std::move(s));
+  }
+
+  // An entry of file 1, as resume() reads it back from the file.
+  auto resume_entry(std::uint64_t seq, bytecask::EntryType type,
+                    const std::string &key, std::uint32_t value_size = 0)
+      -> bytecask::ResumeEntry {
+    return {seq, type, append(1, seq, type, key, value_size), value_size,
+            {to_bytes(key).begin(), to_bytes(key).end()}};
+  }
+
+private:
+  auto file(std::uint32_t id) -> bytecask::WritableDataFile & {
+    auto &f = files_[id];
+    if (!f)
+      f = bytecask::WritablePosixDataFile::create(
+          td_.path / std::format("{}.data", id), 0);
+    return *f;
+  }
+  auto append(std::uint32_t file_id, std::uint64_t seq,
+              bytecask::EntryType type, const std::string &key,
+              std::uint32_t value_size) -> std::uint64_t {
+    const std::string value(value_size, 'v');
+    return file(file_id).append_entry(seq, type, to_bytes(key),
+                                      to_bytes(value));
+  }
+
+  TempDir td_;
+  std::map<std::uint32_t, std::shared_ptr<bytecask::WritableDataFile>> files_;
+  std::map<std::tuple<std::string, std::uint64_t, std::uint32_t, std::uint32_t>,
+           std::uint64_t>
+      offsets_;
+};
 
 using Verdict = bytecask::TransientEngineState::Verdict;
 
@@ -8280,7 +8389,8 @@ auto validate(const bytecask::TransientEngineState &t,
 
 TEST_CASE("validate_preconditions: MustExist passes when key present",
           "[validate_preconditions]") {
-  auto state = make_state({{"k", kde(10, 0, 1, 5)}});
+  StateRecords recs;
+  auto state = recs.state({{"k", {10, 1, 5}}});
   auto t = state->transient();
   bytecask::DeleteLog deletes{std::size_t{1} << 20};
   bytecask::WritePlan plan;
@@ -8291,7 +8401,8 @@ TEST_CASE("validate_preconditions: MustExist passes when key present",
 
 TEST_CASE("validate_preconditions: MustExist fails when key absent",
           "[validate_preconditions]") {
-  auto state = make_state({});
+  StateRecords recs;
+  auto state = recs.state({});
   auto t = state->transient();
   bytecask::DeleteLog deletes{std::size_t{1} << 20};
   bytecask::WritePlan plan;
@@ -8302,7 +8413,8 @@ TEST_CASE("validate_preconditions: MustExist fails when key absent",
 
 TEST_CASE("validate_preconditions: MustBeAbsent passes when key absent",
           "[validate_preconditions]") {
-  auto state = make_state({});
+  StateRecords recs;
+  auto state = recs.state({});
   auto t = state->transient();
   bytecask::DeleteLog deletes{std::size_t{1} << 20};
   bytecask::WritePlan plan;
@@ -8313,7 +8425,8 @@ TEST_CASE("validate_preconditions: MustBeAbsent passes when key absent",
 
 TEST_CASE("validate_preconditions: MustBeAbsent fails when key present",
           "[validate_preconditions]") {
-  auto state = make_state({{"k", kde(10, 0, 1, 5)}});
+  StateRecords recs;
+  auto state = recs.state({{"k", {10, 1, 5}}});
   auto t = state->transient();
   bytecask::DeleteLog deletes{std::size_t{1} << 20};
   bytecask::WritePlan plan;
@@ -8324,7 +8437,8 @@ TEST_CASE("validate_preconditions: MustBeAbsent fails when key present",
 
 TEST_CASE("validate_preconditions: None precondition always passes",
           "[validate_preconditions]") {
-  auto state = make_state({{"k", kde(10, 0, 1, 5)}});
+  StateRecords recs;
+  auto state = recs.state({{"k", {10, 1, 5}}});
   auto t = state->transient();
   bytecask::DeleteLog deletes{std::size_t{1} << 20};
   bytecask::WritePlan plan;
@@ -8336,8 +8450,9 @@ TEST_CASE("validate_preconditions: None precondition always passes",
 
 TEST_CASE("validate_preconditions: MustBeUnchanged passes when key unchanged",
           "[validate_preconditions]") {
-  auto snap = make_snapshot({{"k", kde(10, 0, 1, 5)}});
-  auto state = make_state({{"k", kde(10, 0, 1, 5)}});
+  StateRecords recs;
+  auto snap = recs.snapshot({{"k", {10, 1, 5}}});
+  auto state = recs.state({{"k", {10, 1, 5}}});
   auto t = state->transient();
   bytecask::DeleteLog deletes{std::size_t{1} << 20};
   const auto base = GENERATE(PlanBase::Snapshot, PlanBase::Sequence);
@@ -8349,8 +8464,9 @@ TEST_CASE("validate_preconditions: MustBeUnchanged passes when key unchanged",
 
 TEST_CASE("validate_preconditions: MustBeUnchanged fails when key modified",
           "[validate_preconditions]") {
-  auto snap = make_snapshot({{"k", kde(10, 0, 1, 5)}});
-  auto state = make_state({{"k", kde(20, 100, 1, 5)}});
+  StateRecords recs;
+  auto snap = recs.snapshot({{"k", {10, 1, 5}}});
+  auto state = recs.state({{"k", {20, 1, 5}}});
   auto t = state->transient();
   bytecask::DeleteLog deletes{std::size_t{1} << 20};
   const auto base = GENERATE(PlanBase::Snapshot, PlanBase::Sequence);
@@ -8362,8 +8478,9 @@ TEST_CASE("validate_preconditions: MustBeUnchanged fails when key modified",
 
 TEST_CASE("validate_preconditions: MustBeUnchanged fails when key deleted",
           "[validate_preconditions]") {
-  auto snap = make_snapshot({{"k", kde(10, 0, 1, 5)}});
-  auto state = make_state({});
+  StateRecords recs;
+  auto snap = recs.snapshot({{"k", {10, 1, 5}}});
+  auto state = recs.state({});
   auto t = state->transient();
   bytecask::DeleteLog deletes{std::size_t{1} << 20};
   removed(deletes, "k", 20);
@@ -8376,8 +8493,9 @@ TEST_CASE("validate_preconditions: MustBeUnchanged fails when key deleted",
 
 TEST_CASE("validate_preconditions: MustBeUnchanged passes when key absent in both",
           "[validate_preconditions]") {
-  auto snap = make_snapshot({});
-  auto state = make_state({});
+  StateRecords recs;
+  auto snap = recs.snapshot({});
+  auto state = recs.state({});
   auto t = state->transient();
   bytecask::DeleteLog deletes{std::size_t{1} << 20};
   const auto base = GENERATE(PlanBase::Snapshot, PlanBase::Sequence);
@@ -8389,8 +8507,9 @@ TEST_CASE("validate_preconditions: MustBeUnchanged passes when key absent in bot
 
 TEST_CASE("validate_preconditions: MustBeUnchanged fails when key appeared",
           "[validate_preconditions]") {
-  auto snap = make_snapshot({});
-  auto state = make_state({{"k", kde(20, 0, 1, 5)}});
+  StateRecords recs;
+  auto snap = recs.snapshot({});
+  auto state = recs.state({{"k", {20, 1, 5}}});
   auto t = state->transient();
   bytecask::DeleteLog deletes{std::size_t{1} << 20};
   const auto base = GENERATE(PlanBase::Snapshot, PlanBase::Sequence);
@@ -8404,8 +8523,9 @@ TEST_CASE("validate_preconditions: MustBeUnchanged fails when key appeared",
 
 TEST_CASE("validate_preconditions: range guard passes when range unchanged",
           "[validate_preconditions]") {
-  auto snap = make_snapshot({{"a", kde(5, 0, 1, 3)}, {"b", kde(10, 0, 1, 5)}, {"d", kde(15, 0, 1, 4)}});
-  auto state = make_state({{"a", kde(5, 0, 1, 3)}, {"b", kde(10, 0, 1, 5)}, {"d", kde(15, 0, 1, 4)}});
+  StateRecords recs;
+  auto snap = recs.snapshot({{"a", {5, 1, 3}}, {"b", {10, 1, 5}}, {"d", {15, 1, 4}}});
+  auto state = recs.state({{"a", {5, 1, 3}}, {"b", {10, 1, 5}}, {"d", {15, 1, 4}}});
   auto t = state->transient();
   bytecask::DeleteLog deletes{std::size_t{1} << 20};
   const auto base = GENERATE(PlanBase::Snapshot, PlanBase::Sequence);
@@ -8417,8 +8537,9 @@ TEST_CASE("validate_preconditions: range guard passes when range unchanged",
 
 TEST_CASE("validate_preconditions: range guard fails when key modified in range",
           "[validate_preconditions]") {
-  auto snap = make_snapshot({{"b", kde(10, 0, 1, 5)}});
-  auto state = make_state({{"b", kde(20, 100, 1, 5)}});
+  StateRecords recs;
+  auto snap = recs.snapshot({{"b", {10, 1, 5}}});
+  auto state = recs.state({{"b", {20, 1, 5}}});
   auto t = state->transient();
   bytecask::DeleteLog deletes{std::size_t{1} << 20};
   const auto base = GENERATE(PlanBase::Snapshot, PlanBase::Sequence);
@@ -8430,8 +8551,9 @@ TEST_CASE("validate_preconditions: range guard fails when key modified in range"
 
 TEST_CASE("validate_preconditions: range guard fails when key inserted in range",
           "[validate_preconditions]") {
-  auto snap = make_snapshot({});
-  auto state = make_state({{"c", kde(20, 0, 1, 5)}});
+  StateRecords recs;
+  auto snap = recs.snapshot({});
+  auto state = recs.state({{"c", {20, 1, 5}}});
   auto t = state->transient();
   bytecask::DeleteLog deletes{std::size_t{1} << 20};
   const auto base = GENERATE(PlanBase::Snapshot, PlanBase::Sequence);
@@ -8443,8 +8565,9 @@ TEST_CASE("validate_preconditions: range guard fails when key inserted in range"
 
 TEST_CASE("validate_preconditions: range guard fails when key deleted in range",
           "[validate_preconditions]") {
-  auto snap = make_snapshot({{"c", kde(10, 0, 1, 5)}});
-  auto state = make_state({});
+  StateRecords recs;
+  auto snap = recs.snapshot({{"c", {10, 1, 5}}});
+  auto state = recs.state({});
   auto t = state->transient();
   bytecask::DeleteLog deletes{std::size_t{1} << 20};
   removed(deletes, "c", 20);
@@ -8457,8 +8580,9 @@ TEST_CASE("validate_preconditions: range guard fails when key deleted in range",
 
 TEST_CASE("validate_preconditions: range guard ignores keys outside range",
           "[validate_preconditions]") {
-  auto snap = make_snapshot({{"a", kde(5, 0, 1, 3)}, {"b", kde(10, 0, 1, 5)}});
-  auto state = make_state({{"a", kde(50, 0, 1, 3)}, {"b", kde(10, 0, 1, 5)}});
+  StateRecords recs;
+  auto snap = recs.snapshot({{"a", {5, 1, 3}}, {"b", {10, 1, 5}}});
+  auto state = recs.state({{"a", {50, 1, 3}}, {"b", {10, 1, 5}}});
   auto t = state->transient();
   bytecask::DeleteLog deletes{std::size_t{1} << 20};
   const auto base = GENERATE(PlanBase::Snapshot, PlanBase::Sequence);
@@ -8472,8 +8596,9 @@ TEST_CASE("validate_preconditions: range guard ignores keys outside range",
 
 TEST_CASE("validate_preconditions: W-W passes when write key unchanged",
           "[validate_preconditions]") {
-  auto snap = make_snapshot({{"k", kde(10, 0, 1, 5)}});
-  auto state = make_state({{"k", kde(10, 0, 1, 5)}});
+  StateRecords recs;
+  auto snap = recs.snapshot({{"k", {10, 1, 5}}});
+  auto state = recs.state({{"k", {10, 1, 5}}});
   auto t = state->transient();
   bytecask::DeleteLog deletes{std::size_t{1} << 20};
   const auto base = GENERATE(PlanBase::Snapshot, PlanBase::Sequence);
@@ -8484,8 +8609,9 @@ TEST_CASE("validate_preconditions: W-W passes when write key unchanged",
 
 TEST_CASE("validate_preconditions: W-W fails when write key modified",
           "[validate_preconditions]") {
-  auto snap = make_snapshot({{"k", kde(10, 0, 1, 5)}});
-  auto state = make_state({{"k", kde(20, 100, 1, 5)}});
+  StateRecords recs;
+  auto snap = recs.snapshot({{"k", {10, 1, 5}}});
+  auto state = recs.state({{"k", {20, 1, 5}}});
   auto t = state->transient();
   bytecask::DeleteLog deletes{std::size_t{1} << 20};
   const auto base = GENERATE(PlanBase::Snapshot, PlanBase::Sequence);
@@ -8496,8 +8622,9 @@ TEST_CASE("validate_preconditions: W-W fails when write key modified",
 
 TEST_CASE("validate_preconditions: W-W fails when write key appeared",
           "[validate_preconditions]") {
-  auto snap = make_snapshot({});
-  auto state = make_state({{"k", kde(20, 0, 1, 5)}});
+  StateRecords recs;
+  auto snap = recs.snapshot({});
+  auto state = recs.state({{"k", {20, 1, 5}}});
   auto t = state->transient();
   bytecask::DeleteLog deletes{std::size_t{1} << 20};
   const auto base = GENERATE(PlanBase::Snapshot, PlanBase::Sequence);
@@ -8508,8 +8635,9 @@ TEST_CASE("validate_preconditions: W-W fails when write key appeared",
 
 TEST_CASE("validate_preconditions: W-W fails when write key deleted",
           "[validate_preconditions]") {
-  auto snap = make_snapshot({{"k", kde(10, 0, 1, 5)}});
-  auto state = make_state({});
+  StateRecords recs;
+  auto snap = recs.snapshot({{"k", {10, 1, 5}}});
+  auto state = recs.state({});
   auto t = state->transient();
   bytecask::DeleteLog deletes{std::size_t{1} << 20};
   removed(deletes, "k", 20);
@@ -8521,8 +8649,9 @@ TEST_CASE("validate_preconditions: W-W fails when write key deleted",
 
 TEST_CASE("validate_preconditions: W-W passes for new key absent in both",
           "[validate_preconditions]") {
-  auto snap = make_snapshot({});
-  auto state = make_state({});
+  StateRecords recs;
+  auto snap = recs.snapshot({});
+  auto state = recs.state({});
   auto t = state->transient();
   bytecask::DeleteLog deletes{std::size_t{1} << 20};
   const auto base = GENERATE(PlanBase::Snapshot, PlanBase::Sequence);
@@ -8533,10 +8662,11 @@ TEST_CASE("validate_preconditions: W-W passes for new key absent in both",
 
 TEST_CASE("validate_preconditions: W-W skips guard-only keys",
           "[validate_preconditions]") {
+  StateRecords recs;
   // Key "g" is guard-only (ensure_present), "k" is the write.
   // "g" was modified concurrently but W-W only checks write keys.
-  auto snap = make_snapshot({{"g", kde(10, 0, 1, 5)}, {"k", kde(10, 0, 1, 5)}});
-  auto state = make_state({{"g", kde(20, 100, 1, 3)}, {"k", kde(10, 0, 1, 5)}});
+  auto snap = recs.snapshot({{"g", {10, 1, 5}}, {"k", {10, 1, 5}}});
+  auto state = recs.state({{"g", {20, 1, 3}}, {"k", {10, 1, 5}}});
   auto t = state->transient();
   bytecask::DeleteLog deletes{std::size_t{1} << 20};
   const auto base = GENERATE(PlanBase::Snapshot, PlanBase::Sequence);
@@ -8550,8 +8680,9 @@ TEST_CASE("validate_preconditions: W-W skips guard-only keys",
 
 TEST_CASE("validate_preconditions: multiple guards all pass",
           "[validate_preconditions]") {
-  auto snap = make_snapshot({{"a", kde(5, 0, 1, 3)}, {"b", kde(10, 0, 1, 5)}});
-  auto state = make_state({{"a", kde(5, 0, 1, 3)}, {"b", kde(10, 0, 1, 5)}});
+  StateRecords recs;
+  auto snap = recs.snapshot({{"a", {5, 1, 3}}, {"b", {10, 1, 5}}});
+  auto state = recs.state({{"a", {5, 1, 3}}, {"b", {10, 1, 5}}});
   auto t = state->transient();
   bytecask::DeleteLog deletes{std::size_t{1} << 20};
   const auto base = GENERATE(PlanBase::Snapshot, PlanBase::Sequence);
@@ -8564,8 +8695,9 @@ TEST_CASE("validate_preconditions: multiple guards all pass",
 
 TEST_CASE("validate_preconditions: one failing guard rejects plan",
           "[validate_preconditions]") {
-  auto snap = make_snapshot({{"a", kde(5, 0, 1, 3)}, {"b", kde(10, 0, 1, 5)}});
-  auto state = make_state({{"a", kde(5, 0, 1, 3)}, {"b", kde(20, 100, 1, 5)}});
+  StateRecords recs;
+  auto snap = recs.snapshot({{"a", {5, 1, 3}}, {"b", {10, 1, 5}}});
+  auto state = recs.state({{"a", {5, 1, 3}}, {"b", {20, 1, 5}}});
   auto t = state->transient();
   bytecask::DeleteLog deletes{std::size_t{1} << 20};
   const auto base = GENERATE(PlanBase::Snapshot, PlanBase::Sequence);
@@ -8578,8 +8710,9 @@ TEST_CASE("validate_preconditions: one failing guard rejects plan",
 
 TEST_CASE("validate_preconditions: del with snapshot triggers W-W check",
           "[validate_preconditions]") {
-  auto snap = make_snapshot({{"k", kde(10, 0, 1, 5)}});
-  auto state = make_state({{"k", kde(20, 100, 1, 5)}});
+  StateRecords recs;
+  auto snap = recs.snapshot({{"k", {10, 1, 5}}});
+  auto state = recs.state({{"k", {20, 1, 5}}});
   auto t = state->transient();
   bytecask::DeleteLog deletes{std::size_t{1} << 20};
   const auto base = GENERATE(PlanBase::Snapshot, PlanBase::Sequence);
@@ -8590,7 +8723,8 @@ TEST_CASE("validate_preconditions: del with snapshot triggers W-W check",
 
 TEST_CASE("validate_preconditions: no snapshot skips W-W checks",
           "[validate_preconditions]") {
-  auto state = make_state({{"k", kde(20, 0, 1, 5)}});
+  StateRecords recs;
+  auto state = recs.state({{"k", {20, 1, 5}}});
   auto t = state->transient();
   bytecask::DeleteLog deletes{std::size_t{1} << 20};
   bytecask::WritePlan plan;
@@ -8600,8 +8734,9 @@ TEST_CASE("validate_preconditions: no snapshot skips W-W checks",
 
 TEST_CASE("validate_preconditions: a removal at or below the read sequence is not a change",
           "[validate_preconditions]") {
-  auto snap = make_snapshot({});
-  auto state = make_state({});
+  StateRecords recs;
+  auto snap = recs.snapshot({});
+  auto state = recs.state({});
   auto t = state->transient();
   bytecask::DeleteLog deletes{std::size_t{1} << 20};
   removed(deletes, "k", kSnapSeq);
@@ -8614,11 +8749,12 @@ TEST_CASE("validate_preconditions: a removal at or below the read sequence is no
 
 TEST_CASE("validate_preconditions: a key written and removed again since the base conflicts for a sequence plan only",
           "[validate_preconditions]") {
+  StateRecords recs;
   // Absent from both states, but a write since touched it. A snapshot plan
   // compares the states, which agree; a sequence plan sees the removal
   // (CONTRACT.md, "Isolation is what the plan guards").
-  auto snap = make_snapshot({});
-  auto state = make_state({});
+  auto snap = recs.snapshot({});
+  auto state = recs.state({});
   auto t = state->transient();
   bytecask::DeleteLog deletes{std::size_t{1} << 20};
   removed(deletes, "k", 20);
@@ -8631,10 +8767,11 @@ TEST_CASE("validate_preconditions: a key written and removed again since the bas
 
 TEST_CASE("validate_preconditions: a range delete since the base over an absent key conflicts for a sequence plan only",
           "[validate_preconditions]") {
+  StateRecords recs;
   // A del_range is logged by its bounds, so it names every key it covers,
   // present or not (CONTRACT.md, "Isolation is what the plan guards").
-  auto snap = make_snapshot({});
-  auto state = make_state({});
+  auto snap = recs.snapshot({});
+  auto state = recs.state({});
   auto t = state->transient();
   bytecask::DeleteLog deletes{std::size_t{1} << 20};
   range_removed(deletes, "a", "m", 20);
@@ -8667,7 +8804,8 @@ TEST_CASE("validate_preconditions: a range delete since the base over an absent 
 
 TEST_CASE("validate_preconditions: a read sequence below the delete log's horizon is too old",
           "[validate_preconditions]") {
-  auto state = make_state({{"k", kde(10, 0, 1, 5)}});
+  StateRecords recs;
+  auto state = recs.state({{"k", {10, 1, 5}}});
   auto t = state->transient();
   bytecask::DeleteLog deletes{std::size_t{1} << 20};
   // Sequences up to kSnapSeq + 1 came from a path the log never saw.
@@ -8684,17 +8822,18 @@ TEST_CASE("validate_preconditions: a read sequence below the delete log's horizo
   at_horizon.put(to_bytes("absent"), to_bytes("v1"));
   CHECK(validate(t, at_horizon, deletes) == Verdict::Holds);
   // A plan on the snapshot itself is never too old: it does not use the log.
-  bytecask::WritePlan on_snapshot{make_snapshot({{"k", kde(10, 0, 1, 5)}})};
+  bytecask::WritePlan on_snapshot{recs.snapshot({{"k", {10, 1, 5}}})};
   on_snapshot.put(to_bytes("k"), to_bytes("v1"));
   CHECK(validate(t, on_snapshot, deletes) == Verdict::Holds);
 }
 
 TEST_CASE("validate_preconditions: a read point on another history or past the head is too old",
           "[validate_preconditions]") {
+  StateRecords recs;
   // A sequence names a state only within one history (docs/bytecask_design.md,
-  // "Checking a plan by its read sequence"). make_state holds no marker, so
+  // "Checking a plan by its read sequence"). StateRecords gives no marker, so
   // its marker at every sequence is the origin.
-  auto state = make_state({{"k", kde(10, 0, 1, 5)}});  // next_seq 100
+  auto state = recs.state({{"k", {10, 1, 5}}});  // next_seq 100
   auto t = state->transient();
   bytecask::DeleteLog deletes{std::size_t{1} << 20};
   const auto verdict = [&](std::uint64_t read_seq, bytecask::ChangeMarker m) {
@@ -8710,10 +8849,11 @@ TEST_CASE("validate_preconditions: a read point on another history or past the h
 
 TEST_CASE("validate_preconditions: a removal after the state checked is not part of it",
           "[validate_preconditions]") {
+  StateRecords recs;
   // The published state is checked with the head's log: a removal at or
   // above its next sequence is a later state's.
-  auto snap = make_snapshot({});
-  auto state = make_state({});  // next_seq 100
+  auto snap = recs.snapshot({});
+  auto state = recs.state({});  // next_seq 100
   auto t = state->transient();
   bytecask::DeleteLog deletes{std::size_t{1} << 20};
   removed(deletes, "k", 100);
@@ -8727,68 +8867,57 @@ TEST_CASE("validate_preconditions: a removal after the state checked is not part
 // ---------------------------------------------------------------------------
 // apply_resume unit tests
 // ---------------------------------------------------------------------------
-// These test TransientEngineState::apply_resume in isolation — no DB, no
-// disk I/O. We construct EngineState directly, call .transient(), apply
-// resume entries, and verify key_dir, file_stats, and next_seq.
+// These test TransientEngineState::apply_resume without a DB: a state built
+// by hand over records (StateRecords) and entries of file 1 replayed onto it,
+// then the key directory, file_stats and next_seq they leave.
 
 namespace {
 
-auto make_resume_entry(std::uint64_t seq, bytecask::EntryType type,
-                       std::string key, std::uint64_t file_off = 0,
-                       std::uint32_t val_size = 0) -> bytecask::ResumeEntry {
-  return {seq, type, file_off, val_size,
-          {to_bytes(key).begin(), to_bytes(key).end()}};
-}
-
-auto make_state_with_stats(
-    std::initializer_list<std::pair<std::string, bytecask::KeyDirEntry>> entries,
-    std::map<std::uint32_t, bytecask::FileStats> stats = {})
-    -> std::shared_ptr<bytecask::EngineState> {
-  auto s = make_state(entries);
-  auto fstats_t = s->file_stats.transient();
-  for (const auto &[id, fs] : stats) fstats_t.set(id, fs);
-  s->file_stats = std::move(fstats_t).persistent();
-  return s;
+auto lookup(const bytecask::EngineState &s, std::string_view key)
+    -> std::optional<bytecask::KeyDirEntry> {
+  return bytecask::kd_get(s.key_dir, to_bytes(key), s.kd_ctx());
 }
 
 } // namespace
 
 TEST_CASE("apply_resume: put inserts new key into empty key_dir",
           "[apply_resume]") {
-  auto state = make_state_with_stats({}, {{1, {0, 0}}});
+  StateRecords recs;
+  auto state = recs.state({}, {{1, {0, 0}}});
   auto t = state->transient();
 
   std::vector<bytecask::ResumeEntry> entries{
-      make_resume_entry(50, bytecask::EntryType::Put, "k1", 0, 4)};
+      recs.resume_entry(50, bytecask::EntryType::Put, "k1", 4)};
   t.apply_resume(1, entries, 0);
 
   auto s = std::move(t).persistent();
-  auto kv = s->key_dir.get(to_bytes("k1"));
+  auto kv = lookup(*s, "k1");
   REQUIRE(kv.has_value());
   CHECK(kv->sequence() == 50);
   CHECK(kv->file_id() == 1);
-  CHECK(kv->file_offset() == 0);
+  CHECK(kv->file_offset() == entries[0].file_offset);
   CHECK(kv->value_size() == 4);
 }
 
 TEST_CASE("apply_resume: put with higher sequence overwrites existing",
           "[apply_resume]") {
+  StateRecords recs;
   // file_id=2 holds existing key at seq=10
-  auto state = make_state_with_stats(
-      {{"k1", kde(10, 100, 2, 5)}},
+  auto state = recs.state(
+      {{"k1", {10, 2, 5}}},
       {{1, {0, 0}}, {2, {bytecask::entry_size(2, 5), 0}}});
   auto t = state->transient();
 
   std::vector<bytecask::ResumeEntry> entries{
-      make_resume_entry(50, bytecask::EntryType::Put, "k1", 200, 8)};
+      recs.resume_entry(50, bytecask::EntryType::Put, "k1", 8)};
   t.apply_resume(1, entries, 0);
 
   auto s = std::move(t).persistent();
-  auto kv = s->key_dir.get(to_bytes("k1"));
+  auto kv = lookup(*s, "k1");
   REQUIRE(kv.has_value());
   CHECK(kv->sequence() == 50);
   CHECK(kv->file_id() == 1);
-  CHECK(kv->file_offset() == 200);
+  CHECK(kv->file_offset() == entries[0].file_offset);
   CHECK(kv->value_size() == 8);
   // Old file's live_bytes decreased.
   CHECK(s->file_stats.get(2)->live_bytes == 0);
@@ -8798,17 +8927,18 @@ TEST_CASE("apply_resume: put with higher sequence overwrites existing",
 
 TEST_CASE("apply_resume: put with lower sequence is ignored",
           "[apply_resume]") {
-  auto state = make_state_with_stats(
-      {{"k1", kde(50, 100, 2, 5)}},
+  StateRecords recs;
+  auto state = recs.state(
+      {{"k1", {50, 2, 5}}},
       {{1, {0, 0}}, {2, {bytecask::entry_size(2, 5), 0}}});
   auto t = state->transient();
 
   std::vector<bytecask::ResumeEntry> entries{
-      make_resume_entry(10, bytecask::EntryType::Put, "k1", 200, 8)};
+      recs.resume_entry(10, bytecask::EntryType::Put, "k1", 8)};
   t.apply_resume(1, entries, 0);
 
   auto s = std::move(t).persistent();
-  auto kv = s->key_dir.get(to_bytes("k1"));
+  auto kv = lookup(*s, "k1");
   REQUIRE(kv.has_value());
   CHECK(kv->sequence() == 50);
   CHECK(kv->file_id() == 2);
@@ -8819,46 +8949,49 @@ TEST_CASE("apply_resume: put with lower sequence is ignored",
 
 TEST_CASE("apply_resume: delete removes key when sequence is higher",
           "[apply_resume]") {
-  auto state = make_state_with_stats(
-      {{"k1", kde(10, 100, 2, 5)}},
+  StateRecords recs;
+  auto state = recs.state(
+      {{"k1", {10, 2, 5}}},
       {{1, {0, 0}}, {2, {bytecask::entry_size(2, 5), 0}}});
   auto t = state->transient();
 
   std::vector<bytecask::ResumeEntry> entries{
-      make_resume_entry(50, bytecask::EntryType::Delete, "k1")};
+      recs.resume_entry(50, bytecask::EntryType::Delete, "k1")};
   t.apply_resume(1, entries, 0);
 
   auto s = std::move(t).persistent();
-  CHECK_FALSE(s->key_dir.get(to_bytes("k1")).has_value());
+  CHECK_FALSE(lookup(*s, "k1").has_value());
   CHECK(s->file_stats.get(2)->live_bytes == 0);
 }
 
 TEST_CASE("apply_resume: delete is ignored when sequence is lower",
           "[apply_resume]") {
-  auto state = make_state_with_stats(
-      {{"k1", kde(50, 100, 2, 5)}},
+  StateRecords recs;
+  auto state = recs.state(
+      {{"k1", {50, 2, 5}}},
       {{1, {0, 0}}, {2, {bytecask::entry_size(2, 5), 0}}});
   auto t = state->transient();
 
   std::vector<bytecask::ResumeEntry> entries{
-      make_resume_entry(10, bytecask::EntryType::Delete, "k1")};
+      recs.resume_entry(10, bytecask::EntryType::Delete, "k1")};
   t.apply_resume(1, entries, 0);
 
   auto s = std::move(t).persistent();
-  auto kv = s->key_dir.get(to_bytes("k1"));
+  auto kv = lookup(*s, "k1");
   REQUIRE(kv.has_value());
   CHECK(kv->sequence() == 50);
 }
 
 TEST_CASE("apply_resume: advances next_seq past highest seen sequence",
           "[apply_resume]") {
-  auto state = make_state_with_stats({}, {{1, {0, 0}}});
+  StateRecords recs;
+  auto state = recs.state({}, {{1, {0, 0}}});
   state->next_seq = 10;
   auto t = state->transient();
 
   std::vector<bytecask::ResumeEntry> entries{
-      make_resume_entry(25, bytecask::EntryType::Put, "a", 0, 3),
-      make_resume_entry(30, bytecask::EntryType::Put, "b", 100, 4)};
+      recs.resume_entry(25, bytecask::EntryType::Put, "a", 3),
+      recs.resume_entry(30, bytecask::EntryType::Put, "b", 4)};
   t.apply_resume(1, entries, 0);
 
   CHECK(t.next_seq() == 31);
@@ -8866,12 +8999,13 @@ TEST_CASE("apply_resume: advances next_seq past highest seen sequence",
 
 TEST_CASE("apply_resume: does not regress next_seq when entries have lower sequence",
           "[apply_resume]") {
-  auto state = make_state_with_stats({}, {{1, {0, 0}}});
+  StateRecords recs;
+  auto state = recs.state({}, {{1, {0, 0}}});
   state->next_seq = 100;
   auto t = state->transient();
 
   std::vector<bytecask::ResumeEntry> entries{
-      make_resume_entry(5, bytecask::EntryType::Put, "a", 0, 3)};
+      recs.resume_entry(5, bytecask::EntryType::Put, "a", 3)};
   t.apply_resume(1, entries, 0);
 
   CHECK(t.next_seq() == 100);
@@ -8879,39 +9013,40 @@ TEST_CASE("apply_resume: does not regress next_seq when entries have lower seque
 
 TEST_CASE("apply_resume: empty entries is a no-op",
           "[apply_resume]") {
-  auto state = make_state_with_stats({{"k1", kde(10, 0, 1, 5)}}, {{1, {42, 100}}});
+  StateRecords recs;
+  auto state = recs.state({{"k1", {10, 1, 5}}}, {{1, {42, 100}}});
   auto t = state->transient();
 
   std::vector<bytecask::ResumeEntry> entries;
   t.apply_resume(1, entries, 0);
 
   auto s = std::move(t).persistent();
-  CHECK(s->key_dir.get(to_bytes("k1")).has_value());
+  CHECK(lookup(*s, "k1").has_value());
   CHECK(s->file_stats.get(1)->live_bytes == 42);
   CHECK(s->next_seq == 100);
 }
 
 TEST_CASE("apply_resume: multiple entries replayed in order",
           "[apply_resume]") {
-  auto state = make_state_with_stats({}, {{1, {0, 0}}});
+  StateRecords recs;
+  auto state = recs.state({}, {{1, {0, 0}}});
   state->next_seq = 1;
   auto t = state->transient();
 
   std::vector<bytecask::ResumeEntry> entries{
-      make_resume_entry(10, bytecask::EntryType::Put, "k1", 0, 5),
-      make_resume_entry(11, bytecask::EntryType::Put, "k2", 100, 8),
-      make_resume_entry(12, bytecask::EntryType::Delete, "k1")};
+      recs.resume_entry(10, bytecask::EntryType::Put, "k1", 5),
+      recs.resume_entry(11, bytecask::EntryType::Put, "k2", 8),
+      recs.resume_entry(12, bytecask::EntryType::Delete, "k1")};
   t.apply_resume(1, entries, 0);
 
   auto s = std::move(t).persistent();
-  CHECK_FALSE(s->key_dir.get(to_bytes("k1")).has_value());
-  auto kv2 = s->key_dir.get(to_bytes("k2"));
+  CHECK_FALSE(lookup(*s, "k1").has_value());
+  auto kv2 = lookup(*s, "k2");
   REQUIRE(kv2.has_value());
   CHECK(kv2->sequence() == 11);
   CHECK(s->next_seq == 13);
 }
 
-#endif // !BYTECASK_KEYDIR_BLIND
 #endif
 
 // ---------------------------------------------------------------------------
@@ -13601,8 +13736,7 @@ TEST_CASE("io_backend=BufferPool: vacuum releases the frames of the files it "
 
 TEST_CASE("io_backend=BufferPool: verify_checksums=false read paths",
           "[bytecask][buffer_pool]") {
-  // Exercises read_value's unverified branch and read_entry_unverified, which
-  // the CRC-verifying default never reaches.
+  // The unverified reads, which the CRC-verifying default never reaches.
   TempDir td;
   auto db = bytecask::DB::open(
       td.path, {.max_file_bytes = 32 * 1024,
@@ -13801,13 +13935,9 @@ TEST_CASE("io_backend=BufferPool: the active file is resident on write",
   }
   st = db.stats();
   CHECK(st.at("bytecask.pool_misses") == 0);
-  // One hit per get. A key directory that reads keys back also reads through
-  // the pool on every put (the candidate's key) and reads a record's header
-  // before the rest, so it counts more; it must still never miss.
-  if constexpr (bytecask::kKeyDirReadsKeys)
-    CHECK(st.at("bytecask.pool_hits") >= kCount);
-  else
-    CHECK(st.at("bytecask.pool_hits") == kCount);
+  // At least one hit per get. Every put reads through the pool too (the
+  // candidate's key), and a record's header is read before the rest.
+  CHECK(st.at("bytecask.pool_hits") >= kCount);
   // Nothing was ever filled by a read: the writer put it all there.
   CHECK(st.at("bytecask.pool_fills") == 0);
   // Batches take the other append path; same guarantee.
@@ -14429,8 +14559,7 @@ TEST_CASE("write paths: overwrites replaced where their path found the key "
       plan.put(to_bytes(std::format("n{:05d}", i)), to_bytes("v"));
       REQUIRE(db.apply_batch({.sync = false}, std::move(plan)));
     }
-    if constexpr (bytecask::kKeyDirReadsKeys)
-      CHECK(path_stat(db, "replayed") > routed + 2000);
+    CHECK(path_stat(db, "replayed") > routed + 2000);
     kv = collect_kv(db);
     before = collect_file_stats(db);
   }
@@ -14495,7 +14624,7 @@ TEST_CASE("write paths: a plan prepared in a head that resume() dropped "
     db.test_after_prepare_ = nullptr;
     REQUIRE(degraded);
     REQUIRE(result.has_value());
-    CHECK(path_stat(db, "stale") == (bytecask::kKeyDirReadsKeys ? 1 : 0));
+    CHECK(path_stat(db, "stale") == 1);
     CHECK(path_stat(db, "replayed") == replayed);
     expected["k0100"] = "v1";
     expected["k0103"] = "v1";
@@ -15428,10 +15557,6 @@ namespace {
 auto fallbacks(bytecask::DB &db) -> std::int64_t {
   return db.stats().at("bytecask.write_check_fallbacks");
 }
-// Only a key directory that reads keys to place them checks plans in its
-// descents; the keyed tree checks every plan in a pass of its own, so it
-// never falls back.
-constexpr std::int64_t kFallback = bytecask::kKeyDirReadsKeys ? 1 : 0;
 }  // namespace
 
 TEST_CASE("checked puts: a plan of snapshot updates and inserts commits "
@@ -15469,7 +15594,7 @@ TEST_CASE("checked puts: an update that lost its race undoes the whole plan",
   plan.put(to_bytes("n"), to_bytes("n1"));  // inserted, then undone
   plan.put(to_bytes("z"), to_bytes("z2"));  // the conflict
   CHECK_FALSE(db.apply_batch({}, std::move(plan)).has_value());
-  CHECK(fallbacks(db) == before + kFallback);
+  CHECK(fallbacks(db) == before + 1);
   CHECK(get_str(db, to_bytes("a")) == "a0");
   CHECK_FALSE(get_val(db, to_bytes("n")).has_value());
   CHECK(get_str(db, to_bytes("z")) == "z1");
@@ -15544,7 +15669,7 @@ TEST_CASE("checked puts: the same key twice in a plan falls back and commits",
   plan.put(to_bytes("new"), to_bytes("n2"));
   plan.put(to_bytes("k"), to_bytes("second"));
   REQUIRE(db.apply_batch({}, std::move(plan)).has_value());
-  CHECK(fallbacks(db) == before + kFallback);
+  CHECK(fallbacks(db) == before + 1);
   CHECK(get_str(db, to_bytes("k")) == "second");
   CHECK(get_str(db, to_bytes("new")) == "n2");
 }
@@ -15662,12 +15787,8 @@ TEST_CASE("checked puts: plans checked by their descents commit and conflict "
     snaps.clear();
     CHECK(commits > 300);
     CHECK(conflicts > 300);
-    if constexpr (bytecask::kKeyDirReadsKeys) {
-      CHECK(fallbacks(a) > 0);                    // the undo path ran
-      CHECK(fallbacks(a) < commits + conflicts);  // and so did the fused one
-    } else {
-      CHECK(fallbacks(a) == 0);
-    }
+    CHECK(fallbacks(a) > 0);                    // the undo path ran
+    CHECK(fallbacks(a) < commits + conflicts);  // and so did the fused one
     CHECK(fallbacks(b) == 0);
     REQUIRE(collect_kv(a) == collect_kv(b));
     REQUIRE(collect_file_stats(a) == collect_file_stats(b));
@@ -16005,10 +16126,8 @@ TEST_CASE("commit group: groups of plans commit, conflict and recover as the "
     CHECK(conflicts > 50);
     // Slots after the first in a group find their paths changed by the
     // slots before them, so paths are replayed and missed.
-    if constexpr (bytecask::kKeyDirReadsKeys) {
-      CHECK(db.stats().at("bytecask.write_paths_replayed") > 0);
-      CHECK(db.stats().at("bytecask.write_paths_missed") > 0);
-    }
+    CHECK(db.stats().at("bytecask.write_paths_replayed") > 0);
+    CHECK(db.stats().at("bytecask.write_paths_missed") > 0);
     std::map<std::string, std::string> expected;
     for (const auto &[k, vs] : model) expected[k] = vs.first;
     REQUIRE(collect_kv(db) == expected);

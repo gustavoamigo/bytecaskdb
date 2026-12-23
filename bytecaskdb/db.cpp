@@ -254,7 +254,6 @@ void DB::close() {
 // Writes the value for key into out, reusing its existing capacity to
 // amortize allocation across calls. Returns true if the key was found,
 // false otherwise.
-// Routes the read to the correct data file via KeyDirEntry::file_id.
 // Throws std::system_error on I/O failure or std::runtime_error on CRC
 // mismatch.
 auto DB::get(const ReadOptions &opts, BytesView key,
@@ -263,30 +262,12 @@ auto DB::get(const ReadOptions &opts, BytesView key,
   // on a control block every reader shares — the line that capped
   // concurrent gets before the read did.
   const auto s = load_state_for_read();
-#ifdef BYTECASK_KEYDIR_BLIND
   // The read that confirms the key is the read of the value.
   if (!kd_read_value(s->key_dir, key, s->kd_ctx(opts.verify_checksums), out))
     return false;
   counters_.disk_reads.add(1);
   counters_.disk_read_bytes.add(std::ssize(out));
   return true;
-#else
-  const auto kv = kd_get(s->key_dir, key, s->kd_ctx());
-  if (!kv) {
-    return false;
-  }
-  if (kv->value_size() == 0) {
-    out.clear();
-    return true;
-  }
-  ScratchUse io_buf{value_read_buffer(), scratch_bytes_};
-  (*s->files.get(kv->file_id()))
-      ->read_value(kv->file_offset(), narrow<std::uint16_t>(key.size()),
-                   kv->value_size(), opts.verify_checksums, io_buf.buf(), out);
-  counters_.disk_reads.add(1);
-  counters_.disk_read_bytes.add(static_cast<std::int64_t>(kv->value_size()));
-  return true;
-#endif
 }
 
 // Writes key → value. Overwrites any existing value. Cannot conflict.
@@ -398,12 +379,10 @@ auto DB::apply_batch(WriteOptions opts, WritePlan plan)
     // head" in docs/bytecask_design.md).
     const auto generation = head_generation_.load();
     const auto head = load_head();
-    if constexpr (kKeyDirReadsKeys) {
 #ifdef BYTECASK_TESTING
-      if (!test_no_paths_)
+    if (!test_no_paths_)
 #endif
-        slot.plan.prepare_paths(*head, generation);
-    }
+      slot.plan.prepare_paths(*head, generation);
 #ifdef BYTECASK_TESTING
     if (!test_no_prepared_validation_)
 #endif

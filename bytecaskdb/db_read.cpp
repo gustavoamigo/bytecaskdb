@@ -24,22 +24,8 @@ auto Snapshot::contains_key(const ReadOptions& opts,
 // Reads the value for key from the frozen snapshot state into out.
 auto Snapshot::get(const ReadOptions& opts, BytesView key,
                    Bytes &out) const -> bool {
-#ifdef BYTECASK_KEYDIR_BLIND
   return kd_read_value(state_->key_dir, key,
                        state_->kd_ctx(opts.verify_checksums), out);
-#else
-  const auto kv = kd_get(state_->key_dir, key, state_->kd_ctx());
-  if (!kv) return false;
-  if (kv->value_size() == 0) {
-    out.clear();
-    return true;
-  }
-  ScratchUse io_buf{value_read_buffer(), state_->scratch_bytes};
-  (*state_->files.get(kv->file_id()))
-      ->read_value(kv->file_offset(), narrow<std::uint16_t>(key.size()),
-                   kv->value_size(), opts.verify_checksums, io_buf.buf(), out);
-  return true;
-#endif
 }
 
 auto Snapshot::iter_from(const ReadOptions& opts, BytesView from) const

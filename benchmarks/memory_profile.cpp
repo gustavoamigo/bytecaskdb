@@ -7,10 +7,10 @@
 //   BC_DATASET_SIZE=1000000 ./memory_profile
 //   BC_KEY_FORMAT=sha256_hex BC_DATASET_SIZE=10000 ./memory_profile
 //   BC_DATASET_SIZE=1000000 node build/memory_profile.js  (WASM)
-//   BC_INDEX_ONLY=btree BC_KEY_FORMAT=uuidv7 ./memory_profile   (tree only)
+//   BC_INDEX_ONLY=blind BC_KEY_FORMAT=uuidv7 ./memory_profile   (tree only)
 //
-// BC_INDEX_ONLY=btree|blind builds only the in-memory key directory
-// from the key shape, without a DB, so the per-key cost of the index itself
+// BC_INDEX_ONLY=blind builds only the in-memory key directory from the key
+// shape, without a DB, so the per-key cost of the index itself
 // can be read off directly. blind is the blind-leaf tree at the engine's
 // leaf size (kBlindLeafBytes); blind640, blind1280 and blind2560 pick others.
 //
@@ -39,7 +39,7 @@
 #endif
 
 import bytecask;
-import bytecask.btree;
+import bytecask.btree_core;
 import bytecask.blind_btree;
 
 namespace {
@@ -143,61 +143,6 @@ void print_memory(const char *phase) {
   print_mib("Peak RSS:", static_cast<std::size_t>(ru.ru_maxrss) * 1024);
 }
 #endif
-
-// Builds only the key directory, one transient per batch the way the engine
-// does, and reports memory. Values are KeyDirEntry, as in the engine.
-template <typename Tree>
-void profile_index_only(const key_generators::KeyShape &shape, std::size_t n) {
-  std::string key_buf;
-  print_memory("before build");
-  {
-    Tree t;
-    for (std::size_t i = 0; i < n; i += kPopulateBatchSize) {
-      auto tr = t.transient();
-      auto end = std::min(i + kPopulateBatchSize, n);
-      for (std::size_t j = i; j < end; ++j) {
-        shape.make_key(j, n, key_buf);
-        tr.set(bc_key(key_buf), bytecask::KeyDirEntry::make(j, 0, 0, 0));
-      }
-      t = std::move(tr).persistent();
-    }
-    print_memory("after insert");
-    std::printf("  keys: %zu\n", t.size());
-    if constexpr (requires { t.stats(); }) {
-      const auto st = t.stats();
-      std::printf("  nodes %zu (leaves %zu), height %zu, fill %.2f, "
-                  "dead %.3f, avg leaf prefix %.1f B, avg suffix %.1f B, "
-                  "capacity/key %.1f B\n",
-                  st.nodes, st.leaves, st.height,
-                  static_cast<double>(st.used_bytes) /
-                      static_cast<double>(st.capacity_bytes),
-                  static_cast<double>(st.dead_bytes) /
-                      static_cast<double>(st.capacity_bytes),
-                  static_cast<double>(st.leaf_prefix_bytes) /
-                      static_cast<double>(st.leaves),
-                  static_cast<double>(st.leaf_suffix_bytes) /
-                      static_cast<double>(st.entries),
-                  static_cast<double>(st.capacity_bytes) /
-                      static_cast<double>(st.entries));
-      std::map<std::uint32_t, std::size_t> hist;
-      for (auto c : st.leaf_counts)
-        ++hist[c];
-      std::vector<std::pair<std::size_t, std::uint32_t>> top;
-      for (const auto &[c, n_leaves] : hist)
-        top.emplace_back(n_leaves, c);
-      std::sort(top.rbegin(), top.rend());
-      std::printf("  splits by rule (outlier-last, outlier-first, seq-asc, seq-desc, balanced):");
-      for (auto &c : bytecask::btree_detail::split_rule_counts)
-        std::printf(" %lu", static_cast<unsigned long>(c.load()));
-      std::printf("\n");
-      std::printf("  leaf sizes (keys: leaves):");
-      for (std::size_t i = 0; i < std::min<std::size_t>(6, top.size()); ++i)
-        std::printf(" %u:%zu", top[i].second, top[i].first);
-      std::printf("\n");
-    }
-  }
-  print_memory("after close");
-}
 
 // Resolves a blind tree's record to its key by regenerating it from the key
 // shape: record i holds key i. No key is stored, so the heap measured after
@@ -351,9 +296,7 @@ int main() {
   if (auto index = index_only(); !index.empty()) {
     std::printf("=== Index-only Memory Profile (%s, %zu keys, %zu-byte %s keys) ===\n",
                 index.c_str(), n, avg_key_size, format.c_str());
-    if (index == "btree") {
-      profile_index_only<bytecask::PersistentBTree<bytecask::KeyDirEntry>>(*shape, n);
-    } else if (index == "blind") {
+    if (index == "blind") {
       profile_blind<bytecask::kBlindLeafBytes>(*shape, n);
     } else if (index == "blind_growth") {
       // BC_BULK_FILL=0.8, or a range 0.5:1.0 spread over the leaves.
@@ -370,7 +313,7 @@ int main() {
     } else if (index == "blind2560") {
       profile_blind<2560>(*shape, n);
     } else {
-      std::fprintf(stderr, "Unknown BC_INDEX_ONLY: %s (btree|blind|blind640|blind1280|blind2560)\n", index.c_str());
+      std::fprintf(stderr, "Unknown BC_INDEX_ONLY: %s (blind|blind640|blind1280|blind2560)\n", index.c_str());
       return 1;
     }
     return 0;

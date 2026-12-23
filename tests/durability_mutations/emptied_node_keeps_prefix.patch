@@ -1,0 +1,19 @@
+A separator placed in an inner node emptied down to its first child is cut
+to the prefix that node still records, and the rebuild that makes room then
+drops the prefix: the separator is stored without its first bytes and keys
+behind it are routed to the wrong leaf. A vacuum then drops their records.
+Guarded-by: "DB apply_batch: a range cleared and refilled in one batch is all readable"
+
+diff --git a/bytecaskdb/btree_core.cppm b/bytecaskdb/btree_core.cppm
+index c2f1d95e..0d10bb43 100644
+--- a/bytecaskdb/btree_core.cppm
++++ b/bytecaskdb/btree_core.cppm
+@@ -1026,7 +1026,7 @@ protected:
+     // would drop its prefix (pack) after `suf` had been cut to it, and store
+     // the separator without its first bytes.
+     const auto cpl =
+-        node->count == 0 ? 0 : common_prefix_length(node->prefix(), key);
++        common_prefix_length(node->prefix(), key);
+     if (cpl < node->prefix_len) {
+       note_transition(Transition::kPrefixRebuild);
+       node = rebuild(node, cpl);

@@ -707,17 +707,13 @@ void TransientEngineState::apply_writes(
 
 auto TransientEngineState::can_apply_puts_checked(const WritePlan &plan)
     -> bool {
-  if constexpr (!kKeyDirReadsKeys) {
+  if (!std::holds_alternative<WritePlan::SnapshotBase>(plan.base_) ||
+      plan.writes_.empty() ||
+      plan.resolved_.size() != plan.writes_.size())
     return false;
-  } else {
-    if (!std::holds_alternative<WritePlan::SnapshotBase>(plan.base_) ||
-        plan.writes_.empty() ||
-        plan.resolved_.size() != plan.writes_.size())
-      return false;
-    return std::ranges::all_of(plan.writes_, [](const WritePlan::WriteOp &w) {
-      return std::holds_alternative<WritePlan::PointPut>(w);
-    });
-  }
+  return std::ranges::all_of(plan.writes_, [](const WritePlan::WriteOp &w) {
+    return std::holds_alternative<WritePlan::PointPut>(w);
+  });
 }
 
 auto TransientEngineState::apply_puts_checked(

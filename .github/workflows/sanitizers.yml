@@ -1,19 +1,16 @@
 # SPDX-License-Identifier: MIT
-# Sanitizer checks: bytecask_tests under ASan, TSan, MSan and UBSan, on each
-# key directory (BYTECASK_KEYDIR). sql-layer.yml calls it for sql_layer_tests.
+# Sanitizer checks: bytecask_tests under ASan, TSan, MSan and UBSan.
+# sql-layer.yml calls it for sql_layer_tests.
 #
-# ci.yml calls this workflow and picks the matrix: ASan, TSan and UBSan on the
-# default blind tree, for a PR and for the push to main that merges it. The
-# schedule below runs the full keydir x sanitizer matrix nightly. Eight jobs is too
-# slow for PR feedback, and the keyed B+ tree shares its inner nodes and
-# BuildSession with the default, so shared-code bugs already surface in the
-# PR run.
+# ci.yml calls this workflow and picks the matrix: ASan, TSan and UBSan, for a
+# PR and for the push to main that merges it. The schedule below runs all four
+# nightly.
 #
 # MSan runs only off the PR path: origin tracking
 # (-fsanitize-memory-track-origins=2) makes its test step both the slowest of
 # the four and by far the least predictable. It is built at -O1 (see
 # apply_sanitizer in xmake.lua); at the debug mode's -O0 it took about an
-# hour per key directory.
+# hour.
 # It also requires an MSan-instrumented libc++: the system's libcxx-devel
 # package (used as-is by the others) isn't instrumented, and linking it into
 # an MSan binary produces false positives. See scripts/build_msan_libcxx.sh
@@ -24,10 +21,6 @@ name: Sanitizers
 on:
   workflow_call:
     inputs:
-      keydirs:
-        description: "JSON array of key directories (blind, btree)"
-        type: string
-        required: true
       sanitizers:
         description: "JSON array of sanitizers (address, thread, memory, undefined)"
         type: string
@@ -68,12 +61,10 @@ jobs:
       BYTECASK_MARCH: x86-64-v3
       XMAKE_ROOT: "y"
       CLANG_TARGET_TRIPLE: x86_64-redhat-linux-gnu
-      BYTECASK_KEYDIR: ${{ matrix.keydir }}
     strategy:
       fail-fast: false
       matrix:
-        # Scheduled and dispatched runs have no inputs: full matrix.
-        keydir: ${{ fromJSON(inputs.keydirs || '["blind", "btree"]') }}
+        # Scheduled and dispatched runs have no inputs: every sanitizer.
         sanitizer: ${{ fromJSON(inputs.sanitizers || '["address", "thread", "memory", "undefined"]') }}
     steps:
       - uses: actions/checkout@v4
@@ -96,8 +87,6 @@ jobs:
       # without it a Fedora LLVM bump restores a libc++ built from the old
       # branch, and the script's own "already installed" check then skips the
       # rebuild, silently pairing it with the new clang and MSan runtime.
-      # The key is the same for every key directory, so the three MSan jobs
-      # share one cache entry.
       - name: Resolve Clang major version
         if: matrix.sanitizer == 'memory'
         id: clang
@@ -138,18 +127,17 @@ jobs:
           TARGET: ${{ inputs.target || 'bytecask_tests' }}
         run: |
           xmake build "$TARGET"
-          if [ "$TARGET" = "bytecask_tests" ] && [ "${{ matrix.sanitizer }}" = "undefined" ] && [ "${{ matrix.keydir }}" = "blind" ]; then
+          if [ "$TARGET" = "bytecask_tests" ] && [ "${{ matrix.sanitizer }}" = "undefined" ]; then
             xmake build btree_tests
           fi
 
-      # The key-directory trees' own tests, where the bit arithmetic is
-      # exercised most directly. They do not depend on BYTECASK_KEYDIR, so
-      # one key directory runs them.
+      # The key directory tree's own tests, where the bit arithmetic is
+      # exercised most directly.
       - name: Run tree tests under undefined sanitizer
-        if: (inputs.target || 'bytecask_tests') == 'bytecask_tests' && matrix.sanitizer == 'undefined' && matrix.keydir == 'blind'
+        if: (inputs.target || 'bytecask_tests') == 'bytecask_tests' && matrix.sanitizer == 'undefined'
         run: xmake run btree_tests
 
-      - name: Run ${{ inputs.target || 'bytecask_tests' }} under ${{ matrix.sanitizer }} sanitizer on ${{ matrix.keydir }} key directory
+      - name: Run ${{ inputs.target || 'bytecask_tests' }} under ${{ matrix.sanitizer }} sanitizer
         # No halt_on_error=0 for ASan/MSan: without -fsanitize-recover=<san>
         # Clang emits the noreturn report stubs (__asan_report_*, not
         # *_noabort; __msan_warning_noreturn, not __msan_warning), so the

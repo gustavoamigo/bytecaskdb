@@ -28,11 +28,11 @@ condition that is neither covered nor exempt, or a stale marker anywhere. With
 decisions: the floor cannot be held by exempting what a test should cover, and
 raising N is a one-line change a reviewer sees.
 
-Several exports may be given, one per build (the engine is built on each key
-directory); a file's decisions are merged across them, and across template
-instantiations: a condition counts as covered if some build or instantiation
-shows it independent. Exports are merged here rather than by llvm-profdata,
-which drops a function whose MC/DC bitmap differs between builds.
+A file's decisions are merged across template instantiations, and across
+exports when several are given, one per build: a condition counts as covered
+if some instantiation or build shows it independent. Exports are merged here
+rather than by llvm-profdata, which drops a function whose MC/DC bitmap
+differs between builds.
 
 The condition of an `assert` is not counted: it holds in every passing run,
 so no test can show one of its conditions deciding it.

@@ -69,7 +69,7 @@
 
 import bytecask;
 import bytecask.blind_btree;
-import bytecask.btree;
+import bytecask.btree_core;
 import bytecask.version_chain;
 import bytecask.buffer_pool;
 import bytecask.data_entry;
@@ -738,13 +738,12 @@ TEST_CASE("alloc sweep: snapshot plan of puts", "[alloc_sweep]") {
     REQUIRE(op.run(*db));
     return db->stats().at("bytecask.write_check_fallbacks") - before;
   };
-  const auto expected = bytecask::kKeyDirReadsKeys ? 1 : 0;
   SECTION("committed") {
     REQUIRE(fallbacks_of(fused_puts_operation()) == 0);
     alloc_sweep(fused_puts_operation());
   }
   SECTION("refused after the undo") {
-    REQUIRE(fallbacks_of(fused_puts_conflict_operation()) == expected);
+    REQUIRE(fallbacks_of(fused_puts_conflict_operation()) == 1);
     alloc_sweep(fused_puts_conflict_operation());
   }
 }
@@ -1291,13 +1290,15 @@ auto partial_write_size(const std::vector<PartialWrite> &w) -> std::size_t {
 
 }  // namespace
 
-TEST_CASE("alloc sweep: a transient whose write fails partway is freed once",
-          "[alloc_sweep]") {
+namespace {
+
+template <typename T>
+void sweep_partial_write_workload(std::initializer_list<Transition> expected) {
   // A node a failed write had not yet placed is leaked (#390).
   const ExpectedLeaks leaks;
   const auto work = partial_write_workload();
   KeyStore res;
-  Tree base;
+  T base;
   {
     auto tr = base.transient();
     for (int i = 0; i < kPartialWriteBase; ++i) {
@@ -1310,12 +1311,7 @@ TEST_CASE("alloc sweep: a transient whose write fails partway is freed once",
   for (const auto &op : work)
     refs.push_back(op.erase ? bytecask::BlindRef{} : res.ref(op.key));
   sweep_partial_writes(
-      Writes::kOneTransient, static_cast<int>(work.size()),
-      // A blind leaf is an array, never compacted, and holds no prefix: both
-      // happen to inner nodes only, in the BuildSession::place() the keyed
-      // sweep below reaches for compaction too.
-      {Transition::kLeafSplit, Transition::kInnerSplit, Transition::kRootGrowth,
-       Transition::kPrefixRebuild},
+      Writes::kOneTransient, static_cast<int>(work.size()), expected,
       [&] { return base.transient(); },
       [&](auto &tr, int i) {
         const auto u = static_cast<std::size_t>(i);
@@ -1331,35 +1327,24 @@ TEST_CASE("alloc sweep: a transient whose write fails partway is freed once",
       });
 }
 
-// The same sweep over the keyed tree (BYTECASK_KEYDIR=btree), whose
-// transient installs its root through the same BuildSession::write.
-TEST_CASE("alloc sweep: a keyed transient whose write fails partway is freed "
-          "once",
+}  // namespace
+
+TEST_CASE("alloc sweep: a transient whose write fails partway is freed once",
           "[alloc_sweep]") {
-  const ExpectedLeaks leaks;
-  const auto work = partial_write_workload();
-  using KeyedTree = bytecask::PersistentBTree<std::uint64_t>;
-  KeyedTree base;
-  for (int i = 0; i < kPartialWriteBase; ++i)
-    base = base.set(to_bytes(partial_write_base_key(i)),
-                    static_cast<std::uint64_t>(i));
-  sweep_partial_writes(
-      Writes::kOneTransient, static_cast<int>(work.size()),
-      {Transition::kLeafSplit, Transition::kInnerSplit, Transition::kRootGrowth,
-       Transition::kPrefixRebuild, Transition::kCompaction},
-      [&] { return base.transient(); },
-      [&](auto &tr, int i) {
-        const auto u = static_cast<std::size_t>(i);
-        if (work[u].erase)
-          (void)tr.erase(to_bytes(work[u].key));
-        else
-          tr.set(to_bytes(work[u].key), static_cast<std::uint64_t>(i));
-      },
-      [&](auto &tr) {
-        const auto t = std::move(tr).persistent();
-        (void)t.validate();
-        CHECK(t.size() == partial_write_size(work));
-      });
+  SECTION("the engine's leaves") {
+    sweep_partial_write_workload<Tree>(
+        {Transition::kLeafSplit, Transition::kInnerSplit,
+         Transition::kRootGrowth, Transition::kPrefixRebuild});
+  }
+  SECTION("small leaves") {
+    // Eight entries to a leaf, so most separators are as long as what
+    // neighbouring keys share: inner nodes fill, and one left with dead
+    // bytes is compacted for the next separator. Only inner nodes compact.
+    sweep_partial_write_workload<bytecask::PersistentBlindBTree<160>>(
+        {Transition::kLeafSplit, Transition::kInnerSplit,
+         Transition::kRootGrowth, Transition::kPrefixRebuild,
+         Transition::kCompaction});
+  }
 }
 
 // Erases that empty leaves and inner nodes and collapse the root, each in a
@@ -1368,11 +1353,9 @@ TEST_CASE("alloc sweep: a keyed transient whose write fails partway is freed "
 // allocates once the path is owned, so the sweeps above never fail an
 // allocation in the write that empties a node; here every erase copies a
 // foreign path, retires what it replaces and publishes, and each of those
-// allocations is failed after the node emptied. Separators are long, so
-// inner nodes are few to a page and the base has two levels above its
-// leaves: for the keyed tree, neighbouring keys that share 103 bytes; for
-// the blind tree, whose leaves hold far more, more keys of one family
-// written in order, which split its root into two halves of their own. The
+// allocations is failed after the node emptied. The base has two levels above
+// its leaves: the keys are one family written in order, which split its root
+// into two halves of their own. The
 // base keeps one key in 25 of them, a few to each leaf, so the sweep's
 // erases are the ones that empty nodes.
 TEST_CASE("alloc sweep: an erase from a published tree that fails partway "
@@ -1394,72 +1377,35 @@ TEST_CASE("alloc sweep: an erase from a published tree that fails partway "
   const std::initializer_list<Transition> emptied{Transition::kLeafEmptied,
                                                   Transition::kInnerEmptied,
                                                   Transition::kRootCollapse};
-  SECTION("blind") {
-    for (int i = 0; i < 1'000; ++i)
-      keys.push_back(std::format("5{}{:04}", q, i));
-    keep(keys);
-    KeyStore res;
-    Tree base;
-    {
-      auto tr = base.transient();
-      for (const auto &k : keys)
-        tr.set(to_bytes(k), res.ref(k), res);
-      base = std::move(tr).persistent();
-      tr = base.transient();
-      for (const auto &k : keys)
-        if (thinned(k))
-          (void)tr.erase(to_bytes(k), res);
-      base = std::move(tr).persistent();
-    }
-    sweep_partial_writes(
-        Writes::kOnePerStep, static_cast<int>(kept.size()) - 1, emptied,
-        [&] { return base; },
-        [&](Tree &t, int i) {
-          auto tr = t.transient();
-          (void)tr.erase(to_bytes(kept[static_cast<std::size_t>(i)]), res);
-          step_wrote();
-          t = std::move(tr).persistent();
-        },
-        [&](Tree &t) {
-          (void)t.validate(res);
-          CHECK(t.size() == 1);
-        });
+  for (int i = 0; i < 1'000; ++i)
+    keys.push_back(std::format("5{}{:04}", q, i));
+  keep(keys);
+  KeyStore res;
+  Tree base;
+  {
+    auto tr = base.transient();
+    for (const auto &k : keys)
+      tr.set(to_bytes(k), res.ref(k), res);
+    base = std::move(tr).persistent();
+    tr = base.transient();
+    for (const auto &k : keys)
+      if (thinned(k))
+        (void)tr.erase(to_bytes(k), res);
+    base = std::move(tr).persistent();
   }
-  SECTION("keyed") {
-    for (int i = 0; i < 600; ++i) {
-      const auto j = i * 7 % 600;
-      keys.push_back(std::format("{:03}{}{:03}", j % 40, q, j / 40));
-    }
-    auto sorted = keys;
-    std::ranges::sort(sorted);
-    keep(sorted);
-    using KeyedTree = bytecask::PersistentBTree<std::uint64_t>;
-    KeyedTree base;
-    {
-      auto tr = base.transient();
-      for (const auto &k : keys)
-        tr.set(to_bytes(k), 1);
-      base = std::move(tr).persistent();
-      tr = base.transient();
-      for (const auto &k : keys)
-        if (thinned(k))
-          (void)tr.erase(to_bytes(k));
-      base = std::move(tr).persistent();
-    }
-    sweep_partial_writes(
-        Writes::kOnePerStep, static_cast<int>(kept.size()) - 1, emptied,
-        [&] { return base; },
-        [&](KeyedTree &t, int i) {
-          auto tr = t.transient();
-          (void)tr.erase(to_bytes(kept[static_cast<std::size_t>(i)]));
-          step_wrote();
-          t = std::move(tr).persistent();
-        },
-        [&](KeyedTree &t) {
-          (void)t.validate();
-          CHECK(t.size() == 1);
-        });
-  }
+  sweep_partial_writes(
+      Writes::kOnePerStep, static_cast<int>(kept.size()) - 1, emptied,
+      [&] { return base; },
+      [&](Tree &t, int i) {
+        auto tr = t.transient();
+        (void)tr.erase(to_bytes(kept[static_cast<std::size_t>(i)]), res);
+        step_wrote();
+        t = std::move(tr).persistent();
+      },
+      [&](Tree &t) {
+        (void)t.validate(res);
+        CHECK(t.size() == 1);
+      });
 }
 
 // A bulk build that fails partway frees each node it made once: the leaves
@@ -1550,66 +1496,35 @@ auto bulk_keys(std::size_t n, std::size_t family) -> std::vector<std::string> {
 
 TEST_CASE("alloc sweep: a bulk build that fails partway frees each node once",
           "[alloc_sweep]") {
-  SECTION("blind") {
-    const auto keys = bulk_keys(1'200, 25);
-    const auto quarter = keys.size() / 4;
-    using Loader = bytecask::BlindBulkLoader<bytecask::kBlindLeafBytes>;
-    KeyStore res;
-    std::vector<bytecask::BlindRef> refs;
-    for (const auto &k : keys)
-      refs.push_back(res.ref(k));
-    sweep_bulk_build(keys.size(), [&](auto &stage) {
-      auto runs = stage([&] {
-        std::vector<bytecask::btree_detail::LeafRun<bytecask::BlindRef>> rs;
-        for (std::size_t r = 0; r < 4; ++r) {
-          Loader l;
-          for (std::size_t i = r * quarter; i < (r + 1) * quarter; ++i)
-            l.append(to_bytes(keys[i]), refs[i]);
-          rs.push_back(std::move(l).seal());
-        }
-        return rs;
-      });
-      const auto joined =
-          stage([&] { return Loader::concat(std::move(runs)); });
-      const auto t = stage([&] {
-        Loader whole;
-        for (std::size_t i = 0; i < keys.size(); ++i)
-          whole.append(to_bytes(keys[i]), refs[i]);
-        return std::move(whole).finish();
-      });
-      return BulkBuilt{joined.size() + t.size(),
-                       std::min(joined.validate(res), t.validate(res))};
+  const auto keys = bulk_keys(1'200, 25);
+  const auto quarter = keys.size() / 4;
+  using Loader = bytecask::BlindBulkLoader<bytecask::kBlindLeafBytes>;
+  KeyStore res;
+  std::vector<bytecask::BlindRef> refs;
+  for (const auto &k : keys)
+    refs.push_back(res.ref(k));
+  sweep_bulk_build(keys.size(), [&](auto &stage) {
+    auto runs = stage([&] {
+      std::vector<bytecask::btree_detail::LeafRun<bytecask::BlindRef>> rs;
+      for (std::size_t r = 0; r < 4; ++r) {
+        Loader l;
+        for (std::size_t i = r * quarter; i < (r + 1) * quarter; ++i)
+          l.append(to_bytes(keys[i]), refs[i]);
+        rs.push_back(std::move(l).seal());
+      }
+      return rs;
     });
-  }
-  SECTION("keyed") {
-    // A keyed leaf shares its keys' prefix, so it ends where a family does;
-    // a family of two leaves leaves a long separator inside it.
-    const auto keys = bulk_keys(1'200, 60);
-    const auto quarter = keys.size() / 4;
-    using Loader = bytecask::btree_detail::BulkLoader<std::uint64_t>;
-    sweep_bulk_build(keys.size(), [&](auto &stage) {
-      auto runs = stage([&] {
-        std::vector<bytecask::btree_detail::LeafRun<std::uint64_t>> rs;
-        for (std::size_t r = 0; r < 4; ++r) {
-          Loader l;
-          for (std::size_t i = r * quarter; i < (r + 1) * quarter; ++i)
-            l.append(to_bytes(keys[i]), i);
-          rs.push_back(std::move(l).seal());
-        }
-        return rs;
-      });
-      const auto joined =
-          stage([&] { return Loader::concat(std::move(runs)); });
-      const auto t = stage([&] {
-        Loader whole;
-        for (std::size_t i = 0; i < keys.size(); ++i)
-          whole.append(to_bytes(keys[i]), i);
-        return std::move(whole).finish();
-      });
-      return BulkBuilt{joined.size() + t.size(),
-                       std::min(joined.validate(), t.validate())};
+    const auto joined =
+        stage([&] { return Loader::concat(std::move(runs)); });
+    const auto t = stage([&] {
+      Loader whole;
+      for (std::size_t i = 0; i < keys.size(); ++i)
+        whole.append(to_bytes(keys[i]), refs[i]);
+      return std::move(whole).finish();
     });
-  }
+    return BulkBuilt{joined.size() + t.size(),
+                     std::min(joined.validate(res), t.validate(res))};
+  });
 }
 
 // A version whose publication fails leaves its base as it was, so the base

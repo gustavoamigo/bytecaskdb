@@ -19,7 +19,7 @@ class LooksLikePathTest(unittest.TestCase):
             self.assertTrue(cm.looks_like_path(token), token)
 
     def test_commands_and_names_do_not(self):
-        for token in ("xmake run bytecask_tests", "[model]", "BYTECASK_KEYDIR=btree",
+        for token in ("xmake run bytecask_tests", "[model]", "BYTECASK_MARCH=native",
                       "bytecask.cppm::open()", "<test name>", "DB"):
             self.assertFalse(cm.looks_like_path(token), token)
 

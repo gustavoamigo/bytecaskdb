@@ -1,9 +1,8 @@
 # VersionChain — version-chain node reclamation for persistent trees
 
-Status: implemented (`bytecaskdb/version_chain.cppm`). Used by the keyed
-B+ tree (`bytecaskdb/btree.cppm`, through `btree_detail::ChainTraits`) and
-the blind-leaf B+ tree (`bytecaskdb/blind_btree.cppm`), which reuses the
-keyed tree's inner nodes and chain.
+Status: implemented (`bytecaskdb/version_chain.cppm`). Used by the
+key directory (`bytecaskdb/blind_btree.cppm`) through
+`btree_detail::ChainTraits` (`bytecaskdb/btree_core.cppm`).
 
 It was first designed for and built in the radix tree (PR #86), since
 retired; the file keeps its old name because other documents link to it.
@@ -59,7 +58,7 @@ with a different tag) and forgets its retired list.
 On publish the session hands its tag, its base's tag and its retired list
 to the chain. The published version is identified by the session's tag.
 
-A tree handle (`PersistentBTree`, `PersistentBlindBTree`) is
+A tree handle (`PersistentBlindBTree`) is
 `(root, size, version)`. Copying it calls `pin(version)`; destroying it
 calls `unpin(version, root)`. That is the only lifetime work a handle does.
 
@@ -195,8 +194,7 @@ when a count reaches zero or a version is published); it has not been done.
   holder, not a leak.
 - `parked_nodes()` (test-only) lists every parked node.
 - `Traits::account_retired` keeps a running count of retired-but-not-freed
-  nodes. The B+ tree tests (`tests/btree_test.cpp`,
-  `tests/blind_btree_test.cpp`) check, after each scenario, that allocated
-  minus freed equals the nodes reachable from live handles plus the parked
-  ones; the keyed tree's tests also check that the retired count equals the
-  parked count.
+  nodes. The tree tests (`tests/blind_btree_test.cpp`) check, after each
+  scenario, that allocated minus freed equals the nodes reachable from live
+  handles plus the parked ones, and that the retired count equals the parked
+  count.

@@ -54,7 +54,7 @@ export import :change_iterator;
 import bytecask.batch_iterator;
 import bytecask.blind_btree;
 import bytecask.change_index;
-import bytecask.btree;
+import bytecask.btree_core;
 import bytecask.concurrency;
 export import bytecask.buffer_pool;
 export import bytecask.counters;
@@ -176,12 +176,8 @@ export inline std::uint64_t test_max_group_file_bytes =
 // scratch keeps between calls (#384).
 export [[nodiscard]] inline auto test_thread_scratch_bytes() noexcept
     -> std::size_t {
-#ifdef BYTECASK_KEYDIR_BLIND
-  const auto reads = key_read_buffer().capacity();
-#else
-  const auto reads = value_read_buffer().capacity();
-#endif
-  return std::max({reads, BufferPool::thread_scratch_bytes(),
+  return std::max({key_read_buffer().capacity(),
+                   BufferPool::thread_scratch_bytes(),
                    append_scratch_bytes()});
 }
 #endif
@@ -670,8 +666,7 @@ public:
 
   // True for a plan whose write-write checks apply_puts_checked can fold
   // into its descents: a snapshot plan of point puts only, its keys resolved
-  // against the snapshot, on the blind key directory (the keyed tree reads
-  // nothing to check a key, so it has nothing to save).
+  // against the snapshot.
   [[nodiscard]] static auto can_apply_puts_checked(const WritePlan &plan)
       -> bool;
   // Applies such a plan with each put's write-write check done by the
@@ -838,12 +833,11 @@ private:
   }
   // Records a put this transient placed at `offset` of the active file,
   // before the batch is written. `key` must outlive the record (see
-  // PendingRecord). A no-op for key directories that store their keys.
+  // PendingRecord).
   void note_pending(std::uint64_t offset, std::uint64_t sequence,
                     std::span<const std::byte> key, std::uint32_t value_size) {
-    if constexpr (kKeyDirReadsKeys)
-      pending_.put({pending_slot(active_file_id_, offset), sequence,
-                    value_size, key});
+    pending_.put({pending_slot(active_file_id_, offset), sequence, value_size,
+                  key});
   }
 
   friend class DB;
@@ -876,7 +870,7 @@ private:
   KeyDirTransient key_dir_;
   TransientU32Table<std::shared_ptr<DataFile>> files_;
   // Records this transient placed in the active file before they are
-  // written, for a key directory that reads keys back (kKeyDirReadsKeys).
+  // written, for the key directory to read keys back from.
   PendingRecords pending_;
   FileStatsTransient file_stats_;
   std::uint32_t active_file_id_;
@@ -1801,24 +1795,12 @@ private:
   // Phase 1: opens all data files, seals them, generates missing hint files.
   auto recovery_prepare_files(EngineState &s)
       -> std::vector<RecoveredFile>;
-#ifdef BYTECASK_KEYDIR_BLIND
-  // Reconstructs a blind key directory straight from the sorted hint files:
+  // Reconstructs the key directory straight from the sorted hint files:
   // fences in each file, range splitters from the fences, a k-way merge per
   // range into blind leaves. Builds no intermediate tree.
   auto recovery_load_streams(EngineState s, std::vector<RecoveredFile> files,
                              unsigned recovery_threads, bool strict)
       -> EngineState;
-#endif
-  // Reconstructs key_dir from hint files by range merge. Coupled to the B+
-  // tree: it needs the tree to sample its own separators and to bulk-build
-  // and concatenate range-disjoint slices.
-  auto recovery_load_ranged(EngineState s, std::vector<RecoveredFile> files,
-                            unsigned recovery_threads, bool strict)
-      -> EngineState;
-  // Builds a RecoveryResult by merging sorted hint runs into a bulk loader.
-  // Requires the sorted hint files flush_hints_for writes.
-  static auto recovery_build_sorted(std::span<RecoveredFile> files,
-                                    bool strict) -> RecoveryResult;
 
   // Portable atomic load/store for shared_ptr. The C++20 specialization
   // std::atomic<std::shared_ptr<T>> is not yet available in all libc++
@@ -2172,9 +2154,8 @@ public:
                                BytesView from = {}) const
       -> std::ranges::subrange<EntryIterator, std::default_sentinel_t>;
 
-  // Returns an input range of keys >= from. Under the blind-leaf key
-  // directory each step reads its key's record (the leaf holds no key
-  // bytes); the keyed directories read nothing.
+  // Returns an input range of keys >= from. Each step reads its key's
+  // record: the key directory holds no key bytes.
   [[nodiscard]] auto keys_from(const ReadOptions& opts,
                                BytesView from = {}) const
       -> std::ranges::subrange<KeyIterator, std::default_sentinel_t>;
@@ -2192,9 +2173,8 @@ public:
       -> std::ranges::subrange<ReverseKeyIterator, ReverseKeyIterator>;
 
   // Live keys in [from, to), counted no further than `limit`: returns
-  // min(count, limit). Throws std::invalid_argument if from >= to. Reads no key per counted entry: at
-  // most two record reads under the blind-leaf key directory, to place each
-  // end, and none under the keyed ones.
+  // min(count, limit). Throws std::invalid_argument if from >= to. Reads no
+  // key per counted entry: at most two record reads, to place each end.
   [[nodiscard]] auto count_keys(BytesView from, BytesView to,
                                 std::size_t limit) const -> std::size_t;
 

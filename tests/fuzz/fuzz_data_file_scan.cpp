@@ -78,11 +78,6 @@ public:
     return bytes_.size();
   }
 
-  void read_value(Offset, std::uint16_t, std::uint32_t, bool,
-                  std::vector<std::byte> &,
-                  std::vector<std::byte> &) const override {
-    std::abort();
-  }
   [[nodiscard]] auto lend_record(Offset, std::uint32_t, bool,
                                  std::vector<std::byte> &,
                                  bytecask::FrameLease &) const

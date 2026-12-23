@@ -13,8 +13,8 @@
 #include <string>
 #include <unordered_map>
 #include <vector>
-import bytecask.btree;
 import bytecask.blind_btree;
+import bytecask.btree_core;
 import bytecask;
 
 namespace {
@@ -30,87 +30,6 @@ auto to_bytes(const std::string &s) -> std::span<const std::byte> {
 // ===========================================================================
 // Container adapters — normalize each container's API for generic benchmarks.
 // ===========================================================================
-
-struct BTreeAdapter {
-  using key_type = std::string;
-  using map_type = bytecask::PersistentBTree<bytecask::KeyDirEntry>;
-  using transient_type = bytecask::TransientBTree<bytecask::KeyDirEntry>;
-
-  static auto make_keys(const std::vector<std::string> &strs)
-      -> std::vector<key_type> {
-    return strs;
-  }
-
-  static auto build(const std::vector<key_type> &keys) -> map_type {
-    auto t = map_type{};
-    for (std::size_t i = 0; i < keys.size(); ++i)
-      t = t.set(to_bytes(keys[i]), bytecask::KeyDirEntry::make(i, 0, 0, 0));
-    return t;
-  }
-
-  static auto transient_build(const std::vector<key_type> &keys) -> map_type {
-    auto tr = map_type{}.transient();
-    for (std::size_t i = 0; i < keys.size(); ++i)
-      tr.set(to_bytes(keys[i]), bytecask::KeyDirEntry::make(i, 0, 0, 0));
-    return std::move(tr).persistent();
-  }
-
-  static auto get(const map_type &m, const key_type &k) {
-    return m.get(to_bytes(k));
-  }
-
-  static auto lower_bound(const map_type &m, const key_type &k) {
-    return m.lower_bound(to_bytes(k));
-  }
-
-  static auto iterate_sum(const map_type &m) -> std::uint64_t {
-    std::uint64_t sum = 0;
-    for (auto it = m.begin(); it != m.end(); ++it) {
-      auto [k, v] = *it;
-      sum += v.sequence();
-    }
-    return sum;
-  }
-
-  static auto iterate_reverse_sum(const map_type &m) -> std::uint64_t {
-    std::uint64_t sum = 0;
-    for (auto it = m.rbegin(); it != m.rend(); ++it) {
-      auto [k, v] = *it;
-      sum += v.sequence();
-    }
-    return sum;
-  }
-
-  static auto upper_bound(const map_type &m, const key_type &k) {
-    return m.upper_bound(to_bytes(k));
-  }
-
-  static auto build_transient(const std::vector<key_type> &keys)
-      -> transient_type {
-    auto tr = map_type{}.transient();
-    for (std::size_t i = 0; i < keys.size(); ++i)
-      tr.set(to_bytes(keys[i]), bytecask::KeyDirEntry::make(i, 0, 0, 0));
-    return tr;
-  }
-
-  static auto transient_get(const transient_type &tr, const key_type &k) {
-    return tr.get(to_bytes(k));
-  }
-
-  static auto transient_update(const map_type &base,
-                               const std::vector<key_type> &keys) -> map_type {
-    auto tr = base.transient();
-    for (std::size_t i = 0; i < keys.size(); ++i)
-      tr.set(to_bytes(keys[i]),
-             bytecask::KeyDirEntry::make(i + 1, 0, 0, 0));
-    return std::move(tr).persistent();
-  }
-
-  static void transient_set(transient_type &tr, const key_type &k,
-                            std::size_t i) {
-    tr.set(to_bytes(k), bytecask::KeyDirEntry::make(i, 0, 0, 0));
-  }
-};
 
 // The blind-leaf tree (docs/blind_leaf_btree_design.md) with a resolver that
 // does no I/O: keys are interned in a vector before the timed region and a
@@ -515,24 +434,6 @@ BENCHMARK(BM_LowerBoundBinary<StdMapAdapter>) ->Name("StdMap/LowerBoundBinary") 
 BENCHMARK(BM_IterateBinary<StdMapAdapter>)    ->Name("StdMap/IterateBinary")    ITER_SIZES;
 BENCHMARK(BM_ReverseIterate<StdMapAdapter>)   ->Name("StdMap/ReverseIterate")   ITER_SIZES;
 BENCHMARK(BM_PrefixedMemory<StdMapAdapter>)   ->Name("StdMap/PrefixedMemory")   SIZES;
-
-// Keyed B+ tree
-BENCHMARK(BM_Build<BTreeAdapter>)         ->Name("BTree/PersistentSet")        SIZES;
-BENCHMARK(BM_TransientBuild<BTreeAdapter>)->Name("BTree/TransientSet")         SIZES;
-BENCHMARK(BM_TransientBuildPrefixed<BTreeAdapter>)->Name("BTree/TransientSetPrefixed") SIZES;
-BENCHMARK(BM_TransientUpdate<BTreeAdapter>)->Name("BTree/TransientUpdate")      SIZES;
-BENCHMARK(BM_TransientInsertBatch<BTreeAdapter>)->Name("BTree/TransientInsertBatch") SIZES;
-BENCHMARK(BM_MemoryFootprint<BTreeAdapter>)->Name("BTree/Memory")  SIZES;
-BENCHMARK(BM_Get<BTreeAdapter>)           ->Name("BTree/Get")            SIZES;
-BENCHMARK(BM_GetAbsent<BTreeAdapter>)     ->Name("BTree/GetAbsent")      SIZES;
-BENCHMARK(BM_TransientGet<BTreeAdapter>)  ->Name("BTree/TransientGet")   SIZES;
-BENCHMARK(BM_Iterate<BTreeAdapter>)       ->Name("BTree/Iterate")        ITER_SIZES;
-BENCHMARK(BM_LowerBound<BTreeAdapter>)    ->Name("BTree/LowerBound")     SIZES;
-BENCHMARK(BM_UpperBound<BTreeAdapter>)    ->Name("BTree/UpperBound")     SIZES;
-BENCHMARK(BM_LowerBoundBinary<BTreeAdapter>) ->Name("BTree/LowerBoundBinary") SIZES;
-BENCHMARK(BM_IterateBinary<BTreeAdapter>)    ->Name("BTree/IterateBinary")    ITER_SIZES;
-BENCHMARK(BM_ReverseIterate<BTreeAdapter>)->Name("BTree/ReverseIterate") ITER_SIZES;
-BENCHMARK(BM_PrefixedMemory<BTreeAdapter>)   ->Name("BTree/PrefixedMemory")  SIZES;
 
 // Blind-leaf tree. The number is the leaf allocation in bytes (a jemalloc
 // size class): 640 = 48 entries, 1024 = 80 (the engine's), 1280 = 101,

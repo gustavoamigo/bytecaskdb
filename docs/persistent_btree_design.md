@@ -3,8 +3,11 @@
 Status: **implemented; the engine's default key directory from 2026-09-18
 until the blind-leaf variant replaced it** (`docs/blind_leaf_btree_design.md`,
 2026-09-24). The inner nodes, path copying, `BuildSession` and reclamation
-below are what the blind tree builds on; the keyed tree described here
-remains selectable with `BYTECASK_KEYDIR=btree`. See
+below are what the blind tree builds on, in `bytecaskdb/btree_core.cppm`.
+The keyed leaves, the tree over them and its recovery have been removed;
+[`62832d9`](https://github.com/gustavoamigo/bytecaskdb/tree/62832d9ab1f3992e994699493f6796282b23880b)
+is the last commit that has them. References to them below, and to
+`bytecaskdb/btree.cppm`, describe the tree as it was. See
 [Implementation notes](#implementation-notes-first-version) for what was
 built, what differs from the design below, and what was measured.
 Date: 2026-09-17 (design), 2026-09-17 (first version), 2026-09-18 (made default)

@@ -1,14 +1,20 @@
 // SPDX-License-Identifier: MIT
 // Copyright (c) 2026 Gustavo Amigo
 //
-// ByteCaskDB — persistent B+ tree with byte-string keys.
+// ByteCaskDB — the B+ tree core under the key directory's blind leaves.
 //
-// One node shape: a slotted page with a shared key prefix, a sorted slot
-// array (key head in the high half, entry offset in the low half) and an
-// entry heap growing down from the end. A leaf entry is V + key suffix; an
-// inner entry is Node* + separator suffix. Versions share structure by path
-// copying; a transient edits the nodes it created in place; node lifetime
-// belongs to VersionChain. See docs/persistent_btree_design.md.
+// Inner nodes, path copying, bulk building and node memory; the leaves, and
+// the tree a caller sees, are blind_btree.cppm's. An inner node is a slotted
+// page of separators with a shared prefix, a sorted slot array (separator
+// head in the high half, entry offset in the low half) and an entry heap
+// growing down from the end; an entry is a child pointer + separator suffix.
+// Versions share structure by path copying; a transient edits the nodes it
+// created in place; node lifetime belongs to VersionChain. See
+// docs/persistent_btree_design.md.
+//
+// V, throughout, is what a leaf holds for a key. The code here never reads
+// one: it keeps one tree's accounting apart from another's, and carries the
+// value a write displaced.
 
 module;
 #include <algorithm>
@@ -34,13 +40,13 @@ module;
 #include <utility>
 #include <vector>
 
-export module bytecask.btree;
+export module bytecask.btree_core;
 import bytecask.version_chain;
 
 namespace bytecask {
 
-// Every node of either tree, leaf or inner, and the one size NodePool
-// recycles. A node made larger to hold a long key is the exception. Chosen
+// Every node, leaf or inner, and the one size NodePool recycles. An inner
+// node made larger to hold a long separator is the exception. Chosen
 // over 4 KiB inner nodes for the write path: see "Node size" in
 // docs/persistent_btree_design.md.
 export inline constexpr std::size_t kBTreeNodeBytes = 1024;
@@ -56,18 +62,9 @@ export struct BTreeStats {
   std::size_t capacity_bytes{0};  // sum of node capacities
   std::size_t used_bytes{0};      // capacity minus free space
   std::size_t dead_bytes{0};      // erased entries not yet compacted
-  std::size_t leaf_prefix_bytes{0}; // sum over leaves of prefix_len
-  std::size_t leaf_suffix_bytes{0}; // sum over leaf entries of suffix length
   std::size_t height{0};
   std::vector<std::uint32_t> leaf_counts; // entries per leaf, in visit order
-  std::vector<std::uint32_t> leaf_prefix_lens;
-  std::vector<std::uint32_t> leaf_free_bytes;
 };
-
-export template <typename V> class PersistentBTree;
-export template <typename V> class TransientBTree;
-export template <typename V, bool WithKey> class BasicBTreeIterator;
-export template <typename V, bool WithKey> class BasicReverseBTreeIterator;
 
 namespace btree_detail {
 
@@ -98,10 +95,6 @@ template <typename V> void account_alloc() noexcept {}
 template <typename V> void account_free() noexcept {}
 template <typename V> void account_retired(std::int64_t) noexcept {}
 #endif
-
-// Test-only: how many splits each rule decided (outlier-last, outlier-first,
-// sequential-ascending, sequential-descending, balanced).
-export inline std::atomic<std::uint64_t> split_rule_counts[5]{};
 
 // Test-only: the structural changes a write can make to a tree, and how
 // many times writes began each. A fault sweep over a tree reads them to
@@ -367,7 +360,7 @@ export inline auto common_prefix_length(Bytes a, Bytes b) noexcept
 // First four suffix bytes as a big-endian integer, zero-padded. For two
 // suffixes, head(a) < head(b) implies a < b and head(a) > head(b) implies
 // a > b; equal heads decide nothing.
-inline auto head_of(Bytes suffix) noexcept -> std::uint32_t {
+export inline auto head_of(Bytes suffix) noexcept -> std::uint32_t {
   std::uint32_t h = 0;
   if (suffix.size() >= 4) {
     std::memcpy(&h, suffix.data(), 4);
@@ -383,7 +376,7 @@ inline auto head_of(Bytes suffix) noexcept -> std::uint32_t {
     return h;
 }
 
-// A full key as two pieces — a node prefix and an entry suffix, or a flat
+// A key or separator as two pieces — a node prefix and an entry suffix, or a flat
 // key and nothing — so keys are compared and copied without concatenation.
 struct KeyParts {
   Bytes a;
@@ -419,13 +412,15 @@ inline auto common_prefix_length(const KeyParts &x,
 }
 
 // ---------------------------------------------------------------------------
-// Node<V> — the header of every node; the rest of the allocation follows it.
+// Node<V> — the header of every node, and the slotted page an inner node is.
+// A leaf has the same header; what follows it is blind_btree.cppm's business,
+// and nothing below the header's accessors applies to one.
 //
 //   [header 40][hints 64][prefix bytes][slots: count × u64 ->] ...free... [<- entries]
 //
 //   slot   = head << 32 | off        off: distance from the node end to the
 //                                    entry start (a multiple of kAlign)
-//   entry  = [payload][u16 len][suffix bytes]   payload: V (leaf) or Node*
+//   entry  = [Node *child][u16 len][suffix bytes]
 //
 // Nodes are immutable once their version is published; only the session
 // whose tag they carry writes to them.
@@ -441,15 +436,14 @@ export template <typename V> struct Node {
   std::uint32_t heap_floor{0}; // distance from the node end to the lowest entry
   std::uint32_t dead_bytes{0}; // erased entries still occupying the heap
   std::uint32_t count{0};      // entries
-  std::uint16_t prefix_len{0}; // bytes every key in the node shares
+  std::uint16_t prefix_len{0}; // bytes every separator in the node shares
   static constexpr std::uint16_t kNoLastPos = 0xFFFF;
   static constexpr std::uint32_t kHints = 16;
   static constexpr std::uint32_t kHintMinCount = 2 * (kHints + 1);
 
   std::uint16_t last_pos{kNoLastPos}; // where the last in-place insert went
   std::uint8_t is_leaf{1};
-  // The header ends here: 40 bytes, shared with every node shape built on
-  // it (blind_btree.cppm's leaves). What follows is the slotted page's.
+  // The header ends here: 40 bytes. What follows is the slotted page's.
   //
   // hints: heads sampled every count/(kHints+1) slots, stored right after the
   // header. A search scans the hints (64 bytes) to find the run of slots that
@@ -457,8 +451,9 @@ export template <typename V> struct Node {
   // array.
   static constexpr std::size_t kHintBytes = kHints * sizeof(std::uint32_t);
 
-  static constexpr std::size_t kAlign =
-      std::max({alignof(V), alignof(void *), std::size_t{8}});
+  static constexpr std::size_t kAlign = 8;
+  static_assert(alignof(Node *) <= kAlign);
+  static constexpr std::size_t kChildBytes = sizeof(Node *);
   static constexpr std::size_t kLenBytes = 2;
   static constexpr std::size_t kSlotBytes = 8;
 
@@ -474,12 +469,9 @@ export template <typename V> struct Node {
       -> std::size_t {
     return align_up(prefix_offset() + prefix, kSlotBytes);
   }
-  [[nodiscard]] static auto payload_size(bool leaf) noexcept -> std::size_t {
-    return leaf ? sizeof(V) : sizeof(Node *);
-  }
-  [[nodiscard]] static auto entry_size(bool leaf, std::size_t len) noexcept
+  [[nodiscard]] static auto entry_size(std::size_t len) noexcept
       -> std::size_t {
-    return align_up(payload_size(leaf) + kLenBytes + len, kAlign);
+    return align_up(kChildBytes + kLenBytes + len, kAlign);
   }
 
   // Allocates a node of at least `min_capacity` bytes with `prefix` stored
@@ -525,16 +517,10 @@ export template <typename V> struct Node {
 #endif
   }
 
-  // Frees one node and, for a leaf, the values it holds. Children are not
-  // touched: their lifetime is the chain's business.
+  // Frees one node. Children are not touched: their lifetime is the chain's
+  // business.
   static void destroy(Node *n) noexcept {
     expect_live(n);
-    if constexpr (!std::is_trivially_destructible_v<V>) {
-      if (n->is_leaf) {
-        for (std::uint32_t i = 0; i < n->count; ++i)
-          std::destroy_at(n->template payload<V>(i));
-      }
-    }
     const std::size_t capacity = n->capacity;
     n->~Node();
     NodePool::give(static_cast<void *>(n), capacity);
@@ -580,38 +566,30 @@ export template <typename V> struct Node {
   [[nodiscard]] auto entry_len(const std::byte *e) const noexcept
       -> std::size_t {
     std::uint16_t len = 0;
-    std::memcpy(&len, e + payload_size(is_leaf), kLenBytes);
+    std::memcpy(&len, e + kChildBytes, kLenBytes);
     return len;
   }
   [[nodiscard]] auto suffix(std::uint32_t i) const noexcept -> Bytes {
     const auto *e = entry(i);
-    return {e + payload_size(is_leaf) + kLenBytes, entry_len(e)};
+    return {e + kChildBytes + kLenBytes, entry_len(e)};
   }
   [[nodiscard]] auto key(std::uint32_t i) const noexcept -> KeyParts {
     return {prefix(), suffix(i)};
   }
-  template <typename P>
-  [[nodiscard]] auto payload(std::uint32_t i) noexcept -> P * {
-    return std::launder(as_ptr<P>(entry(i)));
-  }
-  template <typename P>
-  [[nodiscard]] auto payload(std::uint32_t i) const noexcept -> const P * {
-    return std::launder(as_ptr<P>(entry(i)));
-  }
-  [[nodiscard]] auto payload_raw(std::uint32_t i) const noexcept
-      -> const std::byte * {
-    return entry(i);
+  // The child to the right of separator i.
+  [[nodiscard]] auto entry_child(std::uint32_t i) const noexcept -> Node * {
+    return *std::launder(as_ptr<Node *>(entry(i)));
   }
 
   // Children of an inner node: first_child, then one per entry.
   [[nodiscard]] auto child(std::uint32_t i) const noexcept -> Node * {
-    return i == 0 ? first_child : *payload<Node *>(i - 1);
+    return i == 0 ? first_child : entry_child(i - 1);
   }
   void set_child(std::uint32_t i, Node *c) noexcept {
     if (i == 0)
       first_child = c;
     else
-      *payload<Node *>(i - 1) = c;
+      *std::launder(as_ptr<Node *>(entry(i - 1))) = c;
   }
 
   [[nodiscard]] auto free_bytes() const noexcept -> std::size_t {
@@ -630,7 +608,7 @@ export template <typename V> struct Node {
     bool exact;
   };
 
-  // Position of the first entry whose full key is >= `key`, and whether it
+  // Position of the first entry whose full separator is >= `key`, and whether it
   // is equal. A key outside the node prefix sorts before or after every
   // entry, so idx is 0 or count.
   [[nodiscard]] auto search(Bytes key) const noexcept -> Pos {
@@ -676,24 +654,27 @@ export template <typename V> struct Node {
 
   // Writes an entry into the heap and its slot at `pos`. The caller checked
   // that entry_size + kSlotBytes fits in free_bytes().
-  template <typename P>
-  void insert_entry(std::uint32_t pos, Bytes suf, const P &payload_src) {
-    const auto size = entry_size(is_leaf, suf.size());
+  void insert_entry(std::uint32_t pos, Bytes suf, Node *right) noexcept {
+    const auto size = entry_size(suf.size());
     const auto off = heap_floor + size;
     heap_floor = static_cast<std::uint32_t>(off);
     auto *e = bytes() + capacity - off;
-    std::construct_at(as_ptr<P>(e), payload_src);
-    const auto len = static_cast<std::uint16_t>(suf.size());
-    std::memcpy(e + payload_size(is_leaf), &len, kLenBytes);
+    write_entry(e, right, suf.size());
     if (!suf.empty())
-      std::memcpy(e + payload_size(is_leaf) + kLenBytes, suf.data(),
-                  suf.size());
+      std::memcpy(e + kChildBytes + kLenBytes, suf.data(), suf.size());
     auto *s = slots();
     std::memmove(s + pos + 1, s + pos, (count - pos) * kSlotBytes);
     s[pos] = (std::uint64_t{head_of(suf)} << 32) | off;
     ++count;
     last_pos = pos < kNoLastPos ? static_cast<std::uint16_t>(pos) : kNoLastPos;
     update_hints();
+  }
+
+  // An entry's child and suffix length; the suffix bytes are the caller's.
+  static void write_entry(std::byte *e, Node *child, std::size_t len) noexcept {
+    std::construct_at(as_ptr<Node *>(e), child);
+    const auto len16 = static_cast<std::uint16_t>(len);
+    std::memcpy(e + kChildBytes, &len16, kLenBytes);
   }
 
   // Rebuilds the hints from the slot array. O(kHints); called after every
@@ -709,13 +690,7 @@ export template <typename V> struct Node {
   }
 
   void remove_entry(std::uint32_t pos) noexcept {
-    auto *e = entry(pos);
-    if constexpr (!std::is_trivially_destructible_v<V>) {
-      if (is_leaf)
-        std::destroy_at(std::launder(as_ptr<V>(e)));
-    }
-    dead_bytes +=
-        static_cast<std::uint32_t>(entry_size(is_leaf, entry_len(e)));
+    dead_bytes += static_cast<std::uint32_t>(entry_size(entry_len(entry(pos))));
     auto *s = slots();
     std::memmove(s + pos, s + pos + 1, (count - pos - 1) * kSlotBytes);
     --count;
@@ -728,7 +703,7 @@ export template <typename V> struct Node {
       return;
     f(first_child);
     for (std::uint32_t i = 0; i < count; ++i)
-      f(*payload<Node *>(i));
+      f(entry_child(i));
   }
 };
 
@@ -750,20 +725,6 @@ export template <typename V> struct ChainTraits {
   }
 };
 
-// Lookup shared by the persistent and transient trees. Raw pointers: the
-// caller's handle or session keeps the nodes alive.
-template <typename V>
-auto find_ptr(const Node<V> *cur, Bytes key) noexcept -> const V * {
-  while (cur) {
-    if (cur->is_leaf) {
-      const auto p = cur->search(key);
-      return p.exact ? cur->template payload<V>(p.idx) : nullptr;
-    }
-    cur = cur->child(cur->child_index(key));
-  }
-  return nullptr;
-}
-
 // ---------------------------------------------------------------------------
 // BuildSession<V> — one build of a new version from a base.
 //
@@ -773,8 +734,9 @@ auto find_ptr(const Node<V> *cur, Bytes key) noexcept -> const V * {
 // node is copied and the original retired. The three places a node becomes
 // garbage — superseded by a copy, replaced by a rebuild or split, or never
 // published — all go through discard(). Every write goes through write(),
-// which alone moves the root and frees what a write replaced. Used by one
-// thread at a time.
+// which alone moves the root and frees what a write replaced. A leaf's own
+// change is the derived session's (blind_btree.cppm): it hands a leaf step to
+// the descents below. Used by one thread at a time.
 // ---------------------------------------------------------------------------
 export template <typename V> class BuildSession {
 public:
@@ -830,7 +792,6 @@ public:
   [[nodiscard]] auto retired_list() noexcept -> std::vector<N *> & {
     return retired_;
   }
-  [[nodiscard]] auto separator() const noexcept -> Bytes { return sep_; }
   [[nodiscard]] auto take_displaced() noexcept -> std::optional<V> {
     return std::exchange(displaced_, std::nullopt);
   }
@@ -875,42 +836,7 @@ public:
     account_retired<V>(1);
   }
 
-  // Insert or replace into the tree under `root`. `should_replace(existing,
-  // incoming)` is asked on an existing key; a refused replacement changes
-  // nothing. The displaced value, if any, is kept for take_displaced().
-  template <typename Pred>
-  auto upsert(N *&root, Bytes key, const V &val, Pred &&should_replace)
-      -> Result {
-    return write(root, [&]() -> Result {
-      displaced_.reset();
-      if (!root) {
-        auto *leaf = pack(
-            true, 1,
-            [&](std::uint32_t) {
-              return Item{KeyParts{key, {}}, payload_bytes_of(val)};
-            },
-            0);
-        return {leaf, nullptr, true, true};
-      }
-      auto leaf_step = [&](N *leaf) {
-        return upsert_leaf(leaf, key, val, should_replace);
-      };
-      return descend_upsert(root, key, leaf_step);
-    });
-  }
-
-  auto erase(N *&root, Bytes key) -> Result {
-    return write(root, [&]() -> Result {
-      if (!root)
-        return {nullptr, nullptr, false, false};
-      auto leaf_step = [&](N *leaf) { return erase_leaf(leaf, key); };
-      return descend_erase(root, key, leaf_step);
-    });
-  }
-
-  // Everything below is shared with trees whose leaves have another layout
-  // (blind_btree.cppm): they route through the same inner nodes and supply
-  // their own leaf step to the descent.
+  // Everything below is for the session that supplies the leaf steps.
 protected:
   // Marks a replaced node during discard_all(). No session or node takes it:
   // tags count up from 1, and 0 is a node's default and a finished session's.
@@ -974,31 +900,24 @@ protected:
   // A fresh root over two halves of a split root.
   [[nodiscard]] auto make_root(N *left, N *right) -> N * {
     auto *root = pack(
-        false, 1,
-        [&](std::uint32_t) {
-          return Item{KeyParts{sep_, {}}, payload_bytes_of(right)};
-        },
-        0);
+        1, [&](std::uint32_t) { return Item{KeyParts{sep_, {}}, right}; }, 0);
     root->first_child = left;
     return root;
   }
 
-  // One logical entry for pack(): its full key and where its payload is.
+  // One logical entry for pack(): its full separator and the child to the
+  // right of it.
   struct Item {
     KeyParts key;
-    const std::byte *payload;
+    N *child;
   };
-  template <typename P>
-  static auto payload_bytes_of(const P &p) noexcept -> const std::byte * {
-    return static_cast<const std::byte *>(static_cast<const void *>(&p));
-  }
 
-  // Builds a node from `n_items` logical entries, in order, with `prefix`
-  // bytes of every key stored once. Capacity is the node size for the kind,
-  // or more when the entries need it.
+  // Builds an inner node from `n_items` logical entries, in order, with
+  // `prefix` bytes of every separator stored once. Capacity is the node
+  // size, or more when the entries need it.
   template <typename ItemFn>
-  [[nodiscard]] auto pack(bool leaf, std::uint32_t n_items, ItemFn &&item,
-                          std::size_t prefix) -> N * {
+  [[nodiscard]] auto pack(std::uint32_t n_items, ItemFn &&item, std::size_t prefix)
+      -> N * {
     // An inner node emptied down to its first child keeps no entry to take
     // a prefix from, so a rebuild of it — own() compacting it, or place()
     // shrinking its prefix — must not read one: item(0) does not exist.
@@ -1006,7 +925,7 @@ protected:
       prefix = 0;
     std::size_t heap = 0;
     for (std::uint32_t i = 0; i < n_items; ++i)
-      heap += N::entry_size(leaf, item(i).key.size() - prefix);
+      heap += N::entry_size(item(i).key.size() - prefix);
     const auto top = N::slots_offset_for(prefix) + n_items * N::kSlotBytes;
     std::vector<std::byte> prefix_buf;
     Bytes prefix_bytes;
@@ -1021,23 +940,18 @@ protected:
         prefix_bytes = prefix_buf;
       }
     }
-    auto *n = N::allocate(std::max(kBTreeNodeBytes, top + heap), leaf,
-                          tag_, prefix_bytes);
+    auto *n = N::allocate(std::max(kBTreeNodeBytes, top + heap), false, tag_,
+                          prefix_bytes);
     auto *s = n->slots();
     for (std::uint32_t i = 0; i < n_items; ++i) {
       const auto it = item(i);
       const auto len = it.key.size() - prefix;
-      const auto size = N::entry_size(leaf, len);
+      const auto size = N::entry_size(len);
       const auto off = n->heap_floor + size;
       n->heap_floor = static_cast<std::uint32_t>(off);
       auto *e = n->bytes() + n->capacity - off;
-      if (leaf)
-        std::construct_at(as_ptr<V>(e), *std::launder(as_ptr<V>(it.payload)));
-      else
-        std::memcpy(e, it.payload, sizeof(N *));
-      const auto len16 = static_cast<std::uint16_t>(len);
-      std::memcpy(e + N::payload_size(leaf), &len16, N::kLenBytes);
-      auto *suf = e + N::payload_size(leaf) + N::kLenBytes;
+      N::write_entry(e, it.child, len);
+      auto *suf = e + N::kChildBytes + N::kLenBytes;
       it.key.copy_tail(prefix, suf);
       s[i] = (std::uint64_t{head_of({suf, len})} << 32) | off;
     }
@@ -1046,35 +960,32 @@ protected:
     return n;
   }
 
-  // A compacted copy of `node` with `prefix` bytes shared; the original is
+  // A compacted copy of the inner node `node` with `prefix` bytes shared; the original is
   // discarded. The one function behind cloning a foreign node, compacting
   // an owned one and changing a node's prefix.
   [[nodiscard]] auto rebuild(N *node, std::size_t prefix) -> N * {
-    if constexpr (std::is_trivially_copyable_v<V>) {
-      if (prefix == node->prefix_len && node->dead_bytes == 0) {
-        // Same layout: the slot array and the heap are position-independent
-        // within a node of the same capacity, so two memcpys clone it.
-        auto *fresh = N::allocate(node->capacity, node->is_leaf != 0, tag_,
-                                  node->prefix());
-        const auto slots_off = N::slots_offset_for(node->prefix_len);
-        std::memcpy(fresh->bytes() + slots_off, node->bytes() + slots_off,
-                    node->count * N::kSlotBytes);
-        std::memcpy(fresh->bytes() + node->capacity - node->heap_floor,
-                    node->bytes() + node->capacity - node->heap_floor,
-                    node->heap_floor);
-        fresh->count = node->count;
-        fresh->heap_floor = node->heap_floor;
-        fresh->first_child = node->first_child;
-        fresh->last_pos = node->last_pos;
-        std::memcpy(fresh->hints(), node->hints(), N::kHintBytes);
-        discard(node);
-        return fresh;
-      }
+    if (prefix == node->prefix_len && node->dead_bytes == 0) {
+      // Same layout: the slot array and the heap are position-independent
+      // within a node of the same capacity, so two memcpys clone it.
+      auto *fresh = N::allocate(node->capacity, false, tag_, node->prefix());
+      const auto slots_off = N::slots_offset_for(node->prefix_len);
+      std::memcpy(fresh->bytes() + slots_off, node->bytes() + slots_off,
+                  node->count * N::kSlotBytes);
+      std::memcpy(fresh->bytes() + node->capacity - node->heap_floor,
+                  node->bytes() + node->capacity - node->heap_floor,
+                  node->heap_floor);
+      fresh->count = node->count;
+      fresh->heap_floor = node->heap_floor;
+      fresh->first_child = node->first_child;
+      fresh->last_pos = node->last_pos;
+      std::memcpy(fresh->hints(), node->hints(), N::kHintBytes);
+      discard(node);
+      return fresh;
     }
     auto *fresh = pack(
-        node->is_leaf != 0, node->count,
+        node->count,
         [node](std::uint32_t i) {
-          return Item{node->key(i), node->payload_raw(i)};
+          return Item{node->key(i), node->entry_child(i)};
         },
         prefix);
     fresh->first_child = node->first_child;
@@ -1108,35 +1019,34 @@ protected:
     return 0;
   }
 
-  // Inserts (key, payload) at entry position `pos` of `node`, which may be
-  // foreign. Shrinks the prefix, compacts, or splits as needed.
-  template <typename P>
-  auto place(N *node, std::uint32_t pos, Bytes key, const P &payload)
-      -> Result {
-    const auto cpl = common_prefix_length(node->prefix(), key);
+  // Inserts (key, child) at entry position `pos` of the inner node `node`,
+  // which the session owns. Shrinks the prefix, compacts, or splits as needed.
+  auto place(N *node, std::uint32_t pos, Bytes key, N *child) -> Result {
+    assert(owns(node));
+    // A node emptied down to its first child shares nothing: a rebuild below
+    // would drop its prefix (pack) after `suf` had been cut to it, and store
+    // the separator without its first bytes.
+    const auto cpl =
+        node->count == 0 ? 0 : common_prefix_length(node->prefix(), key);
     if (cpl < node->prefix_len) {
       note_transition(Transition::kPrefixRebuild);
       node = rebuild(node, cpl);
     }
     const auto suf = key.subspan(node->prefix_len);
-    const bool leaf = node->is_leaf != 0;
-    const auto need = N::entry_size(leaf, suf.size()) + N::kSlotBytes;
+    const auto need = N::entry_size(suf.size()) + N::kSlotBytes;
     // A compacting rebuild sizes its node to max(kBTreeNodeBytes, contents), not
     // to the capacity it replaces: a node grown for one oversized key
     // shrinks back once that key has company or dead bytes. Both checks
     // below measure against what the rebuild will produce, or insert_entry
     // writes past the end of the node.
     if (node->free_bytes() >= need) {
-      node = own(node);  // a foreign node with dead bytes is compacted here
-      if (node->free_bytes() >= need) {
-        node->insert_entry(pos, suf, payload);
-        return {node, nullptr, true, true};
-      }
+      node->insert_entry(pos, suf, child);
+      return {node, nullptr, true, true};
     }
     if (node->packed_bytes(node->prefix_len) + need <= kBTreeNodeBytes) {
       note_transition(Transition::kCompaction);
       node = rebuild(node, node->prefix_len);
-      node->insert_entry(pos, suf, payload);
+      node->insert_entry(pos, suf, child);
       return {node, nullptr, true, true};
     }
     if (node->count == 0) {
@@ -1145,39 +1055,29 @@ protected:
       // needs it" case, and such a node holds exactly that entry. pack()
       // sizes a node to its contents, so build it directly; falling through
       // to split() would ask for a split index in [1, 0].
-      const auto *payload_bytes = payload_bytes_of(payload);
       auto *fresh = pack(
-          leaf, 1,
-          [&](std::uint32_t) { return Item{KeyParts{key, {}}, payload_bytes}; },
-          0);
+          1, [&](std::uint32_t) { return Item{KeyParts{key, {}}, child}; }, 0);
       fresh->first_child = node->first_child;
       discard(node);
       return {fresh, nullptr, true, true};
     }
-    return split(node, pos, key, payload);
+    return split(node, pos, key, child);
   }
 
-  // Splits `node` plus the new entry into two nodes. A leaf keeps every
-  // entry and hands up a truncated copy of the right half's first key; an
-  // inner node hands up one separator whole, and its child becomes the
-  // right half's first child. `key` may alias sep_: it is consumed before
-  // sep_ is rewritten.
-  template <typename P>
-  auto split(N *node, std::uint32_t pos, Bytes key, const P &payload)
-      -> Result {
-    const bool leaf = node->is_leaf != 0;
-    note_transition(leaf ? Transition::kLeafSplit : Transition::kInnerSplit);
+  // Splits the inner node `node` plus the new entry into two nodes. One
+  // separator goes up whole, and its child becomes the right half's first
+  // child. `key` may alias sep_: it is consumed before sep_ is rewritten.
+  auto split(N *node, std::uint32_t pos, Bytes key, N *child) -> Result {
+    note_transition(Transition::kInnerSplit);
     const auto total = static_cast<std::uint32_t>(node->count + 1);
-    const auto *payload_bytes = payload_bytes_of(payload);
     auto item = [&](std::uint32_t i) -> Item {
       if (i < pos)
-        return {node->key(i), node->payload_raw(i)};
+        return {node->key(i), node->entry_child(i)};
       if (i == pos)
-        return {KeyParts{key, {}}, payload_bytes};
-      return {node->key(i - 1), node->payload_raw(i - 1)};
+        return {KeyParts{key, {}}, child};
+      return {node->key(i - 1), node->entry_child(i - 1)};
     };
-    // Split index: for a leaf, the first entry of the right half; for an
-    // inner node, the separator pushed up. In order of preference:
+    // Split index: the separator pushed up. In order of preference:
     //   1. an entry at either end that alone shortens the node prefix by
     //      8 bytes or more is split off on its own — a boundary between two
     //      key families otherwise keeps the whole node at that short prefix;
@@ -1186,20 +1086,16 @@ protected:
     //      (the previous in-place insert into this node tells);
     //   3. otherwise balanced by bytes.
     std::uint32_t m = 0;
-    std::size_t rule = 4;
     const auto p_all = common_prefix_length(item(0).key, item(total - 1).key);
     if (total >= 3 &&
         common_prefix_length(item(0).key, item(total - 2).key) >= p_all + 8) {
       m = total - 1;
-      rule = 0;
     } else if (total >= 3 &&
                common_prefix_length(item(1).key, item(total - 1).key) >=
                    p_all + 8) {
       m = 1;
-      rule = 1;
     } else if (node->last_pos != N::kNoLastPos && pos == node->last_pos + 1u) {
       m = pos; // ascending stream: the new entry starts the right node
-      rule = 2;
       // Entries after the insert point that share far less with the new
       // key than its predecessor does are another key family: give them a
       // node of their own instead of carrying them along with the stream,
@@ -1215,53 +1111,27 @@ protected:
       }
     } else if (pos == 0 && node->last_pos == 0) {
       m = 1; // descending stream: the new entry ends the left node
-      rule = 3;
     } else {
       std::size_t sum = 0;
       for (std::uint32_t i = 0; i < total; ++i)
-        sum += N::entry_size(leaf, item(i).key.size()) + N::kSlotBytes;
+        sum += N::entry_size(item(i).key.size()) + N::kSlotBytes;
       std::size_t acc = 0;
       for (m = 0; m < total; ++m) {
-        acc += N::entry_size(leaf, item(m).key.size()) + N::kSlotBytes;
+        acc += N::entry_size(item(m).key.size()) + N::kSlotBytes;
         if (acc >= sum / 2)
           break;
       }
     }
     m = std::clamp<std::uint32_t>(m, 1, total - 1);
-#ifdef BYTECASK_TESTING
-    split_rule_counts[rule].fetch_add(1, std::memory_order_relaxed);
-#else
-    (void)rule;
-#endif
-    N *left = nullptr;
-    N *right = nullptr;
-    if (leaf) {
-      left = pack(true, m, item, prefix_for(item, 0, m, total));
-      auto right_item = [&](std::uint32_t i) { return item(i + m); };
-      right = pack(true, total - m, right_item,
-                   prefix_for(item, m, total, total));
-      // Shortest separator above every left key and at most the right's
-      // first key: the right's first key cut after the first byte that
-      // differs from the left's last.
-      const auto cut = common_prefix_length(item(m - 1).key, item(m).key) + 1;
-      const auto first_right = item(m).key;
-      sep_.resize(first_right.size());
-      first_right.copy_tail(0, sep_.data());
-      sep_.resize(std::min(cut, first_right.size()));
-    } else {
-      left = pack(false, m, item, prefix_for(item, 0, m, total));
-      left->first_child = node->first_child;
-      auto right_item = [&](std::uint32_t i) { return item(i + m + 1); };
-      const auto n_right = total - m - 1;
-      right = pack(false, n_right, right_item,
-                   prefix_for(item, m + 1, total, total));
-      N *mid_child = nullptr;
-      std::memcpy(&mid_child, item(m).payload, sizeof(N *));
-      right->first_child = mid_child;
-      const auto mid = item(m).key;
-      sep_.resize(mid.size());
-      mid.copy_tail(0, sep_.data());
-    }
+    auto *left = pack(m, item, prefix_for(item, 0, m, total));
+    left->first_child = node->first_child;
+    auto right_item = [&](std::uint32_t i) { return item(i + m + 1); };
+    auto *right = pack(total - m - 1, right_item,
+                       prefix_for(item, m + 1, total, total));
+    right->first_child = item(m).child;
+    const auto mid = item(m).key;
+    sep_.resize(mid.size());
+    mid.copy_tail(0, sep_.data());
     discard(node);
     return {left, right, true, true};
   }
@@ -1338,49 +1208,15 @@ protected:
     }
     return {n, nullptr, true, false};
   }
-
-private:
-  template <typename Pred>
-  auto upsert_leaf(N *node, Bytes key, const V &val, Pred &should_replace)
-      -> Result {
-    const auto p = node->search(key);
-    if (p.exact) {
-      auto *existing = node->template payload<V>(p.idx);
-      if (!should_replace(*existing, val))
-        return {node, nullptr, false, false};
-      auto *n = own(node);
-      auto *slot = n->template payload<V>(p.idx);
-      displaced_ = std::move(*slot);
-      std::destroy_at(slot);
-      std::construct_at(slot, val);
-      return {n, nullptr, true, false};
-    }
-    return place(node, p.idx, key, val);
-  }
-
-  auto erase_leaf(N *node, Bytes key) -> Result {
-    const auto p = node->search(key);
-    if (!p.exact)
-      return {node, nullptr, false, false};
-    auto *n = own(node);
-    n->remove_entry(p.idx);
-    if (n->count == 0) {
-      note_transition(Transition::kLeafEmptied);
-      discard(n);
-      return {nullptr, nullptr, true, false};
-    }
-    return {n, nullptr, true, false};
-  }
 };
-
 
 // ---------------------------------------------------------------------------
 // LeafRun<V> — the sealed leaves of one BulkLoader, in ascending key order.
 //
 // A loader over one slice of the key space hands its leaves over instead of
 // finishing a tree, so several loaders that ran in parallel over disjoint,
-// ordered slices can be stitched into one tree by BulkLoader::concat. Owns
-// the leaves until concat takes them: a run destroyed on an error path frees
+// ordered slices can be stitched into one tree by BulkLoader::concat_into.
+// Owns the leaves until that takes them: a run destroyed on an error path frees
 // them, so an abandoned parallel build leaks nothing.
 // ---------------------------------------------------------------------------
 export template <typename V> class LeafRun {
@@ -1433,27 +1269,19 @@ private:
 };
 
 // ---------------------------------------------------------------------------
-// BulkLoader<V> — builds a tree from entries appended in ascending key order.
-//
-// Leaves are filled to capacity and sealed, then the inner levels are built
-// bottom-up from the sealed children, so there is no descent, no split and no
-// path copy: each key is written exactly once. This is what a merge or a
-// recovery rebuild should use; `set()` in a loop pays a full descent per key
-// and splits a leaf every fanout inserts.
-//
-// The result starts its own lineage in the version chain. Keys must arrive
-// strictly ascending; the caller owns that (an ordered merge does).
+// BulkLoader<V> — builds the inner levels over leaves added in ascending key
+// order, bottom-up, so there is no descent, no split and no path copy. The
+// derived loader (BlindBulkLoader) fills and seals the leaves and hands each
+// to level 0. The result starts its own lineage in the version chain.
 // ---------------------------------------------------------------------------
 export template <typename V> class BulkLoader {
-public:
+protected:
   using N = Node<V>;
 
   BulkLoader() = default;
-  BulkLoader(const BulkLoader &) = delete;
-  auto operator=(const BulkLoader &) -> BulkLoader & = delete;
-  // A loader dropped before finish() or seal() — abandoned, or unwound by an
-  // append that threw — frees the nodes it sealed: no version holds them.
-  // A child a parent already adopted is freed through that parent.
+  // A loader dropped before its tree or run is taken — abandoned, or unwound
+  // by an append that threw — frees the nodes it sealed: no version holds
+  // them. A child a parent already adopted is freed through that parent.
   ~BulkLoader() {
     for (auto &level : levels_)
       for (auto i = level.adopted; i < level.children.size(); ++i)
@@ -1461,66 +1289,38 @@ public:
                                              [](N *) { return true; });
   }
 
-  void append(Bytes key, const V &value) {
-    if (key.size() > kBTreeMaxKeyBytes)
-      throw std::length_error{"BulkLoader: key exceeds 65535 bytes"};
-    // Sealing the current leaf first keeps the size estimate exact.
-    if (!leaf_lens_.empty() && !fits(key)) {
-      seal_leaf();
-    }
-    if (size_ == 0)
-      first_key_.assign(key.begin(), key.end());
-    admit(key);
-    leaf_vals_.push_back(value);
-    ++size_;
-  }
+public:
+  BulkLoader(const BulkLoader &) = delete;
+  auto operator=(const BulkLoader &) -> BulkLoader & = delete;
 
-  [[nodiscard]] auto size() const noexcept -> std::size_t { return size_; }
-
-  [[nodiscard]] auto finish() && -> PersistentBTree<V> {
-    seal_leaf();
-    const auto tag = session_.tag();
-    return std::move(*this).assemble(tag);
-  }
-
-  // Seals the leaves without building the tree above them, so this loader's
-  // slice can be concatenated with the slices other threads built.
-  [[nodiscard]] auto seal() && -> LeafRun<V> {
-    seal_leaf();
+protected:
+  // Hands over the sealed leaves without building the tree above them, so
+  // this loader's slice can be joined with the slices other threads built.
+  // `first_key` and `last_key` are the slice's.
+  [[nodiscard]] auto take_run(std::vector<std::byte> first_key,
+                              std::vector<std::byte> last_key) && noexcept
+      -> LeafRun<V> {
     LeafRun<V> run;
     if (!levels_.empty()) {
       run.leaves_ = std::move(levels_[0].children);
       run.seps_ = std::move(levels_[0].seps);
       levels_.clear();
     }
-    run.first_key_ = std::move(first_key_);
-    run.last_key_ = std::move(prev_last_);
+    run.first_key_ = std::move(first_key);
+    run.last_key_ = std::move(last_key);
     run.size_ = size_;
     run.tag_ = session_.tag();
     session_.finish();
     return run;
   }
 
-  // Stitches runs built over disjoint, ascending slices into one tree. Only
-  // the levels above the leaves are built here — O(entries / fanout) — so the
-  // serial tail of a parallel build stays proportional to the leaf count.
-  // The caller owns the ordering: run r's keys must all sort below run r + 1's.
-  [[nodiscard]] static auto concat(std::vector<LeafRun<V>> runs)
-      -> PersistentBTree<V> {
-    BulkLoader<V> out;
-    const auto publish_tag = concat_into(out, runs);
-    return std::move(out).assemble(publish_tag);
-  }
-
-  // The level-building and publishing half below is shared with loaders
-  // whose leaves have another layout (blind_btree.cppm).
-protected:
   // Adds the runs' leaves to `out`'s leaf level in order, with the
   // separators between runs, and returns the tag to publish under: at or
   // above every node's. Everything that allocates comes first; the leaves
   // then move from the runs to `out` without a throw, so no leaf is ever
   // owned by both — a run and `out` both freeing one was a double free when
-  // an allocation failed partway (#588).
+  // an allocation failed partway (#588). Run r's keys must all sort below run
+  // r + 1's.
   static auto concat_into(BulkLoader &out, std::vector<LeafRun<V>> &runs)
       -> std::uint64_t {
     note_transition(Transition::kRunJoin);
@@ -1572,41 +1372,20 @@ protected:
   };
 
   BuildSession<V> session_;
-  // The leaf being filled: key bytes packed into one arena, plus the values.
-  std::vector<std::byte> leaf_arena_;
-  std::vector<std::pair<std::uint32_t, std::uint32_t>> leaf_spans_;
-  std::vector<std::uint32_t> leaf_lens_;
-  std::vector<V> leaf_vals_;
-  std::size_t leaf_prefix_{0};
-  std::size_t leaf_heap_{0};
-  std::vector<std::byte> first_key_;  // first key appended to this loader
-  std::vector<std::byte> prev_last_;  // last key of the previous leaf
-  std::vector<std::byte> pending_sep_; // separator before the leaf being filled
   std::vector<Level> levels_;
   std::size_t size_{0};
 
-  [[nodiscard]] auto key_at(std::size_t i) const noexcept -> Bytes {
-    return {leaf_arena_.data() + leaf_spans_[i].first, leaf_spans_[i].second};
-  }
-
-  // True while no leaf has been added yet — the first one needs no separator.
+  // True while no leaf has been added yet.
   // A level can exist with no child: reserve_children makes it.
   [[nodiscard]] auto first_leaf() const noexcept -> bool {
     return levels_.empty() || levels_[0].children.empty();
   }
 
   // Builds the levels above the sealed leaves and publishes the version.
-  // `publish_tag` must be at or above the tag of every node in the tree: the
-  // chain frees a dead version by tag interval, and a node tagged above the
-  // published version would be taken for a later version's garbage.
-  [[nodiscard]] auto assemble(std::uint64_t publish_tag) && -> PersistentBTree<V> {
-    auto *root = std::move(*this).assemble_root(publish_tag);
-    if (!root)
-      return {};
-    return PersistentBTree<V>{root, size_, publish_tag};
-  }
-
-  // The root of the published version, or null for an empty loader.
+  // Returns its root, or null for an empty loader. `publish_tag` must be at
+  // or above the tag of every node in the tree: the chain frees a dead
+  // version by tag interval, and a node tagged above the published version
+  // would be taken for a later version's garbage.
   [[nodiscard]] auto assemble_root(std::uint64_t publish_tag) && -> N * {
     if (first_leaf())
       return nullptr;
@@ -1621,66 +1400,6 @@ protected:
     session_.finish();
     levels_.clear();
     return root;
-  }
-
-  // Would `key` still fit in the leaf being filled? A shorter shared prefix
-  // grows every entry, so the heap is recomputed when the prefix moves.
-  [[nodiscard]] auto fits(Bytes key) -> bool {
-    const auto p = std::min<std::size_t>(
-        leaf_prefix_, common_prefix_length(key_at(0), key));
-    auto heap = leaf_heap_;
-    if (p != leaf_prefix_) {
-      heap = 0;
-      for (auto len : leaf_lens_)
-        heap += N::entry_size(true, len - p);
-    }
-    heap += N::entry_size(true, key.size() - p);
-    const auto total = N::slots_offset_for(p) +
-                       (leaf_lens_.size() + 1) * N::kSlotBytes + heap;
-    if (total > kBTreeNodeBytes)
-      return false;
-    leaf_prefix_ = p;
-    leaf_heap_ = heap - N::entry_size(true, key.size() - p);
-    return true;
-  }
-
-  void admit(Bytes key) {
-    if (leaf_lens_.empty()) {
-      leaf_prefix_ = key.size();
-      if (!first_leaf())
-        pending_sep_ = separator(Bytes{prev_last_}, key);
-    }
-    const auto off = static_cast<std::uint32_t>(leaf_arena_.size());
-    leaf_arena_.insert(leaf_arena_.end(), key.begin(), key.end());
-    leaf_spans_.emplace_back(off, static_cast<std::uint32_t>(key.size()));
-    leaf_lens_.push_back(static_cast<std::uint32_t>(key.size()));
-    leaf_heap_ += N::entry_size(true, key.size() - leaf_prefix_);
-  }
-
-  void seal_leaf() {
-    if (leaf_lens_.empty())
-      return;
-    auto item = [this](std::uint32_t i) {
-      return typename BuildSession<V>::Item{
-          KeyParts{key_at(i), {}},
-          BuildSession<V>::payload_bytes_of(leaf_vals_[i])};
-    };
-    // Everything that allocates before the leaf exists, so a throw leaves
-    // no node outside the loader's levels.
-    const auto last = key_at(leaf_lens_.size() - 1);
-    std::vector<std::byte> last_copy{last.begin(), last.end()};
-    reserve_children(0, 1);
-    auto *leaf = session_.pack(
-        true, static_cast<std::uint32_t>(leaf_lens_.size()), item, leaf_prefix_);
-    adopt_child(0, leaf, std::move(pending_sep_));
-    prev_last_ = std::move(last_copy);
-    leaf_arena_.clear();
-    leaf_spans_.clear();
-    leaf_lens_.clear();
-    leaf_vals_.clear();
-    leaf_prefix_ = 0;
-    leaf_heap_ = 0;
-    pending_sep_.clear();
   }
 
   // A node joins a level in two steps, so it never sits outside one while
@@ -1742,9 +1461,9 @@ protected:
         if (p != prefix) {
           h = 0;
           for (auto k : keys)
-            h += N::entry_size(false, k.size() - p);
+            h += N::entry_size(k.size() - p);
         }
-        h += N::entry_size(false, sep.size() - p);
+        h += N::entry_size(sep.size() - p);
         const auto total =
             N::slots_offset_for(p) + (keys.size() + 1) * N::kSlotBytes + h;
         if (!keys.empty() && total > kBTreeNodeBytes)
@@ -1755,14 +1474,13 @@ protected:
         kids.push_back(src.children[j]);
       }
       auto item = [&](std::uint32_t k) {
-        return typename BuildSession<V>::Item{
-            KeyParts{keys[k], {}}, BuildSession<V>::payload_bytes_of(kids[k])};
+        return typename BuildSession<V>::Item{KeyParts{keys[k], {}}, kids[k]};
       };
       // Adding level lvl + 1 moves the Level objects, so `src` is not used
       // past this point; keys and kids view buffers that do not move.
       reserve_children(lvl + 1, 1);
-      auto *inner = session_.pack(
-          false, static_cast<std::uint32_t>(keys.size()), item, prefix);
+      auto *inner = session_.pack(static_cast<std::uint32_t>(keys.size()), item,
+                                  prefix);
       inner->first_child = first;
       auto &from = levels_[lvl];
       adopt_child(lvl + 1, inner,
@@ -1772,8 +1490,6 @@ protected:
     }
     levels_[lvl] = Level{};
   }
-
-  friend class PersistentBTree<V>;
 };
 
 // Entries from one cursor position up to, not including, another: both are
@@ -1813,806 +1529,5 @@ auto count_entries(std::vector<Frame> from, const std::vector<Frame> &to,
 }
 
 } // namespace btree_detail
-
-// ---------------------------------------------------------------------------
-// BasicBTreeIterator<V, WithKey> — an in-order cursor over one version.
-//
-// Holds a handle (one pin) and a stack of (node, index) frames from the
-// root to the current leaf entry. With WithKey the current key is
-// materialised in a buffer on every step; operator* returns a span into it,
-// valid until the next step. Without it, operator* is the value only.
-// ---------------------------------------------------------------------------
-export template <typename V, bool WithKey> class BasicBTreeIterator {
-  using N = btree_detail::Node<V>;
-  using Bytes = btree_detail::Bytes;
-
-public:
-  using iterator_category = std::bidirectional_iterator_tag;
-  using iterator_concept = std::bidirectional_iterator_tag;
-  using value_type =
-      std::conditional_t<WithKey, std::pair<Bytes, V>, V>;
-  using difference_type = std::ptrdiff_t;
-
-  BasicBTreeIterator() = default;
-
-  using reference =
-      std::conditional_t<WithKey, std::pair<Bytes, const V &>, const V &>;
-
-  auto operator*() const -> reference {
-    const auto &f = stack_.back();
-    const V &v = *f.node->template payload<V>(f.idx);
-    if constexpr (WithKey)
-      return reference{Bytes{key_}, v};
-    else
-      return v;
-  }
-
-  auto operator++() -> BasicBTreeIterator & {
-    advance();
-    return *this;
-  }
-  auto operator++(int) -> BasicBTreeIterator {
-    auto tmp = *this;
-    ++*this;
-    return tmp;
-  }
-  auto operator--() -> BasicBTreeIterator & {
-    retreat();
-    return *this;
-  }
-  auto operator--(int) -> BasicBTreeIterator {
-    auto tmp = *this;
-    --*this;
-    return tmp;
-  }
-
-  auto operator==(const BasicBTreeIterator &o) const noexcept -> bool {
-    if (stack_.empty() || o.stack_.empty())
-      return stack_.empty() && o.stack_.empty();
-    return stack_.back().node == o.stack_.back().node &&
-           stack_.back().idx == o.stack_.back().idx;
-  }
-  auto operator==(std::default_sentinel_t) const noexcept -> bool {
-    return stack_.empty();
-  }
-
-  // Entries from here up to, not including, `end` — an iterator over the
-  // same version at or after this one — counted from leaf sizes, no further
-  // than `limit`. Compares no key.
-  [[nodiscard]] auto count_until(const BasicBTreeIterator &end,
-                                 std::size_t limit) const -> std::size_t {
-    return btree_detail::count_entries(stack_, end.stack_, limit);
-  }
-
-private:
-  struct Frame {
-    const N *node;
-    std::uint32_t idx;
-  };
-
-  PersistentBTree<V> tree_; // pin; empty for a transient's iterator
-  const N *root_{nullptr};
-  std::vector<Frame> stack_;
-  std::vector<std::byte> key_;
-
-  enum class Seek { First, Last, End };
-
-  BasicBTreeIterator(PersistentBTree<V> tree, const N *root, Seek where)
-      : tree_{std::move(tree)}, root_{root} {
-    stack_.reserve(8);
-    if (!root_ || where == Seek::End)
-      return;
-    if (where == Seek::First)
-      descend_leftmost(root_);
-    else
-      descend_rightmost(root_);
-    load_key();
-  }
-
-  // Positions at the first entry >= target (lower bound).
-  BasicBTreeIterator(PersistentBTree<V> tree, const N *root, Bytes target)
-      : tree_{std::move(tree)}, root_{root} {
-    stack_.reserve(8);
-    const N *cur = root_;
-    while (cur && !cur->is_leaf) {
-      const auto idx = cur->child_index(target);
-      stack_.push_back({cur, idx});
-      cur = cur->child(idx);
-    }
-    // mcdc-exempt(C2): erase drops a leaf when it empties and validate()
-    // rejects an empty one, so no version holds one. The test stays: past
-    // an empty leaf, stepping back to count - 1 would wrap.
-    if (!cur || cur->count == 0)
-      return;
-    const auto p = cur->search(target);
-    stack_.push_back({cur, p.idx});
-    if (p.idx == cur->count) {
-      // Past this leaf: step back to its last entry and advance from there.
-      stack_.back().idx = cur->count - 1;
-      advance();
-    } else {
-      load_key();
-    }
-  }
-
-  void descend_leftmost(const N *n) {
-    while (!n->is_leaf) {
-      stack_.push_back({n, 0});
-      n = n->child(0);
-    }
-    stack_.push_back({n, 0});
-  }
-  void descend_rightmost(const N *n) {
-    while (!n->is_leaf) {
-      stack_.push_back({n, n->count});
-      n = n->child(n->count);
-    }
-    stack_.push_back({n, static_cast<std::uint32_t>(n->count - 1)});
-  }
-
-  void load_key() {
-    if constexpr (WithKey) {
-      const auto &f = stack_.back();
-      const auto pre = f.node->prefix();
-      const auto suf = f.node->suffix(f.idx);
-      key_.resize(pre.size() + suf.size());
-      if (!pre.empty())
-        std::memcpy(key_.data(), pre.data(), pre.size());
-      if (!suf.empty())
-        std::memcpy(key_.data() + pre.size(), suf.data(), suf.size());
-    }
-  }
-
-  void advance() {
-    if (stack_.empty())
-      return;
-    if (++stack_.back().idx < stack_.back().node->count) {
-      load_key();
-      return;
-    }
-    stack_.pop_back();
-    while (!stack_.empty()) {
-      auto &f = stack_.back();
-      if (f.idx < f.node->count) {
-        ++f.idx;
-        descend_leftmost(f.node->child(f.idx));
-        load_key();
-        return;
-      }
-      stack_.pop_back();
-    }
-  }
-
-  // --end() is the last entry; --begin() is end.
-  void retreat() {
-    if (stack_.empty()) {
-      if (root_) {
-        descend_rightmost(root_);
-        load_key();
-      }
-      return;
-    }
-    if (stack_.back().idx > 0) {
-      --stack_.back().idx;
-      load_key();
-      return;
-    }
-    stack_.pop_back();
-    while (!stack_.empty()) {
-      auto &f = stack_.back();
-      if (f.idx > 0) {
-        --f.idx;
-        descend_rightmost(f.node->child(f.idx));
-        load_key();
-        return;
-      }
-      stack_.pop_back();
-    }
-  }
-
-  friend class PersistentBTree<V>;
-  friend class TransientBTree<V>;
-  friend class BasicReverseBTreeIterator<V, WithKey>;
-};
-
-// ---------------------------------------------------------------------------
-// BasicReverseBTreeIterator<V, WithKey> — holds the forward cursor alive and
-// pre-decrements, so operator* is never a span into a temporary. ++rend()
-// is a no-op and rend().base() == begin().
-// ---------------------------------------------------------------------------
-export template <typename V, bool WithKey> class BasicReverseBTreeIterator {
-public:
-  using Forward = BasicBTreeIterator<V, WithKey>;
-  using iterator_category = std::forward_iterator_tag;
-  using value_type = typename Forward::value_type;
-  using difference_type = std::ptrdiff_t;
-
-  BasicReverseBTreeIterator() = default;
-
-  explicit BasicReverseBTreeIterator(Forward past_pos) : cur_{std::move(past_pos)} {
-    --cur_;
-    if (cur_ == std::default_sentinel)
-      past_rend_ = true;
-  }
-
-  auto operator*() const -> typename Forward::reference { return *cur_; }
-
-  auto operator++() -> BasicReverseBTreeIterator & {
-    if (past_rend_)
-      return *this;
-    --cur_;
-    if (cur_ == std::default_sentinel)
-      past_rend_ = true;
-    return *this;
-  }
-  auto operator++(int) -> BasicReverseBTreeIterator {
-    auto tmp = *this;
-    ++*this;
-    return tmp;
-  }
-
-  auto operator==(const BasicReverseBTreeIterator &o) const noexcept -> bool {
-    if (past_rend_ != o.past_rend_)
-      return false;
-    return past_rend_ || cur_ == o.cur_;
-  }
-  auto operator==(std::default_sentinel_t) const noexcept -> bool {
-    return past_rend_;
-  }
-
-  [[nodiscard]] auto base() const -> Forward {
-    if (past_rend_)
-      return Forward{cur_.tree_, cur_.root_, Forward::Seek::First};
-    auto fwd = cur_;
-    ++fwd;
-    return fwd;
-  }
-
-private:
-  Forward cur_;
-  bool past_rend_{false};
-};
-
-export template <typename V> using BTreeIterator = BasicBTreeIterator<V, true>;
-export template <typename V>
-using ReverseBTreeIterator = BasicReverseBTreeIterator<V, true>;
-export template <typename V>
-using BTreeValueIterator = BasicBTreeIterator<V, false>;
-export template <typename V>
-using ReverseBTreeValueIterator = BasicReverseBTreeIterator<V, false>;
-
-// ---------------------------------------------------------------------------
-// PersistentBTree<V> — a handle to one immutable version.
-//
-// Copies are O(1): a root pointer, a size and a pin on the version. Node
-// lifetime belongs to VersionChain; this class only pins and unpins. set()
-// and erase() are one-operation transients.
-// ---------------------------------------------------------------------------
-export template <typename V> class PersistentBTree {
-  using N = btree_detail::Node<V>;
-  using Bytes = btree_detail::Bytes;
-  using Chain = VersionChain<btree_detail::ChainTraits<V>>;
-
-public:
-  PersistentBTree() = default;
-  PersistentBTree(const PersistentBTree &other)
-      : root_{other.root_}, size_{other.size_}, version_{other.version_} {
-    if (version_)
-      chain().pin(version_);
-  }
-  auto operator=(const PersistentBTree &other) -> PersistentBTree & {
-    if (this == &other)
-      return *this;
-    if (other.version_)
-      chain().pin(other.version_);
-    release();
-    root_ = other.root_;
-    size_ = other.size_;
-    version_ = other.version_;
-    return *this;
-  }
-  PersistentBTree(PersistentBTree &&other) noexcept
-      : root_{std::exchange(other.root_, nullptr)},
-        size_{std::exchange(other.size_, 0)},
-        version_{std::exchange(other.version_, 0)} {}
-  auto operator=(PersistentBTree &&other) noexcept -> PersistentBTree & {
-    if (this == &other)
-      return *this;
-    release();
-    root_ = std::exchange(other.root_, nullptr);
-    size_ = std::exchange(other.size_, 0);
-    version_ = std::exchange(other.version_, 0);
-    return *this;
-  }
-  ~PersistentBTree() { release(); }
-
-  [[nodiscard]] auto size() const noexcept -> std::size_t { return size_; }
-  [[nodiscard]] auto empty() const noexcept -> bool { return size_ == 0; }
-
-  [[nodiscard]] auto get(Bytes key) const -> std::optional<V> {
-    const auto *p = btree_detail::find_ptr<V>(root_, key);
-    if (!p)
-      return std::nullopt;
-    return *p;
-  }
-  // Valid for the lifetime of this handle.
-  [[nodiscard]] auto get_ptr(Bytes key) const noexcept -> const V * {
-    return btree_detail::find_ptr<V>(root_, key);
-  }
-  [[nodiscard]] auto contains(Bytes key) const noexcept -> bool {
-    return get_ptr(key) != nullptr;
-  }
-
-  [[nodiscard]] auto set(Bytes key, V val) const -> PersistentBTree;
-  [[nodiscard]] auto erase(Bytes key) const -> PersistentBTree;
-  [[nodiscard]] auto transient() const -> TransientBTree<V>;
-
-  [[nodiscard]] auto begin() const -> BTreeIterator<V> {
-    return {*this, root_, BTreeIterator<V>::Seek::First};
-  }
-  [[nodiscard]] auto end() const noexcept -> std::default_sentinel_t {
-    return {};
-  }
-  [[nodiscard]] auto end_iter() const -> BTreeIterator<V> {
-    return {*this, root_, BTreeIterator<V>::Seek::End};
-  }
-  [[nodiscard]] auto rbegin() const -> ReverseBTreeIterator<V> {
-    return ReverseBTreeIterator<V>{end_iter()};
-  }
-  [[nodiscard]] auto rend() const noexcept -> std::default_sentinel_t {
-    return {};
-  }
-  [[nodiscard]] auto lower_bound(Bytes key) const -> BTreeIterator<V> {
-    return {*this, root_, key};
-  }
-  [[nodiscard]] auto upper_bound(Bytes key) const -> BTreeIterator<V> {
-    auto it = lower_bound(key);
-    if (it != std::default_sentinel) {
-      auto [k, v] = *it;
-      if (btree_detail::compare_bytes(k, key) == 0)
-        ++it;
-    }
-    return it;
-  }
-
-  [[nodiscard]] auto value_begin() const -> BTreeValueIterator<V> {
-    return {*this, root_, BTreeValueIterator<V>::Seek::First};
-  }
-  [[nodiscard]] auto value_lower_bound(Bytes key) const
-      -> BTreeValueIterator<V> {
-    return {*this, root_, key};
-  }
-  [[nodiscard]] auto value_rbegin() const -> ReverseBTreeValueIterator<V> {
-    return ReverseBTreeValueIterator<V>{
-        BTreeValueIterator<V>{*this, root_, BTreeValueIterator<V>::Seek::End}};
-  }
-  // Reverse from the last key <= `upper`.
-  [[nodiscard]] auto value_rlower_bound(Bytes upper) const
-      -> ReverseBTreeValueIterator<V> {
-    auto fwd = BTreeValueIterator<V>{*this, root_, upper};
-    if (fwd != std::default_sentinel) {
-      // fwd is at the first key >= upper; include it only if equal.
-      auto probe = BTreeIterator<V>{*this, root_, upper};
-      auto [k, v] = *probe;
-      if (btree_detail::compare_bytes(k, upper) == 0)
-        ++fwd;
-    }
-    return ReverseBTreeValueIterator<V>{std::move(fwd)};
-  }
-
-  // Up to `n` keys that cut the tree into roughly equal parts, in ascending
-  // order. Taken from the inner separators, which sit one per leaf boundary:
-  // the sample is uniform in leaves without reading a single leaf, and the
-  // leaves of a bulk-loaded tree hold within a few percent of each other, so
-  // it is uniform in keys too. A tree small enough to be one leaf has no
-  // separators, so its own keys are sampled instead — the same cut points,
-  // one level down. The result is separators, not necessarily keys of the
-  // tree: use them as range bounds, not as lookups.
-  [[nodiscard]] auto sample_separators(std::size_t n) const
-      -> std::vector<std::vector<std::byte>> {
-    std::vector<std::vector<std::byte>> out;
-    if (!root_ || n == 0)
-      return out;
-    if (root_->is_leaf)
-      return sample_leaf_keys(root_, n);
-    std::size_t total = 0;
-    count_separators(root_, total);
-    if (total == 0)
-      return out;
-    // total separators sit between total + 1 leaves. Cutting those leaves
-    // into `groups` even runs puts the j-th cut at separator index
-    // j * (total + 1) / groups - 1.
-    const auto groups = std::min(n + 1, total + 1);
-    std::vector<std::size_t> targets;
-    targets.reserve(groups - 1);
-    for (std::size_t j = 1; j < groups; ++j)
-      targets.push_back(j * (total + 1) / groups - 1);
-    out.reserve(targets.size());
-    std::size_t seen = 0;
-    std::size_t next = 0;
-    emit_separators(root_, targets, seen, next, out);
-    return out;
-  }
-
-  // -- Test and debug support --------------------------------------------
-
-  // Every retired node still waiting on a live version.
-  [[nodiscard]] static auto parked_nodes() -> std::vector<const void *> {
-    return chain().parked_nodes();
-  }
-  // Live versions and parked retired nodes, for stats().
-  [[nodiscard]] static auto reclamation_gauges() {
-    return chain().gauges();
-  }
-  // Calls f(const void*) for every node reachable from this version.
-  template <typename F> void visit_nodes(F &&f) const {
-    std::vector<const N *> stack;
-    if (root_)
-      stack.push_back(root_);
-    while (!stack.empty()) {
-      const auto *n = stack.back();
-      stack.pop_back();
-      f(static_cast<const void *>(n));
-      n->for_each_child([&](N *c) { stack.push_back(c); });
-    }
-  }
-  [[nodiscard]] auto stats() const -> BTreeStats {
-    BTreeStats st;
-    std::vector<std::pair<const N *, std::size_t>> stack;
-    if (root_)
-      stack.emplace_back(root_, 1);
-    while (!stack.empty()) {
-      const auto [n, depth] = stack.back();
-      stack.pop_back();
-      ++st.nodes;
-      st.capacity_bytes += n->capacity;
-      st.used_bytes += n->capacity - n->free_bytes();
-      st.dead_bytes += n->dead_bytes;
-      st.height = std::max(st.height, depth);
-      if (n->is_leaf) {
-        ++st.leaves;
-        st.entries += n->count;
-        st.leaf_counts.push_back(n->count);
-        st.leaf_prefix_lens.push_back(n->prefix_len);
-        st.leaf_free_bytes.push_back(static_cast<std::uint32_t>(n->free_bytes()));
-        st.leaf_prefix_bytes += n->prefix_len;
-        for (std::uint32_t i = 0; i < n->count; ++i)
-          st.leaf_suffix_bytes += n->suffix(i).size();
-        continue;
-      }
-      n->for_each_child([&](N *c) { stack.emplace_back(c, depth + 1); });
-    }
-    return st;
-  }
-
-  // Checks every structural invariant; throws std::logic_error on the first
-  // violation. Returns the tree height (0 for an empty tree).
-  auto validate() const -> std::size_t {
-    if (!root_)
-      return 0;
-    std::size_t leaf_depth = 0;
-    std::size_t keys = 0;
-    std::vector<std::byte> lo;
-    std::vector<std::byte> hi;
-    validate_node(root_, 1, false, lo, false, hi, leaf_depth, keys);
-    if (keys != size_)
-      throw std::logic_error{"btree: size does not match key count"};
-    return leaf_depth;
-  }
-
-public:
-  // The version this tree is: two trees with one version are one tree.
-  [[nodiscard]] auto version() const noexcept -> std::uint64_t {
-    return version_;
-  }
-  // Whether a tree derived from this one is still alive, so this one
-  // cannot be derived from again. The empty tree (version 0) can always be.
-  [[nodiscard]] auto has_successor() const -> bool {
-    return version_ != 0 && chain().has_successor(version_);
-  }
-
-private:
-  N *root_{nullptr};
-  std::size_t size_{0};
-  std::uint64_t version_{0};
-
-  PersistentBTree(N *root, std::size_t size, std::uint64_t version) noexcept
-      : root_{root}, size_{size}, version_{version} {}
-
-  friend class btree_detail::BulkLoader<V>;
-
-  static auto chain() -> Chain & { return Chain::instance(); }
-
-  // A single-leaf tree: its own keys are the only cut points available. The
-  // first key is skipped, so every cut leaves something below it.
-  [[nodiscard]] static auto sample_leaf_keys(const N *leaf, std::size_t n)
-      -> std::vector<std::vector<std::byte>> {
-    std::vector<std::vector<std::byte>> out;
-    if (leaf->count < 2)
-      return out;
-    const std::size_t cuts = leaf->count - 1;
-    const auto groups = std::min(n + 1, cuts + 1);
-    out.reserve(groups - 1);
-    for (std::size_t j = 1; j < groups; ++j) {
-      const auto i = static_cast<std::uint32_t>(j * (cuts + 1) / groups);
-      const auto pre = leaf->prefix();
-      const auto suf = leaf->suffix(i);
-      std::vector<std::byte> key;
-      key.reserve(pre.size() + suf.size());
-      key.insert(key.end(), pre.begin(), pre.end());
-      key.insert(key.end(), suf.begin(), suf.end());
-      out.push_back(std::move(key));
-    }
-    return out;
-  }
-
-  static void count_separators(const N *n, std::size_t &total) noexcept {
-    if (n->is_leaf)
-      return;
-    total += n->count;
-    n->for_each_child([&](N *c) { count_separators(c, total); });
-  }
-
-  // In-order walk of the inner nodes: the separators of one node interleave
-  // with its subtrees, so this yields them in ascending key order.
-  static void emit_separators(const N *n,
-                              const std::vector<std::size_t> &targets,
-                              std::size_t &seen, std::size_t &next,
-                              std::vector<std::vector<std::byte>> &out) {
-    // Entered only while a target is left: the loop below returns once the
-    // last one is taken, before descending again.
-    if (n->is_leaf)
-      return;
-    for (std::uint32_t i = 0; i <= n->count; ++i) {
-      emit_separators(n->child(i), targets, seen, next, out);
-      if (i == n->count)
-        break;
-      if (next < targets.size() && seen == targets[next]) {
-        ++next;
-        const auto pre = n->prefix();
-        const auto suf = n->suffix(i);
-        std::vector<std::byte> key;
-        key.reserve(pre.size() + suf.size());
-        key.insert(key.end(), pre.begin(), pre.end());
-        key.insert(key.end(), suf.begin(), suf.end());
-        out.push_back(std::move(key));
-      }
-      ++seen;
-      if (next == targets.size())
-        return;
-    }
-  }
-
-  void release() noexcept {
-    if (version_)
-      chain().unpin(version_, root_);
-    root_ = nullptr;
-    size_ = 0;
-    version_ = 0;
-  }
-
-  static void validate_node(const N *n, std::size_t depth, bool has_lo,
-                            const std::vector<std::byte> &lo, bool has_hi,
-                            const std::vector<std::byte> &hi,
-                            std::size_t &leaf_depth, std::size_t &keys) {
-    auto fail = [] [[noreturn]] (const char *what) {
-      throw std::logic_error{std::string{"btree: "} + what};
-    };
-    if (n->count == 0 && (n->is_leaf || n->first_child == nullptr))
-      fail("empty node");
-    std::vector<std::byte> prev;
-    for (std::uint32_t i = 0; i < n->count; ++i) {
-      const auto k = n->key(i);
-      std::vector<std::byte> full(k.size());
-      k.copy_tail(0, full.data());
-      if (n->suffix(i).size() > 0 &&
-          N::slot_head(n->slots()[i]) != btree_detail::head_of(n->suffix(i)))
-        fail("head does not match suffix");
-      if (i > 0 && btree_detail::compare_bytes(full, prev) <= 0)
-        fail("entries out of order");
-      if (has_lo && btree_detail::compare_bytes(full, lo) < 0)
-        fail("key below lower bound");
-      if (has_hi && btree_detail::compare_bytes(full, hi) >= 0)
-        fail("key at or above upper bound");
-      prev = std::move(full);
-    }
-    if (n->free_bytes() > n->capacity)
-      fail("free bytes overflow");
-    if (n->is_leaf) {
-      if (leaf_depth == 0)
-        leaf_depth = depth;
-      else if (leaf_depth != depth)
-        fail("leaves at different depths");
-      keys += n->count;
-      return;
-    }
-    for (std::uint32_t c = 0; c <= n->count; ++c) {
-      std::vector<std::byte> clo = lo;
-      std::vector<std::byte> chi = hi;
-      bool c_has_lo = has_lo;
-      bool c_has_hi = has_hi;
-      if (c > 0) {
-        const auto k = n->key(c - 1);
-        clo.resize(k.size());
-        k.copy_tail(0, clo.data());
-        c_has_lo = true;
-      }
-      if (c < n->count) {
-        const auto k = n->key(c);
-        chi.resize(k.size());
-        k.copy_tail(0, chi.data());
-        c_has_hi = true;
-      }
-      validate_node(n->child(c), depth + 1, c_has_lo, clo, c_has_hi, chi,
-                    leaf_depth, keys);
-    }
-  }
-
-  friend class TransientBTree<V>;
-  friend class BasicBTreeIterator<V, true>;
-  friend class BasicBTreeIterator<V, false>;
-};
-
-// ---------------------------------------------------------------------------
-// TransientBTree<V> — a mutable working copy of one version.
-//
-// Produced by PersistentBTree::transient(); frozen by persistent() &&. Nodes
-// the session created are edited in place; everything else is copied on
-// first touch. A transient nothing was written to publishes nothing and
-// hands back its base. Single-use: any call after persistent() throws.
-// After a write throws, for whatever reason and whether or not it had changed
-// anything, every call but the destructor throws std::logic_error: the tree
-// may be missing what the write was moving.
-// ---------------------------------------------------------------------------
-export template <typename V> class TransientBTree {
-  using N = btree_detail::Node<V>;
-  using Bytes = btree_detail::Bytes;
-
-public:
-  TransientBTree(const TransientBTree &) = delete;
-  auto operator=(const TransientBTree &) -> TransientBTree & = delete;
-  TransientBTree(TransientBTree &&other) noexcept
-      : base_{std::move(other.base_)}, session_{std::move(other.session_)},
-        root_{std::exchange(other.root_, nullptr)},
-        size_{std::exchange(other.size_, 0)},
-        changed_{std::exchange(other.changed_, false)} {}
-  auto operator=(TransientBTree &&other) noexcept -> TransientBTree & {
-    if (this != &other) {
-      discard();
-      base_ = std::move(other.base_);
-      session_ = std::move(other.session_);
-      root_ = std::exchange(other.root_, nullptr);
-      size_ = std::exchange(other.size_, 0);
-      changed_ = std::exchange(other.changed_, false);
-    }
-    return *this;
-  }
-  ~TransientBTree() { discard(); }
-
-  [[nodiscard]] auto size() const noexcept -> std::size_t { return size_; }
-  [[nodiscard]] auto empty() const noexcept -> bool { return size_ == 0; }
-
-  [[nodiscard]] auto get(Bytes key) const -> std::optional<V> {
-    ensure_active();
-    const auto *p = btree_detail::find_ptr<V>(root_, key);
-    if (!p)
-      return std::nullopt;
-    return *p;
-  }
-  // Valid until the next mutation.
-  [[nodiscard]] auto get_ptr(Bytes key) const -> const V * {
-    ensure_active();
-    return btree_detail::find_ptr<V>(root_, key);
-  }
-  [[nodiscard]] auto contains(Bytes key) const -> bool {
-    return get_ptr(key) != nullptr;
-  }
-
-  void set(Bytes key, V val) {
-    (void)upsert(key, std::move(val),
-                 [](const V &, const V &) { return true; });
-  }
-
-  // Single descent: inserts if absent, replaces if
-  // should_replace(existing, incoming). Returns the displaced value.
-  template <typename Pred>
-  auto upsert(Bytes key, V val, Pred &&should_replace) -> std::optional<V> {
-    ensure_active();
-    if (key.size() > kBTreeMaxKeyBytes)
-      throw std::length_error{"TransientBTree: key exceeds 65535 bytes"};
-    const auto r = session_.upsert(root_, key, val, should_replace);
-    if (!r.changed)
-      return std::nullopt;
-    changed_ = true;
-    if (r.inserted)
-      ++size_;
-    return session_.take_displaced();
-  }
-
-  auto erase(Bytes key) -> bool {
-    ensure_active();
-    const auto r = session_.erase(root_, key);
-    if (!r.changed)
-      return false;
-    changed_ = true;
-    --size_;
-    return true;
-  }
-
-  // Publishes the built tree as a new version. Throws std::logic_error if
-  // the base already has a successor (the chain contract); the transient
-  // is then still active and its destructor discards what it built.
-  [[nodiscard]] auto persistent() && -> PersistentBTree<V> {
-    ensure_active();
-    if (!changed_) {
-      assert(root_ == base_.root_ && session_.retired_list().empty());
-      session_.finish();
-      root_ = nullptr;
-      size_ = 0;
-      return std::move(base_);
-    }
-    PersistentBTree<V>::chain().publish(session_.tag(), base_.version_,
-                                        session_.retired_list());
-    const auto version = session_.tag();
-    session_.finish();
-    auto live_size = std::exchange(size_, 0);
-    auto *root = std::exchange(root_, nullptr);
-    base_ = PersistentBTree<V>{};
-    return PersistentBTree<V>{root, live_size, version};
-  }
-
-  // Range scans on the transient. The iterator holds raw node pointers: do
-  // not mutate the transient while it is alive.
-  [[nodiscard]] auto lower_bound(Bytes key) const -> BTreeIterator<V> {
-    ensure_active();
-    return BTreeIterator<V>{PersistentBTree<V>{}, root_, key};
-  }
-
-private:
-  PersistentBTree<V> base_;
-  btree_detail::BuildSession<V> session_;
-  N *root_{nullptr};
-  std::size_t size_{0};
-  bool changed_{false};
-
-  explicit TransientBTree(const PersistentBTree<V> &base)
-      : base_{base}, root_{base.root_}, size_{base.size_} {}
-
-  void ensure_active() const {
-    if (!session_.usable()) [[unlikely]]
-      throw std::logic_error{
-          "TransientBTree already consumed, or a write to it failed"};
-  }
-
-  void discard() noexcept {
-    session_.discard_all(root_);
-    root_ = nullptr;
-    size_ = 0;
-  }
-
-  friend class PersistentBTree<V>;
-};
-
-template <typename V>
-auto PersistentBTree<V>::transient() const -> TransientBTree<V> {
-  return TransientBTree<V>{*this};
-}
-
-template <typename V>
-auto PersistentBTree<V>::set(Bytes key, V val) const -> PersistentBTree {
-  auto t = transient();
-  t.set(key, std::move(val));
-  return std::move(t).persistent();
-}
-
-template <typename V>
-auto PersistentBTree<V>::erase(Bytes key) const -> PersistentBTree {
-  if (!root_)
-    return *this;
-  auto t = transient();
-  if (!t.erase(key))
-    return *this;
-  return std::move(t).persistent();
-}
 
 } // namespace bytecask
