@@ -9,9 +9,11 @@ module;
 #include <cstddef>
 #include <cstdint>
 #include <filesystem>
+#include <format>
 #include <memory>
 #include <mutex>
 #include <ranges>
+#include <stdexcept>
 #include <system_error>
 #include <tuple>
 #include <utility>
@@ -303,6 +305,17 @@ auto DB::vacuum_compact_file(std::uint32_t file_id, const VacuumOptions &opts)
     scan = vacuum_scan_and_copy(snap, old_file, *tmp_file, file_id,
                                 needed_tombstones_, opts);
     if (scan.cancelled) return false;
+    // The scan and this count come from one immutable state, so they agree
+    // unless the key directory cannot find a key the file holds. Going on
+    // would drop that key's record for good (#952). Nothing is changed yet,
+    // and a reopen builds the key directory afresh.
+    if (const auto counted = snap->file_stats.get(file_id)->live_bytes;
+        scan.live_bytes != counted) {
+      throw std::runtime_error{std::format(
+          "vacuum: found {} live bytes in '{}' where the engine counts {}; "
+          "the file is kept. Reopen the database to rebuild its key directory.",
+          scan.live_bytes, old_file.path().string(), counted)};
+    }
     tmp_file->sync();
 #ifdef BYTECASK_TESTING
     FAULT_INJECTION(io_vacuum_compact_shrink);

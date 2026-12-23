@@ -775,6 +775,7 @@ Used when the file's live data is too large to fit into the active file. Produce
    - *BulkBegin/BulkEnd marker*: always copied.
    - *ChangeMarker*: always copied, and counted as kept, so a file whose only kept bytes are a change marker is still published rather than removed.
    If nothing at all is left to copy — every Put dead, every tombstone droppable — the staged file is discarded and the source is removed with `vacuum_remove_file` instead of publishing an empty file.
+   The scan and the source's `live_bytes` come from the same immutable state, so the live bytes copied must equal that count. If they do not, the key directory cannot find a key the file holds, and unlinking the file would lose it for good, as the separator bug of #952 did. Vacuum then throws before the rename, the staging file is removed and the source stays. Nothing degrades: nothing was changed. A reopen rebuilds the key directory from the files.
 3. **Seal and durability** — `fdatasync` the tmp file, close it. Rename `.data.tmp` → `.data` atomically. Open a new `DataFile` at the final path and seal it. Write a hint file by scanning the compacted file (no batches in the output), using the temp-then-rename protocol (`.hint.tmp` → `.hint`).
 4. **Atomic commit** (under `write_mu_`):
    0. If `durable_seq` is below the last sequence of the step 1 snapshot, `fdatasync` the active file and advance `durable_seq` first. See **What supersedes must be durable** below.
