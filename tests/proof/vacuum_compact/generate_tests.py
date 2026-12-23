@@ -130,7 +130,7 @@ def gen_vacuum_call(
 
     vc4_comment = (
         "\n    // VC4: fails just before the rename — the copy is synced and\n"
-        "    // shrunk under .data.tmp and vacuum_commit never ran. Old file\n"
+        "    // shrunk under .data.tmp and no key moved. Old file\n"
         "    // remains in state, and vacuum removes the staging copy (#235)."
         if failure == VacuumCompactFailureClass.VC4
         else "\n    // VC5: committed, source not unlinked — the kill inside vacuum's\n"

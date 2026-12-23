@@ -794,7 +794,7 @@ inline void assert_vacuum_no_change(const DB &db, const VacuumBaseline &before,
     }
   }
 
-  // file_stats must be unchanged from baseline (vacuum_commit never ran).
+  // file_stats must be unchanged from baseline (no key moved).
   for (const auto &[file_id, fs] : before.file_stats) {
     INFO("file_id=" << file_id << " file_stats must be unchanged after failed vacuum");
     if (state->file_stats.contains(file_id)) {

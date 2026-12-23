@@ -48,6 +48,7 @@ auto EngineState::transient() const -> TransientEngineState {
       sync_requested_seq, mode, degraded, degraded_reason, change_markers,
       scratch_bytes};
   t.recent_writes_ = recent_writes;
+  t.vacuum_copy_ = vacuum_copy;
   return t;
 }
 
@@ -901,45 +902,55 @@ void TransientEngineState::apply_rotate_file(
   file_stats_.set(active_file_id_, FileStats{});
 }
 
-void TransientEngineState::apply_vacuum(
-    std::uint32_t old_file_id, const VacuumScanResult &scan,
-    std::shared_ptr<DataFile> new_sealed_file) {
-  if (!new_sealed_file) {
-    // Removal: nothing in the file is live, so there is nothing to remap.
-    if (!scan.mappings.empty())
-      throw std::logic_error{"apply_vacuum: live entries without a destination"};
-    files_.erase(old_file_id);
-    file_stats_.erase(old_file_id);
-    return;
+auto TransientEngineState::apply_vacuum_move(
+    const VacuumRemap &remap, std::span<const VacuumMapping> keys)
+    -> std::size_t {
+  const auto source_id = remap.source->id();
+  const auto copy_id = remap.copy->id();
+  if (!vacuum_copy_) {
+    const auto &scan = remap.scan;
+    files_.set(copy_id, remap.copy);
+    file_stats_.set(copy_id,
+                    FileStats{0, scan.total_bytes, scan.min_sequence,
+                              scan.max_sequence, scan.tombstone_bytes,
+                              scan.marker_bytes, scan.change_marker_bytes});
+    vacuum_copy_ = VacuumCopy{copy_id};
   }
 
-  // The destination is registered before the remap: a key directory that
-  // reads keys back may resolve an already remapped record while placing the
-  // next one.
-  const auto dest_file_id = new_sealed_file->id();
-  files_.set(dest_file_id, std::move(new_sealed_file));
-
-  auto actual_live_bytes = scan.live_bytes;
-  for (const auto &m : scan.mappings) {
-    const std::span<const std::byte> key_span{m.key};
-    const auto cur = kd_get(key_dir_, key_span, kd_ctx());
-    if (cur && cur->sequence() == m.sequence) {
-      (void)kd_put(key_dir_, key_span,
-                   KeyDirEntry::make(m.sequence, m.new_offset, dest_file_id,
+  std::size_t moved = 0;
+  std::uint64_t bytes = 0;
+  for (const auto &m : keys) {
+    if (!kd_put_at(key_dir_, m.key,
+                   KeyDirEntry::make(m.sequence, m.old_offset, source_id,
                                      m.value_size),
-                   kd_ctx());
-    } else {
-      actual_live_bytes -= entry_size(m.key.size(), m.value_size);
-    }
+                   KeyDirEntry::make(m.sequence, m.new_offset, copy_id,
+                                     m.value_size)))
+      continue;
+    ++moved;
+    bytes += entry_size(m.key.size(), m.value_size);
   }
+  file_stats_.patch(source_id, {.live_removed = bytes});
+  file_stats_.patch(copy_id, {.live_added = bytes});
+  vacuum_copy_->keys_moved += moved;
+  return moved;
+}
 
-  files_.erase(old_file_id);
-  file_stats_.erase(old_file_id);
-  file_stats_.set(dest_file_id,
-                  FileStats{actual_live_bytes, scan.total_bytes,
-                            scan.min_sequence, scan.max_sequence,
-                            scan.tombstone_bytes, scan.marker_bytes,
-                            scan.change_marker_bytes});
+auto TransientEngineState::apply_vacuum_finish(const VacuumRemap &remap)
+    -> bool {
+  // Registers the copy if no step has: it may hold nothing live.
+  (void)apply_vacuum_move(remap, {});
+  const auto source_id = remap.source->id();
+  if (file_stats_.get(source_id)->live_bytes != 0) return false;
+  apply_remove_file(source_id);
+  vacuum_copy_.reset();
+  return true;
+}
+
+void TransientEngineState::apply_remove_file(std::uint32_t file_id) {
+  if (file_stats_.get(file_id)->live_bytes != 0)
+    throw std::logic_error{"apply_remove_file: the file holds live entries"};
+  files_.erase(file_id);
+  file_stats_.erase(file_id);
 }
 
 void TransientEngineState::apply_resume(
@@ -1099,6 +1110,7 @@ auto TransientEngineState::persistent() && -> std::shared_ptr<EngineState> {
   s->degraded_reason = std::move(degraded_reason_);
   s->change_markers = std::move(change_markers_);
   s->recent_writes = std::move(recent_writes_);
+  s->vacuum_copy = vacuum_copy_;
   return s;
 }
 

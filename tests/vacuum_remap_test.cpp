@@ -1,0 +1,617 @@
+// SPDX-License-Identifier: MIT
+// Copyright (c) 2026 Gustavo Amigo
+//
+// Vacuum moves a compacted file's keys to the copy in steps, with writes,
+// reads, barriers and failures between them. The contract rows are in
+// CONTRACT.md, `vacuum`; the steps are in docs/bytecask_design.md, *Moving
+// the keys in steps*.
+
+#include <algorithm>
+#include <atomic>
+#include <cstdint>
+#include <filesystem>
+#include <format>
+#include <map>
+#include <optional>
+#include <random>
+#include <set>
+#include <stdexcept>
+#include <string>
+#include <system_error>
+#include <thread>
+#include <tuple>
+#include <vector>
+
+#include "fault_injector.h"
+#include <catch2/catch_test_macros.hpp>
+#include <catch2/generators/catch_generators.hpp>
+
+import bytecask;
+import bytecask.data_entry;
+import bytecask.types;
+
+#include "proof/invariants.h"
+#include "sweep_operations.h"
+
+namespace {
+
+using namespace bytecask;
+using bytecask::testing::assert_consistent;
+using bytecask::testing::key_values;
+using bytecask::testing::ScopedFaultInjector;
+using bytecask::testing::ScopedPageCacheModel;
+using bytecask::testing::to_bytes;
+using bytecask::testing::to_string;
+using bytecask::testing::sweep_ops::bytes;
+using bytecask::testing::sweep_ops::KeyValues;
+using bytecask::testing::sweep_ops::TempDir;
+
+struct StepStopped : std::runtime_error {
+  StepStopped() : std::runtime_error{"stopped between two steps"} {}
+};
+
+constexpr int kKeys = 12;
+auto key_at(int i) -> std::string { return std::format("k{:02d}", i); }
+
+// One sealed file: kKeys live keys and a dead value of each, a batch among
+// them. The open's change marker is sealed in a file of its own.
+void seed_file(DB &db) {
+  (void)db.create_manifest();
+  for (const auto *v : {"old", "new"}) {
+    for (int i = 0; i < kKeys - 2; ++i) {
+      db.put({.sync = false}, to_bytes(key_at(i)), to_bytes(v));
+    }
+    WritePlan plan;
+    for (int i = kKeys - 2; i < kKeys; ++i) {
+      plan.put(to_bytes(key_at(i)), to_bytes(v));
+    }
+    REQUIRE(db.apply_batch({.sync = false}, std::move(plan)));
+  }
+  (void)db.create_manifest();
+}
+
+auto vacuum(DB &db) -> bool {
+  return db.vacuum({.fragmentation_threshold = 0.0});
+}
+
+auto keys_moved(const DB &db) -> std::optional<std::uint64_t> {
+  const auto s = db.engine_state();
+  if (!s->vacuum_copy) return std::nullopt;
+  return s->vacuum_copy->keys_moved;
+}
+
+auto data_files(const std::filesystem::path &dir)
+    -> std::set<std::filesystem::path> {
+  std::set<std::filesystem::path> out;
+  for (const auto &e : std::filesystem::directory_iterator{dir}) {
+    if (e.path().extension() == ".data") out.insert(e.path().filename());
+  }
+  return out;
+}
+
+using Stats = std::vector<std::tuple<std::uint64_t, std::uint64_t,
+                                     std::uint64_t, std::uint64_t>>;
+auto sorted_stats(const DB &db) -> Stats {
+  Stats out;
+  for (const auto &[fid, fs] : db.file_stats()) {
+    if (fs.total_bytes == 0) continue;  // an active file nothing is in yet
+    out.emplace_back(fs.live_bytes, fs.total_bytes, fs.min_sequence,
+                     fs.max_sequence);
+  }
+  std::ranges::sort(out);
+  return out;
+}
+
+auto stream(const DB &db, const Snapshot &snap, std::uint64_t from = 0)
+    -> std::vector<DataEntry> {
+  std::vector<DataEntry> out;
+  for (const auto &e : db.changes_since(snap, from).entries) {
+    out.push_back({e.sequence, e.entry_type, {e.key.begin(), e.key.end()},
+                   {e.value.begin(), e.value.end()}});
+  }
+  return out;
+}
+
+void check_ascending(const std::vector<DataEntry> &entries) {
+  CHECK(std::ranges::adjacent_find(entries, [](const auto &a, const auto &b) {
+          return a.sequence >= b.sequence;
+        }) == entries.end());
+}
+
+// Reopens copies of dir, or of what is in it now, under serial and parallel
+// recovery, as a follower so that the open writes nothing.
+void check_reopens(const std::filesystem::path &dir, const KeyValues &expected) {
+  static int copies = 0;
+  for (const unsigned threads : {1U, 3U}) {
+    const auto copy =
+        dir.parent_path() / std::format("reopened_{}", copies++);
+    std::filesystem::copy(dir, copy,
+                          std::filesystem::copy_options::recursive);
+    INFO("reopened with " << threads << " recovery threads");
+    auto db = bytecask::testing::open_to_check(copy,
+                                               {.recovery_threads = threads});
+    CHECK(key_values(db) == expected);
+    assert_consistent(db);
+    check_ascending(stream(db, db.snapshot()));
+  }
+}
+
+// Fails the next fdatasync of a write, which degrades the engine and drops
+// every version since the last publication, vacuum's steps among them.
+void fail_a_flush(DB &db) {
+  const ScopedFaultInjector fault{"io_data_file_sync"};
+  CHECK_THROWS_AS(db.put({.sync = true}, to_bytes("lost"), to_bytes("x")),
+                  std::system_error);
+  CHECK(db.is_degraded());
+}
+
+} // namespace
+
+TEST_CASE("vacuum moves keys in steps, and every state between them reads the "
+          "same",
+          "[vacuum][remap]") {
+  const auto step = GENERATE(std::size_t{1}, std::size_t{5}, std::size_t{100});
+  TempDir td;
+  const auto dir = td.path / "db";
+  auto db = DB::open(dir);
+  seed_file(db);
+  const auto expected = key_values(db);
+  const auto files = db.file_stats().size();
+  db.test_set_vacuum_step_keys(step);
+
+  std::size_t steps = 0;
+  db.test_after_vacuum_step_ = [&] {
+    ++steps;
+    db.set_mode(Mode::Leader);  // a barrier: publishes the step
+    CHECK(keys_moved(db) ==
+          std::min<std::uint64_t>(steps * step, std::uint64_t{kKeys}));
+    CHECK(db.file_stats().size() == files + 1);
+    CHECK(key_values(db) == expected);
+    assert_consistent(db);
+  };
+  REQUIRE(vacuum(db));
+  db.test_after_vacuum_step_ = nullptr;
+
+  CHECK(steps == (kKeys + step - 1) / step);
+  CHECK_FALSE(keys_moved(db));
+  CHECK(db.file_stats().size() == files);
+  CHECK(key_values(db) == expected);
+  CHECK(db.stats().at("bytecask.vacuum_longest_hold_us") > 0);
+  assert_consistent(db);
+  const auto stats = sorted_stats(db);
+  db.close();
+  auto reopened = bytecask::testing::open_to_check(dir);
+  CHECK(key_values(reopened) == expected);
+  CHECK(sorted_stats(reopened) == stats);
+}
+
+// Writers between steps, on keys moved and not yet moved, against a model:
+// no write is undone by a later step, and none is lost.
+TEST_CASE("Vacuum model-based: writes between the steps that move keys",
+          "[vacuum][remap][model]") {
+  std::mt19937 gen(33716);
+  const auto pick = [&](int lo, int hi) {
+    return std::uniform_int_distribution<int>(lo, hi)(gen);
+  };
+  constexpr int kModelKeys = 60;
+  const auto rand_key = [&] { return key_at(pick(0, kModelKeys - 1)); };
+  const auto rand_value = [&] {
+    return std::string(static_cast<std::size_t>(pick(1, 120)), 'v') +
+           std::to_string(pick(0, 999));
+  };
+  TempDir td;
+  const auto dir = td.path / "db";
+  KeyValues oracle;
+  std::size_t steps_written_at = 0;
+
+  for (int session = 0; session < 12; ++session) {
+    INFO("session " << session);
+    auto db = DB::open(dir, {.max_file_bytes = 2048,
+                             .recovery_threads =
+                                 static_cast<unsigned>(1 + session % 4)});
+    CHECK(key_values(db) == oracle);
+    db.test_set_vacuum_step_keys(static_cast<std::size_t>(pick(1, 4)));
+
+    const auto write = [&](Snapshot *base) {
+      const WriteOptions opts{.sync = pick(0, 3) == 0};
+      const auto r = pick(0, 99);
+      if (r < 45) {
+        const auto k = rand_key();
+        const auto v = rand_value();
+        db.put(opts, to_bytes(k), to_bytes(v));
+        oracle[k] = bytes(v);
+      } else if (r < 65) {
+        const auto k = rand_key();
+        CHECK(db.del(opts, to_bytes(k)).has_value() == (oracle.erase(k) == 1));
+      } else if (r < 70) {
+        const auto lo = pick(0, kModelKeys - 4);
+        const auto from = key_at(lo);
+        const auto to = key_at(lo + 3);
+        db.del_range(opts, to_bytes(from), to_bytes(to));
+        oracle.erase(oracle.lower_bound(from), oracle.lower_bound(to));
+      } else if (!base) {
+        WritePlan plan;
+        for (int n = pick(2, 5); n > 0; --n) {
+          const auto k = rand_key();
+          const auto v = rand_value();
+          plan.put(to_bytes(k), to_bytes(v));
+          oracle[k] = bytes(v);
+        }
+        REQUIRE(db.apply_batch(opts, std::move(plan)));
+      } else {
+        // Read before the step, written after it: a key vacuum moved in
+        // between is unchanged, a key another plan wrote is a conflict.
+        const auto k = rand_key();
+        const auto guarded = rand_key();
+        Bytes then;
+        const auto had = base->get({}, to_bytes(k), then);
+        Bytes guard_then;
+        const auto guard_had = base->get({}, to_bytes(guarded), guard_then);
+        const auto it = oracle.find(k);
+        const auto g = oracle.find(guarded);
+        const auto same = [&](bool was, const Bytes &v, auto found) {
+          return was ? found != oracle.end() && found->second == v
+                     : found == oracle.end();
+        };
+        const auto v = rand_value();
+        WritePlan plan{base->clone()};
+        plan.ensure_unchanged(to_bytes(guarded));
+        if (had && pick(0, 1) == 0) {
+          plan.del(to_bytes(k));
+          const auto ok = db.apply_batch(opts, std::move(plan)).has_value();
+          if (same(had, then, it) && same(guard_had, guard_then, g)) CHECK(ok);
+          if (ok) oracle.erase(k);
+        } else {
+          plan.put(to_bytes(k), to_bytes(v));
+          const auto ok = db.apply_batch(opts, std::move(plan)).has_value();
+          // rand_value rarely repeats, so equal values are the same write
+          // and the plan must hold.
+          if (same(had, then, it) && same(guard_had, guard_then, g)) CHECK(ok);
+          if (ok) oracle[k] = bytes(v);
+        }
+      }
+    };
+
+    std::optional<Snapshot> before_step;
+    db.test_after_vacuum_step_ = [&] {
+      if (pick(0, 2) == 0) return;
+      ++steps_written_at;
+      for (int n = pick(1, 3); n > 0; --n) {
+        write(before_step ? &*before_step : nullptr);
+      }
+      if (pick(0, 3) == 0) (void)db.create_manifest();
+      CHECK(key_values(db) == oracle);
+      assert_consistent(db);
+      before_step.emplace(db.snapshot());
+    };
+    for (int op = 0; op < 60; ++op) {
+      write(nullptr);
+      if (op % 6 == 5) {
+        before_step.reset();
+        (void)db.vacuum({.fragmentation_threshold = 0.2});
+        CHECK_FALSE(keys_moved(db));
+        CHECK(key_values(db) == oracle);
+        assert_consistent(db);
+      }
+    }
+    db.test_after_vacuum_step_ = nullptr;
+    before_step.reset();
+    const auto stats = sorted_stats(db);
+    db.close();
+    auto reopened = bytecask::testing::open_to_check(dir);
+    CHECK(key_values(reopened) == oracle);
+    CHECK(sorted_stats(reopened) == stats);
+  }
+  // The test proves nothing unless writes landed between steps.
+  CHECK(steps_written_at > 100);
+}
+
+// A batch sets a pair of keys to one value. Whatever vacuum has moved, no
+// reader sees one key of a batch without the other.
+TEST_CASE("no reader sees half a batch while vacuum moves its keys",
+          "[vacuum][remap][concurrency]") {
+  TempDir td;
+  auto db = DB::open(td.path / "db", {.max_file_bytes = 8192});
+  db.test_set_vacuum_step_keys(1);
+  constexpr int kPairs = 40;
+  const auto left = [](int i) { return std::format("a{:02d}", i); };
+  const auto right = [](int i) { return std::format("z{:02d}", i); };
+  const auto write_pair = [&](int i, int value) {
+    const auto v = std::format("{:08d}", value);
+    WritePlan plan;
+    plan.put(to_bytes(left(i)), to_bytes(v));
+    plan.put(to_bytes(right(i)), to_bytes(v));
+    REQUIRE(db.apply_batch({.sync = false}, std::move(plan)));
+  };
+  for (int i = 0; i < kPairs; ++i) write_pair(i, 0);
+
+  std::atomic<bool> stop{false};
+  std::atomic<int> torn{0};
+  std::atomic<int> read{0};
+  std::vector<std::jthread> readers;
+  for (int t = 0; t < 2; ++t) {
+    readers.emplace_back([&, t] {
+      std::mt19937 gen(static_cast<unsigned>(t));
+      Bytes a;
+      Bytes z;
+      while (!stop.load()) {
+        const auto i = std::uniform_int_distribution<int>(0, kPairs - 1)(gen);
+        const auto snap = db.snapshot();
+        if (!snap.get({}, to_bytes(left(i)), a) ||
+            !snap.get({}, to_bytes(right(i)), z) || a != z)
+          torn.fetch_add(1);
+        read.fetch_add(1);
+      }
+    });
+  }
+  std::jthread writer{[&] {
+    std::mt19937 gen(7);
+    for (int value = 1; !stop.load(); ++value) {
+      const auto i = std::uniform_int_distribution<int>(0, kPairs - 1)(gen);
+      const auto v = std::format("{:08d}", value);
+      WritePlan plan;
+      plan.put(to_bytes(left(i)), to_bytes(v));
+      plan.put(to_bytes(right(i)), to_bytes(v));
+      if (!db.apply_batch({.sync = false}, std::move(plan))) torn.fetch_add(1);
+      std::this_thread::sleep_for(std::chrono::microseconds{100});
+    }
+  }};
+  int vacuums = 0;
+  const auto until = std::chrono::steady_clock::now() + std::chrono::seconds{2};
+  while (std::chrono::steady_clock::now() < until) {
+    if (db.vacuum({.fragmentation_threshold = 0.1})) ++vacuums;
+  }
+  stop.store(true);
+  readers.clear();
+  writer.join();
+  CHECK(torn.load() == 0);
+  CHECK(read.load() > 0);
+  CHECK(vacuums > 0);
+  assert_consistent(db);
+}
+
+// The source and the copy hold the same entries. Read as the log, they must
+// give each once, and a node bootstrapped from the manifest must be sent one
+// of the two.
+TEST_CASE("changes_since and create_manifest between the steps of a vacuum see "
+          "each entry once",
+          "[vacuum][remap][replication][manifest]") {
+  TempDir td;
+  const auto dir = td.path / "db";
+  auto db = DB::open(dir);
+  seed_file(db);
+  db.test_set_vacuum_step_keys(3);
+  const auto expected = key_values(db);
+  const auto entries_before = stream(db, db.snapshot());
+  const auto files_before = data_files(dir);
+
+  std::optional<Snapshot> snap;
+  int steps = 0;
+  db.test_after_vacuum_step_ = [&] {
+    ++steps;
+    const auto manifest = db.create_manifest();
+    REQUIRE(keys_moved(db));
+    // With nothing written since, the manifest adds no file with entries:
+    // the copy, which is on disk by now, is not in it.
+    std::set<std::filesystem::path> listed;
+    const auto dest = td.path / std::format("replica_{}", steps);
+    std::filesystem::create_directories(dest);
+    for (const auto &f : manifest.files) {
+      if (std::filesystem::file_size(f.data_path) == 0) continue;
+      listed.insert(f.data_path.filename());
+      std::filesystem::copy(f.data_path, dest / f.data_path.filename());
+      std::filesystem::copy(f.hint_path, dest / f.hint_path.filename());
+    }
+    CHECK(std::ranges::includes(files_before, listed));
+    auto replica = DB::open(dest, {.initial_mode = Mode::Follower});
+    CHECK(key_values(replica) == expected);
+    CHECK(data_files(dest).size() >= listed.size());
+
+    snap.emplace(db.snapshot());
+    const auto entries = stream(db, *snap);
+    check_ascending(entries);
+    CHECK(entries.size() == entries_before.size());
+  };
+  REQUIRE(vacuum(db));
+  db.test_after_vacuum_step_ = nullptr;
+  REQUIRE(steps == 4);
+  // A snapshot from between the steps streams the same after the vacuum.
+  CHECK(stream(db, *snap).size() == entries_before.size());
+  check_ascending(stream(db, db.snapshot()));
+}
+
+TEST_CASE("a barrier between the steps of a vacuum loses none of them",
+          "[vacuum][remap]") {
+  const std::string barrier = GENERATE("set_mode", "manifest", "ingest");
+  INFO(barrier);
+  TempDir td;
+  auto db = DB::open(td.path / "db");
+  seed_file(db);
+  if (barrier == "ingest") db.set_mode(Mode::Follower);
+  db.test_set_vacuum_step_keys(2);
+  std::uint64_t steps = 0;
+  db.test_after_vacuum_step_ = [&] {
+    ++steps;
+    if (barrier == "set_mode") {
+      db.set_mode(Mode::Leader);
+    } else if (barrier == "manifest") {
+      (void)db.create_manifest();
+    } else {
+      const auto snap = db.snapshot();
+      const auto at = snap.sequence();
+      const auto key = bytes("ingested");
+      const auto value = bytes(std::format("{}", steps));
+      const std::vector<DataEntryView> slice{
+          {at + 1, EntryType::Put, key, value}};
+      db.ingest(ChangeHeader{snap.marker(), at}, slice);
+    }
+    CHECK(keys_moved(db) == steps * 2);
+  };
+  REQUIRE(vacuum(db));
+  CHECK(steps == kKeys / 2);  // one pass was enough
+  assert_consistent(db);
+}
+
+// CONTRACT.md, `vacuum`: a failure while keys move leaves the source and the
+// copy, every key reads the same, and the next vacuum or open settles it.
+TEST_CASE("a vacuum that fails while its keys move is finished by the next one, "
+          "or undone by an open",
+          "[vacuum][remap][recovery]") {
+  const auto fail_after = GENERATE(1, 3, 6);
+  INFO("stopped after step " << fail_after);
+  TempDir td;
+  const auto dir = td.path / "db";
+  auto db = DB::open(dir);
+  seed_file(db);
+  db.test_set_vacuum_step_keys(2);
+  auto expected = key_values(db);
+  const auto before = data_files(dir);
+  int steps = 0;
+  db.test_after_vacuum_step_ = [&] {
+    if (++steps == fail_after) throw StepStopped{};
+  };
+  REQUIRE_THROWS_AS(vacuum(db), StepStopped);
+  CHECK_FALSE(db.is_degraded());
+  CHECK(key_values(db) == expected);
+  CHECK(data_files(dir).size() == before.size() + 1);
+  CHECK(std::ranges::includes(data_files(dir), before));
+
+  // The engine stays usable: keys on both sides of the move are written.
+  for (const int i : {0, kKeys - 1}) {
+    db.put({}, to_bytes(key_at(i)), to_bytes("after"));
+    expected[key_at(i)] = bytes("after");
+  }
+  REQUIRE(db.del({}, to_bytes(key_at(1))));
+  expected.erase(key_at(1));
+  CHECK(key_values(db) == expected);
+  assert_consistent(db);
+  check_ascending(stream(db, db.snapshot()));
+
+  SECTION("the next vacuum finishes it") {
+    db.test_after_vacuum_step_ = nullptr;
+    // A cancelled call leaves it as it is.
+    const std::atomic<bool> cancel{true};
+    CHECK_FALSE(db.vacuum({.fragmentation_threshold = 0.0, .cancel = &cancel}));
+    CHECK(keys_moved(db));
+    // Whatever the threshold: the file was picked by the call that failed.
+    CHECK(db.vacuum({.fragmentation_threshold = 1.0}));
+    CHECK_FALSE(keys_moved(db));
+    CHECK_FALSE(std::ranges::includes(data_files(dir), before));
+    CHECK(key_values(db) == expected);
+    assert_consistent(db);
+    db.close();
+    check_reopens(dir, expected);
+  }
+  SECTION("it fails again, then finishes") {
+    db.test_after_vacuum_step_ = [] { throw StepStopped{}; };
+    CHECK_THROWS_AS(vacuum(db), StepStopped);
+    db.test_after_vacuum_step_ = nullptr;
+    CHECK(vacuum(db));
+    CHECK(key_values(db) == expected);
+    assert_consistent(db);
+  }
+  SECTION("close, then an open undoes it") {
+    db.close();
+    check_reopens(dir, expected);
+    auto reopened = DB::open(dir);
+    CHECK(std::ranges::includes(data_files(dir), before));
+    CHECK(vacuum(reopened));
+    CHECK(key_values(reopened) == expected);
+  }
+}
+
+// A failed flush drops the versions it did not publish, and with them steps
+// the vacuum has made. The source's live bytes tell the vacuum so.
+TEST_CASE("a vacuum makes again the steps a failed flush dropped",
+          "[vacuum][remap][degraded][resume]") {
+  const auto fail_at = GENERATE(1, 4, 6);
+  const auto resumed_at_once = GENERATE(true, false);
+  INFO("flush fails after step " << fail_at);
+  TempDir td;
+  const auto dir = td.path / "db";
+  auto db = DB::open(dir);
+  seed_file(db);
+  db.test_set_vacuum_step_keys(2);
+  auto expected = key_values(db);
+  int steps = 0;
+  db.test_after_vacuum_step_ = [&] {
+    if (++steps != fail_at) return;
+    fail_a_flush(db);
+    if (resumed_at_once) db.resume();
+  };
+  if (resumed_at_once) {
+    REQUIRE(vacuum(db));
+    // Nothing published any step before the flush failed.
+    CHECK(steps == 2 * (kKeys / 2));
+  } else {
+    REQUIRE_THROWS_AS(vacuum(db), DbDegraded);
+    CHECK_THROWS_AS(vacuum(db), DbDegraded);
+    db.resume();
+    assert_consistent(db);
+    REQUIRE(vacuum(db));
+  }
+  db.test_after_vacuum_step_ = nullptr;
+  // resume() found the entry whose sync failed in the file.
+  expected["lost"] = bytes("x");
+  CHECK_FALSE(keys_moved(db));
+  CHECK(key_values(db) == expected);
+  assert_consistent(db);
+  db.close();
+  check_reopens(dir, expected);
+}
+
+// CONTRACT.md: a kill between the rename and the unlink is undone. Here at
+// every step, as the device holds the files after a power cut.
+TEST_CASE("a power cut between any two steps of a vacuum loses nothing",
+          "[vacuum][remap][recovery]") {
+  ScopedPageCacheModel cache;
+  TempDir td;
+  const auto dir = td.path / "db";
+  auto db = DB::open(dir);
+  seed_file(db);
+  const auto before = data_files(dir);
+  auto expected = key_values(db);
+  db.test_set_vacuum_step_keys(2);
+  int steps = 0;
+  db.test_after_vacuum_step_ = [&] {
+    ++steps;
+    db.put({.sync = true}, to_bytes(key_at(steps)), to_bytes("synced"));
+    expected[key_at(steps)] = bytes("synced");
+    const auto cut = td.path / std::format("cut_{}", steps);
+    cache.model.copy_device(dir, cut);
+    INFO("power cut after step " << steps);
+    check_reopens(cut, expected);
+  };
+  REQUIRE(vacuum(db));
+  db.test_after_vacuum_step_ = nullptr;
+  CHECK(steps == kKeys / 2);
+  const auto cut = td.path / "cut_after";
+  cache.model.copy_device(dir, cut);
+  check_reopens(cut, expected);
+}
+
+// CONTRACT.md, `vacuum`: readers keep the old file.
+TEST_CASE("a snapshot taken between the steps of a vacuum outlives the source",
+          "[vacuum][remap]") {
+  TempDir td;
+  auto db = DB::open(td.path / "db");
+  seed_file(db);
+  db.test_set_vacuum_step_keys(3);
+  const auto expected = key_values(db);
+  std::vector<Snapshot> snaps;
+  db.test_after_vacuum_step_ = [&] {
+    db.set_mode(Mode::Leader);
+    snaps.push_back(db.snapshot());
+  };
+  REQUIRE(vacuum(db));
+  db.test_after_vacuum_step_ = nullptr;
+  REQUIRE(snaps.size() == 4);
+  db.close();
+  for (const auto &snap : snaps) {
+    KeyValues kv;
+    for (const auto &e : snap.iter_from({})) {
+      kv[to_string(e.key)] = Bytes{e.value.begin(), e.value.end()};
+    }
+    CHECK(kv == expected);
+  }
+}

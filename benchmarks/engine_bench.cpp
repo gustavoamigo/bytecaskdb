@@ -1416,6 +1416,68 @@ void BM_OpenHintless(benchmark::State &state) {
   state.counters["num_keys"] = static_cast<double>(kDatasetSize);
 }
 
+// What a vacuum costs a writer beside it: one thread puts random keys with
+// sync = false while another compacts a file of kDatasetSize keys, 45% of them
+// live. The time reported is the longest put of the vacuum; the
+// percentiles are over every put. The active file never fills, so no put
+// waits for a rotation.
+void BM_PutDuringVacuum(benchmark::State &state) {
+  static const std::vector<std::byte> val(kValueSize, std::byte{0x42});
+  const auto load = [](bytecask::DB &db, auto &&wanted) {
+    static constexpr std::size_t kBatch = 100;
+    for (std::size_t i = 0; i < kDatasetSize; i += kBatch) {
+      bytecask::WritePlan plan;
+      for (std::size_t j = i; j < std::min(i + kBatch, kDatasetSize); ++j) {
+        char buf[64];
+        if (wanted(j)) plan.put(make_key(buf, sizeof(buf), "user::", j), bc_val(val));
+      }
+      (void)db.apply_batch({.sync = false}, std::move(plan));
+    }
+    (void)db.create_manifest();  // seals the file
+  };
+  std::vector<double> samples;
+  double vacuum_ms = 0;
+  for (auto _ : state) {
+    TmpDir dir{"put_during_vacuum"};
+    auto db = bytecask::DB::open(dir.path, {.max_file_bytes = std::uint64_t{2} << 30});
+    load(db, [](std::size_t) { return true; });
+    load(db, [](std::size_t j) { return j % 20 < 11; });
+
+    std::atomic<bool> vacuuming{false};
+    std::atomic<bool> stop{false};
+    std::chrono::nanoseconds longest{0};
+    std::thread writer{[&] {
+      std::mt19937_64 rng{42};
+      while (!stop.load()) {
+        char buf[64];
+        const auto key = make_key(buf, sizeof(buf), "user::", rng() % kDatasetSize);
+        const auto counted = vacuuming.load();
+        const auto start = std::chrono::steady_clock::now();
+        db.put({.sync = false}, key, bc_val(val));
+        const auto took = std::chrono::steady_clock::now() - start;
+        if (!counted) continue;
+        longest = std::max<std::chrono::nanoseconds>(longest, took);
+        samples.push_back(static_cast<double>(
+            std::chrono::nanoseconds{took}.count()));
+      }
+    }};
+    std::this_thread::sleep_for(std::chrono::milliseconds{50});
+    vacuuming.store(true);
+    const auto start = std::chrono::steady_clock::now();
+    const auto compacted = db.vacuum({.fragmentation_threshold = 0.5});
+    vacuum_ms += std::chrono::duration<double, std::milli>(
+                     std::chrono::steady_clock::now() - start).count();
+    stop.store(true);
+    writer.join();
+    if (!compacted) state.SkipWithError("nothing was compacted");
+    state.SetIterationTime(std::chrono::duration<double>(longest).count());
+  }
+  attach_jitter(state, samples);
+  state.counters["vacuum_ms"] =
+      benchmark::Counter(vacuum_ms, benchmark::Counter::kAvgIterations);
+  state.counters["num_keys"] = static_cast<double>(kDatasetSize);
+}
+
 // ===========================================================================
 // Registration
 // clang-format off
@@ -1501,6 +1563,7 @@ BENCH(BM_RecoveryParallel)->Name("ByteCaskDB/Recovery")->ArgName("threads")->Arg
 BENCH(BM_RecoveryParallel)->Name("ByteCaskDB/Recovery")->ArgName("threads")->Arg(16)->Unit(benchmark::kSecond);
 #endif
 BENCH(BM_OpenHintless)->Name("ByteCaskDB/OpenHintless")->Unit(benchmark::kMillisecond);
+BENCHMARK(BM_PutDuringVacuum)->Name("ByteCaskDB/PutDuringVacuum")->UseManualTime()->Iterations(3)->Unit(benchmark::kMillisecond);
 #ifndef BENCH_NO_MT
 
 // -- Multithreaded Threaded Tests (LevelDb excluded as it's not optimized for this use case) --

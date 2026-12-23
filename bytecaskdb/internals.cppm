@@ -1183,6 +1183,17 @@ export inline auto kd_value_rlower_bound(const KeyDirTree &t,
 // Each write produces a new EngineState via a pure transition method.
 // The old state stays alive as long as any reader holds a shared_ptr.
 // ---------------------------------------------------------------------------
+
+// The copy a vacuum is moving its source's keys to, registered beside the
+// source until the last key has moved.
+export struct VacuumCopy {
+  std::uint32_t file_id{};
+  // Keys moved so far. A move appends nothing and takes no sequence, so this
+  // is what tells a head that moved keys from the published state.
+  std::uint64_t keys_moved{0};
+  auto operator==(const VacuumCopy &) const -> bool = default;
+};
+
 export struct EngineState {
   KeyDirTree key_dir;
   PersistentU32Table<std::shared_ptr<DataFile>> files;
@@ -1212,6 +1223,14 @@ export struct EngineState {
   // promotion. Immutable; a promotion or an ingested marker publishes a new
   // list. Null when there is none.
   std::shared_ptr<const std::vector<ChangeMarker>> change_markers;
+  // Set while a vacuum moves keys. Everything the copy holds is in its
+  // source too, so whoever reads the files as the log skips it.
+  std::optional<VacuumCopy> vacuum_copy;
+
+  [[nodiscard]] auto is_vacuum_copy(std::uint32_t file_id) const noexcept
+      -> bool {
+    return vacuum_copy && vacuum_copy->file_id == file_id;
+  }
 
   // This node's marker at sequence (see ChangeMarker).
   [[nodiscard]] auto marker_at(std::uint64_t sequence) const noexcept
@@ -1279,6 +1298,7 @@ export struct EngineState {
 // ---------------------------------------------------------------------------
 export struct VacuumMapping {
   std::vector<std::byte> key;
+  std::uint64_t old_offset;
   std::uint64_t new_offset;
   std::uint64_t sequence;
   std::uint32_t value_size;
@@ -1312,6 +1332,16 @@ export struct VacuumScanResult {
   std::uint64_t marker_bytes{0};
   std::uint64_t change_marker_bytes{0};
   std::uint64_t tombstones_dropped{0};
+};
+
+// A compaction whose copy is complete on disk, hint included, and whose keys
+// are moving to it. scan.mappings is in key order, so that the keys of one
+// step share leaves. Holding the files holds their ids.
+export struct VacuumRemap {
+  std::shared_ptr<DataFile> source;
+  std::shared_ptr<DataFile> copy;
+  VacuumScanResult scan;
+  std::uint64_t source_bytes{0};
 };
 
 // RecoveredFile is private to bytecask.cpp.

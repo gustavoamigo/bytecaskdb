@@ -6,15 +6,19 @@
 module;
 #include <algorithm>
 #include <atomic>
+#include <chrono>
 #include <cstddef>
 #include <cstdint>
 #include <filesystem>
 #include <format>
 #include <memory>
 #include <mutex>
+#include <optional>
 #include <ranges>
+#include <span>
 #include <stdexcept>
 #include <system_error>
+#include <thread>
 #include <tuple>
 #include <utility>
 #include <vector>
@@ -32,12 +36,32 @@ namespace {
   return opts.cancel != nullptr && opts.cancel->load(std::memory_order_relaxed);
 }
 
+// Records how long vacuum holds write_mu_. Declared right after the lock.
+class HoldTimer {
+public:
+  explicit HoldTimer(std::atomic<std::int64_t> &longest) : longest_{longest} {}
+  HoldTimer(const HoldTimer &) = delete;
+  auto operator=(const HoldTimer &) -> HoldTimer & = delete;
+  ~HoldTimer() {
+    const auto held = std::chrono::duration_cast<std::chrono::nanoseconds>(
+                          std::chrono::steady_clock::now() - start_)
+                          .count();
+    // vacuum_mu_ makes this the only writer.
+    if (held > longest_.load(std::memory_order_relaxed))
+      longest_.store(held, std::memory_order_relaxed);
+  }
+
+private:
+  std::atomic<std::int64_t> &longest_;
+  std::chrono::steady_clock::time_point start_{std::chrono::steady_clock::now()};
+};
+
 }  // namespace
 
 // Thread-safe: vacuum_mu_ serialises concurrent vacuum() calls independently
 // from write_mu_, so normal put/del/apply_batch calls are not blocked while
-// vacuum scans and rewrites data — only the brief commit step acquires
-// write_mu_.
+// vacuum scans and rewrites data — only the short steps that move its keys to
+// the copy acquire write_mu_.
 auto DB::vacuum(VacuumOptions opts) -> bool {
   std::lock_guard<std::mutex> vg{*vacuum_mu_};
   if (auto s = load_state(); s->closed) {
@@ -54,6 +78,14 @@ auto DB::vacuum(VacuumOptions opts) -> bool {
   // Drain in-flight background hint writes so that vacuum's
   // flush_hints_for call cannot race on the same .hint.tmp file.
   worker_.drain();
+
+  // An earlier call failed while its keys were moving: finish that first. Its
+  // source and its copy are both registered until it is.
+  if (vacuum_remap_) {
+    if (vacuum_cancelled(opts)) return false;
+    vacuum_run_remap();
+    return true;
+  }
 
   // Snapshot file_stats and active-file info.
   FileStatsMap stats_snap;
@@ -140,7 +172,8 @@ auto DB::vacuum_scan_and_copy(
         track_seq(entry.sequence);
         result.mappings.push_back({std::vector<std::byte>{entry.key.begin(),
                                                           entry.key.end()},
-                                   new_off, entry.sequence, val_size});
+                                   entry_off, new_off, entry.sequence,
+                                   val_size});
       } else if (entry.sequence > retain_after) {
         // Dead, but a follower may still need it: kept as history. It is
         // counted in total_bytes and not in live_bytes, so it stays
@@ -206,51 +239,119 @@ auto DB::vacuum_scan_and_copy(
   return result;
 }
 
-// Remaps key_dir entries from old_file_id to new_sealed_file, updates the
-// files map and file_stats, and publishes the new EngineState. A null
-// new_sealed_file removes old_file_id (see apply_vacuum). Caller must hold
-// write_mu_.
-void DB::vacuum_commit(std::uint32_t old_file_id,
-                             const VacuumScanResult &scan,
-                             std::shared_ptr<DataFile> new_sealed_file,
-                             std::uint64_t decided_at) {
+// A record left out as superseded is gone for good once the source is
+// unlinked, but what superseded it may be a sync=false write a crash can
+// still lose, taking the key's last durable value with it (#245). So
+// everything the scan saw becomes durable before the source can go.
+void DB::vacuum_make_durable(const EngineState &snap) {
+  const auto decided_at = snap.next_seq > 0 ? snap.next_seq - 1 : 0;
   auto current = load_state_for_write();
+  if (current->durable_seq >= decided_at) return;
+  // A sync after a failed one proves nothing (#231).
+  if (refused(*current)) throw DbDegraded{degraded_reason()};
   auto t = current->transient();
-  // A record left out as superseded is gone for good once the source is
-  // unlinked, but what superseded it may be a sync=false write a crash can
-  // still lose, taking the key's last durable value with it (#245). So
-  // everything the scan saw becomes durable before the source can go.
-  if (t.durable_seq() < decided_at) {
-    // A sync after a failed one proves nothing (#231).
-    if (refused(*current)) throw DbDegraded{degraded_reason()};
-    sync_active_file(t, current, "vacuum");
-  }
-  t.apply_vacuum(old_file_id, scan, std::move(new_sealed_file));
-
+  sync_active_file(t, current, "vacuum");
   store_state(current, std::move(t).persistent());
+}
+
+void DB::vacuum_publish_drop(const std::shared_ptr<const EngineState> &current,
+                             TransientEngineState t, std::uint32_t file_id) {
+  store_state(current, std::move(t).persistent());
+  // store_state degrades instead of publishing a state that breaks an
+  // invariant; the published one then still reads the file.
+  if (load_state()->files.contains(file_id)) throw DbDegraded{degraded_reason()};
+}
+
+// Builds on the prepared head, as a commit group does, so a step waits for no
+// flush: the next one publishes what it moved. No key and no sequence
+// changes, so write paths and validations prepared in an earlier head hold,
+// and head_generation_ stays.
+auto DB::vacuum_move_step(std::span<const VacuumMapping> keys) -> std::size_t {
+  std::lock_guard<std::mutex> lk{*write_mu_};
+  const HoldTimer timer{counters_.vacuum_longest_hold_ns};
+  // Decided on the published state, as for a commit group (execute_group).
+  if (refused(*load_state())) throw DbDegraded{degraded_reason()};
+  const auto current = load_head();
+  auto t = current->transient();
+  const auto moved = t.apply_vacuum_move(*vacuum_remap_, keys);
+  if (moved > 0) advance_head(std::move(t).persistent());
+  return moved;
+}
+
+auto DB::vacuum_drop_source() -> bool {
+  std::lock_guard<std::mutex> lk{*write_mu_};
+  const HoldTimer timer{counters_.vacuum_longest_hold_ns};
+  const auto role = quiesce();
+  const auto current = load_state_for_write();
+  if (refused(*current)) throw DbDegraded{degraded_reason()};
+  auto t = current->transient();
+  if (!t.apply_vacuum_finish(*vacuum_remap_)) return false;
+  vacuum_publish_drop(current, std::move(t), vacuum_remap_->source->id());
+  return true;
+}
+
+void DB::vacuum_run_remap() {
+  const std::span<const VacuumMapping> keys{vacuum_remap_->scan.mappings};
+  for (;;) {
+    std::size_t moved = 0;
+    for (std::size_t at = 0; at < keys.size(); at += vacuum_step_keys_) {
+      const auto start = std::chrono::steady_clock::now();
+      moved += vacuum_move_step(
+          keys.subspan(at, std::min(vacuum_step_keys_, keys.size() - at)));
+#ifdef BYTECASK_TESTING
+      if (test_after_vacuum_step_) test_after_vacuum_step_();
+#endif
+      // std::mutex is not fair: without a pause the next step takes the lock
+      // again before a writer waiting for it wakes, and the steps stall
+      // writers as one long hold would (vacuum_remap_design.md).
+      std::this_thread::sleep_for(std::max<std::chrono::nanoseconds>(
+          std::chrono::microseconds{50},
+          std::chrono::steady_clock::now() - start));
+    }
+    if (vacuum_drop_source()) break;
+    // A failed flush drops the steps it did not publish, and resume() can
+    // follow it between two steps. The source's live bytes say so.
+    if (moved == 0) {
+      throw std::logic_error{std::format(
+          "vacuum: '{}' has live bytes no key accounts for; it is kept",
+          vacuum_remap_->source->path().string())};
+    }
+  }
+
+  const auto done = std::move(*vacuum_remap_);
+  vacuum_remap_.reset();
+  // Bytes reclaimed = the shrinkage, not source - live_bytes: the compacted
+  // file also carries the tombstones and markers that had to be preserved.
+  counters_.vacuum_bytes_reclaimed.fetch_add(
+      static_cast<std::int64_t>(done.source_bytes - done.scan.total_bytes),
+      std::memory_order_relaxed);
+  counters_.vacuum_tombstones_dropped.fetch_add(
+      static_cast<std::int64_t>(done.scan.tombstones_dropped),
+      std::memory_order_relaxed);
+  counters_.files_opened.fetch_add(1, std::memory_order_relaxed);
+  // A failure here leaves the source beside the copy, which open resolves.
+  vacuum_unlink_old_file(*done.source);
 }
 
 // Unlinks the old data and hint files from the filesystem. Existing readers
 // continue via their open fds (POSIX: pread succeeds on unlinked files).
-void DB::vacuum_unlink_old_file(
-    const std::shared_ptr<const EngineState> &snap, std::uint32_t file_id) {
+void DB::vacuum_unlink_old_file(const DataFile &old_file) {
 #ifdef BYTECASK_TESTING
   // The state is committed and the compacted file is on disk; failing here
   // is the kill inside vacuum's publish window, with the source left behind.
   FAULT_INJECTION(io_vacuum_compact_unlink);
 #endif
-  auto old_data_file = *snap->files.get(file_id);
-  auto old_hint_path =
-      dir_ / (old_data_file->path().stem().string() + ".hint");
-  std::filesystem::remove(old_data_file->path());
+  const auto old_hint_path =
+      dir_ / (old_file.path().stem().string() + ".hint");
+  std::filesystem::remove(old_file.path());
   std::filesystem::remove(old_hint_path);
   // Its frames would otherwise hold a frame each until the SIEVE hand came
   // round, which in a pool that rarely misses is a long time. Both caches key
   // by the file's serial: what a reader still on an older state adds after
   // this is never found by the file that later reuses its id.
-  const auto serial = old_data_file->serial();
+  const auto serial = old_file.serial();
   if (pool_) {
-    pool_->release_file(serial, old_data_file->size());
+    pool_->release_file(serial, old_file.size());
   }
   change_index_->forget(serial);
   counters_.vacuum_files_unlinked.fetch_add(1, std::memory_order_relaxed);
@@ -268,22 +369,22 @@ auto DB::vacuum_compact_file(std::uint32_t file_id, const VacuumOptions &opts)
   // below, which checks again under the barrier and removes the copy. Here
   // so a vacuum that cannot finish does not usually copy the file first.
   if (file_ids_left() == 0) throw file_ids_exhausted();
-  const auto &old_file = **snap->files.get(file_id);
+  auto source = *snap->files.get(file_id);
+  const auto &old_file = *source;
 
   const auto stem = make_data_file_stem();
   const auto tmp_data_path = dir_ / (stem + ".data.tmp");
   const auto final_data_path = dir_ / (stem + ".data");
 
-  // Until the commit publishes it, vacuum's copy is removed on every exit —
+  // Until its keys start to move, vacuum's copy is removed on every exit —
   // the early returns below and any failure: scan, copy, sync, shrink, the
-  // rename, and after the rename the directory sync, the open, the hint and
-  // the commit itself. A vacuum retried under a persistent fault (ENOSPC,
-  // EMFILE) would otherwise leave a full copy behind per attempt, and the next
-  // open runs a recovery pass per copy (#235, #304). Before the commit the
-  // published state still holds the source, so nothing reads the copy. A
-  // removal that fails under the same fault, or that a power cut loses, is
-  // left to recovery, which deletes a .data.tmp and a placed copy beside its
-  // source at open; it must not replace the exception in flight.
+  // rename, and after the rename the directory sync, the open and the hint. A
+  // vacuum retried under a persistent fault (ENOSPC, EMFILE) would otherwise
+  // leave a full copy behind per attempt, and the next open runs a recovery
+  // pass per copy (#235, #304). Until then no state has the copy, so nothing
+  // reads it. A removal that fails under the same fault, or that a power cut
+  // loses, is left to recovery, which deletes a .data.tmp and a placed copy
+  // beside its source at open; it must not replace the exception in flight.
   struct CopyCleanup {
     std::vector<std::filesystem::path> paths;
     bool armed{true};
@@ -338,6 +439,11 @@ auto DB::vacuum_compact_file(std::uint32_t file_id, const VacuumOptions &opts)
     return true;
   }
 
+  // Neighbouring keys share a leaf, which a step then copies once.
+  std::ranges::sort(scan.mappings, [](const auto &a, const auto &b) {
+    return btree_detail::compare_bytes(a.key, b.key) < 0;
+  });
+
 #ifdef BYTECASK_TESTING
   FAULT_INJECTION(io_vacuum_compact_rename);
 #endif
@@ -360,23 +466,23 @@ auto DB::vacuum_compact_file(std::uint32_t file_id, const VacuumOptions &opts)
   sync_directory(dir_, "io_dir_sync_vacuum");
 #ifdef BYTECASK_TESTING
   // *Orphaned .data files* in docs/correctness_validation.md: the rename
-  // completed and the commit did not. The compacted file is on disk under its
-  // final name while the old one is still the published state's; cleanup
-  // removes it.
+  // completed and no key moved. The compacted file is on disk under its final
+  // name while no state has it; cleanup removes it.
   FAULT_INJECTION(io_vacuum_compact_post_rename);
   if (test_before_vacuum_commit_) test_before_vacuum_commit_();
 #endif
-  // The last check: past it are the hint scan of the copy and the commit.
+  // The last check: past it are the hint scan of the copy and the remap.
   if (vacuum_cancelled(opts)) return false;
 
   // Reserve the destination id before opening the file, so the file carries
   // it from construction — the buffer pool keys frames by its serial. Under
   // the barrier: the write path checks for a free id and then takes one, and
-  // nothing may take it in between. If the vacuum stops before the commit,
+  // nothing may take it in between. If the vacuum stops before keys move,
   // the copy's DataFile goes and the id comes back.
   std::shared_ptr<const FileId> dest_id;
   {
     WriteBarrier barrier{*this};
+    vacuum_make_durable(*snap);
     dest_id = reserve_file_id();
   }
 
@@ -384,24 +490,11 @@ auto DB::vacuum_compact_file(std::uint32_t file_id, const VacuumOptions &opts)
                                       std::move(dest_id));
   flush_hints_for(new_file, dir_);
 
-  {
-    WriteBarrier barrier{*this};
-    vacuum_commit(file_id, scan, new_file,
-                  snap->next_seq > 0 ? snap->next_seq - 1 : 0);
-  }
-  // Published: the copy is the file now. A failure from here on, the source's
-  // unlink, leaves the source beside it, which open resolves.
+  // From here a failure keeps the copy: published states may read it.
+  vacuum_remap_ = VacuumRemap{std::move(source), std::move(new_file),
+                              std::move(scan), old_total};
   cleanup.armed = false;
-  // Bytes reclaimed = the shrinkage, not old_total - live_bytes: the compacted
-  // file also carries the tombstones and markers that had to be preserved.
-  counters_.vacuum_bytes_reclaimed.fetch_add(
-      static_cast<std::int64_t>(old_total - scan.total_bytes),
-      std::memory_order_relaxed);
-  counters_.vacuum_tombstones_dropped.fetch_add(
-      static_cast<std::int64_t>(scan.tombstones_dropped),
-      std::memory_order_relaxed);
-  counters_.files_opened.fetch_add(1, std::memory_order_relaxed);
-  vacuum_unlink_old_file(snap, file_id);
+  vacuum_run_remap();
   return true;
 }
 
@@ -414,14 +507,15 @@ void DB::vacuum_remove_file(std::uint32_t file_id) {
   auto old_total = snap->file_stats.get(file_id)->total_bytes;
   {
     WriteBarrier barrier{*this};
-    VacuumScanResult empty{};
-    // No new sealed file, so no id is taken.
-    vacuum_commit(file_id, empty, nullptr,
-                  snap->next_seq > 0 ? snap->next_seq - 1 : 0);
+    vacuum_make_durable(*snap);
+    const auto current = load_state_for_write();
+    auto t = current->transient();
+    t.apply_remove_file(file_id);
+    vacuum_publish_drop(current, std::move(t), file_id);
   }
   counters_.vacuum_bytes_reclaimed.fetch_add(
       static_cast<std::int64_t>(old_total), std::memory_order_relaxed);
-  vacuum_unlink_old_file(snap, file_id);
+  vacuum_unlink_old_file(**snap->files.get(file_id));
 }
 
 } // namespace bytecask

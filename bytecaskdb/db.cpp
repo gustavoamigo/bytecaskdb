@@ -242,6 +242,9 @@ void DB::close() {
     }
     store_state(current, std::move(t).persistent()->closed_copy());
   }
+  // A vacuum a failure stopped halfway leaves its source and its copy both on
+  // disk, which the next open resolves as it does after a kill.
+  vacuum_remap_.reset();
   // The closed state holds no files; the states threads cached do.
   ReadCacheRegistry::instance().release(this);
   if (lock_fd_ != -1) {
@@ -517,6 +520,8 @@ auto DB::stats() const -> std::map<std::string, std::int64_t> {
        counters_.vacuum_files_unlinked.load(std::memory_order_relaxed)},
       {"bytecask.vacuum_tombstones_dropped",
        counters_.vacuum_tombstones_dropped.load(std::memory_order_relaxed)},
+      {"bytecask.vacuum_longest_hold_us",
+       counters_.vacuum_longest_hold_ns.load(std::memory_order_relaxed) / 1000},
       {"bytecask.tombstones_needed",
        std::ssize(needed_tombstones_.sequences)},
       {"bytecask.recovery_files", counters_.recovery_files},

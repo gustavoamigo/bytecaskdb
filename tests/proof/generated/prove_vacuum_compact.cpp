@@ -300,7 +300,7 @@ TEST_CASE("prove_vacuum_compact__low_fragmentation__rename_fails", "[prove_vacuu
 
     {
     // VC4: fails just before the rename — the copy is synced and
-    // shrunk under .data.tmp and vacuum_commit never ran. Old file
+    // shrunk under .data.tmp and no key moved. Old file
     // remains in state, and vacuum removes the staging copy (#235).
       bytecask::testing::ScopedFaultInjector fi{"io_vacuum_compact_rename"};
       REQUIRE_THROWS_AS(db.vacuum({.fragmentation_threshold = 0.0}), std::system_error);
@@ -872,7 +872,7 @@ TEST_CASE("prove_vacuum_compact__mostly_dead__rename_fails", "[prove_vacuum_comp
 
     {
     // VC4: fails just before the rename — the copy is synced and
-    // shrunk under .data.tmp and vacuum_commit never ran. Old file
+    // shrunk under .data.tmp and no key moved. Old file
     // remains in state, and vacuum removes the staging copy (#235).
       bytecask::testing::ScopedFaultInjector fi{"io_vacuum_compact_rename"};
       REQUIRE_THROWS_AS(db.vacuum({.fragmentation_threshold = 0.0}), std::system_error);
@@ -1453,7 +1453,7 @@ TEST_CASE("prove_vacuum_compact__low_fragmentation_mmap__rename_fails", "[prove_
 
     {
     // VC4: fails just before the rename — the copy is synced and
-    // shrunk under .data.tmp and vacuum_commit never ran. Old file
+    // shrunk under .data.tmp and no key moved. Old file
     // remains in state, and vacuum removes the staging copy (#235).
       bytecask::testing::ScopedFaultInjector fi{"io_vacuum_compact_rename"};
       REQUIRE_THROWS_AS(db.vacuum({.fragmentation_threshold = 0.0}), std::system_error);
@@ -2041,7 +2041,7 @@ TEST_CASE("prove_vacuum_compact__mostly_dead_mmap__rename_fails", "[prove_vacuum
 
     {
     // VC4: fails just before the rename — the copy is synced and
-    // shrunk under .data.tmp and vacuum_commit never ran. Old file
+    // shrunk under .data.tmp and no key moved. Old file
     // remains in state, and vacuum removes the staging copy (#235).
       bytecask::testing::ScopedFaultInjector fi{"io_vacuum_compact_rename"};
       REQUIRE_THROWS_AS(db.vacuum({.fragmentation_threshold = 0.0}), std::system_error);
@@ -2629,7 +2629,7 @@ TEST_CASE("prove_vacuum_compact__low_fragmentation_pool__rename_fails", "[prove_
 
     {
     // VC4: fails just before the rename — the copy is synced and
-    // shrunk under .data.tmp and vacuum_commit never ran. Old file
+    // shrunk under .data.tmp and no key moved. Old file
     // remains in state, and vacuum removes the staging copy (#235).
       bytecask::testing::ScopedFaultInjector fi{"io_vacuum_compact_rename"};
       REQUIRE_THROWS_AS(db.vacuum({.fragmentation_threshold = 0.0}), std::system_error);
@@ -3217,7 +3217,7 @@ TEST_CASE("prove_vacuum_compact__mostly_dead_pool__rename_fails", "[prove_vacuum
 
     {
     // VC4: fails just before the rename — the copy is synced and
-    // shrunk under .data.tmp and vacuum_commit never ran. Old file
+    // shrunk under .data.tmp and no key moved. Old file
     // remains in state, and vacuum removes the staging copy (#235).
       bytecask::testing::ScopedFaultInjector fi{"io_vacuum_compact_rename"};
       REQUIRE_THROWS_AS(db.vacuum({.fragmentation_threshold = 0.0}), std::system_error);
@@ -3816,7 +3816,7 @@ TEST_CASE("prove_vacuum_compact__batched_file__rename_fails", "[prove_vacuum_com
 
     {
     // VC4: fails just before the rename — the copy is synced and
-    // shrunk under .data.tmp and vacuum_commit never ran. Old file
+    // shrunk under .data.tmp and no key moved. Old file
     // remains in state, and vacuum removes the staging copy (#235).
       bytecask::testing::ScopedFaultInjector fi{"io_vacuum_compact_rename"};
       REQUIRE_THROWS_AS(db.vacuum({.fragmentation_threshold = 0.0}), std::system_error);
@@ -4373,7 +4373,7 @@ TEST_CASE("prove_vacuum_compact__range_tombstone_file__rename_fails", "[prove_va
 
     {
     // VC4: fails just before the rename — the copy is synced and
-    // shrunk under .data.tmp and vacuum_commit never ran. Old file
+    // shrunk under .data.tmp and no key moved. Old file
     // remains in state, and vacuum removes the staging copy (#235).
       bytecask::testing::ScopedFaultInjector fi{"io_vacuum_compact_rename"};
       REQUIRE_THROWS_AS(db.vacuum({.fragmentation_threshold = 0.0}), std::system_error);
@@ -4920,7 +4920,7 @@ TEST_CASE("prove_vacuum_compact__unsynced_overwrite__rename_fails", "[prove_vacu
 
     {
     // VC4: fails just before the rename — the copy is synced and
-    // shrunk under .data.tmp and vacuum_commit never ran. Old file
+    // shrunk under .data.tmp and no key moved. Old file
     // remains in state, and vacuum removes the staging copy (#235).
       bytecask::testing::ScopedFaultInjector fi{"io_vacuum_compact_rename"};
       REQUIRE_THROWS_AS(db.vacuum({.fragmentation_threshold = 0.0}), std::system_error);

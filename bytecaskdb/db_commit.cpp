@@ -485,8 +485,11 @@ void DB::flush_pending() {
   const bool need_sync = head->sync_requested_seq > published->durable_seq;
   // Nothing appended and no sync asked for. A sync-only write appends
   // nothing but asks for one: the entries it covers may all be published
-  // already, by flushes that did not sync them.
-  if (head->next_seq <= published->next_seq && !need_sync) return;
+  // already, by flushes that did not sync them. Keys vacuum moved have no
+  // sequence either, and a barrier would drop a head left unpublished.
+  if (head->next_seq <= published->next_seq && !need_sync &&
+      head->vacuum_copy == published->vacuum_copy)
+    return;
 
   if (need_sync) {
 #ifdef BYTECASK_TESTING

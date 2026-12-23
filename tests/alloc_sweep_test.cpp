@@ -805,6 +805,10 @@ TEST_CASE("alloc sweep: vacuum", "[alloc_sweep]") {
   alloc_sweep(vacuum_operation());
 }
 
+TEST_CASE("alloc sweep: vacuum in steps", "[alloc_sweep]") {
+  alloc_sweep(vacuum_steps_operation());
+}
+
 TEST_CASE("alloc sweep: vacuum whose fdatasync fails", "[alloc_sweep]") {
   alloc_sweep(vacuum_failed_sync_operation());
 }

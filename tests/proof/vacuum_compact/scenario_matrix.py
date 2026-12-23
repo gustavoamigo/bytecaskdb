@@ -59,7 +59,7 @@ class VacuumCompactFailureClass(Enum):
     # process did not get to confirm it. Nothing is committed, so the copy on
     # disk is an orphan the published state does not reference.
     VC6 = "post_rename"       # io_vacuum_compact_post_rename (renamed; not committed)
-    # The fdatasync vacuum_commit issues before it drops entries superseded
+    # The fdatasync vacuum_make_durable issues before it drops entries superseded
     # only by sync = false writes (#261): io_data_file_sync, the second one on
     # the compaction path (the first is the staging copy's), the first on the
     # whole-file path. Vacuum degrades and throws without committing.
@@ -163,7 +163,7 @@ COMPACT_STATE_SHAPES = [
     ),
     # Every key overwritten: no live entry and no tombstone, so vacuum drops
     # the file whole, without a staging copy — the other path through
-    # vacuum_commit, and the one #245 was found on.
+    # vacuum_make_durable, and the one #245 was found on.
     CompactStateShape(
         "unsynced_overwrite_whole_file",
         sealed_keys=["k0", "k1"],
@@ -179,7 +179,7 @@ VACUUM_COMPACT_FAILURE_CLASSES = list(VacuumCompactFailureClass)
 def is_valid_combination(
     state: CompactStateShape, failure: VacuumCompactFailureClass
 ) -> bool:
-    # vacuum_commit syncs only when the state it judged the file by holds
+    # vacuum_make_durable syncs only when the state it judged the file by holds
     # writes no fdatasync has covered.
     if failure == VacuumCompactFailureClass.VC7:
         return state.has_unsynced_superseder
