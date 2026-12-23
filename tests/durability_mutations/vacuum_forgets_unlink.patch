@@ -1,0 +1,19 @@
+Vacuum forgets a compaction before it unlinks the source, so when the unlink
+fails the file stays on disk until the next open (#337).
+Guarded-by: "a vacuum that fails to unlink its source is finished by the next one\, or undone by an open"
+
+diff --git a/bytecaskdb/db_vacuum.cpp b/bytecaskdb/db_vacuum.cpp
+index 0ec273b3..85c28561 100644
+--- a/bytecaskdb/db_vacuum.cpp
++++ b/bytecaskdb/db_vacuum.cpp
+@@ -326,9 +326,9 @@ void DB::vacuum_run_remap() {
+     }
+   }
+ 
+-  vacuum_unlink_old_file(*vacuum_remap_->source);
+   const auto done = std::move(*vacuum_remap_);
+   vacuum_remap_.reset();
++  vacuum_unlink_old_file(*done.source);
+   // Bytes reclaimed = the shrinkage, not source - live_bytes: the compacted
+   // file also carries the tombstones and markers that had to be preserved.
+   counters_.vacuum_bytes_reclaimed.fetch_add(
