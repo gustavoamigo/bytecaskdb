@@ -3011,6 +3011,7 @@ A site whose break nothing has to catch says why instead.
 | `apply_vacuum_finish`: the source goes only once nothing in it is live | `a vacuum makes again the steps a failed flush dropped` | `vacuum_trusts_its_cursor` | #337 |
 | `ChangeIterator`: the copy is not read as log while keys move to it | `changes_since and create_manifest between the steps of a vacuum see …` | `changes_read_vacuum_copy` | #337 |
 | `create_manifest`: the same | `changes_since and create_manifest between the steps of a vacuum see …` | `manifest_lists_vacuum_copy` | #337 |
+| `vacuum_run_remap`: a source the unlink failed on is unlinked by the next vacuum | `a vacuum that fails to unlink its source is finished by the next one, …` | `vacuum_forgets_unlink` | #337 |
 | `renameDataFileExclusive`: the fallback takes its `link()` back when the staged name's `unlink()` fails | `renameDataFileExclusive takes the placement back …`, `*__fallback_unlink_fails` (`prove_vacuum_compact`) | `rename_fallback_keeps_placed_copy` | #258 |
 | `vacuum`: a file of tombstones only is not dropped whole | `vacuum keeps a tombstone-only file that shadows an older put` | `vacuum_drops_tombstone_only_file` | #171 (#166) |
 | `vacuum_compact_file`: a scan that misses live bytes the engine counts keeps the source | `vacuum keeps a file when its scan misses live bytes the engine counts` | `vacuum_trusts_short_scan` | #337 (#952) |

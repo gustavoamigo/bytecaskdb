@@ -35,7 +35,7 @@ Steps build on the head as a commit group does (`advance_head`), so they do not 
 - **Both files stay registered until the finish.** An entry at either location reads the same record, so readers and snapshots need no change.
 - **The log has one copy of each entry.** The source holds everything the copy does, so `changes_since` and `create_manifest` skip the file named by `vacuum_copy`. Without this a follower would be sent entries twice.
 - **A head that only moved entries is published.** `flush_pending` returns early when the head has no new sequence. It also compares `vacuum_copy`, which counts the keys moved, or the next barrier resets the head and drops the steps.
-- **The state says when the source is empty, not vacuum's cursor.** A failed flush resets the head and can undo steps, and `resume()` can run between two steps without vacuum noticing. So the finish reads the source's `live_bytes`, and vacuum passes over the mappings again until it is zero; entries already moved decline. A pass that moves nothing while live bytes remain throws and keeps both files.
+- **The state says when the source is empty, not vacuum's cursor.** A failed flush resets the head and can undo steps, and `resume()` can run between two steps without vacuum noticing. So the finish reads the source's `live_bytes`, and vacuum passes over the mappings again until it is zero; entries already moved decline. A pass that starts on a published state and moves nothing while live bytes remain throws and keeps both files.
 - **A step does not raise `head_generation_`.** It changes no key and no sequence, so write paths and validations prepared earlier still hold. A plan that expects an entry at its old location falls back to the check by key, which already accepts a relocated record of the same sequence.
 
 ## The check before the remap
@@ -54,6 +54,7 @@ The mappings and both file ids live in a member guarded by `vacuum_mu_`, and one
 |---|---|
 | Crash | The source and the complete copy are both on disk. Open already resolves this: it checks the copy against the source and deletes the copy |
 | Engine degraded by a writer's I/O error, or `bad_alloc` in a step | `vacuum` throws. Both files stay registered, and the mappings are kept in memory. The next `vacuum` after `resume()` finishes the remap before it looks for other work, under the `retain_after` the copy was written with |
+| The unlink of the source fails | `vacuum` throws. The state no longer has the source, which is how the next `vacuum` knows that only the unlink is left |
 | `close` | Waits for `vacuum`. After a remap left unfinished by a failure, both files stay on disk and the next open resolves them |
 | `cancel` | Not checked during the remap: past its last check a vacuum runs to the end |
 

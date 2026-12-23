@@ -42,6 +42,7 @@
 #include <fstream>
 #include <iterator>
 #include <functional>
+#include <future>
 #include <map>
 #include <memory>
 #include <new>
@@ -807,6 +808,42 @@ TEST_CASE("alloc sweep: vacuum", "[alloc_sweep]") {
 
 TEST_CASE("alloc sweep: vacuum in steps", "[alloc_sweep]") {
   alloc_sweep(vacuum_steps_operation());
+}
+
+// A publish takes the read caches of idle threads once its state is out. With
+// no memory left it still frees what it takes: an entry lost there would pin
+// its version of the key directory, and its files, for the process's life.
+TEST_CASE("an idle thread's cached version is reclaimed with no memory left",
+          "[alloc_sweep][reclamation]") {
+  TempDir td;
+  auto db = DB::open(td.path / "db");
+  db.put({}, to_bytes("k"), to_bytes("v"));
+  std::promise<void> read;
+  std::promise<void> done;
+  std::thread idle{[&] {
+    (void)db.contains_key({}, to_bytes("k"));
+    read.set_value();
+    done.get_future().wait();
+  }};
+  read.get_future().wait();
+  db.put({}, to_bytes("k"), to_bytes("w"));
+
+  const auto versions = [&] {
+    return db.stats().at("bytecask.keydir_versions_live");
+  };
+  CHECK(versions() == 2);
+  // vacuum() scrapes first. An entry counts as idle after about a second.
+  for (int i = 0; i < 25; ++i) {
+    std::this_thread::sleep_for(std::chrono::milliseconds{110});
+    const ScopedAllocFaults faults{1, /*cascade=*/true};
+    try {
+      (void)db.vacuum();
+    } catch (const std::bad_alloc &) {
+    }
+  }
+  CHECK(versions() == 1);
+  done.set_value();
+  idle.join();
 }
 
 TEST_CASE("alloc sweep: vacuum whose fdatasync fails", "[alloc_sweep]") {

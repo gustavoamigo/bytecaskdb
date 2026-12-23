@@ -907,6 +907,9 @@ auto TransientEngineState::apply_vacuum_move(
     -> std::size_t {
   const auto source_id = remap.source->id();
   const auto copy_id = remap.copy->id();
+  // Registering the copy again would forget what is live in it.
+  if (!files_.contains(source_id))
+    throw std::logic_error{"apply_vacuum_move: the source is already dropped"};
   if (!vacuum_copy_) {
     const auto &scan = remap.scan;
     files_.set(copy_id, remap.copy);

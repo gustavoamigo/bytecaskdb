@@ -77,7 +77,7 @@ auto DB::load_state_for_read() const
   return ReadStateGuard{slot, e};
 }
 
-void DB::scrape_read_caches() const {
+void DB::scrape_read_caches() const noexcept {
   const auto now = std::chrono::steady_clock::now().time_since_epoch().count();
   const auto period =
       std::chrono::duration_cast<std::chrono::steady_clock::duration>(

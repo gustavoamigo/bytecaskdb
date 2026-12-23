@@ -1023,6 +1023,8 @@ struct ReadCacheEntry {
   // read by the scrape, hence atomic; nothing else in the entry is touched
   // by anyone but the holder of the claim.
   std::atomic<std::uint64_t> used_epoch{0};
+  // Links the entries ReadCacheRegistry::take is about to free.
+  ReadCacheEntry *next_taken{nullptr};
 };
 
 class ReadCacheRegistry;
@@ -1082,7 +1084,7 @@ public:
 
   // Advances the epoch and takes the entry from every slot that has not
   // been used for `idle_epochs` epochs.
-  void scrape(std::uint64_t idle_epochs) {
+  void scrape(std::uint64_t idle_epochs) noexcept {
     const auto now = epoch_.fetch_add(1, std::memory_order_relaxed) + 1;
     (void)take([&](const ReadCacheEntry &e) {
       return now - e.used_epoch.load(std::memory_order_relaxed) > idle_epochs;
@@ -1111,9 +1113,11 @@ private:
   // middle of a read — and a claim that lands between the load and the
   // swap makes the swap fail, so an entry is only ever freed once no reader
   // can be holding it. Returns whether a slot was skipped as kInUse.
+  // Allocates nothing: a publish scrapes once its state is out, where a
+  // throw would report a failure that did not happen.
   template <typename Select>
-  [[nodiscard]] auto take(const Select &select) -> bool {
-    std::vector<ReadCacheEntry *> taken;
+  [[nodiscard]] auto take(const Select &select) noexcept -> bool {
+    ReadCacheEntry *taken = nullptr;
     auto claimed = false;
     {
       std::lock_guard<std::mutex> lk{mu_};
@@ -1123,13 +1127,13 @@ private:
         if (!ReadCacheSlot::is_entry(e) || !select(*e)) continue;
         if (slot->ptr_.compare_exchange_strong(e, ReadCacheSlot::obsolete(),
                                                std::memory_order_acq_rel)) {
-          taken.push_back(e);
+          e->next_taken = std::exchange(taken, e);
         } else {
           claimed = true;
         }
       }
     }
-    for (auto *e : taken) delete e;
+    while (taken != nullptr) delete std::exchange(taken, taken->next_taken);
     return claimed;
   }
 
@@ -1558,7 +1562,8 @@ private:
                            TransientEngineState t, std::uint32_t file_id);
   // Moves the keys of vacuum_remap_ to its copy a step at a time, then drops
   // and unlinks its source. Throws with vacuum_remap_ kept, for the next
-  // vacuum to run this again: keys that moved decline the second time.
+  // vacuum to run this again. What is left to do is read from the state:
+  // keys that moved decline, and a source already dropped is only unlinked.
   void vacuum_run_remap();
   // One step: moves `keys` on the prepared head, holding write_mu_ alone.
   // Returns how many moved.
@@ -1594,7 +1599,7 @@ private:
   // Publishes reclaim: bumps the scrape epoch and frees the entries of
   // slots idle for kReadCacheIdleEpochs epochs. Rate-limited to one in
   // kReadCacheScrapePeriod; called from store_state.
-  void scrape_read_caches() const;
+  void scrape_read_caches() const noexcept;
   static constexpr auto kReadCacheScrapePeriod = std::chrono::milliseconds{100};
   static constexpr std::uint64_t kReadCacheIdleEpochs = 10;  // ~1 s idle
   mutable std::atomic<std::int64_t> last_scrape_ns_{0};
@@ -2021,7 +2026,8 @@ private:
   // not block normal writes.
   std::unique_ptr<std::mutex> vacuum_mu_{std::make_unique<std::mutex>()};
   // The compaction whose keys are moving. Set only while vacuum runs, and
-  // after one that failed while they moved. Guarded by vacuum_mu_.
+  // after one that failed before its source was unlinked. Guarded by
+  // vacuum_mu_.
   std::optional<VacuumRemap> vacuum_remap_;
   // Keys moved per hold of write_mu_: about 0.1 ms.
   static constexpr std::size_t kVacuumStepKeys = 256;

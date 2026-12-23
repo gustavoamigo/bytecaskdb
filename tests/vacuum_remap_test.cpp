@@ -561,6 +561,74 @@ TEST_CASE("a vacuum makes again the steps a failed flush dropped",
   check_reopens(dir, expected);
 }
 
+// The steps of the call that stopped are still unpublished when the next one
+// passes over the keys and finds nothing to move.
+TEST_CASE("a vacuum makes again the steps of an earlier call that a failed "
+          "flush dropped",
+          "[vacuum][remap][degraded][resume]") {
+  TempDir td;
+  const auto dir = td.path / "db";
+  auto db = DB::open(dir);
+  seed_file(db);
+  db.test_set_vacuum_step_keys(2);
+  auto expected = key_values(db);
+  int steps = 0;
+  db.test_after_vacuum_step_ = [&] {
+    if (++steps == kKeys / 2) throw StepStopped{};
+  };
+  REQUIRE_THROWS_AS(vacuum(db), StepStopped);
+  REQUIRE_FALSE(keys_moved(db));  // none published
+
+  steps = 0;
+  db.test_after_vacuum_step_ = [&] {
+    if (++steps != kKeys / 2) return;
+    fail_a_flush(db);
+    db.resume();
+  };
+  CHECK(vacuum(db));
+  CHECK(steps == 2 * (kKeys / 2));
+  db.test_after_vacuum_step_ = nullptr;
+  expected["lost"] = bytes("x");
+  CHECK(key_values(db) == expected);
+  assert_consistent(db);
+  db.close();
+  check_reopens(dir, expected);
+}
+
+// CONTRACT.md, `vacuum`: the unlink is the last thing that can fail.
+TEST_CASE("a vacuum that fails to unlink its source is finished by the next one, "
+          "or undone by an open",
+          "[vacuum][remap][recovery]") {
+  TempDir td;
+  const auto dir = td.path / "db";
+  auto db = DB::open(dir);
+  seed_file(db);
+  const auto expected = key_values(db);
+  const auto before = data_files(dir);
+  {
+    const ScopedFaultInjector fault{"io_vacuum_compact_unlink"};
+    REQUIRE_THROWS_AS(vacuum(db), std::system_error);
+  }
+  CHECK_FALSE(db.is_degraded());
+  CHECK_FALSE(keys_moved(db));
+  CHECK(std::ranges::includes(data_files(dir), before));
+  CHECK(key_values(db) == expected);
+  assert_consistent(db);
+  const auto stats = sorted_stats(db);
+
+  SECTION("the next vacuum unlinks it") {
+    CHECK(db.vacuum({.fragmentation_threshold = 1.0}));
+    CHECK_FALSE(std::ranges::includes(data_files(dir), before));
+    CHECK(sorted_stats(db) == stats);
+    CHECK_FALSE(db.vacuum({.fragmentation_threshold = 1.0}));
+  }
+  SECTION("an open undoes it") {}
+  CHECK(key_values(db) == expected);
+  assert_consistent(db);
+  db.close();
+  check_reopens(dir, expected);
+}
+
 // CONTRACT.md: a kill between the rename and the unlink is undone. Here at
 // every step, as the device holds the files after a power cut.
 TEST_CASE("a power cut between any two steps of a vacuum loses nothing",

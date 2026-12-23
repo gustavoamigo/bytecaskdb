@@ -79,8 +79,9 @@ auto DB::vacuum(VacuumOptions opts) -> bool {
   // flush_hints_for call cannot race on the same .hint.tmp file.
   worker_.drain();
 
-  // An earlier call failed while its keys were moving: finish that first. Its
-  // source and its copy are both registered until it is.
+  // An earlier call failed after its keys began to move: finish that first.
+  // Its source is still on disk, and registered beside the copy unless only
+  // the unlink is left.
   if (vacuum_remap_) {
     if (vacuum_cancelled(opts)) return false;
     vacuum_run_remap();
@@ -292,7 +293,11 @@ auto DB::vacuum_drop_source() -> bool {
 
 void DB::vacuum_run_remap() {
   const std::span<const VacuumMapping> keys{vacuum_remap_->scan.mappings};
-  for (;;) {
+  const auto source_id = vacuum_remap_->source->id();
+  // Only vacuum drops a file, so a source the state no longer has was dropped
+  // by a call that then failed to unlink it.
+  for (bool from_published = false; load_state()->files.contains(source_id);
+       from_published = true) {
     std::size_t moved = 0;
     for (std::size_t at = 0; at < keys.size(); at += vacuum_step_keys_) {
       const auto start = std::chrono::steady_clock::now();
@@ -310,14 +315,18 @@ void DB::vacuum_run_remap() {
     }
     if (vacuum_drop_source()) break;
     // A failed flush drops the steps it did not publish, and resume() can
-    // follow it between two steps. The source's live bytes say so.
-    if (moved == 0) {
+    // follow it between two steps. The source's live bytes say so. The first
+    // pass may start on steps an earlier call left unpublished, so it may
+    // move nothing and still lose those; a later one starts on a published
+    // state, as the barrier above left it.
+    if (moved == 0 && from_published) {
       throw std::logic_error{std::format(
           "vacuum: '{}' has live bytes no key accounts for; it is kept",
           vacuum_remap_->source->path().string())};
     }
   }
 
+  vacuum_unlink_old_file(*vacuum_remap_->source);
   const auto done = std::move(*vacuum_remap_);
   vacuum_remap_.reset();
   // Bytes reclaimed = the shrinkage, not source - live_bytes: the compacted
@@ -329,8 +338,6 @@ void DB::vacuum_run_remap() {
       static_cast<std::int64_t>(done.scan.tombstones_dropped),
       std::memory_order_relaxed);
   counters_.files_opened.fetch_add(1, std::memory_order_relaxed);
-  // A failure here leaves the source beside the copy, which open resolves.
-  vacuum_unlink_old_file(*done.source);
 }
 
 // Unlinks the old data and hint files from the filesystem. Existing readers
