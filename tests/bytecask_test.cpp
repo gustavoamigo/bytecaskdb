@@ -1741,6 +1741,36 @@ TEST_CASE("DB vacuum: a damaged sealed file is not compacted away",
   CHECK(get_str(db, to_bytes("a7")) == "v7");
 }
 
+// No live entry is behind the damage, so the live bytes vacuum's scan finds
+// add up. What it would lose is a tombstone.
+TEST_CASE("DB vacuum: a file damaged before a tombstone is not compacted away",
+          "[bytecask][vacuum][corruption]") {
+  TempDir td;
+  const auto db_path = td.path / "db";
+  std::filesystem::path victim;
+  {
+    auto db = bytecask::DB::open(db_path);
+    db.put({}, to_bytes("bulk"), to_bytes(std::string(500, 'b')));
+    db.put({}, to_bytes("gone"), to_bytes("old"));
+    (void)db.create_manifest();
+    db.put({}, to_bytes("live"), to_bytes("v"));
+    db.put({}, to_bytes("dead"), to_bytes(std::string(200, 'd')));
+    (void)db.del({}, to_bytes("gone"));
+    victim = db.create_manifest().files.back().data_path;
+    db.put({}, to_bytes("dead"), to_bytes("new"));
+  }
+  {
+    auto db = bytecask::DB::open(db_path);
+    flip_byte(victim, 24 + 15);  // the overwritten entry's key
+    CHECK_THROWS_AS(db.vacuum({.fragmentation_threshold = 0.5}),
+                    std::runtime_error);
+    CHECK(std::filesystem::exists(victim));
+  }
+  auto db = bytecask::DB::open(db_path);
+  CHECK(get_str(db, to_bytes("live")) == "v");
+  CHECK_FALSE(db.contains_key({}, to_bytes("gone")));
+}
+
 // ---------------------------------------------------------------------------
 // Model-based recovery: random workload with oracle comparison.
 //

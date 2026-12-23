@@ -431,7 +431,8 @@ TEST_CASE("a barrier between the steps of a vacuum loses none of them",
   db.test_set_vacuum_step_keys(2);
   std::uint64_t steps = 0;
   db.test_after_vacuum_step_ = [&] {
-    ++steps;
+    // Steps that are lost are made again, for as long as they are lost.
+    if (++steps > kKeys) throw std::runtime_error{"the steps do not add up"};
     if (barrier == "set_mode") {
       db.set_mode(Mode::Leader);
     } else if (barrier == "manifest") {
