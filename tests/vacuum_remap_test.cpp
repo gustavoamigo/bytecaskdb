@@ -204,7 +204,7 @@ TEST_CASE("Vacuum model-based: writes between the steps that move keys",
   KeyValues oracle;
   std::size_t steps_written_at = 0;
 
-  for (int session = 0; session < 12; ++session) {
+  for (int session = 0; session < 20; ++session) {
     INFO("session " << session);
     auto db = DB::open(dir, {.max_file_bytes = 2048,
                              .recovery_threads =
