@@ -14,7 +14,8 @@
 #
 #   REF       a branch on origin (fetched first) or any commit the repository has
 #   KEYDIR    the key directory to build (BYTECASK_KEYDIR): blind (default),
-#             buffered, btree or radix — e.g. perf/buffered-keydir:buffered
+#             or another one the ref still has — e.g.
+#             perf/buffered-keydir:buffered
 #
 # Options (defaults in brackets):
 #   --warehouses=N      TPROC-C warehouses [96]

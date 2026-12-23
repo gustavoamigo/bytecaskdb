@@ -82,7 +82,7 @@ static_assert(sizeof(off_t) == 8, "data files need a 64-bit off_t");
 // DataFile — abstract base for all data file implementations.
 //
 // Provides the read interface that the engine uses polymorphically.
-// The file registry stores shared_ptr<DataFile>; readers call read_value()
+// The file registry stores shared_ptr<DataFile>; readers call lend_record()
 // and sweeps call read_raw() without knowing or caring whether the file is
 // writable or read-only mmap-backed.
 export class DataFile {
@@ -99,11 +99,6 @@ public:
   [[nodiscard]] virtual auto read_raw(Offset offset,
                                       std::span<std::byte> dst) const
       -> std::size_t = 0;
-
-  virtual void read_value(Offset offset, std::uint16_t key_size,
-                          std::uint32_t value_size, bool verify,
-                          std::vector<std::byte> &io_buf,
-                          std::vector<std::byte> &out) const = 0;
 
   [[nodiscard]] virtual auto size() const noexcept -> Offset = 0;
 
@@ -414,35 +409,6 @@ auto lend_from_pool(BufferPool &pool, std::uint64_t file_key,
   return view;
 }
 
-// The point read behind read_value for the two pool-backed files: assigns
-// the value into out straight from the frame — the same one allocation and
-// copy the mmap path does, with no zero-fill of out and no run bookkeeping —
-// when the bytes it needs lie in one resident frame. With verify, that is
-// the whole entry, checked in place. Returns false, with nothing pinned,
-// when they do not; the caller then reads through the pool the long way.
-auto read_value_from_pool(BufferPool &pool, std::uint64_t file_key,
-                          Offset file_size, Offset offset,
-                          std::uint16_t key_size, std::uint32_t value_size,
-                          bool verify, std::vector<std::byte> &out) -> bool {
-  FrameLease lease;
-  if (verify) {
-    const auto total = kHeaderSize + key_size + value_size + kCrcSize;
-    const auto bytes = pool.view(file_key, offset, file_size, lease);
-    if (bytes.size() < total) return false;
-    const auto entry = bytes.first(total);
-    (void)parse_header_and_verify(entry);
-    const auto value = entry.subspan(kHeaderSize + key_size, value_size);
-    out.assign(value.begin(), value.end());
-  } else {
-    const auto val_offset = offset + kHeaderSize + key_size;
-    const auto bytes = pool.view(file_key, val_offset, file_size, lease);
-    if (bytes.size() < value_size) return false;
-    out.assign(bytes.begin(), bytes.begin() + value_size);
-  }
-  pool.note_hit();
-  return true;
-}
-
 // How many of the len bytes wanted at offset lie below end.
 constexpr auto bytes_below(Offset offset, std::size_t len, Offset end) noexcept
     -> std::size_t {
@@ -475,7 +441,7 @@ public:
   PoolIo(std::shared_ptr<BufferPool> pool, std::uint64_t file_key) noexcept
       : pool_{std::move(pool)}, file_key_{file_key} {}
 
-  // The bytes are in memory: reads try lend() and read_value() first.
+  // The bytes are in memory: reads try lend() first.
   static constexpr bool kResident = true;
 
   // One append_resident per iovec, so nothing is re-read or re-gathered.
@@ -498,23 +464,14 @@ public:
                             offset, len, logical_end, dst);
   }
 
-  // Zero-copy entry and point read out of the frames the writer filled,
-  // bounded by the active file's logical end. See lend_from_pool and
-  // read_value_from_pool.
+  // Zero-copy read out of the frames the writer filled, bounded by the
+  // active file's logical end. See lend_from_pool.
   [[nodiscard]] auto lend(Offset offset, bool verify, Offset logical_end,
                           FrameLease &lease) const
       -> std::optional<DataEntryView> {
     return lend_from_pool(*pool_, file_key_, logical_end, offset, verify,
                           lease);
   }
-  [[nodiscard]] auto read_value(Offset offset, std::uint16_t key_size,
-                                std::uint32_t value_size, bool verify,
-                                Offset logical_end,
-                                std::vector<std::byte> &out) const -> bool {
-    return read_value_from_pool(*pool_, file_key_, logical_end, offset,
-                                key_size, value_size, verify, out);
-  }
-
 private:
   // Shared, not borrowed: the file lends spans into the pool's frames and
   // can outlive the DB in an iterator's hands, so the pool outlives the file.
@@ -967,25 +924,6 @@ public:
     return ops_.read_raw(offset, dst);
   }
 
-  void read_value(Offset offset, std::uint16_t key_size,
-                  std::uint32_t value_size, bool verify,
-                  std::vector<std::byte> &io_buf,
-                  std::vector<std::byte> &out) const override {
-    if (verify) {
-      auto view = read_entry_with_key_size(offset, key_size, value_size, io_buf);
-      out.assign(view.value.begin(), view.value.end());
-    } else {
-      const auto val_offset = offset + kHeaderSize + key_size;
-      if (val_offset + value_size <= mmap_end()) {
-        auto *base = mmap_base_ + val_offset;
-        out.assign(base, base + value_size);
-      } else {
-        out.resize(value_size);
-        pread_exact(ops_.fd_, val_offset, out);
-      }
-    }
-  }
-
   [[nodiscard]] auto lend_record(Offset offset, std::uint32_t value_size_hint,
                                  bool verify, std::vector<std::byte> &io_buf,
                                  FrameLease &lease) const
@@ -1086,34 +1024,6 @@ private:
     mmap_end_.store(std::min(mmap_len_, static_cast<std::size_t>(file_size)),
                     std::memory_order_release);
   }
-
-  [[nodiscard]] auto read_entry_with_key_size(
-      Offset offset, std::uint16_t key_size, std::uint32_t value_size,
-      std::vector<std::byte> &io_buf) const -> DataEntryView {
-    const auto total = kHeaderSize + key_size + value_size + kCrcSize;
-    if (offset + total <= mmap_end()) {
-      std::span<const std::byte> raw{mmap_base_ + offset, total};
-      const auto header = parse_header_and_verify(raw);
-      auto body = raw.subspan(kHeaderSize);
-      return DataEntryView{
-          .sequence = header.sequence,
-          .entry_type = header.entry_type,
-          .key = body.subspan(0, key_size),
-          .value = body.subspan(key_size, value_size),
-      };
-    }
-    io_buf.resize(total);
-    pread_exact(ops_.fd_, offset, io_buf);
-    std::span<const std::byte> raw = io_buf;
-    const auto header = parse_header_and_verify(raw);
-    auto body = raw.subspan(kHeaderSize);
-    return DataEntryView{
-        .sequence = header.sequence,
-        .entry_type = header.entry_type,
-        .key = body.subspan(0, key_size),
-        .value = body.subspan(key_size, value_size),
-    };
-  }
 };
 
 WritableMmapDataFile::~WritableMmapDataFile() {
@@ -1173,26 +1083,6 @@ public:
   [[nodiscard]] auto read_raw(Offset offset, std::span<std::byte> dst) const
       -> std::size_t override {
     return ops_.read_raw(offset, dst);
-  }
-
-  void read_value(Offset offset, std::uint16_t key_size,
-                  std::uint32_t value_size, bool verify,
-                  std::vector<std::byte> &io_buf,
-                  std::vector<std::byte> &out) const override {
-    if constexpr (Io::kResident) {
-      if (ops_.io_.read_value(offset, key_size, value_size, verify,
-                              ops_.logical_end(), out)) {
-        return;
-      }
-    }
-    if (verify) {
-      auto view = read_entry_with_key_size(offset, key_size, value_size, io_buf);
-      out.assign(view.value.begin(), view.value.end());
-    } else {
-      const auto val_offset = offset + kHeaderSize + key_size;
-      out.resize(value_size);
-      fetch(val_offset, value_size, out.data());
-    }
   }
 
   [[nodiscard]] auto lend_record(Offset offset, std::uint32_t value_size_hint,
@@ -1258,28 +1148,6 @@ private:
                                 std::byte *dst) const -> std::size_t {
     return ops_.io_.fetch_upto(ops_.fd_, offset, len, ops_.logical_end(), dst);
   }
-  void fetch(Offset offset, std::size_t len, std::byte *dst) const {
-    const auto got = fetch_upto(offset, len, dst);
-    if (got < len) throw_short_read(offset, len, got);
-  }
-
-  [[nodiscard]] auto read_entry_with_key_size(Offset offset,
-                                              std::uint16_t key_size,
-                                              std::uint32_t value_size,
-                                              std::vector<std::byte> &io_buf) const
-      -> DataEntryView {
-    const auto total = kHeaderSize + key_size + value_size + kCrcSize;
-    io_buf.resize(total);
-    fetch(offset, total, io_buf.data());
-    const auto header = parse_header_and_verify(io_buf);
-    auto body = std::span<const std::byte>{io_buf}.subspan(kHeaderSize);
-    return DataEntryView{
-        .sequence = header.sequence,
-        .entry_type = header.entry_type,
-        .key = body.subspan(0, key_size),
-        .value = body.subspan(key_size, value_size),
-    };
-  }
 };
 
 // The writable back-ends. Each names its I/O policy once; nothing downstream
@@ -1338,20 +1206,6 @@ public:
     return n;
   }
 
-  void read_value(Offset offset, std::uint16_t key_size,
-                  std::uint32_t value_size, bool verify,
-                  std::vector<std::byte> &io_buf,
-                  std::vector<std::byte> &out) const override {
-    if (verify) {
-      auto view = read_entry_with_key_size(offset, key_size, value_size, io_buf);
-      out.assign(view.value.begin(), view.value.end());
-    } else {
-      const auto val_offset = offset + kHeaderSize + key_size;
-      out.resize(value_size);
-      pread_exact(fd_, val_offset, out);
-    }
-  }
-
   [[nodiscard]] auto lend_record(Offset offset, std::uint32_t value_size_hint,
                                  bool verify, std::vector<std::byte> &io_buf,
                                  FrameLease &lease) const
@@ -1382,24 +1236,6 @@ private:
 
   int fd_;
   Offset file_size_;
-
-  [[nodiscard]] auto read_entry_with_key_size(Offset offset,
-                                              std::uint16_t key_size,
-                                              std::uint32_t value_size,
-                                              std::vector<std::byte> &io_buf) const
-      -> DataEntryView {
-    const auto total = kHeaderSize + key_size + value_size + kCrcSize;
-    io_buf.resize(total);
-    pread_exact(fd_, offset, io_buf);
-    const auto header = parse_header_and_verify(io_buf);
-    auto body = std::span<const std::byte>{io_buf}.subspan(kHeaderSize);
-    return DataEntryView{
-        .sequence = header.sequence,
-        .entry_type = header.entry_type,
-        .key = body.subspan(0, key_size),
-        .value = body.subspan(key_size, value_size),
-    };
-  }
 };
 
 ReadOnlyPosixDataFile::~ReadOnlyPosixDataFile() {
@@ -1461,21 +1297,6 @@ public:
     return n;
   }
 
-  void read_value(Offset offset, std::uint16_t key_size,
-                  std::uint32_t value_size, bool verify,
-                  [[maybe_unused]] std::vector<std::byte> &io_buf,
-                  std::vector<std::byte> &out) const override {
-    if (verify) {
-      auto view = read_entry_with_key_size(offset, key_size, value_size);
-      out.assign(view.value.begin(), view.value.end());
-    } else {
-      const auto val_offset = offset + kHeaderSize + key_size;
-      assert(val_offset + value_size <= mmap_size_);
-      auto *base = mmap_base_ + val_offset;
-      out.assign(base, base + value_size);
-    }
-  }
-
   [[nodiscard]] auto lend_record(Offset offset,
                                  std::uint32_t /*value_size_hint*/,
                                  bool verify,
@@ -1509,23 +1330,6 @@ private:
   [[nodiscard]] auto read_header(Offset offset) const -> EntryHeader {
     assert(offset + kHeaderSize <= mmap_size_);
     return bytecask::read_header(std::span{mmap_base_ + offset, kHeaderSize});
-  }
-
-  [[nodiscard]] auto read_entry_with_key_size(Offset offset,
-                                              std::uint16_t key_size,
-                                              std::uint32_t value_size) const
-      -> DataEntryView {
-    const auto total = kHeaderSize + key_size + value_size + kCrcSize;
-    assert(offset + total <= mmap_size_);
-    std::span<const std::byte> raw{mmap_base_ + offset, total};
-    const auto header = parse_header_and_verify(raw);
-    auto body = raw.subspan(kHeaderSize);
-    return DataEntryView{
-        .sequence = header.sequence,
-        .entry_type = header.entry_type,
-        .key = body.subspan(0, key_size),
-        .value = body.subspan(key_size, value_size),
-    };
   }
 };
 
@@ -1609,25 +1413,6 @@ public:
     return n;
   }
 
-  void read_value(Offset offset, std::uint16_t key_size,
-                  std::uint32_t value_size, bool verify,
-                  std::vector<std::byte> &io_buf,
-                  std::vector<std::byte> &out) const override {
-    if (read_value_from_pool(*pool_, file_key_, file_size_, offset, key_size,
-                             value_size, verify, out)) {
-      return;
-    }
-    if (verify) {
-      auto view = read_entry_with_key_size(offset, key_size, value_size,
-                                           io_buf, Source::Pool);
-      out.assign(view.value.begin(), view.value.end());
-    } else {
-      const auto val_offset = offset + kHeaderSize + key_size;
-      out.resize(value_size);
-      fetch(val_offset, value_size, out.data(), Source::Pool);
-    }
-  }
-
   // One frame lookup for a record inside one resident frame; otherwise the
   // record is copied through the pool, which fills what is missing.
   [[nodiscard]] auto lend_record(Offset offset, std::uint32_t value_size_hint,
@@ -1658,7 +1443,6 @@ private:
       : DataFile{std::move(path)}, fd_{fd}, direct_fd_{direct_fd},
         file_size_{file_size}, file_key_{file_key}, pool_{std::move(pool)} {}
 
-
   int fd_;
   int direct_fd_;  // -1: no uncached reads here; fills go through fd_
   Offset file_size_;
@@ -1681,22 +1465,6 @@ private:
       return;
     }
     pread_exact(fd_, offset, {dst, len});
-  }
-
-  [[nodiscard]] auto read_entry_with_key_size(
-      Offset offset, std::uint16_t key_size, std::uint32_t value_size,
-      std::vector<std::byte> &io_buf, Source source) const -> DataEntryView {
-    const auto total = kHeaderSize + key_size + value_size + kCrcSize;
-    io_buf.resize(total);
-    fetch(offset, total, io_buf.data(), source);
-    const auto header = parse_header_and_verify(io_buf);
-    auto body = std::span<const std::byte>{io_buf}.subspan(kHeaderSize);
-    return DataEntryView{
-        .sequence = header.sequence,
-        .entry_type = header.entry_type,
-        .key = body.subspan(0, key_size),
-        .value = body.subspan(key_size, value_size),
-    };
   }
 };
 

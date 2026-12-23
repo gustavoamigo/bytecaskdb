@@ -1626,19 +1626,14 @@ unless every condition in `data_file.cppm`, `hint_file.cppm`,
 `bytecask.cppm` and the engine's implementation units split out of it
 (those holding a decision of two or more conditions) — the write path,
 recovery and vacuum — and in the key directory — `blind_btree.cppm`,
-`btree.cppm` and `version_chain.cppm` — and in the engine's shared internals
+`btree_core.cppm` and `version_chain.cppm` — and in the engine's shared internals
 — `internals.cppm`, `u32_map.cppm` and `concurrency.cppm` — is covered or
-exempt. The tree tests (`tests/btree_test.cpp`, `tests/blind_btree_test.cpp`)
+exempt. The tree tests (`tests/blind_btree_test.cpp`)
 are compiled into `bytecask_tests`, so they count alongside the engine
 suite. Elsewhere MC/DC is reported, not gated.
 
-**Merged per build.** The engine suite runs on both key directories, and
-each build compiles paths the others do not. `llvm-profdata` cannot merge
-them: a function whose MC/DC bitmap differs between builds (`store_state`'s
-debug walk differs per key directory) keeps one build's counters and drops
-the rest. So each build is exported on its own and `mcdc_report.py` merges
-the exports: a condition is covered if some build, or some template
-instantiation, shows it independent.
+**Merged across instantiations.** `mcdc_report.py` counts a condition as
+covered if some template instantiation shows it independent.
 
 **Exemptions.** A condition that cannot go the other way is marked at its
 site, on the decision's first line or in the comment block directly above it:
@@ -1718,16 +1713,14 @@ simplification (the condition could not decide anything), or an exemption.
 | `recovery_prepare_files`: `end && *end < size` | Simplified: a hint-less file always gets an end. |
 | `RecoveryPhaseLog`: `e && *e == '1'` | Test: `BC_RECOVERY_PHASES` set to `1` and `0`. |
 | `recovery_merge_results` (radix): `a.skipped \|\| b.skipped` | Moved to the caller: which part was `a` depended on which worker finished first. Since removed with the radix tree. |
-| `recovery_build_sorted`, `recovery_load_streams`: markers and a `RangeDel` in the sorted run | Test: a crafted hint with markers, a `Delete` and a range tombstone inside the run. |
-| `recovery_build_sorted`: `have_prev && key <= prev` | Removed: keys leave a heap of ascending cursors ascending. |
-| `recovery_load_ranged`: `on_key && older && other file` | Simplified: each file offers one entry per key, so an older Put is from another file. |
+| `recovery_load_streams`: markers and a `RangeDel` in the sorted run | Test: a crafted hint with markers, a `Delete` and a range tombstone inside the run. |
 | `ChangeIterator`: `seq > from && seq <= durable` | Test: an unsynced write is not shipped. |
 | `ChangeIterator`: `needs_advance_ && entry_iter_` | Simplified: set only after a read from `entry_iter_`. |
 | `ChangeIterator`: `!impl_ \|\| !has_more()` | Test: a default iterator is at its end. |
 
 **Triage record (#357).** The same for the key directory and the shared
 internals, when they joined the gate. The tree conditions are reached through the tree model tests
-(`[model]` in `tests/btree_test.cpp` and `tests/blind_btree_test.cpp`)
+(`[model]` in `tests/blind_btree_test.cpp`)
 rather than through single-purpose unit tests: workloads shaped as random
 keys, ascending and descending streams and interleaved key families, with
 `lower_bound` and iterator equality checked against `std::map`, and a
@@ -1736,7 +1729,7 @@ property that every single-point corruption of a valid tree makes
 
 | Site | Answer |
 |---|---|
-| `assert(a && b)` in `bit`, `TransientBTree::persistent`, `VersionChain::unpin`, `find`, `retract` | Not counted: `mcdc_report.py` skips an assert's condition (see below). |
+| `assert(a && b)` in `bit`, `VersionChain::unpin`, `find`, `retract` | Not counted: `mcdc_report.py` skips an assert's condition (see below). |
 | `NodePool::pooled`: `kNodePoolEnabled && bytes == size` | Simplified: `if constexpr` on the constant. |
 | `BuildSession::split`: `pos >= 1 && pos + 1 < total` | Simplified: `pos` is one past an earlier insert. |
 | `BulkLoader::first_leaf`: `levels_.empty() \|\| levels_[0].children.empty()` | Simplified: a level exists only once a child was added. |
@@ -1744,9 +1737,9 @@ property that every single-point corruption of a valid tree makes
 | `emit_separators`: `is_leaf \|\| next == targets.size()` | Simplified: entered only while a target is left. |
 | `VersionChain::blocker_for`: `it != end && it->tag < retired_by` | Simplified to the record range `[seat_for(from), seat_for(retired_by))`: the lineage's head always sits at or above `retired_by`. |
 | blind `split_leaf`: `idx == 0 && last_pos == 0` | Model: descending streams. |
-| Iterator `==` (both trees) | Model: seeks compared pairwise against `std::map` iterators. |
-| Iterator seek: `!cur \|\| cur->count == 0` (both trees) | Exempt (C2): no version holds an empty leaf; the guard keeps `count - 1` from wrapping. |
-| `validate` checks (both trees): empty or overfull node, head, order, bounds | Model: the corruption property. |
+| Iterator `==` | Model: seeks compared pairwise against `std::map` iterators. |
+| Iterator seek: `!cur \|\| cur->count == 0` | Exempt (C2): no version holds an empty leaf; the guard keeps `count - 1` from wrapping. |
+| `validate` checks: empty or overfull node, head, order, bounds | Model: the corruption property. |
 | `kd_upper_bound`: `it != end && key == from` (reached by `rkeys_from(from)`) | Model: scans from present, absent, first and past-the-end keys against `std::map`. |
 | `EngineState::is_ingestion_allowed`: `Follower && !degraded && !closed` | Test: the `DbClosed` test runs on a closed follower too. |
 | `U32TableIterator` `==`: other not at end, same table, page, slot | Model: iterators compared pairwise, against each other and a separately built copy. |
@@ -2182,9 +2175,9 @@ the failure:
 
 | Test | Workload |
 |---|---|
-| `alloc sweep: a transient whose write fails partway is freed once` (blind), `alloc sweep: a keyed transient whose write fails partway is freed once` | one transient over a published base: a long ascending family that splits the root into halves of its own, keys that sort before it and shrink their prefixes, erases that leave dead bytes and inserts that compact them, then erases of everything written; it must refuse a write after the failure |
-| `alloc sweep: an erase from a published tree that fails partway frees each node once` | a base three levels deep thinned to a few keys a leaf, then each erase in its own transient over the version the last published, as the engine's batches are, down to one key; both trees |
-| `alloc sweep: a bulk build that fails partway frees each node once` | four bulk loaders over ascending quarters, sealed and joined as parallel recovery joins its ranges, then one loader over every key; both trees, three levels deep. Its reach is the join of sealed runs and the build of an inner level |
+| `alloc sweep: a transient whose write fails partway is freed once` | one transient over a published base: a long ascending family that splits the root into halves of its own, keys that sort before it and shrink their prefixes, erases that leave dead bytes and inserts that compact them, then erases of everything written; it must refuse a write after the failure. Once on the engine's leaves and once on 160-byte leaves, whose inner nodes also compact |
+| `alloc sweep: an erase from a published tree that fails partway frees each node once` | a base three levels deep thinned to a few keys a leaf, then each erase in its own transient over the version the last published, as the engine's batches are, down to one key |
+| `alloc sweep: a bulk build that fails partway frees each node once` | four bulk loaders over ascending quarters, sealed and joined as parallel recovery joins its ranges, then one loader over every key, three levels deep. Its reach is the join of sealed runs and the build of an inner level |
 
 A sweep proves only what its workload reaches, so each counts the
 structural transitions its writes make (`btree_detail::Transition`: leaf
@@ -2287,9 +2280,7 @@ enough to split nodes, found what the engine's missed:
   allocations came from the pool, uncounted. `apply_batch` of 80 puts, which
   splits the leaf its first put copied, and `alloc sweep: a transient whose
   write fails partway is freed once`, which splits leaves, inner nodes and
-  the inner root under each failed allocation, reach it; `alloc sweep: a
-  keyed transient whose write fails partway is freed once` runs the same
-  sweep on the keyed tree.
+  the inner root under each failed allocation, reach it.
 
 Then the review of that bug (#588), which looked for the same order
 elsewhere and swept what no operation had reached:
@@ -2436,18 +2427,13 @@ loads N keys with N single puts is therefore O(N²) there: loaded that way,
 directory under ASan and TSan, and pushed those jobs past their 60-minute
 limit. A test that needs a large key set loads it in one `apply_batch`.
 
-### Sanitizer matrix across key directories
+### Which sanitizers run when
 
 The sanitizer jobs live in `.github/workflows/sanitizers.yml`, which
 `ci.yml` calls. A pull request, and the push to `main` that merges it, run
-ASan, TSan and UBSan on the default blind-leaf key directory. The nightly
-schedule runs the full matrix: `{blind, btree}` (`BYTECASK_KEYDIR`) ×
-`{address, thread, memory, undefined}`, eight jobs. The keyed tree shares
-its inner nodes and `BuildSession` with the default, so bugs in shared code already surface in the PR run; the full matrix catches what is
-specific to one tree. UBSan is built with `-fno-sanitize-recover=undefined`,
-so any report fails the job; its leg on the blind tree also runs
-`btree_tests`, which does not depend on `BYTECASK_KEYDIR`. The three MSan
-jobs share one cache entry for the instrumented libc++.
+ASan, TSan and UBSan; the nightly schedule runs those and MSan. UBSan is
+built with `-fno-sanitize-recover=undefined`, so any report fails the job;
+its leg also runs `btree_tests`.
 
 ### Sanitizers on the Python binding
 
@@ -2694,18 +2680,28 @@ the soak (#170); the vacuum one is fixed by #171:
 |---|---|---|
 | A rotating batch quiesced behind another writer's failed flush and published its own state over the degrade, leaving `flush_error_` set under a healthy state | every later sync write got the stale I/O error back; a conflicting `apply_batch` waited forever for entries nothing would publish | `pipeline: rotation behind a failed flush stays degraded` |
 | `vacuum` dropped every file with no live keys without a scan — tombstones included, which never count as live | a key deleted by a tombstone in that file came back at the next open, from a Put in an older file | fixed separately in #171 (#166), which the process-crash harness above (#93, #172) found at the same time; its tests cover it |
-| B+ tree `place()` judged room in an oversized leaf by its capacity, then compacted it into a node sized back down to 4 KiB | heap overflow, then a corrupt key directory (4 KiB keys through `del_range`) | `BTree insert into a compacted oversized leaf` |
-| B+ tree `pack()` took an emptied inner node's prefix from an entry it did not have | garbage prefix, then a crash on the next rebuild | `BTree rebuild of an inner node with no entries` |
+| B+ tree `place()` judged room in an oversized leaf by its capacity, then compacted it into a node sized back down to 4 KiB | heap overflow, then a corrupt key directory (4 KiB keys through `del_range`) | its test went with the keyed leaves; `blind tree model: separators near the node size` puts oversized inner nodes through the same code |
+| B+ tree `pack()` took an emptied inner node's prefix from an entry it did not have | garbage prefix, then a crash on the next rebuild | `blind tree model: separators near the node size` |
 | `degraded_transitions` counted only degrades published through the checked `store_state`; a failed flush, append or rotation sync publishes directly | the counter read 44 after 166 degrades | assertions added to the flush-failure pipeline tests |
 | The active file's logical end was stored and loaded relaxed, but `fetch_record` (new with #160) reads past the record it wants up to that end — into buffer-pool frame bytes a concurrent append is writing | a data race: the blind tree confirms every lookup by reading its record, so every `get` against a busy active file raced the appender | `io_backend=BufferPool: reads of the active file race no append` |
 
-The B+ tree bugs are single-threaded; nothing in the matrix or in
-`btree_test.cpp` put keys near the 4 KiB node size through erase and
-reinsert. `BTree model: keys near the leaf size` now does. Both sit in
-the build session the blind-leaf tree (#160, now the default key
-directory) shares for its inner nodes, where a 4 KiB key becomes a 4 KiB
-separator; the leaf case of the first is specific to
-`BYTECASK_KEYDIR=btree`, which CI still runs.
+The B+ tree bugs are single-threaded; nothing in the matrix or in the tree
+tests put keys near the node size through erase and reinsert. Both were in
+the build session the key directory uses for its inner nodes, where a long
+key becomes a long separator.
+
+A third one there outlived both fixes, and was found by porting the model
+test above to the key directory's own tree. `place()` cut the new separator to
+the prefix of an inner node emptied down to its first child, then rebuilt the
+node, which drops the prefix of a node with no entries: the separator lost
+its first bytes and keys behind it were routed to the wrong leaf. One
+`WritePlan` that cleared a range and filled it again could make `get` miss
+keys that iteration still returned, until the next open; the data files were
+never affected. The model had not reached it because it erased keys at
+random, which seldom leaves an inner node with no separators and room only
+after a rebuild. It now erases runs of neighbours and writes them back.
+Tests: `blind tree model: separators near the node size`, `DB apply_batch: a
+range cleared and refilled in one batch is all readable`.
 
 #### Mutations
 
@@ -2924,6 +2920,7 @@ A site whose break nothing has to catch says why instead.
 | `TransientBlindBTree::route`: a write path's leaf is taken for the key's leaf only if a live node has both its address and its session tag, so a path whose leaf was freed and its memory reused goes by key | `blind tree: a path whose leaf was freed and its memory reused is not replayed` | `path_leaf_tag_unchecked` | #754 |
 | `TransientBlindBTree::route`: a plan's copy of a leaf is followed only if no write ran since the plan made it | `blind tree: a path is replayed to its leaf, or to the plan's copy of it until another write, and missed after a split` | `path_followed_across_writes` | #754 |
 | `TransientBlindBTree::upsert`: a prepared position is used only in the unchanged leaf it was found in, never in the plan's copy | `blind tree model: writes down paths prepared in an earlier version decide what writes by key decide` | `path_position_used_on_copy` | #754 |
+| `BuildSession::place`: a separator placed in an inner node emptied down to its first child is not cut to the prefix the node still records, which the next rebuild drops | `DB apply_batch: a range cleared and refilled in one batch is all readable` | `emptied_node_keeps_prefix` | Removal of the keyed B+ tree |
 | `store_head`: replacing the head raises `head_generation_`, after the store | `write paths: a plan prepared in a head that resume() dropped goes by key` | `head_reset_without_generation_bump` | #754 |
 | `apply_writes`, `apply_puts_checked`: every key a plan writes is recorded before the next slot is verified, so a prepared answer that read it is checked again | `prepared validation: a guard whose key is written between preparing and the section is checked again` | `recent_writes_key_not_recorded` | #754 |
 | `RecentWrites::record`: a written key's prefixes are recorded at every registered length, so a prefix range guard over it is checked again | `prepared validation: a guard whose key is written between preparing and the section is checked again` | `recent_writes_prefix_not_recorded` | #754 |

@@ -144,8 +144,7 @@ unchanged.
 
 ## Tests
 
-Engine (`tests/bytecask_test.cpp`), run under all three key directories in
-CI:
+Engine (`tests/bytecask_test.cpp`):
 
 - `count_keys` equals a `keys_from` walk over random ranges of a random key
   set, including bounds equal to existing keys, bounds that fall between two
@@ -221,9 +220,8 @@ while NOPM rose only 14%, and the engine's commit-wait counters did not
 move, so the next limit is probably not in the engine's commit path. An
 off-CPU profile after this change would show what it is.
 
-On the keyed key directories (`BYTECASK_KEYDIR=btree`, `radix`), which never
-read records to walk, the gain is small; they get `count_keys` so every build
-has the same API and passes the same tests.
+On the keyed key directories, since removed, which never read records to
+walk, the gain was small.
 
 ## Open questions
 

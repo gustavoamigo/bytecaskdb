@@ -252,48 +252,6 @@ jobs:
           exit "$status"
 
   # ---------------------------------------------------------------------------
-  # The blind-leaf tree (docs/blind_leaf_btree_design.md) is the default key
-  # directory, so the main job covers it. The B+ tree that keeps its keys in
-  # the leaves stays selectable with BYTECASK_KEYDIR=btree; this job runs the
-  # same engine suite on it.
-  # ---------------------------------------------------------------------------
-  btree-keydir:
-    runs-on: ubuntu-latest
-    container:
-      image: fedora:43
-    env:
-      BYTECASK_MARCH: x86-64-v3
-      XMAKE_ROOT: "y"
-      BYTECASK_KEYDIR: btree
-    steps:
-      - uses: actions/checkout@v4
-
-      - name: Install dependencies
-        run: |
-          dnf install -y \
-            clang llvm llvm-devel lld \
-            libcxx libcxx-devel libstdc++-static \
-            xmake \
-            python3-pip python3-devel \
-            git ninja-build
-          # bytecaskdb_python's on_load() asks nanobind for its include dir, and
-          # xmake f loads every target — so this job needs it even though it
-          # only builds bytecask_tests.
-          pip3 install nanobind
-
-      - name: Configure xmake
-        run: |
-          RESOURCE_DIR=$(clang --print-resource-dir)
-          xmake f --toolchain=clang \
-            --cxflags="-resource-dir=${RESOURCE_DIR}" \
-            -y
-
-      - name: Build and run the engine suite on the keyed B+ tree key directory
-        run: |
-          xmake build bytecask_tests
-          build/linux/x86_64/release/bytecask_tests
-
-  # ---------------------------------------------------------------------------
   # MariaDB storage engine plugin: unit + proof tests (Catch2/ctest) and the
   # functional suite against a live mariadbd (pytest).
   # ---------------------------------------------------------------------------
@@ -399,14 +357,12 @@ jobs:
 
   # ---------------------------------------------------------------------------
   # Sanitizer checks, in sanitizers.yml. A PR and the push to main that merges
-  # it get ASan, TSan and UBSan on the default key directory. Every sanitizer
-  # on all three key directories runs on the nightly schedule in
-  # sanitizers.yml itself, not on each merge.
+  # it get ASan, TSan and UBSan. All four, MSan included, run on the nightly
+  # schedule in sanitizers.yml itself, not on each merge.
   # ---------------------------------------------------------------------------
   sanitizers:
     uses: ./.github/workflows/sanitizers.yml
     with:
-      keydirs: '["blind"]'
       sanitizers: '["address", "thread", "undefined"]'
 
   # ---------------------------------------------------------------------------

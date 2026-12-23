@@ -10,6 +10,7 @@
 #include <catch2/generators/catch_generators.hpp>
 #include <cstddef>
 #include <cstdint>
+#include <format>
 #include <initializer_list>
 #include <iterator>
 #include <map>
@@ -20,8 +21,9 @@
 #include <stdexcept>
 #include <string>
 #include <string_view>
+#include <thread>
 #include <vector>
-import bytecask.btree;
+import bytecask.btree_core;
 import bytecask.blind_btree;
 
 namespace {
@@ -66,6 +68,9 @@ using SmallTree = bytecask::PersistentBlindBTree<640>;
 using Tree = bytecask::PersistentBlindBTree<bytecask::kBlindLeafBytes>;
 using SmallLeaf = bd::Leaf<640>;
 using SmallTransient = bytecask::TransientBlindBTree<640>;
+// Eight entries per leaf: nearly every write moves separators in and out of
+// inner nodes.
+using TinyTree = bytecask::PersistentBlindBTree<160>;
 
 auto to_string(std::span<const std::byte> bytes) -> std::string {
   std::string s(bytes.size(), '\0');
@@ -74,7 +79,31 @@ auto to_string(std::span<const std::byte> bytes) -> std::string {
   return s;
 }
 
-auto keys_of(const SmallTree &t, MemResolver &res) -> std::vector<std::string> {
+template <typename T>
+auto build(const std::vector<std::string> &keys, MemResolver &res) -> T {
+  auto tr = T{}.transient();
+  for (const auto &k : keys)
+    tr.set(to_bytes(k), res.ref(k), res);
+  return std::move(tr).persistent();
+}
+
+// prefix + 0 .. n - 1, unpadded: not in key order.
+auto numbered_keys(const std::string &prefix, int n)
+    -> std::vector<std::string> {
+  std::vector<std::string> keys;
+  for (int i = 0; i < n; ++i)
+    keys.push_back(prefix + std::to_string(i));
+  return keys;
+}
+
+template <typename T> auto nodes_of(const T &t) -> std::set<const void *> {
+  std::set<const void *> seen;
+  t.visit_nodes([&](const void *n) { seen.insert(n); });
+  return seen;
+}
+
+template <typename T>
+auto keys_of(const T &t, MemResolver &res) -> std::vector<std::string> {
   std::vector<std::string> out;
   for (auto it = t.begin(); it != t.end(); ++it) {
     out.push_back(to_string(it.key(res)));
@@ -122,12 +151,13 @@ auto foreign_nodes() -> std::int64_t {
 }
 
 // Every node this test allocated is reachable from one of `trees` or parked.
+template <typename T = SmallTree>
 void check_accounting(std::int64_t foreign,
-                      std::initializer_list<const SmallTree *> trees) {
+                      std::initializer_list<const T *> trees) {
   std::set<const void *> seen;
   for (const auto *t : trees)
-    t->visit_nodes([&](const void *n) { seen.insert(n); });
-  for (const auto *n : SmallTree::parked_nodes())
+    seen.merge(nodes_of(*t));
+  for (const auto *n : T::parked_nodes())
     seen.insert(n);
   auto &acc = bytecask::btree_detail::btree_accounting<BlindRef>();
   CHECK(acc.allocated.load() - acc.freed.load() - foreign ==
@@ -487,8 +517,23 @@ TEST_CASE("blind tree model: validate rejects every single-point corruption",
           },
           [&] { leaf->count = leaf_count; });
 
-      // Two separators out of order.
+      // An inner node without separators, with and without its first child.
       auto *inner = pick(inners);
+      const auto inner_count = inner->count;
+      auto *first = inner->first_child;
+      rejected([&] { inner->count = 0; }, [&] { inner->count = inner_count; });
+      rejected([&] { inner->count = 0; inner->first_child = nullptr; },
+               [&] { inner->count = inner_count; inner->first_child = first; });
+
+      // A slot whose cached head no longer matches its separator.
+      const auto i = static_cast<std::uint32_t>(rng() % inner->count);
+      if (!inner->suffix(i).empty()) {
+        constexpr auto kHeadBit = std::uint64_t{1} << 63;
+        rejected([&] { inner->slots()[i] ^= kHeadBit; },
+                 [&] { inner->slots()[i] ^= kHeadBit; });
+      }
+
+      // Two separators out of order.
       if (inner->count >= 2) {
         const auto j = static_cast<std::uint32_t>(rng() % (inner->count - 1));
         rejected([&] { std::swap(inner->slots()[j], inner->slots()[j + 1]); },
@@ -1257,4 +1302,576 @@ TEST_CASE("blind tree: a path whose leaf was freed and its memory reused is "
   t = std::move(tr).persistent();
   t.validate(res);
   CHECK(t.get(to_bytes(counter_key(41)), res).has_value());
+}
+
+// ---------------------------------------------------------------------------
+// Versions: the chain that decides when a node is freed, and the transients
+// that build one version from another.
+// ---------------------------------------------------------------------------
+
+TEST_CASE("blind tree: an overwrite leaves the version it came from",
+          "[blind]") {
+  const auto foreign = foreign_nodes();
+  MemResolver res;
+  const SmallTree empty;
+  CHECK(empty.empty());
+  CHECK(empty.size() == 0);
+  CHECK_FALSE(empty.contains(to_bytes("any"), res));
+  CHECK(empty.begin() == empty.end());
+  CHECK(empty.validate(res) == 0);
+  const auto first = res.ref("hello");
+  const auto t1 = empty.set(to_bytes("hello"), first, res);
+  CHECK(empty.empty());
+  CHECK(t1.size() == 1);
+  CHECK(t1.get(to_bytes("hello"), res) == first);
+  const auto second = res.fresh("hello");
+  const auto t2 = t1.set(to_bytes("hello"), second, res);
+  CHECK(t2.get(to_bytes("hello"), res) == second);
+  CHECK(t1.get(to_bytes("hello"), res) == first);
+  CHECK(t2.size() == 1);
+  CHECK(t2.validate(res) == 1);
+  check_accounting(foreign, {&empty, &t1, &t2});
+}
+
+// resume() waits on this before it derives from the published state: a
+// version cannot be derived from while a version derived from it lives.
+TEST_CASE("blind tree has_successor: true while a version derived from it "
+          "lives",
+          "[blind]") {
+  MemResolver res;
+  CHECK_FALSE(SmallTree{}.has_successor());  // the empty tree can always be
+  const auto t = build<SmallTree>({"a", "b"}, res);
+  CHECK_FALSE(t.has_successor());
+  {
+    const auto t2 = t.set(to_bytes("c"), res.ref("c"), res);
+    CHECK(t.has_successor());
+    CHECK_FALSE(t2.has_successor());
+  }
+  CHECK_FALSE(t.has_successor());  // the successor's release retracts it
+  CHECK(t.set(to_bytes("d"), res.ref("d"), res).size() == 3);  // derivable again
+}
+
+TEST_CASE("blind tree: erase down to empty", "[blind]") {
+  const auto foreign = foreign_nodes();
+  MemResolver res;
+  auto keys = numbered_keys("k", 5'000);
+  const auto t = build<SmallTree>(keys, res);
+  auto tr = t.transient();
+  std::mt19937 rng{42};
+  std::shuffle(keys.begin(), keys.end(), rng);
+  auto left = keys.size();
+  for (const auto &k : keys) {
+    REQUIRE(tr.erase(to_bytes(k), res).has_value());
+    REQUIRE_FALSE(tr.erase(to_bytes(k), res).has_value());
+    REQUIRE(tr.size() == --left);
+    REQUIRE_FALSE(tr.get(to_bytes(k), res).has_value());
+  }
+  const auto t2 = std::move(tr).persistent();
+  CHECK(t2.empty());
+  CHECK(t2.begin() == t2.end());
+  CHECK(t2.validate(res) == 0);
+  CHECK(t.size() == 5'000);  // the old version is intact
+  CHECK(t.validate(res) >= 2);
+  check_accounting(foreign, {&t, &t2});
+}
+
+TEST_CASE("blind tree: a transient's iterator sees its writes and steps off "
+          "both ends",
+          "[blind]") {
+  MemResolver res;
+  const auto t = build<SmallTree>({"a", "b", "c", "d"}, res);
+  auto tr = t.transient();
+  tr.set(to_bytes("bb"), res.ref("bb"), res);
+  std::vector<std::string> seen;
+  for (auto it = tr.lower_bound(to_bytes("b"), res);
+       it != std::default_sentinel; ++it)
+    seen.push_back(to_string(it.key(res)));
+  CHECK(seen == std::vector<std::string>{"b", "bb", "c", "d"});
+  const auto t2 = std::move(tr).persistent();
+  CHECK(rkeys_of(t2, res) == std::vector<std::string>{"d", "c", "bb", "b", "a"});
+  auto it = t2.begin();
+  --it;  // before the first entry is the end
+  CHECK(it == t2.end());
+  ++it;  // a no-op there
+  CHECK(it == t2.end());
+}
+
+TEST_CASE("blind tree: chain contract and retraction", "[blind]") {
+  const auto foreign = foreign_nodes();
+  MemResolver res;
+  const auto keys = numbered_keys("key_", 3'000);
+  const auto t1 = build<SmallTree>(keys, res);
+  const auto was = *t1.get(to_bytes("key_7"), res);
+
+  SECTION("a second derivation from a version with a successor throws") {
+    const auto now = res.fresh("key_7");
+    const auto t2 = t1.set(to_bytes("key_7"), now, res);
+    const auto other = res.fresh("key_8");
+    CHECK_THROWS_AS((void)t1.set(to_bytes("key_8"), other, res),
+                    std::logic_error);
+    CHECK(t2.get(to_bytes("key_7"), res) == now);
+    CHECK(t1.get(to_bytes("key_7"), res) == was);
+    check_accounting(foreign, {&t1, &t2});
+  }
+
+  SECTION("a dropped successor is retracted and the base can derive again") {
+    {
+      const auto t2 = t1.set(to_bytes("key_7"), res.fresh("key_7"), res);
+      CHECK(t2.get(to_bytes("key_7"), res) != was);
+    }
+    const auto now = res.fresh("key_8");
+    const auto t3 = t1.set(to_bytes("key_8"), now, res);
+    CHECK(t3.get(to_bytes("key_7"), res) == was);
+    CHECK(t3.get(to_bytes("key_8"), res) == now);
+    CHECK(t3.size() == 3'000);
+    check_accounting(foreign, {&t1, &t3});
+  }
+
+  SECTION("a dead segment of two behind a live base") {
+    {
+      const auto t2 = t1.set(to_bytes("key_1"), res.fresh("key_1"), res);
+      const auto t3 = t2.set(to_bytes("key_2"), res.fresh("key_2"), res);
+      const auto t4 = t3.erase(to_bytes("key_3"), res);
+      CHECK(t4.size() == 2'999);
+    }
+    const auto t5 = t1.set(to_bytes("new"), res.ref("new"), res);
+    CHECK(t5.size() == 3'001);
+    for (const auto &k : keys)
+      REQUIRE(t5.contains(to_bytes(k), res));
+    t5.validate(res);
+    check_accounting(foreign, {&t1, &t5});
+  }
+
+  SECTION("a long-lived snapshot holds only what it reaches") {
+    auto head = t1;
+    for (int i = 0; i < 2'000; ++i) {
+      const auto k = "key_" + std::to_string(i);
+      head = head.set(to_bytes(k), res.fresh(k), res);
+    }
+    // Everything alive is reachable from t1 or head, the two live versions,
+    // not from the 2,000 superseded paths in between.
+    auto &acc = bytecask::btree_detail::btree_accounting<BlindRef>();
+    CHECK(acc.allocated.load() - acc.freed.load() - foreign <=
+          static_cast<std::int64_t>(nodes_of(t1).size() +
+                                    nodes_of(head).size()));
+    check_accounting(foreign, {&t1, &head});
+  }
+
+  SECTION("a transient dropped without publishing frees what it built") {
+    {
+      auto tr = t1.transient();
+      for (const auto &k : numbered_keys("tmp", 500))
+        tr.set(to_bytes(k), res.ref(k), res);
+      CHECK(tr.size() == 3'500);
+    }
+    CHECK(t1.size() == 3'000);
+    t1.validate(res);
+    check_accounting(foreign, {&t1});
+  }
+
+  SECTION("an unchanged transient hands back its base") {
+    auto tr = t1.transient();
+    CHECK_FALSE(tr.erase(to_bytes("absent"), res).has_value());
+    const auto t2 = std::move(tr).persistent();
+    CHECK(t2.size() == 3'000);
+    // t1 still has no successor.
+    const auto t3 = t1.set(to_bytes("x"), res.ref("x"), res);
+    CHECK(t3.size() == 3'001);
+    check_accounting(foreign, {&t1, &t2, &t3});
+  }
+}
+
+// The free rule, against reachability as the model
+// (docs/radix_tree_epoch_reclamation_design.md, *The free rule*): a retired
+// node stays parked exactly while a live version reaches it. After every
+// step nothing a live version reaches was freed, and nothing is parked that
+// no live version reaches.
+//
+// Versions are derived from the head, one to three writes each, and dropped
+// in a random order. So versions die inside the chain holding parcels that
+// move on to a later version or are freed, a version retires nodes created
+// by several earlier ones, and heads are retracted.
+TEST_CASE("blind tree free rule: a node is parked exactly while a live "
+          "version reaches it",
+          "[blind]") {
+  const auto foreign = foreign_nodes();
+  // Parked by versions of an engine opened by an earlier test, if any.
+  const auto parked_before = SmallTree::parked_nodes();
+  const std::set<const void *> foreign_parked{parked_before.begin(),
+                                              parked_before.end()};
+  auto parked_here = [&] {
+    std::vector<const void *> out;
+    for (const auto *n : SmallTree::parked_nodes())
+      if (!foreign_parked.contains(n)) out.push_back(n);
+    return out;
+  };
+  auto &acc = bytecask::btree_detail::btree_accounting<BlindRef>();
+  MemResolver res;
+  std::mt19937 rng{7};
+  std::vector<SmallTree> live;  // one lineage, oldest first; back() is the head
+  live.push_back(build<SmallTree>(numbered_keys("key_", 3'000), res));
+  auto reached_by = [&live](std::size_t first, std::size_t last) {
+    std::set<const void *> seen;
+    for (auto i = first; i < last; ++i)
+      seen.merge(nodes_of(live[i]));
+    return seen;
+  };
+  std::size_t handed_on = 0;
+  std::size_t freed_at_death = 0;
+  for (int step = 0; step < 1'500; ++step) {
+    // Parked nodes only the dying version reaches among it and the older
+    // ones: the nodes parked on it.
+    std::vector<const void *> held;
+    if (live.size() == 1 || (live.size() < 6 && rng() % 3 != 0)) {
+      auto tr = live.back().transient();
+      // The first write always changes the tree: every version is distinct.
+      auto key = "key_" + std::to_string(rng() % 3'200);
+      tr.set(to_bytes(key), res.fresh(key), res);
+      for (auto more = rng() % 3; more > 0; --more) {
+        key = "key_" + std::to_string(rng() % 3'200);
+        if (rng() % 4 == 0)
+          (void)tr.erase(to_bytes(key), res);
+        else
+          tr.set(to_bytes(key), res.fresh(key), res);
+      }
+      live.push_back(std::move(tr).persistent());
+    } else {
+      const auto victim = rng() % live.size();
+      if (live[victim].has_successor()) {
+        const auto older = reached_by(0, victim);
+        const auto own = nodes_of(live[victim]);
+        for (const auto *n : parked_here())
+          if (own.contains(n) && !older.contains(n)) held.push_back(n);
+      }
+      live.erase(live.begin() + static_cast<std::ptrdiff_t>(victim));
+    }
+
+    const auto reached = reached_by(0, live.size());
+    const auto parked = parked_here();
+    INFO("step " << step << ", " << live.size() << " live versions");
+    REQUIRE(std::ranges::all_of(
+        parked, [&](const void *n) { return reached.contains(n); }));
+    REQUIRE(acc.allocated.load() - acc.freed.load() - foreign ==
+            static_cast<std::int64_t>(reached.size() + parked_before.size()));
+    const std::set<const void *> still_parked{parked.begin(), parked.end()};
+    for (const auto *n : held)
+      ++(still_parked.contains(n) ? handed_on : freed_at_death);
+  }
+  // The walk reaches both ends of a parcel's move.
+  CHECK(handed_on > 100);
+  CHECK(freed_at_death > 100);
+}
+
+// ---------------------------------------------------------------------------
+// Inner nodes: the slotted pages of separators (btree_core.cppm). A
+// eight-entry leaf makes a few hundred keys hundreds of separators.
+// ---------------------------------------------------------------------------
+
+// A search compares the first four bytes of a separator past the prefix its
+// node shares, and the rest only where those tie. Two families whose keys
+// share far more than four bytes put runs of ties in one node.
+TEST_CASE("blind tree: separators that share their first bytes", "[blind]") {
+  MemResolver res;
+  std::vector<std::string> keys{"", "a", "ab", "abc", std::string("a\0b", 3),
+                                std::string("\0", 1), std::string("\xff\xff", 2)};
+  for (int i = 0; i < 400; ++i) {
+    keys.push_back(std::format("user::018f6e2c-1111-7000-8000-{}", i));
+    keys.push_back(std::format("order::018f6e2c-1111-7000-8000-{}", i));
+  }
+  const auto t = build<TinyTree>(keys, res);
+  REQUIRE(t.validate(res) >= 3);
+  std::ranges::sort(keys);
+  REQUIRE(keys_of(t, res) == keys);
+  for (const auto &k : keys) {
+    REQUIRE(t.contains(to_bytes(k), res));
+    // Just past k: absent but for "" and "\0", and the next key follows it.
+    const auto past = k + '\0';
+    REQUIRE(t.contains(to_bytes(past), res) ==
+            std::ranges::binary_search(keys, past));
+    const auto it = t.lower_bound(to_bytes(past), res);
+    const auto want = std::ranges::upper_bound(keys, k);
+    REQUIRE((it == t.end()) == (want == keys.end()));
+    if (want != keys.end()) REQUIRE(to_string(it.key(res)) == *want);
+  }
+}
+
+// Separators near the size of a node, inserted and erased a few at a time: a
+// node grown for one long separator, left with dead bytes, compacted back
+// down, emptied down to its first child, and written to again. Two bugs the
+// chaos soak found (#92) are here: room for a new entry judged by the
+// capacity of a node that compaction then shrank, a write past its end; and
+// a rebuild of a node with no entries taking its prefix from the first one.
+TEST_CASE("blind tree model: separators near the node size",
+          "[blind][model]") {
+  const auto foreign = foreign_nodes();
+  auto &counts = bytecask::btree_detail::transition_counts;
+  const auto count_of = [&](bytecask::btree_detail::Transition t) {
+    return counts[static_cast<std::size_t>(t)].load();
+  };
+  using bytecask::btree_detail::Transition;
+  const auto compactions = count_of(Transition::kCompaction);
+  const auto rebuilds = count_of(Transition::kPrefixRebuild);
+  for (std::uint64_t seed = 1; seed <= 30; ++seed) {
+    INFO("seed " << seed);
+    std::mt19937_64 rng{seed};
+    MemResolver res;
+    std::map<std::string, BlindRef> model;
+    TinyTree t;
+    for (int round = 0; round < 80; ++round) {
+      auto tr = t.transient();
+      auto put = [&](const std::string &key) {
+        const auto ref = res.fresh(key);
+        tr.set(to_bytes(key), ref, res);
+        model[key] = ref;
+      };
+      const auto erases = 2 + round / 20 % 2 * 4;  // of 9: grow, then shrink
+      for (auto n = rng() % (round % 4 == 0 ? 300 : 8) + 1; n > 0; --n) {
+        // Neighbours share a family's whole prefix, so the separator between
+        // them is as long as it is.
+        auto key = "k" + std::to_string(rng() % 6);
+        if (const auto shape = rng() % 3; shape != 0) {
+          const auto around = shape == 1 ? 150 : bytecask::kBTreeNodeBytes - 50;
+          key.resize(static_cast<std::size_t>(around - 74 + rng() % 4 * 50),
+                     'z');
+        }
+        key += std::to_string(rng() % 60);
+        if (static_cast<int>(rng() % 9) < erases)
+          REQUIRE(tr.erase(to_bytes(key), res).has_value() ==
+                  (model.erase(key) > 0));
+        else
+          put(key);
+      }
+      // A run of neighbours erased empties leaves under an inner node the
+      // batch owns, leaving their separators dead there; written back, the
+      // run splits leaves again and the node is compacted for theirs.
+      if (round % 4 == 1 && !model.empty()) {
+        std::vector<std::string> run;
+        auto at = std::next(model.begin(), static_cast<std::ptrdiff_t>(
+                                               rng() % model.size()));
+        for (; at != model.end() && run.size() < 60; ++at)
+          run.push_back(at->first);
+        for (const auto &k : run) {
+          REQUIRE(tr.erase(to_bytes(k), res).has_value());
+          model.erase(k);
+        }
+        for (const auto &k : run) put(k);
+      }
+      t = std::move(tr).persistent();
+      t.validate(res);
+      REQUIRE(t.size() == model.size());
+    }
+    auto it = t.begin();
+    for (const auto &[k, v] : model) {
+      REQUIRE(it != t.end());
+      REQUIRE(*it == v);
+      ++it;
+    }
+    check_accounting(foreign, {&t});
+  }
+  CHECK(count_of(Transition::kCompaction) > compactions);
+  CHECK(count_of(Transition::kPrefixRebuild) > rebuilds);
+}
+
+// ---------------------------------------------------------------------------
+// Fill, and trees built in bulk.
+// ---------------------------------------------------------------------------
+
+TEST_CASE("blind tree: an ascending stream fills its leaves", "[blind]") {
+  MemResolver res;
+  constexpr std::size_t kKeys = 50'000;
+  auto tr = SmallTree{}.transient();
+  std::size_t others = 0;
+  SECTION("on its own") {}
+  SECTION("below another family's keys") {
+    // The leaf that takes the stream also holds the next family's first key,
+    // so halving it at every split would leave each one half empty.
+    tr.set(to_bytes("zzzz"), res.ref("zzzz"), res);
+    others = 1;
+  }
+  for (std::size_t i = 0; i < kKeys; ++i) {
+    const auto k = std::format("order::{:012x}", i);
+    tr.set(to_bytes(k), res.ref(k), res);
+  }
+  const auto t = std::move(tr).persistent();
+  t.validate(res);
+  const auto st = t.stats();
+  CHECK(st.entries == kKeys + others);
+  CHECK(st.leaves <= kKeys / SmallTree::kLeafEntries * 11 / 10);
+}
+
+TEST_CASE("blind bulk load: no keys, and giant keys", "[blind]") {
+  const auto foreign = foreign_nodes();
+  using Loader = bytecask::BlindBulkLoader<160>;
+  MemResolver res;
+  const auto none = Loader{}.finish();
+  CHECK(none.empty());
+
+  // Every separator between the giants is as long as they are.
+  std::vector<std::string> keys{"a", "b"};
+  for (int i = 0; i < 40; ++i)
+    keys.push_back(std::string(60'000, 'g') + std::to_string(100 + i));
+  keys.push_back("zzz");
+  Loader l;
+  for (const auto &k : keys) l.append(to_bytes(k), res.ref(k));
+  const auto t = std::move(l).finish();
+  t.validate(res);
+  CHECK(t.size() == keys.size());
+  CHECK(keys_of(t, res) == keys);
+  check_accounting(foreign, {&none, &t});
+}
+
+// Parallel recovery joins the slices its threads built this way.
+TEST_CASE("blind bulk load: joining the runs of disjoint slices", "[blind]") {
+  const auto foreign = foreign_nodes();
+  using Loader = bytecask::BlindBulkLoader<640>;
+  using Run = bytecask::btree_detail::LeafRun<BlindRef>;
+  MemResolver res;
+  std::vector<std::string> keys;
+  for (int i = 0; i < 40'000; ++i)
+    keys.push_back("key_" + std::to_string(1'000'000 + i));
+  const auto slice = [&](std::size_t from, std::size_t to) {
+    Loader l;
+    for (auto i = from; i < to; ++i) l.append(to_bytes(keys[i]), res.ref(keys[i]));
+    return std::move(l).seal();
+  };
+
+  SECTION("no runs, and runs with nothing in them") {
+    CHECK(Loader::concat({}).empty());
+    std::vector<Run> runs;
+    runs.push_back(Loader{}.seal());
+    CHECK(runs.back().empty());
+    runs.push_back(slice(0, 1));
+    runs.push_back(Loader{}.seal());
+    const auto t = Loader::concat(std::move(runs));
+    CHECK(t.validate(res) == 1);
+    CHECK(t.size() == 1);
+    check_accounting(foreign, {&t});
+  }
+
+  SECTION("a run dropped without being joined frees its leaves") {
+    {
+      const auto run = slice(0, 5'000);
+      CHECK(run.size() == 5'000);
+      CHECK_FALSE(run.empty());
+    }
+    check_accounting(foreign, {});
+  }
+
+  SECTION("the joined tree is the one a single pass builds, and is editable") {
+    Loader whole;
+    for (const auto &k : keys) whole.append(to_bytes(k), res.ref(k));
+    const auto single = std::move(whole).finish();
+    std::vector<Run> runs;
+    for (std::size_t r = 0; r < 4; ++r)
+      runs.push_back(slice(r * 10'000, (r + 1) * 10'000));
+    const auto joined = Loader::concat(std::move(runs));
+    joined.validate(res);
+    REQUIRE(joined.size() == single.size());
+    REQUIRE(keys_of(joined, res) == keys_of(single, res));
+    // The leaves are joined as sealed: at most one part-full leaf per run.
+    CHECK(joined.stats().leaves >= single.stats().leaves);
+    CHECK(joined.stats().leaves <= single.stats().leaves + 3);
+    CHECK(joined.stats().height == single.stats().height);
+    check_accounting(foreign, {&single, &joined});
+
+    const auto &k = keys[12'345];
+    const auto was = joined.get(to_bytes(k), res);
+    {
+      const auto now = res.fresh(k);
+      const auto next = joined.set(to_bytes(k), now, res);
+      next.validate(res);
+      CHECK(next.get(to_bytes(k), res) == now);
+      check_accounting(foreign, {&single, &joined, &next});
+    }
+    // Dropping the derived version retracts it: the base's nodes, whose tags
+    // are below the published one, survive.
+    joined.validate(res);
+    CHECK(joined.get(to_bytes(k), res) == was);
+    check_accounting(foreign, {&single, &joined});
+  }
+}
+
+// ---------------------------------------------------------------------------
+// NodePool — freed nodes are kept by size and handed back to the next
+// allocation, whichever thread freed them.
+// ---------------------------------------------------------------------------
+
+namespace {
+
+// Pooled bytes this thread can draw on: the shared lists and its own cache. A
+// build takes from the cache first, and the nodes it frees as it goes land on
+// the shared lists, so the shared lists alone can grow over a build that was
+// served from a cache left full by an earlier test.
+auto pool_bytes_here() -> std::int64_t {
+  return bytecask::btree_detail::node_pool_bytes() +
+         bytecask::btree_detail::node_pool_local_bytes();
+}
+
+}  // namespace
+
+TEST_CASE("NodePool: a tree's freed nodes are reused by the next build",
+          "[blind][node_pool]") {
+  if constexpr (!bytecask::btree_detail::kNodePoolEnabled) {
+    SKIP("the node pool is compiled out under this sanitizer");
+  }
+  using bytecask::btree_detail::node_pool_bytes;
+  bytecask::btree_detail::node_pool_trim();  // nothing left by earlier tests
+  MemResolver res;
+  const auto keys = numbered_keys("pool-key-", 20'000);
+  const auto sorted = std::set<std::string>{keys.begin(), keys.end()};
+  { const auto t = build<Tree>(keys, res); }  // leaves a tree's nodes pooled
+  const auto pooled = pool_bytes_here();
+  REQUIRE(node_pool_bytes() > 0);
+  {
+    const auto t = build<Tree>(keys, res);
+    CHECK(pool_bytes_here() < pooled);  // the build drew on the pool
+    t.validate(res);  // and recycled memory holds a sound tree
+    CHECK(std::ranges::equal(keys_of(t, res), sorted));
+  }
+  CHECK(node_pool_bytes() > 0);
+}
+
+TEST_CASE("NodePool: nodes freed on another thread are reused here",
+          "[blind][node_pool][concurrency]") {
+  if constexpr (!bytecask::btree_detail::kNodePoolEnabled) {
+    SKIP("the node pool is compiled out under this sanitizer");
+  }
+  using bytecask::btree_detail::node_pool_bytes;
+  bytecask::btree_detail::node_pool_trim();  // nothing left by earlier tests
+  MemResolver res;
+  const auto keys = numbered_keys("pool-key-", 20'000);
+  auto t = build<Tree>(keys, res);
+  const auto before_free = node_pool_bytes();
+  std::thread{[tree = std::move(t)]() mutable {
+    const Tree gone = std::move(tree);
+  }}.join();
+  CHECK(node_pool_bytes() > before_free);  // the other thread's frees landed
+  const auto pooled = pool_bytes_here();
+  const auto again = build<Tree>(keys, res);
+  CHECK(pool_bytes_here() < pooled);
+  again.validate(res);
+  CHECK(again.size() == keys.size());
+}
+
+TEST_CASE("NodePool: an exiting thread's cache stays available",
+          "[blind][node_pool][concurrency]") {
+  if constexpr (!bytecask::btree_detail::kNodePoolEnabled) {
+    SKIP("the node pool is compiled out under this sanitizer");
+  }
+  using bytecask::btree_detail::node_pool_bytes;
+  using bytecask::btree_detail::node_pool_local_bytes;
+  bytecask::btree_detail::node_pool_trim();  // nothing left by earlier tests
+  MemResolver res;
+  const auto keys = numbered_keys("pool-key-", 20'000);
+  std::thread{[&] {
+    { const auto t = build<Tree>(keys, res); }
+    { const auto t = build<Tree>(keys, res); }  // this thread's cache is filled
+  }}.join();
+  REQUIRE(node_pool_local_bytes() == 0);  // all this thread can draw on is shared
+  REQUIRE(node_pool_bytes() > 0);
+  const auto pooled = pool_bytes_here();
+  const auto t = build<Tree>(keys, res);
+  CHECK(pool_bytes_here() < pooled);  // the exited thread's nodes were reused
+  t.validate(res);
+  CHECK(t.size() == keys.size());
 }

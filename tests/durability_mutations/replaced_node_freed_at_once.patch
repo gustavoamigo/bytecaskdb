@@ -5,11 +5,11 @@ transient frees again. Caught under ASan only: elsewhere the pool takes the
 second free without a report (#583).
 Guarded-by: "alloc sweep: a transient whose write fails partway is freed once"
 
-diff --git a/bytecaskdb/btree.cppm b/bytecaskdb/btree.cppm
-index 974e63e..9b652af 100644
---- a/bytecaskdb/btree.cppm
-+++ b/bytecaskdb/btree.cppm
-@@ -771,7 +771,7 @@ public:
+diff --git a/bytecaskdb/btree_core.cppm b/bytecaskdb/btree_core.cppm
+index c2f1d95e..b3bd4b25 100644
+--- a/bytecaskdb/btree_core.cppm
++++ b/bytecaskdb/btree_core.cppm
+@@ -829,7 +829,7 @@ public:
    // once the root no longer reaches it; a foreign one is retired.
    void discard(N *n) {
      if (owns(n)) {

@@ -5,11 +5,11 @@ moved owned by the run and the loader, and both free them. Caught under
 ASan (heap-use-after-free in LeafRun::free_leaves).
 Guarded-by: "alloc sweep: a bulk build that fails partway frees each node once"
 
-diff --git a/bytecaskdb/btree.cppm b/bytecaskdb/btree.cppm
-index 81244aa..64bcae9 100644
---- a/bytecaskdb/btree.cppm
-+++ b/bytecaskdb/btree.cppm
-@@ -1478,8 +1478,23 @@ protected:
+diff --git a/bytecaskdb/btree_core.cppm b/bytecaskdb/btree_core.cppm
+index c2f1d95e..92b6d2e7 100644
+--- a/bytecaskdb/btree_core.cppm
++++ b/bytecaskdb/btree_core.cppm
+@@ -1337,8 +1337,23 @@ protected:
        prev_last = &runs[r].last_key_;
        leaves += runs[r].leaves_.size();
      }

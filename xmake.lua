@@ -196,30 +196,22 @@ end
 -- LTO and target CPU applied per-target to avoid polluting dependency package builds.
 -- Set BYTECASK_MARCH to override (e.g. "x86-64-v3" for portable wheels).
 -- Defaults to "native" for local development.
--- Key directory tree selection: the engine is built on the blind-leaf B+
--- tree (docs/blind_leaf_btree_design.md), which stores no key bytes.
--- BYTECASK_KEYDIR=btree builds it on the B+ tree that keeps its keys in the
--- leaves (docs/persistent_btree_design.md); CI runs the engine suite on both.
--- The switch is the seam for testing a new key directory against the same
--- engine suite. Applies to every target so tests and benchmarks agree.
-local keydir = os.getenv("BYTECASK_KEYDIR")
-if keydir == nil or keydir == "" then
-    keydir = "blind"
-end
--- Any other value is refused when a target is configured: this scope cannot
--- raise.
+-- BYTECASK_KEYDIR once chose between two key directories; the engine has one,
+-- the blind-leaf B+ tree (docs/blind_leaf_btree_design.md). Naming another is
+-- refused, so a script that still asks for the removed tree does not measure
+-- this one by mistake. Raised when a target is configured: this scope cannot.
 rule("bytecask.keydir_check")
     on_config(function (t)
         local kd = os.getenv("BYTECASK_KEYDIR")
-        if kd and kd ~= "" and kd ~= "blind" and kd ~= "btree" then
-            raise("BYTECASK_KEYDIR must be blind or btree, not '%s'", kd)
+        if kd == "btree" then
+            raise("BYTECASK_KEYDIR=btree: the keyed B+ tree was removed; the "
+                  .. "key directory is the blind-leaf tree. Unset it")
+        elseif kd and kd ~= "" and kd ~= "blind" then
+            raise("BYTECASK_KEYDIR must be unset or blind, not '%s'", kd)
         end
     end)
 rule_end()
 add_rules("bytecask.keydir_check")
-if keydir == "blind" then
-    add_defines("BYTECASK_KEYDIR_BLIND")
-end
 
 local march = os.getenv("BYTECASK_MARCH") or "native"
 local function add_release_opts(t)
@@ -351,7 +343,7 @@ target("bytecask_tests")
 target("btree_tests")
     set_kind("binary")
     set_default(false)
-    add_files("tests/btree_test.cpp", "tests/blind_btree_test.cpp")
+    add_files("tests/blind_btree_test.cpp")
     add_engine_files()
     add_includedirs("bytecaskdb", "tests")
     add_packages("catch2", "crc32c", "zstd")

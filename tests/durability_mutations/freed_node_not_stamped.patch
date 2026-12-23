@@ -3,11 +3,11 @@ twice is taken twice without a report where ASan is off. Caught where the
 node pool is on; the guard skips under ASan, which reports it itself.
 Guarded-by: "alloc sweep: a key directory node freed twice ends the test build"
 
-diff --git a/bytecaskdb/btree.cppm b/bytecaskdb/btree.cppm
-index 92b96c5..e27ac35 100644
---- a/bytecaskdb/btree.cppm
-+++ b/bytecaskdb/btree.cppm
-@@ -196,12 +196,6 @@ public:
+diff --git a/bytecaskdb/btree_core.cppm b/bytecaskdb/btree_core.cppm
+index c2f1d95e..b7b4a0ff 100644
+--- a/bytecaskdb/btree_core.cppm
++++ b/bytecaskdb/btree_core.cppm
+@@ -193,12 +193,6 @@ public:
        if (s.free.size() < kMaxPooledNodes) {
          try {
            s.free.push_back(p);

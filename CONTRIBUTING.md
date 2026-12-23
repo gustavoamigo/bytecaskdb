@@ -39,7 +39,7 @@ A git worktree is a bare checkout: no `build/`, so no C++23 module BMIs and no
 unresolved until both exist. `scripts/opencode_worktree_setup.sh` builds them —
 `xmake f`, `xmake build bytecask_tests`, then `scripts/gen_compile_commands.sh` —
 writing only gitignored paths. Run it by hand in any new checkout, or after
-switching `BYTECASK_KEYDIR` or the build mode.
+switching the build mode.
 
 OpenCode runs it automatically in a worktree it creates. That setting is per
 project rather than in `opencode.jsonc`, which has no field for it: it is the

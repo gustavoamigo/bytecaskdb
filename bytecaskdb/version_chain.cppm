@@ -78,11 +78,10 @@ void free_node_subtree_if(typename Traits::Node *root,
 // VersionChain<Traits> — owns node lifetime for every persistent tree built
 // over one Traits type.
 //
-// The B+ trees (keyed and blind) instantiate this over
-// btree_detail::ChainTraits. It began as the radix tree's own class and was
-// lifted out and made generic over Traits, which needs only a
-// node's version tag, its children, how to destroy it, and the accounting
-// hook the memory tests read.
+// The key directory instantiates this over btree_detail::ChainTraits. It
+// began as the radix tree's own class and was lifted out and made generic
+// over Traits, which needs only a node's version tag, its children, how to
+// destroy it, and the accounting hook the memory tests read.
 //
 // A persistent tree is a *version*, identified by the tag of the session
 // that built it, and registered here while any handle to it lives. The

@@ -28,8 +28,8 @@ out-of-tree users: `include/bytecask.hpp`, implemented by `bytecask_hpp.cpp`.
 | Data file I/O, `fdatasync`, directory sync | `data_file.cppm` |
 | Entry layout and CRC | `data_entry.cppm`, `serialization.cppm`; format in `docs/file_format.md` |
 | Hint files | `hint_entry.cppm`, `hint_file.cppm` |
-| Key directory (default): blind-leaf B+ tree | `blind_btree.cppm` |
-| Key directory (`BYTECASK_KEYDIR=btree`): keyed B+ tree | `btree.cppm` |
+| Key directory: B+ tree with blind leaves | `blind_btree.cppm` |
+| Its inner nodes, path copying, bulk loader levels, node pool | `btree_core.cppm` |
 | Tree support: version chains, node maps | `version_chain.cppm`, `patch_map.cppm`, `u32_map.cppm` |
 | Buffer pool (`IoBackend::BufferPool`) | `buffer_pool.cppm` |
 | Counters behind `stats()` | `counters.cppm` |
@@ -47,7 +47,7 @@ command, or it builds the main checkout.
 | Engine behavior, recovery, vacuum, replication, model-based recovery | `tests/bytecask_test.cpp` (`[bytecask]`, `[model]`) |
 | Group commit, commit delay | `tests/concurrency_test.cpp` (`[concurrency]`) |
 | Data file and hint file formats | `tests/data_file_test.cpp`, `tests/hint_file_test.cpp`, `tests/data_entry_test.cpp` |
-| Key directory trees | `tests/blind_btree_test.cpp` (`[blind]`), `tests/btree_test.cpp` (`[btree]`) |
+| Key directory tree | `tests/blind_btree_test.cpp` (`[blind]`) |
 | Buffer pool | `tests/buffer_pool_test.cpp` (`[buffer_pool]`) |
 | Replication markers and index | `tests/change_marker_test.cpp`, `tests/change_index_test.cpp` (`[replication]`) |
 | Allocation failures, fault sweeps | `tests/alloc_sweep_test.cpp` (`[alloc_sweep]`), `tests/fault_sweep_test.cpp` (`[fault_sweep]`) |

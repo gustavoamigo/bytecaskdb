@@ -6,10 +6,12 @@ The **Background** section builds up the necessary concepts from scratch — wha
 
 > **Status: built, measured, and the engine's default key directory**
 > (2026-09-24). The tree is `bytecaskdb/blind_btree.cppm`, module
-> `bytecask.blind_btree`. The keyed B+ tree (`BYTECASK_KEYDIR=btree`,
-> `docs/persistent_btree_design.md`) remains selectable, and CI runs the
-> engine suite on both. The persistent radix tree that preceded both as the
-> key directory has been retired.
+> `bytecask.blind_btree`. The two trees that preceded it as the key
+> directory, the keyed B+ tree (`docs/persistent_btree_design.md`) and the
+> persistent radix tree, have been removed. The comparisons with the keyed
+> B+ tree below were measured while both could be built;
+> [`62832d9`](https://github.com/gustavoamigo/bytecaskdb/tree/62832d9ab1f3992e994699493f6796282b23880b)
+> is the last commit that has it.
 
 ---
 
@@ -397,7 +399,7 @@ For the Background's five keys, `top[0] = 2` (the (0,8) boundary), `top[1] = 1`,
 
 A placement walk takes four bit tests down the index and scans only the range it lands in — about a sixteenth of a leaf of random keys — instead of the whole leaf. Building the index is four passes over the leaf's crit bits (`compute_index`), done after every insert, erase or split; a lookup never reads it. Appendix A, *R6*, records why four levels and not five: the walk is bound by its chain of dependent loads, and a fifth level lengthened it by more than the scan it saved.
 
-### 2.4. What is shared with the keyed B+ tree
+### 2.4. What comes from `btree_core`
 
 `BlindSession<LeafBytes>` derives from `btree_detail::BuildSession<BlindRef>`. The base owns the descent, the path copy of inner nodes, inner-node splits, `make_root`, node ownership (`owns`, `discard`) and the garbage sites; it takes the leaf step as a callback. The blind session supplies only the leaf steps: `upsert_leaf`, `remove_entry`, `split_leaf`, and `own_leaf`, which clones a leaf by copying its arrays and index rather than rebuilding a slotted page. The inner-node search (`child_index`), the separator rule (`separator(prev, key)`), `BulkLoader`'s level building and `concat_into`, `ChainTraits<BlindRef>` and the `VersionChain` are used as they are. `map_bench` showed the keyed B+ tree unchanged by the refactor that exposed those pieces.
 
@@ -696,9 +698,9 @@ The fix, if a workload shows the need: resolve candidates *before* joining the c
 - **Key resolution during recovery cannot fail this way:** recovery reads hint files, not data entries.
 - **A fingerprint collision is not a correctness risk.** A match is always confirmed by the key bytes; the fingerprint only skips reads on a mismatch.
 
-### 6.6. Selection
+### 6.6. Selection at build time (removed)
 
-Build-time. The blind tree is the default; `BYTECASK_KEYDIR=btree` selects the keyed B+ tree, and CI runs the engine suite on both. The on-disk format is the same for both: the blind build recovers from the same hint files, so a database opens under either tree. A runtime `Options::key_directory` is a follow-up that belongs to the pluggable-interface work, not to this tree.
+None: this is the engine's one key directory. While the keyed B+ tree existed, `BYTECASK_KEYDIR` chose between them at build time; it is refused now unless it is unset or `blind`. The on-disk format was the same for both, so a database written under either opens.
 
 ---
 
@@ -770,8 +772,8 @@ G1 was the reason to build this. How the design got from its first measurements 
 - **Tree, with an in-memory resolver** (`tests/blind_btree_test.cpp`, tag `[blind]`): the encoding's crit bits agree with byte order; a brute-force check of the leaf search over 23,000 single-leaf key sets (prefix keys, embedded and trailing `\0`, long shared prefixes, single-bit differences at every bit of a byte) finds every key and every insertion point; a model test against `std::map` over random insert, overwrite, erase, `lower_bound`, forward and reverse iteration, with snapshots; structured keys build a deep tree; bulk load matches inserting, spreads fill over a range, seals slices that concatenate into one tree, and frees what an abandoned loader sealed; a refused replacement changes nothing; 65,535-byte keys; and a resolver that counts calls asserts the I/O table in §6.3.
 - **Fingerprint collisions**: leaves built from pairs of distinct keys with the same 24-bit fingerprint (found by brute force). Every key resolves to its own record, an absent key that shares a pair's fingerprint reads both and finds neither, erasing one of a pair leaves the other findable, and the operations by location pick the key's entry among colliding ones without a read.
 - **Crit-bit and index invariants**: debug `validate()` checks `crit(key[i-1], key[i])` and `top` against the stored values on every leaf of every test. Undoing the right-turn reset in the walk fails five of the seven original test cases; swapping the two children in the index walk fails six.
-- **Persistence**: the keyed B+ tree's snapshot, transient and `[accounting]` tests run on the blind tree; structural sharing is unchanged.
-- **Engine**: the full suite on the blind build, the `[model]` recovery tests included, with serial and parallel recovery checked for equal keys, values and `file_stats`. The suite also runs under `BYTECASK_KEYDIR=btree` in CI.
+- **Persistence**: snapshot, transient and `[accounting]` tests, and the shared code's own: the chain's contract, the bulk loader's joins, the node pool, and separators near the node size, on 160-byte leaves so that inner nodes split, compact and rebuild.
+- **Engine**: the full suite on the blind build, the `[model]` recovery tests included, with serial and parallel recovery checked for equal keys, values and `file_stats`.
 - **Pending-batch resolution**: a batch whose later op's candidate is an earlier op's record in the same batch.
 - **Neighbour failure**: fault injection on the read of a candidate's key; the write fails, nothing is appended, the engine is not degraded.
 - **Vector kernels**: the SSE2 kernel is built with `BYTECASK_MARCH=x86-64-v2` and passes the tree tests. The NEON kernel is cross-compiled only; its first run on hardware is `btree_tests '[blind]'` on the blind build, then `engine_bench` `Get` against the keyed tree on that host.
@@ -1594,7 +1596,7 @@ insert-built figure, which is what G1 measures, plus 0.2 B/key for the
 | G5 | Recovery within 1.5× | Met: 0.66–0.88× the B+ tree's time (§R7) |
 
 With G1 within 1 B/key of its target and G3 met, the tree became the
-default key directory (§6.6). G1's last byte is #159's, the bulk
+default key directory (2026-09-24). G1's last byte is #159's, the bulk
 loader ending leaves at short separators.
 
 ### Plan

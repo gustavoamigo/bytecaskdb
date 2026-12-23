@@ -105,7 +105,7 @@ xmake build bytecask_tests && xmake run bytecask_tests   # build and test
 python ./scripts/run_engine_bench.py                     # engine benchmark (needs RocksDB)
 ```
 
-The key directory is chosen at build time: the blind-leaf B+ tree by default, or `BYTECASK_KEYDIR=btree` for the B+ tree that keeps key bytes in its leaves. Both pass the same suite and share the on-disk format. MariaDB plugin benchmarks are in [`bytecaskdb-mariadb-plugin/README.md`](bytecaskdb-mariadb-plugin/README.md).
+MariaDB plugin benchmarks are in [`bytecaskdb-mariadb-plugin/README.md`](bytecaskdb-mariadb-plugin/README.md).
 
 ## Documentation
 

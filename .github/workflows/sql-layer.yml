@@ -229,13 +229,10 @@ jobs:
 
   # ASan, TSan and UBSan, debug builds, through the engine's sanitizers.yml.
   # Not under MSan: libpg_query and TinyCC are built uninstrumented by their
-  # package rules, and MSan reports their stores as uninitialized reads. The
-  # catalog does not depend on BYTECASK_KEYDIR, so the default key directory
-  # runs it.
+  # package rules, and MSan reports their stores as uninitialized reads.
   sql-layer-sanitizers:
     uses: ./.github/workflows/sanitizers.yml
     with:
       target: sql_layer_tests
       sql_layer: true
-      keydirs: '["blind"]'
       sanitizers: '["address", "thread", "undefined"]'

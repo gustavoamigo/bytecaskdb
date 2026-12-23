@@ -112,4 +112,4 @@ The benchmark's keys — prefixed UUID text written in order, with 1-byte values
 
 _Tested on AMD Ryzen 7 3700X (8C/16T), Samsung SSD 860 EVO SATA (488 MiB/s sequential read), 31.3 GiB RAM. Benchmark source: [`benchmarks/engine_bench.cpp`](../benchmarks/engine_bench.cpp)._
 
-_The key directory comparison, blind-leaf tree against the keyed B+ tree, is in [`docs/blind_leaf_btree_design.md`](blind_leaf_btree_design.md); reproduce it with [`scripts/compare_engine_bench.py`](../scripts/compare_engine_bench.py)._
+_The key directory comparison, blind-leaf tree against the keyed B+ tree, is in [`docs/blind_leaf_btree_design.md`](blind_leaf_btree_design.md). The keyed tree has since been removed._

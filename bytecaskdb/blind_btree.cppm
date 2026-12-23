@@ -3,8 +3,8 @@
 //
 // ByteCaskDB — persistent B+ tree with blind leaves.
 //
-// Inner nodes, path copying, BuildSession and the VersionChain are the B+
-// tree's (btree.cppm). A leaf stores no key bytes: each entry is a crit bit
+// Inner nodes, path copying, bulk building and node memory are the B+ tree
+// core's (btree_core.cppm). A leaf stores no key bytes: each entry is a crit bit
 // (the first bit where the key differs from the previous key in the leaf), a
 // 24-bit fingerprint and the location of the record that holds the key: 12
 // bytes. A point lookup scans the leaf's fingerprints and reads the key of
@@ -37,7 +37,7 @@ module;
 #endif
 
 export module bytecask.blind_btree;
-import bytecask.btree;
+import bytecask.btree_core;
 import bytecask.version_chain;
 
 namespace bytecask {
@@ -645,7 +645,7 @@ public:
     });
   }
 
-  // The path writes: as the keyed ones, down the child indices `p` recorded,
+  // The path writes: as the writes by key, down the child indices `p` recorded,
   // which the caller has checked lead to the key's leaf
   // (TransientBlindBTree::route). They record the leaf they leave in
   // last_leaf(). For upsert, at_pos says the leaf reached is the one `p` was
@@ -781,7 +781,7 @@ private:
     return {n, nullptr, true, false};
   }
 
-  // The base's own() rebuilds a node as a slotted page; a blind leaf is
+  // The base's own() clones a slotted page; a leaf is
   // cloned by copying its arrays.
   auto own_leaf(N *leaf) -> N * {
     if (owns(leaf))
@@ -1092,9 +1092,9 @@ private:
 
 // ---------------------------------------------------------------------------
 // PersistentBlindBTree<LeafBytes> — a handle to one immutable version: a
-// root pointer, a size and a pin, as PersistentBTree. Every operation that
-// needs a key's bytes takes the resolver as an argument; the tree never
-// stores one.
+// root pointer, a size and a pin. Copying one pins the version; writes go
+// through transient(). Every operation that needs a key's bytes takes the
+// resolver as an argument; the tree never stores one.
 // ---------------------------------------------------------------------------
 export template <std::size_t LeafBytes> class PersistentBlindBTree {
   using N = blind_detail::N;
@@ -1347,12 +1347,16 @@ private:
     }
     if (n->first_child == nullptr)
       fail("inner node without children");
+    if (n->free_bytes() > n->capacity)
+      fail("free bytes overflow");
     std::vector<std::vector<std::byte>> seps(n->count);
     for (std::uint32_t i = 0; i < n->count; ++i) {
       const auto k = n->key(i);
       seps[i].resize(k.size());
       k.copy_tail(0, seps[i].data());
       in_bounds(Bytes{seps[i]});
+      if (N::slot_head(n->slots()[i]) != btree_detail::head_of(n->suffix(i)))
+        fail("head does not match separator");
       if (i > 0 &&
           btree_detail::compare_bytes(Bytes{seps[i]}, Bytes{seps[i - 1]}) <= 0)
         fail("separators out of order");
@@ -1368,8 +1372,9 @@ private:
 };
 
 // ---------------------------------------------------------------------------
-// TransientBlindBTree<LeafBytes> — a mutable working copy of one version,
-// as TransientBTree. Every write reads one key (the candidate's), plus one
+// TransientBlindBTree<LeafBytes> — a mutable working copy of one version:
+// it edits the nodes it created in place and copies the rest. Single-owner,
+// move-only; persistent() publishes and consumes it. Every write reads one key (the candidate's), plus one
 // more when a leaf splits and the right half starts with an existing key.
 // ---------------------------------------------------------------------------
 export template <std::size_t LeafBytes> class TransientBlindBTree {
@@ -1477,7 +1482,7 @@ public:
   // The writes above, given the key's PreparedPath from an earlier version
   // and the plan's PathFollow. Each goes down the path where route() says
   // it still leads to the key's leaf, and by key otherwise; either way it
-  // decides exactly what the keyed write decides, since only the route to
+  // decides exactly what the write by key decides, since only the route to
   // the leaf differs. Counted in path_stats().
   enum class Route : std::uint8_t {
     kKey,       // the path no longer leads to the key's leaf
@@ -1605,7 +1610,7 @@ private:
   N *root_{nullptr};
   std::size_t size_{0};
   bool changed_{false};
-  std::uint64_t writes_{0};  // every write call, path or keyed (PathFollow)
+  std::uint64_t writes_{0};  // every write call, by path or by key (PathFollow)
   PathStats path_stats_;
 
   void count_route(Route r) noexcept {
@@ -1672,7 +1677,7 @@ auto PersistentBlindBTree<LeafBytes>::erase(Bytes key, R &res) const
 // ascending order. Every key's bytes are in hand, so crit bits, fingerprints
 // and separators come from the stream without a single read. Leaves are
 // filled to capacity unless a fill is given; the levels above them are built
-// by the B+ tree's loader.
+// by the base.
 // ---------------------------------------------------------------------------
 export template <std::size_t LeafBytes>
 class BlindBulkLoader : private btree_detail::BulkLoader<BlindRef> {
@@ -1744,12 +1749,10 @@ public:
 
   // Seals the leaves without building the tree above them, so loaders that
   // ran in parallel over disjoint, ascending slices can be joined by
-  // concat(), as the B+ tree's are.
+  // concat().
   [[nodiscard]] auto seal() && -> btree_detail::LeafRun<BlindRef> {
     seal_leaf();
-    this->first_key_ = std::move(first_);
-    this->prev_last_ = std::move(prev_);
-    return std::move(static_cast<Base &>(*this)).seal();
+    return std::move(*this).take_run(std::move(first_), std::move(prev_));
   }
 
   // The runs' keys must ascend from run to run.

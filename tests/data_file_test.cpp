@@ -641,6 +641,8 @@ TEST_CASE("ReadOnlyMmapDataFile::lend_record",
 
 TEST_CASE("WritableMmapDataFile: lend_record pread fallback beyond mmap",
           "[data_file]") {
+  const bool verify = GENERATE(false, true);
+  CAPTURE(verify);
   const auto path =
       std::filesystem::temp_directory_path() / "bc_test_mmap_hdr_fallback.data";
   std::filesystem::remove(path);
@@ -656,61 +658,13 @@ TEST_CASE("WritableMmapDataFile: lend_record pread fallback beyond mmap",
   std::vector<std::byte> io_buf;
   bytecask::FrameLease lease;
   auto view = file->lend_record(0, static_cast<std::uint32_t>(val.size()),
-                               /*verify=*/false, io_buf, lease);
+                               verify, io_buf, lease);
 
   CHECK(view.sequence == 10);
   CHECK(view.entry_type == bytecask::EntryType::Put);
   CHECK(std::equal(view.key.begin(), view.key.end(), key.begin()));
   CHECK(std::equal(view.value.begin(), view.value.end(), val.begin()));
   // pread fallback uses io_buf.
-  CHECK(!io_buf.empty());
-
-  std::filesystem::remove(path);
-}
-
-TEST_CASE("WritableMmapDataFile: read_value pread fallback beyond mmap",
-          "[data_file]") {
-  const auto path =
-      std::filesystem::temp_directory_path() / "bc_test_mmap_rv_fallback.data";
-  std::filesystem::remove(path);
-
-  const auto key = to_bytes("rk");
-  const auto val = to_bytes("read_value_test_payload");
-
-  // capacity=16 — entry written beyond mmap region.
-  auto file = bytecask::WritableMmapDataFile::create(path, 16);
-  (void)file->append_entry(20, bytecask::EntryType::Put, key, val);
-
-  // read_value with verify=false exercises the pread fallback in read_value.
-  std::vector<std::byte> io_buf;
-  std::vector<std::byte> out;
-  file->read_value(0, static_cast<std::uint16_t>(key.size()),
-                   static_cast<std::uint32_t>(val.size()), false, io_buf, out);
-
-  CHECK(std::equal(out.begin(), out.end(), val.begin()));
-
-  std::filesystem::remove(path);
-}
-
-TEST_CASE("WritableMmapDataFile: verified read_value pread fallback",
-          "[data_file]") {
-  const auto path =
-      std::filesystem::temp_directory_path() / "bc_test_mmap_entry_fallback.data";
-  std::filesystem::remove(path);
-
-  const auto key = to_bytes("ekey");
-  const auto val = to_bytes("eval");
-
-  // capacity=16 — forces the pread path of the CRC-checked read.
-  auto file = bytecask::WritableMmapDataFile::create(path, 16);
-  (void)file->append_entry(30, bytecask::EntryType::Put, key, val);
-
-  std::vector<std::byte> io_buf;
-  std::vector<std::byte> out;
-  file->read_value(0, static_cast<std::uint16_t>(key.size()),
-                   static_cast<std::uint32_t>(val.size()), true, io_buf, out);
-
-  CHECK(std::equal(out.begin(), out.end(), val.begin(), val.end()));
   CHECK(!io_buf.empty());
 
   std::filesystem::remove(path);
@@ -769,20 +723,13 @@ TEST_CASE("WritableMmapDataFile::truncate leaves the mapping in place",
   CHECK(again.value.data() == addr);
   CHECK(io_buf.empty());
 
-  // Past the new end the file is gone: reads fail as an error — the record
-  // read refuses it as past the end, the value read as a short pread —
-  // rather than faulting on a mapped page beyond EOF.
+  // Past the new end the file is gone: a read refuses the record as past the
+  // end rather than faulting on a mapped page beyond EOF.
   CHECK_THROWS_AS(
       file->lend_record(dropped,
                         static_cast<std::uint32_t>(garbage_val.size()),
                         /*verify=*/false, io_buf, lease),
       std::runtime_error);
-  std::vector<std::byte> out;
-  CHECK_THROWS_AS(
-      file->read_value(dropped, static_cast<std::uint16_t>(garbage_key.size()),
-                       static_cast<std::uint32_t>(garbage_val.size()), false,
-                       io_buf, out),
-      std::system_error);
 
   file.reset();
   std::filesystem::remove(path);
@@ -1046,11 +993,6 @@ public:
   }
   auto size() const noexcept -> bytecask::Offset override {
     return inner_->size();
-  }
-  void read_value(bytecask::Offset, std::uint16_t, std::uint32_t, bool,
-                  std::vector<std::byte> &,
-                  std::vector<std::byte> &) const override {
-    throw std::logic_error{"unused"};
   }
   auto lend_record(bytecask::Offset, std::uint32_t, bool,
                    std::vector<std::byte> &, bytecask::FrameLease &) const
@@ -1643,8 +1585,6 @@ TEST_CASE("DataFile::lend_record past the end names the file and offset",
 // CONTRACT.md, View and span lifetimes: the other back-ends throw. Under the
 // pool the file's short last frame is resident and holds nothing past the end,
 // which a read of the record the file lost must not take for the record (#768).
-// read_value is the path with no bound of its own: on the B+ tree key directory
-// its length comes from the key directory, here from an intact hint.
 TEST_CASE("DataFile: a sealed file's short last frame does not serve a record "
           "the file lost",
           "[data_file][buffer_pool]") {
@@ -1672,16 +1612,13 @@ TEST_CASE("DataFile: a sealed file's short last frame does not serve a record "
   const auto file = bytecask::openDataFileForRead(
       path, bytecask::IoBackend::BufferPool, pool, bytecask::FileId::unpooled(1));
   std::vector<std::byte> io_buf;
-  std::vector<std::byte> out;
+  bytecask::FrameLease lease;
   for (int i = 0; i < 2; ++i) {
-    file->read_value(first, 1, 5, verify, io_buf, out);
-    CHECK(to_string(out) == "first");
+    const auto view = file->lend_record(first, 5, verify, io_buf, lease);
+    CHECK(std::ranges::equal(view.value, to_bytes("first")));
   }
   REQUIRE(pool->counters().hits.load() == 1);
 
-  CHECK_THROWS_AS(file->read_value(second, 1, 6, verify, io_buf, out),
-                  std::system_error);
-  bytecask::FrameLease lease;
   CHECK_THROWS_AS(file->lend_record(second, 6, verify, io_buf, lease),
                   std::runtime_error);
   std::filesystem::remove(path);
@@ -1721,14 +1658,6 @@ TEST_CASE("DataFile: a read past the end of file reports a short read",
     return std::string{"no error"};
   };
   std::vector<std::byte> io_buf;
-  std::vector<std::byte> out;
-  const auto value = error_of([&] {
-    file->read_value(second, 1, 6, /*verify=*/false, io_buf, out);
-  });
-  INFO(value);
-  CHECK(value.find(std::format(
-            "short read: the file ends 2 bytes into a read of 6 at offset {}",
-            second + bytecask::kHeaderSize + 1)) != std::string::npos);
   // The over-read past the record may meet the end of the file; the
   // record's own bytes may not.
   const auto entry = error_of(
@@ -1962,7 +1891,7 @@ auto straddlers() -> std::vector<Straddler> {
 
 // A record or value that crosses a buffer-pool frame boundary — in its
 // header, key, value or CRC, or across several frames — reads the same through
-// lend_record and read_value, verified or not, from a writable file (resident
+// lend_record, verified or not, from a writable file (resident
 // as it was written) and a sealed one (resident after the first pass).
 TEST_CASE("DataFile: records across buffer pool frames read whole",
           "[data_file][buffer_pool]") {
@@ -1998,12 +1927,6 @@ TEST_CASE("DataFile: records across buffer pool frames read whole",
         CHECK(std::ranges::equal(view.key, to_bytes(recs[i].key)));
         CHECK(std::ranges::equal(view.value, to_bytes(recs[i].value)));
         lease.reset();
-        std::vector<std::byte> out(3, std::byte{0x5A});  // stale contents
-        file->read_value(offsets[i],
-                         static_cast<std::uint16_t>(recs[i].key.size()),
-                         static_cast<std::uint32_t>(recs[i].value.size()),
-                         verify, io_buf, out);
-        CHECK(std::ranges::equal(out, to_bytes(recs[i].value)));
       }
     }
   }
@@ -2012,8 +1935,7 @@ TEST_CASE("DataFile: records across buffer pool frames read whole",
 }
 
 // Damage after the frame boundary is caught by the CRC on the copy that
-// joins the two frames, through lend_record and read_value alike, cold and
-// with the pool warm.
+// joins the two frames, cold and with the pool warm.
 TEST_CASE("DataFile: a damaged record across pool frames fails verification",
           "[data_file][buffer_pool]") {
   const auto dir = std::filesystem::temp_directory_path();
@@ -2041,15 +1963,12 @@ TEST_CASE("DataFile: a damaged record across pool frames fails verification",
   auto file = bytecask::openDataFileForRead(
       path, bytecask::IoBackend::BufferPool, pool, bytecask::FileId::unpooled(23));
   std::vector<std::byte> io_buf;
-  std::vector<std::byte> out;
   bytecask::FrameLease lease;
   for (int pass = 0; pass < 2; ++pass) {
     CAPTURE(pass);
     CHECK_THROWS_AS(file->lend_record(offset, 0, true, io_buf, lease),
                     std::runtime_error);
     lease.reset();
-    CHECK_THROWS_AS(file->read_value(offset, 4, 300, true, io_buf, out),
-                    std::runtime_error);
     const auto view = file->lend_record(offset, 0, false, io_buf, lease);
     CHECK(view.value.size() == 300);
     lease.reset();

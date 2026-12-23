@@ -27,7 +27,7 @@ module;
 export module bytecask:internals;
 
 import bytecask.blind_btree;
-import bytecask.btree;
+import bytecask.btree_core;
 import bytecask.buffer_pool;
 import bytecask.data_entry;
 import bytecask.data_file;
@@ -679,9 +679,8 @@ export inline constexpr auto pending_slot(std::uint32_t file_id,
 // ---------------------------------------------------------------------------
 // KeyDirCtx — where a key directory that does not store keys reads them: the
 // file registry of the version it belongs to (a published state's, or the
-// writer's transient one plus the records it has not written yet). The keyed
-// B+ tree ignores it. Non-owning; valid while the state it
-// points into is.
+// writer's transient one plus the records it has not written yet).
+// Non-owning; valid while the state it points into is.
 // ---------------------------------------------------------------------------
 export struct KeyDirCtx {
   const PersistentU32Table<std::shared_ptr<DataFile>> *files{nullptr};
@@ -704,182 +703,9 @@ export struct KeyDirCtx {
 // put or erase returns what it displaced (a KeyDirHit: file, offset and value
 // size), iterators yield (key, KeyDirEntry) or a KeyDirHit.
 //
-// The blind-leaf tree (docs/blind_leaf_btree_design.md) is the default: it
-// stores no key bytes and reads them back through the KeyDirCtx.
-// BYTECASK_KEYDIR=btree builds the engine on the B+ tree that keeps its keys
-// (docs/persistent_btree_design.md).
-//
-// The keyed build recovers into a RecoveryKeyDirTree, a keyed B+ tree; the
-// blind build recovers straight from the hint files (recovery_load_streams).
+// It is the blind-leaf tree (docs/blind_leaf_btree_design.md), which stores no
+// key bytes and reads them back through the KeyDirCtx.
 // ---------------------------------------------------------------------------
-#if defined(BYTECASK_KEYDIR_BLIND)
-export inline constexpr bool kKeyDirReadsKeys = true;
-#else
-export inline constexpr bool kKeyDirReadsKeys = false;
-#endif
-
-export using RecoveryKeyDirTree = PersistentBTree<KeyDirEntry>;
-export using RecoveryKeyDirIter = BTreeIterator<KeyDirEntry>;
-// Bulk build of a key directory from ascending keys, and the concatenation
-// of the slices several threads built — what recovery_load_ranged uses.
-export using KeyDirBulkLoader = btree_detail::BulkLoader<KeyDirEntry>;
-export using KeyDirLeafRun = btree_detail::LeafRun<KeyDirEntry>;
-
-#if !defined(BYTECASK_KEYDIR_BLIND)
-
-export using KeyDirTree = PersistentBTree<KeyDirEntry>;
-export using KeyDirTransient = TransientBTree<KeyDirEntry>;
-export using KeyDirIter = BTreeIterator<KeyDirEntry>;
-export using KeyDirValueIter = BTreeValueIterator<KeyDirEntry>;
-export using KeyDirReverseValueIter = ReverseBTreeValueIterator<KeyDirEntry>;
-export using KeyDirHit = KeyDirEntry;
-
-// Scratch for the record DB::get and Snapshot::get read, reused per thread.
-inline auto value_read_buffer() -> std::vector<std::byte> & {
-#pragma clang diagnostic push
-#pragma clang diagnostic ignored "-Wexit-time-destructors"
-  // TLS: scratch — this call's record; freed past the DB's
-  // thread_scratch_bytes (#384).
-  thread_local std::vector<std::byte> buf;
-#pragma clang diagnostic pop
-  return buf;
-}
-
-// The value size a value iterator's entry expects, as a read hint.
-export inline auto value_size_hint(const KeyDirEntry &e) noexcept
-    -> std::uint32_t {
-  return e.value_size();
-}
-
-// The trees that hold keys and full entries: every function forwards and the
-// context goes unused.
-export template <typename T>
-auto kd_get(const T &t, std::span<const std::byte> key, const KeyDirCtx &)
-    -> std::optional<KeyDirEntry> {
-  return t.get(key);
-}
-export template <typename T>
-auto kd_contains(const T &t, std::span<const std::byte> key, const KeyDirCtx &)
-    -> bool {
-  return t.contains(key);
-}
-// Inserts or replaces; returns the entry replaced. One descent.
-export inline auto kd_put(KeyDirTransient &t, std::span<const std::byte> key,
-                          const KeyDirEntry &e, const KeyDirCtx &)
-    -> std::optional<KeyDirHit> {
-  return t.upsert(key, e, [](const KeyDirEntry &, const KeyDirEntry &) {
-    return true;
-  });
-}
-export inline auto kd_erase(KeyDirTransient &t, std::span<const std::byte> key,
-                            const KeyDirCtx &) -> std::optional<KeyDirHit> {
-  auto e = t.get(key);
-  if (e)
-    (void)t.erase(key);
-  return e;
-}
-// Operations on a key whose entry was looked up earlier, `at` (see the blind
-// versions). A keyed tree reads nothing to find a key, so it has nothing to
-// save: these decline and the caller takes the keyed path.
-export inline auto kd_holds(const KeyDirTransient &, std::span<const std::byte>,
-                            const KeyDirEntry &) -> bool {
-  return false;
-}
-export inline auto kd_holds(const KeyDirTree &, std::span<const std::byte>,
-                            const KeyDirEntry &) -> bool {
-  return false;
-}
-export inline auto kd_put_at(KeyDirTransient &, std::span<const std::byte>,
-                             const KeyDirEntry &, const KeyDirEntry &) -> bool {
-  return false;
-}
-export inline auto kd_erase_at(KeyDirTransient &, std::span<const std::byte>,
-                               const KeyDirEntry &) -> bool {
-  return false;
-}
-// Paths prepared before the write section (blind key directory only; see
-// PreparedPath). The keyed tree compares keys on its way down and reads no
-// record to place one, so a path would save it nothing: it prepares none,
-// and its writes go by key.
-export inline void kd_prepare_path(const KeyDirTree &,
-                                   std::span<const std::byte>,
-                                   const KeyDirCtx &, bool, PreparedPath &p) {
-  p = {};
-}
-export inline auto kd_put_at(KeyDirTransient &t, std::span<const std::byte> key,
-                             const KeyDirEntry &at, const KeyDirEntry &e,
-                             const PreparedPath *, PathFollow &) -> bool {
-  return kd_put_at(t, key, at, e);
-}
-export inline auto kd_put(KeyDirTransient &t, std::span<const std::byte> key,
-                          const KeyDirEntry &e, const KeyDirCtx &ctx,
-                          const PreparedPath *, PathFollow &)
-    -> std::optional<KeyDirHit> {
-  return kd_put(t, key, e, ctx);
-}
-export inline auto kd_erase_at(KeyDirTransient &t,
-                               std::span<const std::byte> key,
-                               const KeyDirEntry &at, const PreparedPath *,
-                               PathFollow &) -> bool {
-  return kd_erase_at(t, key, at);
-}
-export inline auto kd_path_stats(const KeyDirTransient &) -> PathStats {
-  return {};
-}
-// Undo for a plan applied with its checks folded into the descents (blind
-// key directory only; see TransientEngineState::apply_puts_checked). The
-// keyed tree never takes that path.
-export inline auto kd_restore(KeyDirTransient &, std::span<const std::byte>,
-                              const KeyDirEntry &, const KeyDirHit &) -> bool {
-  return false;
-}
-export inline auto kd_remove(KeyDirTransient &, std::span<const std::byte>,
-                             const KeyDirEntry &) -> bool {
-  return false;
-}
-// What a put or an erase of the entry `at` displaced.
-export inline auto kd_hit(const KeyDirEntry &at) -> KeyDirHit { return at; }
-export template <typename T>
-auto kd_lower_bound(const T &t, std::span<const std::byte> key,
-                    const KeyDirCtx &) {
-  return t.lower_bound(key);
-}
-// Keys in [from, to), counted no further than `limit`. The keys are in
-// memory: the B+ tree counts leaf sizes between the two positions.
-export inline auto kd_count(const KeyDirTree &t, std::span<const std::byte> from,
-                            std::span<const std::byte> to, std::size_t limit,
-                            const KeyDirCtx &) -> std::size_t {
-  return t.lower_bound(from).count_until(t.lower_bound(to), limit);
-}
-export inline auto kd_begin(const KeyDirTree &t, const KeyDirCtx &) -> KeyDirIter {
-  return t.begin();
-}
-// Past the last key; -- from it is the last key.
-export inline auto kd_end(const KeyDirTree &t, const KeyDirCtx &) -> KeyDirIter {
-  return t.rbegin().base();
-}
-export inline auto kd_upper_bound(const KeyDirTree &t,
-                                  std::span<const std::byte> key,
-                                  const KeyDirCtx &) -> KeyDirIter {
-  return t.upper_bound(key);
-}
-export inline auto kd_value_lower_bound(const KeyDirTree &t,
-                                        std::span<const std::byte> from,
-                                        const KeyDirCtx &) -> KeyDirValueIter {
-  return from.empty() ? t.value_begin() : t.value_lower_bound(from);
-}
-// Reverse from the last key <= from, or from the last key if from is empty.
-export inline auto kd_value_rlower_bound(const KeyDirTree &t,
-                                         std::span<const std::byte> from,
-                                         const KeyDirCtx &)
-    -> KeyDirReverseValueIter {
-  return from.empty() ? t.value_rbegin() : t.value_rlower_bound(from);
-}
-export inline auto key_dir_from_recovered(RecoveryKeyDirTree t) -> KeyDirTree {
-  return t;
-}
-
-#else // BYTECASK_KEYDIR_BLIND
 
 // Recovery loads leaves between 60% and 100% full, spread so they do not all
 // reach capacity at once. Loaded full, every leaf splits within the first few
@@ -1351,18 +1177,6 @@ export inline auto kd_value_rlower_bound(const KeyDirTree &t,
     ++fwd;
   return KeyDirReverseValueIter{std::move(fwd)};
 }
-export inline auto key_dir_from_recovered(RecoveryKeyDirTree t) -> KeyDirTree {
-  BlindBulkLoader<kBlindLeafBytes> out{kBlindRecoveryFillMin,
-                                       kBlindRecoveryFillMax};
-  for (auto it = t.begin(); it != std::default_sentinel; ++it) {
-    auto [key, e] = *it;
-    out.append(key, to_blind_ref(e));
-  }
-  return std::move(out).finish();
-}
-
-#endif // BYTECASK_KEYDIR_BLIND
-
 // ---------------------------------------------------------------------------
 // EngineState — immutable snapshot of all mutable engine state.
 //
@@ -1500,7 +1314,7 @@ export struct VacuumScanResult {
   std::uint64_t tombstones_dropped{0};
 };
 
-// RecoveredFile and RecoveryResult are private to bytecask.cpp.
+// RecoveredFile is private to bytecask.cpp.
 
 // ---------------------------------------------------------------------------
 // Key — owning byte sequence for iterator value_type and recovery tombstone map.
@@ -1546,28 +1360,6 @@ export struct RangeTombstone {
   std::uint32_t file_id;
   // Set when recovery sees this tombstone beat a Put held by another file.
   bool needed{false};
-};
-
-// The newest point tombstone recovery has seen for a key.
-export struct PointTombstone {
-  std::uint64_t seq{0};
-  std::uint32_t file_id{0};
-};
-
-export struct RecoveryResult {
-  RecoveryKeyDirTree key_dir;
-  std::map<Key, PointTombstone> tombstones;
-  std::vector<RangeTombstone> range_tombstones;
-  std::uint64_t max_seq{0};
-  PersistentU32Table<FileStats> file_stats;
-  // Sequences of point tombstones seen beating a Put in another file.
-  // Unsorted, may repeat; range tombstones carry their own flag.
-  std::vector<std::uint64_t> needed_tombstones;
-  // A lenient open skipped a file it could not read. Its Puts were never
-  // seen, so no tombstone can be shown unneeded.
-  bool skipped_files{false};
-  // The ChangeMarkers of these files, in the order found; sorted by the caller.
-  std::vector<ChangeMarker> change_markers;
 };
 
 // ---------------------------------------------------------------------------
