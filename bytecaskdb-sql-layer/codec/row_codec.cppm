@@ -111,8 +111,14 @@ enum class SqlKind : std::uint8_t {
   // `enum_type` the labels. Appended; a catalog that holds it is closed to an
   // earlier build.
   Enum,
+  // A one-dimensional array of TEXT, or of VARCHAR(n) when `length` is n:
+  // PostgreSQL's text[] and varchar(n)[]. Its value is its array_out text
+  // (PhysType::Bytes), which the layer writes, reads and returns but does
+  // not yet compare, compute with or key (docs/types_design.md, *Arrays*).
+  // Appended; a catalog that holds it is closed to an earlier build.
+  TextArray,
 };
-static_assert(static_cast<int>(SqlKind::Enum) == 20);
+static_assert(static_cast<int>(SqlKind::TextArray) == 21);
 
 // NAMEDATALEN - 1: the most bytes a NAME holds.
 inline constexpr std::size_t kNameBytes = 63;
@@ -504,7 +510,8 @@ auto phys_type(SqlType t) -> PhysType {
     case SqlKind::Text:
     case SqlKind::Varchar:
     case SqlKind::Char:
-    case SqlKind::Name: return PhysType::Bytes;
+    case SqlKind::Name:
+    case SqlKind::TextArray: return PhysType::Bytes;
     case SqlKind::Numeric: return PhysType::Num;
     case SqlKind::Jsonb: return PhysType::Jsonb;
   }
@@ -532,7 +539,8 @@ auto fixed_width(SqlType t) -> std::uint32_t {
     case SqlKind::Char:
     case SqlKind::Name:
     case SqlKind::Numeric:
-    case SqlKind::Jsonb: return 0;
+    case SqlKind::Jsonb:
+    case SqlKind::TextArray: return 0;
   }
   return 0;
 }

@@ -90,6 +90,19 @@ private:
 // than 131072 digits before the point or 16383 after it).
 [[nodiscard]] auto numeric_in(std::string_view text) -> std::string;
 
+// Text as PostgreSQL 17's array_in reads a one-dimensional array of text,
+// written back as array_out writes it: the text a TextArray column stores
+// (docs/types_design.md, *Arrays*). `element_length`, a VARCHAR(n)
+// element's n (0 for TEXT), is checked on each element: 22001 past it.
+// 22P02 for a malformed literal, 0A000 for more than one dimension or
+// dimension decoration ([1:2]={…}).
+[[nodiscard]] auto text_array_in(std::string_view text, std::uint32_t element_length) -> std::string;
+
+// The elements of a one-dimensional text array literal as array_in reads
+// it, a NULL element as nullopt; the same refusals as text_array_in, less
+// the length check. array_send's elements (server/pg_text.cppm).
+[[nodiscard]] auto text_array_elements(std::string_view text) -> std::vector<std::optional<std::string>>;
+
 // Text as PostgreSQL 17's jsonb_in reads it, written back as jsonb_out
 // writes it: the canonical text a jsonb constant or parameter is folded to
 // (docs/jsonb_design.md, *One form for a jsonb value at each boundary*).
@@ -1197,7 +1210,8 @@ auto to_text(const Datum& v, SqlType t) -> std::string {
             case SqlKind::Char:
             case SqlKind::Name:
             case SqlKind::Numeric:
-            case SqlKind::Jsonb: return std::to_string(x);
+            case SqlKind::Jsonb:
+            case SqlKind::TextArray: return std::to_string(x);
           }
           return std::to_string(x);
         }
@@ -1232,6 +1246,7 @@ auto from_text(std::string_view text, SqlType t, bool assigned_only) -> Datum {
     case SqlKind::Numeric: return text_bytes(numeric_in(text));  // its numeric_out text
     case SqlKind::Jsonb: return text_bytes(jsonb_in(text));       // its canonical text
     case SqlKind::Enum: return enum_position(text, t);
+    case SqlKind::TextArray: return text_bytes(text_array_in(text, t.length));  // its array_out text
   }
   return text_bytes(text);
 }
@@ -1350,6 +1365,140 @@ auto jsonb_in(std::string_view text) -> std::string {
     throw TextError(e.message, e.state.view().data(), e.detail, e.context);
   }
   throw TextError("jsonb value does not decode", "XX000");
+}
+
+namespace {
+
+// array_isspace: PostgreSQL's ASCII whitespace.
+auto array_isspace(char c) -> bool {
+  return c == ' ' || c == '\t' || c == '\n' || c == '\r' || c == '\v' || c == '\f';
+}
+
+}  // namespace
+
+auto text_array_elements(std::string_view text) -> std::vector<std::optional<std::string>> {
+  auto malformed = [&](const char* detail) -> TextError {
+    return TextError("malformed array literal: \"" + std::string{text} + "\"", "22P02", detail, "");
+  };
+  std::size_t i = 0;
+  while (i < text.size() && array_isspace(text[i])) ++i;
+  if (i < text.size() && text[i] == '[') throw TextError("array dimension decoration is not supported yet", "0A000");
+  if (i == text.size() || text[i] != '{') throw malformed("Array value must start with \"{\" or dimension information.");
+  ++i;
+  struct Element {
+    std::string value;
+    bool null;
+  };
+  std::vector<Element> elements;
+  auto closed = false;
+  auto expect_element = true;  // after { or ,
+  while (i < text.size()) {
+    auto c = text[i];
+    if (array_isspace(c)) {
+      ++i;
+      continue;
+    }
+    if (c == '}') {
+      if (expect_element && !elements.empty()) throw malformed("Unexpected \"}\" character.");
+      closed = true;
+      ++i;
+      break;
+    }
+    if (!expect_element) {
+      if (c != ',') throw malformed("Expected \",\" or \"}\".");
+      expect_element = true;
+      ++i;
+      continue;
+    }
+    if (c == '{') throw TextError("a multidimensional array is not supported yet", "0A000");
+    if (c == ',') throw malformed("Unexpected \",\" character.");
+    Element e{{}, false};
+    if (c == '"') {
+      ++i;
+      auto ended = false;
+      while (i < text.size()) {
+        auto d = text[i++];
+        if (d == '"') {
+          ended = true;
+          break;
+        }
+        if (d == '\\') {
+          if (i == text.size()) break;
+          d = text[i++];
+        }
+        e.value.push_back(d);
+      }
+      if (!ended) throw malformed("Unexpected end of input.");
+    } else {
+      // Unquoted: up to a , or }, its trailing unescaped whitespace dropped.
+      std::size_t kept = 0;  // e.value's length through its last escaped or non-space character
+      auto escaped_any = false;
+      while (i < text.size() && text[i] != ',' && text[i] != '}') {
+        auto d = text[i++];
+        if (d == '{' || d == '"') throw malformed(d == '{' ? "Unexpected \"{\" character." : "Unexpected array element.");
+        if (d == '\\') {
+          if (i == text.size()) throw malformed("Unexpected end of input.");
+          e.value.push_back(text[i++]);
+          kept = e.value.size();
+          escaped_any = true;
+          continue;
+        }
+        e.value.push_back(d);
+        if (!array_isspace(d)) kept = e.value.size();
+      }
+      e.value.resize(kept);
+      auto upper = e.value;
+      for (auto& ch : upper) ch = static_cast<char>(std::toupper(static_cast<unsigned char>(ch)));
+      e.null = !escaped_any && upper == "NULL";
+    }
+    elements.push_back(std::move(e));
+    expect_element = false;
+  }
+  if (!closed) throw malformed("Unexpected end of input.");
+  while (i < text.size() && array_isspace(text[i])) ++i;
+  if (i != text.size()) throw malformed("Junk after closing right brace.");
+  std::vector<std::optional<std::string>> out;
+  out.reserve(elements.size());
+  for (auto& e : elements) out.push_back(e.null ? std::nullopt : std::optional{std::move(e.value)});
+  return out;
+}
+
+auto text_array_in(std::string_view text, std::uint32_t element_length) -> std::string {
+  const auto elements = text_array_elements(text);
+  std::string out = "{";
+  for (std::size_t k = 0; k < elements.size(); ++k) {
+    if (k > 0) out.push_back(',');
+    if (!elements[k]) {
+      out += "NULL";
+      continue;
+    }
+    const auto& value = *elements[k];
+    if (element_length != 0) {
+      std::size_t points = 0;
+      for (auto ch : value) points += (static_cast<unsigned char>(ch) & 0xC0u) != 0x80u ? 1 : 0;
+      if (points > element_length) {
+        throw TextError("value too long for type character varying(" + std::to_string(element_length) + ")", "22001");
+      }
+    }
+    // array_out quotes an empty element, NULL in any case, and one holding
+    // a brace, a comma, a quote, a backslash or whitespace.
+    auto upper = value;
+    for (auto& ch : upper) ch = static_cast<char>(std::toupper(static_cast<unsigned char>(ch)));
+    auto quote = value.empty() || upper == "NULL" ||
+                 std::ranges::any_of(value, [](char ch) { return ch == '{' || ch == '}' || ch == ',' || ch == '"' || ch == '\\' || array_isspace(ch); });
+    if (!quote) {
+      out += value;
+      continue;
+    }
+    out.push_back('"');
+    for (auto ch : value) {
+      if (ch == '"' || ch == '\\') out.push_back('\\');
+      out.push_back(ch);
+    }
+    out.push_back('"');
+  }
+  out.push_back('}');
+  return out;
 }
 
 auto numeric_in(std::string_view text) -> std::string {

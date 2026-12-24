@@ -623,6 +623,25 @@ def test_binary_results_and_parameters_of_an_enum(server):
     assert data(q(c, "SELECT v FROM moods ORDER BY k")) == [["happy"], ["sad"], ["happy"]]
 
 
+def test_binary_results_of_text_arrays(server):
+    """A text[] or varchar(n)[] result in binary is array_send's: ndim,
+    has-NULL, element OID, each dimension's length and lower bound, then
+    each element's length and bytes. A binary parameter of one is 0A000."""
+    def element(b: bytes) -> bytes:
+        return struct.pack("!i", len(b)) + b
+
+    c = connect(server)
+    q(c, "CREATE TABLE arr (k INTEGER PRIMARY KEY, t TEXT[], v VARCHAR(5)[])")
+    q(c, """INSERT INTO arr VALUES (1, '{a,NULL,"b c"}', '{x}'), (2, '{}', NULL)""")
+    c.send(parse("SELECT t, v FROM arr ORDER BY k"), bind([], results=[1]), execute(), SYNC)
+    assert raw_columns(c.until_ready()) == [
+        [struct.pack("!iiiii", 1, 1, 25, 3, 1) + element(b"a") + struct.pack("!i", -1) + element(b"b c"),
+         struct.pack("!iiiii", 1, 0, 1043, 1, 1) + element(b"x")],
+        [struct.pack("!iii", 0, 0, 25), None]]
+    c.send(parse("INSERT INTO arr (k, t) VALUES (3, $1)"), bind([b"\0" * 12], formats=[1]), execute(), SYNC)
+    assert states(c.until_ready()) == ["0A000"]
+
+
 def test_binary_parameters_are_read_by_the_client_s_type(server):
     """A binary parameter's bytes mean what the client typed them as: an
     int8 for an INTEGER column is read as int8recv reads it, then checked as

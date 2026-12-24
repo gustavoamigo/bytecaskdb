@@ -89,7 +89,8 @@ auto exact_scale(const SqlType& t) -> std::optional<std::uint8_t> {
     case SqlKind::TimeTz:
     case SqlKind::Numeric:
     case SqlKind::Jsonb:
-    case SqlKind::Enum: return std::nullopt;
+    case SqlKind::Enum:
+    case SqlKind::TextArray: return std::nullopt;
   }
   return std::nullopt;
 }
