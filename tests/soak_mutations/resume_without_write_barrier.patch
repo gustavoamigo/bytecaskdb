@@ -1,10 +1,10 @@
 Drops the WriteBarrier that quiesces writers and the flush role in
 resume(). Named in #92's acceptance list. Expected: caught.
 diff --git a/bytecaskdb/db_degraded.cpp b/bytecaskdb/db_degraded.cpp
-index ad938b0..09173af 100644
+index 8d2a83d1..fa5d2fbb 100644
 --- a/bytecaskdb/db_degraded.cpp
 +++ b/bytecaskdb/db_degraded.cpp
-@@ -59,7 +59,6 @@ void DB::resume() {
+@@ -176,7 +176,6 @@ void DB::resume() {
      return;
    }
  

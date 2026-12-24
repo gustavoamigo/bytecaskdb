@@ -57,14 +57,16 @@ def gen_setup(state: CompactStateShape) -> str:
     lines.append(
         f"    auto db = bytecask::DB::open(dir, {{{opts}}});"
     )
-    # The open appends a ChangeMarker (CONTRACT.md, "Every open as a leader
-    # starts a new history"), kept for ever by vacuum. Sealed in a file of its
-    # own, it leaves file_0 holding exactly the entries the shape sizes it
-    # for, and a file whose every entry is dead still drops whole.
+    # A leader's first write appends a ChangeMarker ahead of itself
+    # (CONTRACT.md, "A leader's first write starts a new history"), kept for
+    # ever by vacuum. Sealed in a file of its own, it leaves file_0 holding
+    # exactly the entries the shape sizes it for, and a file whose every entry
+    # is dead still drops whole.
     lines.append(
-        "    // Seal the open's ChangeMarker in a file of its own, so file_0"
+        "    // Seal the ChangeMarker in a file of its own, so file_0 holds"
     )
-    lines.append("    // holds only the writes below.")
+    lines.append("    // only the writes below.")
+    lines.append("    write_open_marker(db);")
     lines.append("    (void)db.create_manifest();")
     if state.batched:
         lines.append("    {")
@@ -363,6 +365,7 @@ using bytecask::testing::capture_vacuum_baseline;
 using bytecask::testing::find_vacuum_target;
 using bytecask::testing::staging_data_files;
 using bytecask::testing::to_bytes;
+using bytecask::testing::write_open_marker;
 
 struct TempDir {
   std::filesystem::path path;

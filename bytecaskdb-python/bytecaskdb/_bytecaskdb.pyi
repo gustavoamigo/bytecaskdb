@@ -56,7 +56,7 @@ class EntryType(enum.Enum):
     BulkEnd = ...
     RangeDel = ...
     ChangeMarker = ...
-    """A leader's open or a promotion: key empty, value = the marker's 8-byte little-endian id."""
+    """A promotion, or a leader's first write after an open or a resume: key empty, value = the marker's 8-byte little-endian id."""
 
 class IoBackend(enum.Enum):
     """Selects how data files are read.
@@ -208,8 +208,9 @@ class ChangeIterator:
 # ---------------------------------------------------------------------------
 
 class ChangeMarker:
-    """The identity of a history from a leader's open or a promotion on: the
-    ``ChangeMarker`` entry's own sequence and a random id.
+    """The identity of a history from a promotion, or from a leader's first
+    write after an open or a resume, on: the ``ChangeMarker`` entry's own
+    sequence and a random id.
 
     A node's marker at a sequence is its last marker at or below it,
     ``ORIGIN_MARKER`` if it holds none. Two nodes with the same marker at a
@@ -598,9 +599,10 @@ class DB:
         follower promoted appends a ``ChangeMarker`` entry at the next
         sequence and syncs it before the mode changes; the first write after
         a promotion takes the sequence after the marker's. Leader to Leader
-        writes nothing. An open in Leader mode appends a ``ChangeMarker``
-        too, so a node opened as a leader cannot follow another one: open a
-        follower with ``initial_mode=Mode.Follower``. A failed write or sync
+        writes nothing. A leader's first write after an open or a resume is
+        preceded by a ``ChangeMarker`` too, so a node that wrote as a leader
+        cannot follow another one: open a follower with
+        ``initial_mode=Mode.Follower``. A failed write or sync
         raises and leaves the mode; so does a promotion on a degraded engine
         (``DbDegraded``).
         """

@@ -629,8 +629,8 @@ export struct PendingRecord {
 
 // Sorted by slot. A batch places its records at rising offsets in the active
 // file, and a rotation clears the list (TransientEngineState::
-// apply_rotate_file), so put() appends even when the next file takes a lower,
-// reused id. A vector kept between groups allocates nothing per record, where
+// apply_seal_active_file), so put() appends even when the next file takes a
+// lower, reused id. A vector kept between groups allocates nothing per record, where
 // a hash map allocated a node and a key copy for each (#754).
 export class PendingRecords {
 public:
@@ -1198,7 +1198,10 @@ export struct EngineState {
   KeyDirTree key_dir;
   PersistentU32Table<std::shared_ptr<DataFile>> files;
   FileStatsMap file_stats;
-  std::uint32_t active_file_id{};
+  // The file writes append to, in files. None after an open and after
+  // resume(): the first write creates it (DB::open_active_file). In Leader
+  // mode, a state that has one has a ChangeMarker of this run in the log.
+  std::optional<std::uint32_t> active_file_id;
   std::uint64_t next_seq{1};
   std::uint64_t durable_seq{0};
   // Highest sequence written by a sync=true slot. A state whose
@@ -1251,12 +1254,9 @@ export struct EngineState {
     return {&files, nullptr, nullptr, verify, scratch_bytes};
   }
 
+  // Throws std::bad_optional_access when there is no active file.
   [[nodiscard]] auto active_file() -> DataFile & {
-    return **files.get(active_file_id);
-  }
-
-  [[nodiscard]] auto active_file() const -> const DataFile & {
-    return **files.get(active_file_id);
+    return **files.get(active_file_id.value());
   }
 
   // Creates a mutable working copy for the write path.

@@ -1,0 +1,17 @@
+A first call that appends nothing but its change marker publishes the marker
+without syncing it: a later failure leaves a published sequence that is not
+durable and that no write was acknowledged for (#748).
+Guarded-by: "a first write or promotion that fails leaves its marker unacknowledged"
+
+diff --git a/bytecaskdb/db_commit.cpp b/bytecaskdb/db_commit.cpp
+index af8dc291..67aaa7f6 100644
+--- a/bytecaskdb/db_commit.cpp
++++ b/bytecaskdb/db_commit.cpp
+@@ -312,7 +312,6 @@ auto DB::execute_group(std::span<Slot *> batch) -> std::size_t {
+   // Nobody acknowledges a marker that no write follows, so it is made
+   // durable before it is published.
+   const auto marker_alone = marker.owed && all_entries.size() == 1;
+-  any_sync |= marker_alone;
+   const auto paths = kd_path_stats(t.key_dir_);
+   counters_.write_paths_replayed.fetch_add(
+       static_cast<std::int64_t>(paths.replayed), std::memory_order_relaxed);

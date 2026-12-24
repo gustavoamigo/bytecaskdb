@@ -22,6 +22,7 @@ out-of-tree users: `include/bytecask.hpp`, implemented by `bytecask_hpp.cpp`.
 | Point reads, snapshots, iterators | `db_read.cpp`, `batch_iterator.cppm` |
 | Recovery at `open` (hint replay, hint rebuild, torn tail) | `db_recovery.cpp` |
 | File rotation, hint generation, hint backlog cap | `db_rotation.cpp` |
+| Creating the active file on the first write, and its history marker | `db_replication.cpp` (`open_active_file`) |
 | Degraded state, `resume()` | `db_degraded.cpp` |
 | Vacuum | `db_vacuum.cpp`; moving the keys to the copy: `apply_vacuum_move` in `engine_state.cpp`, `docs/vacuum_remap_design.md` |
 | Replication: modes, manifests, `changes_since`, `ingest` | `db_replication.cpp`, `change_iterator.cppm`, `change_index.cppm` |
@@ -51,6 +52,7 @@ command, or it builds the main checkout.
 | Key directory tree | `tests/blind_btree_test.cpp` (`[blind]`) |
 | Buffer pool | `tests/buffer_pool_test.cpp` (`[buffer_pool]`) |
 | Replication markers and index | `tests/change_marker_test.cpp`, `tests/change_index_test.cpp` (`[replication]`) |
+| The active file, created by the first write | `tests/first_write_test.cpp` (`[first_write]`) |
 | Allocation failures, fault sweeps | `tests/alloc_sweep_test.cpp` (`[alloc_sweep]`), `tests/fault_sweep_test.cpp` (`[fault_sweep]`) |
 | Invariants after `resume()` and recovery | `tests/invariants_test.cpp` (`[invariants]`) |
 | Range guards | `tests/range_conflict_test.cpp` |

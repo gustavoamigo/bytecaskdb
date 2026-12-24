@@ -194,8 +194,8 @@ All three subclasses degrade the engine unconditionally. A best-effort
 `sync()` is called before degrading so that any bytes already in the page
 cache reach durable storage — `resume()` can then replay valid committed
 entries written before the failure. `resume()` scans the active file,
-truncates any incomplete or orphaned content, and creates a fresh active
-file.
+truncates any incomplete or orphaned content, and seals it; the next write
+creates a fresh active file.
 
 ### Post-write rotation failure subclasses (G, H)
 
@@ -208,14 +208,14 @@ can occur at this point:
   The file is not sealed. Bytes are in the page cache but durability is
   not confirmed. Key-directory changes are NOT published. `next_lsn`
   advances past all consumed LSNs. The engine degrades; `resume()` scans
-  the active file, replays any valid committed entries, and creates a
-  fresh active file.
+  the active file, replays any valid committed entries, and seals
+  it; the next write creates a fresh one.
 - **H — rotation file creation fails**: The sync succeeded but
   `prepare_rotation` fails after sealing the active file. The sealed
   file cannot accept further appends (`assert(!sealed_)` would fire).
   The engine degrades the DB and publishes the state (writes are on disk,
-  LSNs must advance). `resume()` creates a fresh active file and clears
-  the degraded state.
+  LSNs must advance). `resume()` clears the degraded state,
+  and the next write creates a new file.
 
 Key insight: `prepare_rotation` calls `seal()` before creating the new
 file. If file creation fails, the active file is sealed and unusable.
@@ -262,8 +262,8 @@ durability is not confirmed. Key-directory changes are NOT published: the writte
 key is invisible to subsequent reads, and the caller must retry. `next_lsn` is
 advanced past all consumed sequence numbers to prevent LSN reuse. The engine
 degrades; `resume()` scans the active file, replays any valid committed entries
-(including F/G bytes if they survived in the page cache to `sync()`), and creates
-a fresh active file.
+(including F/G bytes if they survived in the page cache to `sync()`), and seals
+it; the next write creates a fresh active file.
 
 Class H is similar — the transition is persisted — but the engine is
 also degraded because the sealed active file cannot accept further
@@ -325,7 +325,7 @@ Four checkpoints exist in the production code:
 4. `io_rotate_file_creation` — after sealing, before new file creation
    in `prepare_rotation()`
 
-Six additional checkpoints exist in `bytecask.cpp` (compiled under `BYTECASK_TESTING`):
+Five additional checkpoints exist in `bytecask.cpp` (compiled under `BYTECASK_TESTING`):
 
 5. `io_resume_truncate` — before `file.truncate()` in `resume()` (only
    reached when the active file has orphaned bytes to discard). In
@@ -333,23 +333,21 @@ Six additional checkpoints exist in `bytecask.cpp` (compiled under `BYTECASK_TES
    `WritableFileOps::truncate` instead: a truncate that cut the file and
    then reported an error, as ext4 can.
 6. `io_resume_sync` — before `file.sync()` in `resume()`
-7. `io_resume_file_creation` — before creating the new active `DataFile`
-   in `resume()`
-8. `io_vacuum_compact_tmp_create` — before constructing the temporary
+7. `io_vacuum_compact_tmp_create` — before constructing the temporary
    `DataFile` in `vacuum_compact_file()`
-9. `io_vacuum_compact_rename` — before `std::filesystem::rename()` in
+8. `io_vacuum_compact_rename` — before `std::filesystem::rename()` in
     `vacuum_compact_file()`
 
 Three more instrument the hint write, mirroring the data file's:
 
-10. `io_hint_write` — before the CRC trailer `write()` in `HintFile::close()`
-11. `io_hint_sync` — before the `fdatasync()` in `HintFile::close()`
-12. `io_hint_rename` — before `std::filesystem::rename()` in
+9. `io_hint_write` — before the CRC trailer `write()` in `HintFile::close()`
+10. `io_hint_sync` — before the `fdatasync()` in `HintFile::close()`
+11. `io_hint_rename` — before `std::filesystem::rename()` in
     `flush_hints_for()`
 
 And one for the window a completed rename opens:
 
-13. `io_vacuum_compact_post_rename` — after `renameDataFileExclusive()` and
+12. `io_vacuum_compact_post_rename` — after `renameDataFileExclusive()` and
     the directory sync, before any key moves, in `vacuum_compact_file()`.
     See *Orphaned `.data` files* for what it reproduces.
 
@@ -360,7 +358,7 @@ And one between the staging copy's sync and the rename (#258):
 
 And one on the read side, for the scan `resume()` runs:
 
-14. `io_data_file_scan` — before the `pread()` in the active file's
+13. `io_data_file_scan` — before the `pread()` in the active file's
     `read_raw()`, which every sweep of it goes through. An I/O error there says nothing about the bytes, so
     `resume()` must rethrow it rather than read it as the end of the file
     and truncate; `[degraded][resume]` holds it to that.
@@ -386,8 +384,8 @@ mapping — where a failed read is a `SIGBUS`, not an error (#237):
 If a multi-entry batch fails mid-write after `BulkBegin`, the engine
 degrades unconditionally. `resume()` scans the active file, truncates
 back to the last valid committed offset (discarding the orphaned
-`BulkBegin` and any partial entries that follow it), syncs, seals the
-file, and opens a fresh active file.
+`BulkBegin` and any partial entries that follow it), syncs and seals the
+file. The next write creates a fresh one.
 
 ### Sync failure degrade-then-rethrow
 
@@ -808,7 +806,9 @@ Seven resume failure classes:
   file's logical end stayed past the new end of file, a read's over-read
   ran past EOF, and the degrade_C cells failed with a short read.
 - **R2** (`io_resume_sync`) — sync fails, stays degraded.
-- **R3** (`io_resume_file_creation`) — new active file creation fails.
+- **R3** (`io_dir_sync_open`) — `resume()` succeeds, and the write after it
+  cannot create its data file: it degrades the engine again, with nothing of
+  the write visible.
 - **DOUBLE** — resume succeeds, then a second resume is called (no-op).
 - **CASCADE** — R2 fails, then R3 fails, then clean resume succeeds.
 
@@ -843,11 +843,15 @@ key-value map in both directions, and per-file `live_bytes`,
 `total_bytes`, `min_sequence` and `max_sequence` — keyed by the data
 file's stem, because recovery assigns file ids by directory order.
 
-Each R1/R2/R3 test uses a multi-phase pattern:
+Each R1/R2 test uses a multi-phase pattern:
 1. Establish degraded state
 2. Inject resume fault → `resume()` throws, engine stays degraded
 3. Clean resume → `REQUIRE_NOTHROW`, `is_degraded()` false, `assert_consistent`
 4. `assert_keys_recoverable` after DB scope closes
+
+An R3 test resumes cleanly first; then the next write fails to create its
+file, degrades the engine with nothing of it visible, and a second clean
+resume follows.
 
 DOUBLE tests verify the second `resume()` is a no-op on a healthy engine.
 CASCADE tests inject two sequential faults (R2 then R3) before the clean
@@ -1001,7 +1005,7 @@ The entry layout makes a position addressable without parsing. A data
 entry is 15 bytes of header — `sequence` u64, `entry_type` u8, `key_size`
 u16, `value_size` u32 — then key, then value, then a 4-byte CRC. With
 2-byte keys and values every entry is 23 bytes. The file opens with the
-27-byte `ChangeMarker` the leader open appends, so entry *i* starts at
+27-byte `ChangeMarker` the leader's first write appends, so entry *i* starts at
 `27 + 23 * i` and each field sits at a fixed offset inside it.
 
 | Field | Damage |
@@ -1170,7 +1174,7 @@ where a scan begins, the lenient open fails there.
 |-------|--------|---------------|
 | `crash_hintless` | newest hint removed | The file that was active when the process died: a crash leaves it hint-less, and `recovery_prepare_files` regenerates it. A clean close writes that hint, so the cell removes it |
 | `multi_file_hintless` | every hint removed | Several sealed files, none with a hint; all must be rebuilt |
-| `damaged_hint` | newest hint's CRC broken | `open_hint_or_rebuild` must discard it and rebuild from the data file rather than drop the keys behind it. `max_file_bytes = 150` keeps every write, the open's marker included, in one file, so the rebuild runs on the opening thread, where the injector can reach it (#599) |
+| `damaged_hint` | newest hint's CRC broken | `open_hint_or_rebuild` must discard it and rebuild from the data file rather than drop the keys behind it. `max_file_bytes = 150` keeps every write, the change marker included, in one file, so the rebuild runs on the opening thread, where the injector can reach it (#599) |
 | `hintless_batched` | newest hint removed | `BulkBegin`/`BulkEnd` have to survive regeneration — a hint carries them so recovery can compute `durable_seq` across a batch |
 | `hintless_range_del` | newest hint removed | A range tombstone has to survive it too; recovery reads it back out of the regenerated hint to suppress the range |
 
@@ -1576,7 +1580,7 @@ each of the five observers.
 
 All three resume failure classes (R1–R3) plus DOUBLE and CASCADE across
 all twelve degrade shapes (H, C, F, G, B2, B3, F_RANGE and F_BATCH, plus
-H and C again through mmap and the buffer pool) are covered by the 59
+H and C again through mmap and the buffer pool) are covered by the 64
 `[prove_resume]` tests. R1 is correctly excluded for the degrade_H,
 degrade_F, degrade_G, degrade_F_range and degrade_F_batch shapes (no
 orphaned bytes to truncate — fault point unreachable), and R2/CASCADE for
@@ -2978,10 +2982,11 @@ A site whose break nothing has to catch says why instead.
 |---|---|---|---|
 | `execute_slots`: a failed rotation `fdatasync` degrades | `class G: key not visible after rotation sync failure` | `rotation_sync_error_ignored` | BC-155 |
 | `prepare_rotation`: `shrink_to_fit` cuts the preallocated tail and syncs the length | not needed: a sealed file's zero tail costs space, not data; open drops a zero tail past the last record (`recovery_check_tail`), and the rotation `fdatasync` before it has already made the data durable | — | — |
-| `create_active_file`: the directory sync before the first write into a new file (open, rotation, `resume()`) | `directory sync: a failed sync at rotation degrades …`, `… in resume() stays degraded`, `… open fails when the active file's entry cannot be synced` | `no_dir_sync_new_data_file` (chaos) | #199 |
+| `create_active_file`: the directory sync before the first write into a new file (the first write after an open or a `resume()`, rotation) | `directory sync: a failed sync at rotation degrades …`, `… at the first write degrades …`, `… at the first write after resume() degrades …` | `no_dir_sync_new_data_file` (chaos) | #199 |
 | `sealed_file_size`: a sealed file whose `fstat` fails is not opened as an empty one | `fault sweep: write across a rotation` | `sealed_fstat_failure_reads_empty` | #317 |
 | `rewrite_durably`: a file whose `file_size` fails is not rewritten as an empty one | `fault sweep: resume after a failed sync` | `rewrite_size_failure_reads_empty` | #319 |
 | rotation: a new file that cannot be created degrades | `*rotation_file_creation_fails` | `rotation_create_failure_not_degraded` | — |
+| `open_active_file`: a first file that cannot be created degrades | `a first write that cannot create its file or write its marker degrades until resume()` | `first_file_failure_not_degraded` | #748 |
 | `createDataFileForWrite`: a reused file name panics instead of reopening a live file | `createDataFileForWrite panics when the data file already exists` | `data_file_create_not_exclusive` | #35 |
 | `renameDataFileExclusive`: vacuum's copy never replaces a file holding its name | `renameDataFileExclusive panics rather than replacing a live file` | `data_file_rename_replaces` | #35 |
 
@@ -3062,7 +3067,11 @@ A site whose break nothing has to catch says why instead.
 | `ingest`: a slice that ends inside a batch is refused, so no rotation seals a `BulkBegin` without its `BulkEnd` | `ingest refuses a slice that ends inside an atomic batch` | `ingest_open_batch_accepted` | #188 |
 | `ingest`: a slice from a history that diverged at a promotion is refused before anything is written | `promoting the less advanced follower forks the one ahead` | `ingest_fork_check_removed` | #397 |
 | `set_mode(Leader)`: the change marker's `fdatasync` before the mode changes | `a promotion whose fdatasync fails degrades and keeps the mode; resume finds its marker once` | `promotion_marker_not_synced` | #397 |
-| `with_open_marker`: a leader's open syncs its change marker before it returns | `a leader's open makes its change marker durable before it returns` | `open_marker_not_synced` | #738 |
+| `execute_group`: a leader's first write goes after a change marker in the same file, so one `fdatasync` covers both | `a power cut around the first write keeps its marker with it`, `a leader's first call to a write method creates the data file, its marker ahead of the write` | `first_write_without_marker` | #738, #748 |
+| `execute_group`: a failure in memory between publishing the new file and appending the marker refuses writes, so none goes into a file that lacks its marker | `alloc sweep: first write` | `first_write_failure_not_refused` | #748 |
+| `execute_group`: a first write's marker is published with the write, never ahead of it, so a failed one leaves no published byte undurable | `a first write or promotion that fails leaves its marker unacknowledged` | `first_marker_published_early` | #748 |
+| `execute_group`: a group that appends nothing but its marker syncs it | `a first write or promotion that fails leaves its marker unacknowledged` | `lone_marker_not_synced` | #748 |
+| `sync_active_file`: a promotion whose `fdatasync` fails does not publish its marker | `a first write or promotion that fails leaves its marker unacknowledged` | `failed_promotion_marker_published` | #748 |
 | `vacuum`: a file holding a change marker is never removed whole | `vacuum keeps a change marker: compaction leaves it in a file of its own, and never removes that file` | `vacuum_removes_marker_file` | #397 |
 
 ### MariaDB plugin

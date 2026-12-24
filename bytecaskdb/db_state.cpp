@@ -178,11 +178,11 @@ void DB::store_initial_state(std::shared_ptr<EngineState> s) {
 }
 
 void DB::validate_state_consistency(const EngineState &s) const {
-  // 1. Active file exists in files registry.
-  if (!s.files.contains(s.active_file_id)) {
+  // 1. The active file, if there is one, exists in the files registry.
+  if (s.active_file_id && !s.files.contains(*s.active_file_id)) {
     throw std::runtime_error{std::format(
         "state consistency: active_file_id {} not in files registry",
-        s.active_file_id)};
+        *s.active_file_id)};
   }
 
   // 2. Nothing published owes an fdatasync.

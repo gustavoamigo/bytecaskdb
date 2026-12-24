@@ -4,6 +4,7 @@
 // ByteCaskDB — the commit path: writer executors, pipeline stage 2, durability waits
 
 module;
+#include <array>
 #include <atomic>
 #include <cassert>
 #include <chrono>
@@ -229,6 +230,34 @@ auto DB::execute_group(std::span<Slot *> batch) -> std::size_t {
     for (auto *s : batch) s->err = ex;
     return batch.size();
   }
+  // The first write since the open or a resume(): the group is applied and
+  // appended like any other once there is a file for it, behind the marker
+  // that starts this run's history. The marker is the group's own entry, so
+  // that it is published by the flush that makes it durable or acknowledges
+  // a write with it, and never ahead of one. Until the append, which answers
+  // for its own failures, one refuses writes: the next group would take the
+  // marker for written.
+  struct OwedMarker {
+    DB &db;
+    bool owed{false};
+    ~OwedMarker() {
+      if (owed) db.refuse_writes();
+    }
+  } marker{*this};
+  if (!published->active_file_id) {
+    try {
+      const auto role = quiesce();
+      open_active_file();
+    } catch (...) {
+      const auto ex = std::current_exception();
+      for (auto *s : batch) s->err = ex;
+      return batch.size();
+    }
+    published = load_state();
+    // Past the last packable sequence a leader can write nothing, so there
+    // is no history to start.
+    marker.owed = published->next_seq <= KeyDirEntry::kMaxSequence;
+  }
   auto current = load_head();
 
   auto t = current->transient();
@@ -250,6 +279,15 @@ auto DB::execute_group(std::span<Slot *> batch) -> std::size_t {
   auto &all_entries = commit_scratch_.entries;
   all_entries.clear();
   auto any_sync = false;
+  std::array<std::byte, kChangeMarkerIdBytes> marker_id{};
+  if (marker.owed) {
+    const auto id = random_marker_id();
+    marker_id = encode_marker_id(id);
+    all_entries.push_back(
+        {t.next_seq(), EntryType::ChangeMarker, {}, marker_id});
+    running_offset += change_marker_size(EntryType::ChangeMarker);
+    t.apply_change_marker(t.next_seq(), id);
+  }
   // Without an id for the next file the active file cannot be rotated, so a
   // write that would take it to the threshold is refused before any I/O.
   const auto can_rotate = file_ids_left() > 0;
@@ -271,6 +309,10 @@ auto DB::execute_group(std::span<Slot *> batch) -> std::size_t {
     any_sync |= slot.opts.sync;
   }
   batch = batch.first(taken);
+  // Nobody acknowledges a marker that no write follows, so it is made
+  // durable before it is published.
+  const auto marker_alone = marker.owed && all_entries.size() == 1;
+  any_sync |= marker_alone;
   const auto paths = kd_path_stats(t.key_dir_);
   counters_.write_paths_replayed.fetch_add(
       static_cast<std::int64_t>(paths.replayed), std::memory_order_relaxed);
@@ -314,6 +356,7 @@ auto DB::execute_group(std::span<Slot *> batch) -> std::size_t {
   // Phase 2: one I/O call for all collected entries.
   auto &io_offsets = commit_scratch_.io_offsets;
   io_offsets.resize(all_entries.size());
+  marker.owed = false;
   try {
     file.append_entries(all_entries, io_offsets, scratch_bytes_);
   } catch (...) {
@@ -348,6 +391,11 @@ auto DB::execute_group(std::span<Slot *> batch) -> std::size_t {
 #endif
     commit_appended(t, std::move(published), batch, any_sync, batch_max_seq,
                     running_offset - initial_offset);
+    if (marker_alone) {
+      // No slot appended anything, so none would wait for this flush.
+      const auto role = quiesce();
+      if (refused(*load_state())) fail_with_flush_error(batch);
+    }
   } catch (...) {
     // The batch is in the file and nothing published it: what the engine
     // holds no longer matches the file, so writes after it would build on
@@ -398,15 +446,7 @@ void DB::commit_appended(TransientEngineState &t,
   // that flush's error, like every other write appended behind it; resume()
   // recovers its bytes with theirs.
   if (refused(*published)) {
-    std::exception_ptr ex;
-    {
-      std::lock_guard<std::mutex> lk{durable_mu_};
-      ex = flush_error_;
-    }
-    if (!ex) ex = std::make_exception_ptr(DbDegraded{degraded_reason()});
-    for (auto *s : batch) {
-      if (!s->err) s->err = ex;
-    }
+    fail_with_flush_error(batch);
     return;
   }
   try {
@@ -475,6 +515,18 @@ void DB::commit_appended(TransientEngineState &t,
   for (auto *s : batch) {
     auto &slot = static_cast<EngineSlot &>(*s);
     if (slot.result) slot.result->durable = final_durable_seq >= slot.result->sequence;
+  }
+}
+
+void DB::fail_with_flush_error(std::span<Slot *> batch) {
+  std::exception_ptr ex;
+  {
+    std::lock_guard<std::mutex> lk{durable_mu_};
+    ex = flush_error_;
+  }
+  if (!ex) ex = std::make_exception_ptr(DbDegraded{degraded_reason()});
+  for (auto *s : batch) {
+    if (!s->err) s->err = ex;
   }
 }
 

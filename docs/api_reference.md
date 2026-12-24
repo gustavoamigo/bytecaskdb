@@ -120,8 +120,9 @@ struct Options {
     // tail in the newest file is truncated, and damage in any other file
     // without a hint is refused, in both modes.
     bool fail_recovery_on_crc_errors{true};
-    // Leader allows normal writes, follower allows ingest. An open as a leader
-    // starts a history of its own, so a follower is opened as a follower.
+    // Leader allows normal writes, follower allows ingest. A leader's
+    // first write starts a history of its own, so a follower is opened as a
+    // follower.
     Mode initial_mode{Mode::Leader};
     // A setting above its hard ceiling makes open throw std::invalid_argument.
     uint32_t max_key_bytes{4096};                // max key size (hard ceiling: 65,535 — u16 wire format)
@@ -267,8 +268,8 @@ public:
         std::chrono::milliseconds timeout = std::chrono::milliseconds{0}) const
         -> std::uint64_t;
 
-    // Rotates the active file, waits for all hint files, and returns a
-    // manifest of sealed files with a snapshot. Forces file rotation. A
+    // Rotates the active file, if anything was written since the open, waits
+    // for all hint files, and returns a manifest of sealed files with a snapshot. A
     // listed hint may be missing, if its write failed; opening the copied
     // files rebuilds it.
     // Vacuum must not run between create_manifest() and file transfer
@@ -283,8 +284,8 @@ public:
     // promoted appends a change marker at the next sequence and fdatasyncs it
     // before the mode changes; the first write takes the sequence after it.
     // A failed append or sync degrades and leaves the mode. Leader -> Leader
-    // writes nothing. An open in Leader mode appends a change marker too; one
-    // in Follower mode writes none.
+    // writes nothing. A leader's first write after an open or a resume() is
+    // preceded by a change marker too; an open writes none in either mode.
     void set_mode(Mode mode);
 
     // One slice of this node's history for ingest: a header naming this
@@ -447,8 +448,8 @@ public:
     [[nodiscard]] auto read_sequence() const noexcept -> std::optional<std::uint64_t>;
 };
 
-// The identity of a history from a leader's open or a promotion on: the marker entry's own
-// sequence and a random id. A node's marker at a sequence is its last marker
+// The identity of a history from a promotion, or from a leader's first write
+// after an open or a resume(), on: the marker entry's own sequence and a random id. A node's marker at a sequence is its last marker
 // at or below it, kOriginMarker ({0, 0}) if it holds none.
 struct ChangeMarker {
     std::uint64_t since_sequence;

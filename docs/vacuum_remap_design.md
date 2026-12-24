@@ -84,7 +84,15 @@ The longest puts left are outside the move. While the keys move:
 
 Without the pause the longest hold is the same 0.1 ms, and writers still get almost nothing done until the move is over. That grows with the file, which is what #337 is about.
 
-The acceptance test in #337, HammerDB TPROC-C at 512 MiB files and threshold 0.5 within a few percent of threshold 0.9, needs the benchmark machine and has not been run.
+HammerDB TPROC-C through the MariaDB plugin: 512 MiB files, 32 warehouses, 16 users, fast profile, 4 rounds of 5 minutes, Ryzen 7 3700X, SATA SSD (PR #953). Mean NOPM:
+
+| Vacuum threshold | Files vacuumed | Before | After | |
+|---|---:|---:|---:|---:|
+| 0.5 | 19–21 | 207,892 | 223,147 | +7.3% |
+| 0.9 | 2 | 237,524 | 236,494 | −0.4% (within the noise) |
+| 0.5 against 0.9 | | −12.5% | −5.6% | |
+
+One extra client updated a row of its own throughout. At 0.5, 17–21 of its updates per run took 400 ms or more before, about one per vacuumed file, and 0–2 after. #337 asked for 0.5 within a few percent of 0.9. The rest of the gap was not broken down; it includes the reads and writes of compacting about 20 files instead of 2.
 
 `stats()` has `bytecask.vacuum_longest_hold_us`: the longest a step or the drop of the source has held writers out.
 

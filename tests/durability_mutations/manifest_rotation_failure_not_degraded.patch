@@ -3,18 +3,18 @@ active file and cannot create the next one. Reverts 362cc590.
 Guarded-by: "prove_manifest__*"
 
 diff --git a/bytecaskdb/db_replication.cpp b/bytecaskdb/db_replication.cpp
-index 8b83e51..ca53df5 100644
+index 3b6205fb..8e5aadfa 100644
 --- a/bytecaskdb/db_replication.cpp
 +++ b/bytecaskdb/db_replication.cpp
-@@ -147,10 +147,7 @@ auto DB::create_manifest() -> FileManifest {
-     try {
-       rotation = prepare_rotation(t);
-     } catch (...) {
--      degrade_transient(t, current,
--                        "create_manifest rotation failed: active file is "
--                        "sealed but new file could not be created. Call "
--                        "resume() to recover.");
-+      store_state(current, std::move(t).persistent());
-       throw;
-     }
-     try {
+@@ -197,10 +197,7 @@ void DB::seal_for_manifest(const std::shared_ptr<const EngineState> &current) {
+     rotation = prepare_rotation(t);
+   } catch (...) {
+     counters_.io_errors.fetch_add(1, std::memory_order_relaxed);
+-    degrade_transient(t, current,
+-                      "create_manifest rotation failed: active file is "
+-                      "sealed but new file could not be created. Call "
+-                      "resume() to recover.");
++    store_state(current, std::move(t).persistent());
+     throw;
+   }
+   try {

@@ -713,13 +713,14 @@ public:
     return removed_;
   }
 
-  // State transition: register a sealed read-only file in place of the old
-  // active, then register a new writable file as the new active.
-  // Cannot fail.
-  // new_file is registered under the id it was created with
-  // (DB::reserve_file_id), which it holds for its life.
-  void apply_rotate_file(std::shared_ptr<DataFile> sealed_old,
-                         std::shared_ptr<DataFile> new_file);
+  // State transition: register a sealed read-only file in place of the
+  // active one, which leaves no active file.
+  void apply_seal_active_file(std::shared_ptr<DataFile> sealed_old);
+
+  // State transition: register a new, empty writable file as the active one.
+  // There must be none. new_file is registered under the id it was created
+  // with (DB::reserve_file_id), which it holds for its life.
+  void apply_open_active_file(std::shared_ptr<DataFile> new_file);
 
   // State transition: move `keys`, some of the remap's, from its source to
   // its copy, and their live bytes with them. Registers the copy beside the
@@ -765,8 +766,7 @@ public:
   // State transition: set engine mode (Leader/Follower).
   void apply_set_mode(Mode mode) { mode_ = mode; }
 
-  // State transition: a ChangeMarker appended to the active file by a
-  // promotion. Counts it in the file's stats, advances next_seq and adds it
+  // State transition: a ChangeMarker appended to the active file. Counts it in the file's stats, advances next_seq and adds it
   // to the marker list. Cannot fail.
   void apply_change_marker(std::uint64_t sequence, std::uint64_t id);
 
@@ -783,9 +783,16 @@ public:
   }
 
   // Pure queries the coordinator needs for IO decisions.
+  // active_file, active_file_ptr and active_file_id throw
+  // std::bad_optional_access when there is no active file.
+  [[nodiscard]] auto has_active_file() const noexcept -> bool {
+    return active_file_id_.has_value();
+  }
   [[nodiscard]] auto active_file() -> WritableDataFile &;
   [[nodiscard]] auto active_file_ptr() const -> std::shared_ptr<DataFile>;
-  [[nodiscard]] auto active_file_id() const noexcept -> std::uint32_t;
+  [[nodiscard]] auto active_file_id() const -> std::uint32_t {
+    return active_file_id_.value();
+  }
   [[nodiscard]] auto is_rotation_needed(std::uint64_t threshold) const -> bool;
 
   // Returns the current next_seq value — used to capture the post-write sequence
@@ -843,8 +850,8 @@ private:
   // PendingRecord).
   void note_pending(std::uint64_t offset, std::uint64_t sequence,
                     std::span<const std::byte> key, std::uint32_t value_size) {
-    pending_.put({pending_slot(active_file_id_, offset), sequence, value_size,
-                  key});
+    pending_.put({pending_slot(active_file_id(), offset), sequence,
+                  value_size, key});
   }
 
   friend class DB;
@@ -853,7 +860,7 @@ private:
   TransientEngineState(KeyDirTransient key_dir,
                        TransientU32Table<std::shared_ptr<DataFile>> files,
                        FileStatsTransient file_stats,
-                       std::uint32_t active_file_id,
+                       std::optional<std::uint32_t> active_file_id,
                        std::uint64_t next_seq,
                        std::uint64_t durable_seq,
                        std::uint64_t sync_requested_seq,
@@ -880,7 +887,7 @@ private:
   // written, for the key directory to read keys back from.
   PendingRecords pending_;
   FileStatsTransient file_stats_;
-  std::uint32_t active_file_id_;
+  std::optional<std::uint32_t> active_file_id_;
   std::uint64_t next_seq_;
   // next_seq_ when this transient was made: what it assigned since is in
   // removed_, what came before is the DeleteLog's to answer for.
@@ -1199,7 +1206,7 @@ private:
 export class DB {
 public:
   // Opens or creates a database rooted at dir.
-  // Always creates a new active data file.
+  // Creates no data file: the first write, ingest or promotion does.
   // Throws std::system_error if the directory cannot be prepared.
   [[nodiscard]] static auto open(std::filesystem::path dir,
                                  Options opts = {}) -> DB {
@@ -1274,9 +1281,9 @@ public:
   // sequence and fdatasyncs it before the mode changes, so the first write
   // after it takes the sequence after the marker's. A failed append or sync
   // degrades, throws and leaves the mode; so does a promotion on a degraded
-  // engine, with DbDegraded. Leader -> Leader writes nothing. An open in
-  // Leader mode appends a marker too (with_open_marker); one in Follower
-  // mode writes none (#397).
+  // engine, with DbDegraded. Leader -> Leader writes nothing. A leader's
+  // first write after an open or a resume() is preceded by a marker too
+  // (open_active_file); an open writes nothing (#397, #748).
   void set_mode(Mode mode);
 
   // Returns true if the engine has entered a degraded state. A degraded DB
@@ -1472,6 +1479,16 @@ private:
   [[nodiscard]] auto prepare_rotation(TransientEngineState &t)
       -> PreparedRotation;
   void finish_rotation(TransientEngineState &t, PreparedRotation r);
+  // create_manifest's seal: syncs the active file and rotates it, and
+  // publishes the result. A failure degrades from current, or refuses
+  // writes, and throws. There must be an active file.
+  void seal_for_manifest(const std::shared_ptr<const EngineState> &current);
+  // resume()'s reconciliation of the active file: makes its bytes durable,
+  // cuts what lies past the last committed entry, replays the rest into t
+  // and seals the file, leaving t without an active one. Throws, with the
+  // engine still degraded, on an I/O error or on damage below the published
+  // extent. There must be an active file.
+  void seal_recovered_active_file(TransientEngineState &t);
   // Creates the active file for id under a fresh stem and syncs dir_,
   // so the file's name is durable before any write into it is acknowledged.
   // checkpoint names the caller's fault injection point.
@@ -1752,16 +1769,24 @@ private:
   // Publish initial state during construction (no previous state to compare).
   void store_initial_state(std::shared_ptr<EngineState> s);
   // Appends a ChangeMarker with a fresh random id at t's next sequence to
-  // its active file, and returns it; the caller applies it to t once the
-  // append has landed. Throws what the append throws.
-  [[nodiscard]] static auto append_change_marker(TransientEngineState &t)
-      -> ChangeMarker;
-  // The state an open in Leader mode publishes: s with a ChangeMarker
-  // appended and synced, so writes from this open on sit under a marker no
-  // earlier reader holds (docs/bytecask_design.md, "Replication mode"). An
-  // I/O error makes the open throw.
-  [[nodiscard]] auto with_open_marker(const EngineState &s)
-      -> std::shared_ptr<EngineState>;
+  // its active file, unsynced, and applies it to t. `current` is the
+  // published state t came from. A failure of the append degrades the engine
+  // from it, and one after the append refuses writes; both throw. (A
+  // leader's first write carries its marker in its own group:
+  // execute_group.)
+  void append_promotion_marker(
+      TransientEngineState &t,
+      const std::shared_ptr<const EngineState> &current);
+  // The step before any append when there is no active file: the first write
+  // after an open or a resume(). Creates the file and publishes a state that
+  // names it, still empty, so that resume() finds whatever an append that
+  // fails leaves in it. A leader's caller owes the file its ChangeMarker
+  // (docs/bytecask_design.md, "The active file is created by the first
+  // write"). Does nothing when there is an active file. Throws
+  // file_ids_exhausted() before touching anything; an I/O error degrades the
+  // engine and throws. The caller holds write_mu_ and the flush role, and
+  // loads the published state again after it.
+  void open_active_file();
   // Validates structural consistency of published state. Throws on violation.
   // Called on cold paths only (open, resume).
   void validate_state_consistency(const EngineState &s) const;
@@ -1789,6 +1814,9 @@ private:
   // active file past 2^32 bytes, the packed offset limit. Returns the prefix
   // length. Caller holds write_mu_.
   auto execute_group(std::span<Slot *> batch) -> std::size_t;
+  // Fails the batch's slots that have no error yet with the failed flush's,
+  // or DbDegraded when it left none.
+  void fail_with_flush_error(std::span<Slot *> batch);
 
   // The prefix of an ingest slice written to the active file before the
   // next rotation: it ends after the first entry, outside a batch, that
@@ -2619,6 +2647,9 @@ auto recovery_key_cmp(std::span<const std::byte> a,
   if (a.size() == b.size()) return 0;
   return a.size() < b.size() ? -1 : 1;
 }
+
+// A ChangeMarker's id. Two histories anywhere must not share one.
+[[nodiscard]] auto random_marker_id() -> std::uint64_t;
 
 // Generates a unique data file stem; used by rotation and vacuum.
 // Format: "data_{YYYYMMDDHHmmss}_{RRRRRRRRRRRRRRRR}_V01"

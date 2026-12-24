@@ -126,10 +126,10 @@ def test_round_trip_in_slices_keeps_batches_whole(tmp_path):
 
 def test_changes_since_ships_what_was_durable_and_stepping_down_syncs(tmp_path):
     with ref.DB.open(tmp_path / "leader") as leader:
-        (opened,) = markers(leader)  # the leader's open: one marker, synced
+        assert leader.durable_sequence() == 0
+        leader.put(b"a", b"1")  # its sync covers the marker ahead of it
+        (opened,) = markers(leader)
         base = opened.since_sequence
-        assert leader.durable_sequence() == base
-        leader.put(b"a", b"1")
         assert leader.durable_sequence() == base + 1
         leader.put(b"b", b"2", NO_SYNC)
         assert leader.durable_sequence() == base + 1
@@ -151,20 +151,19 @@ def test_changes_since_ships_what_was_durable_and_stepping_down_syncs(tmp_path):
         assert markers(leader) == [opened]  # stepping down writes nothing
 
 
-def test_a_promotion_or_a_leaders_open_writes_a_marker_and_nothing_else_does(tmp_path):
+def test_a_promotion_and_a_leaders_first_write_write_a_marker_and_nothing_else_does(tmp_path):
     leader = ref.DB.open(tmp_path / "leader")
-    (opened,) = markers(leader)  # the leader's open writes one, at the first sequence
+    assert markers(leader) == [] and leader.durable_sequence() == 0, "an open writes nothing"
+    assert leader.put(b"a", b"1").sequence == 2
+    (opened,) = markers(leader)  # ahead of the first write, at the first sequence
     assert opened.since_sequence == 1 and opened.id != 0
-    assert leader.durable_sequence() == 1, "the open's marker is synced"
     assert marker_at(leader, 0) == ORIGIN and marker_at(leader, 1) == opened
-    leader.put(b"a", b"1")
     leader.set_mode(Mode.Leader)  # leader to leader: nothing written
     assert leader.durable_sequence() == 2 and markers(leader) == [opened]
 
     follower = open_follower(tmp_path / "follower")
-    assert markers(follower) == [], "a follower's open writes none"
     replicate(leader, follower)
-    assert markers(follower) == [opened]
+    assert markers(follower) == [opened], "received, none of its own"
     leader.set_mode(Mode.Follower)
     follower.set_mode(Mode.Leader)
     assert follower.mode is Mode.Leader
@@ -172,7 +171,7 @@ def test_a_promotion_or_a_leaders_open_writes_a_marker_and_nothing_else_does(tmp
     assert marker.since_sequence == 3 and marker.id != 0
     assert follower.durable_sequence() == 3, "the marker is synced before the mode changes"
     assert follower.put(b"b", b"2").sequence == 4, "the first write takes the sequence after the marker's"
-    # The marker names the history from its sequence on; before it, the open's.
+    # The marker names the history from its sequence on; before it, the leader's.
     assert marker_at(follower, 2) == opened
     assert marker_at(follower, 3) == marker and marker_at(follower, 99) == marker
 
@@ -181,15 +180,14 @@ def test_a_promotion_or_a_leaders_open_writes_a_marker_and_nothing_else_does(tmp
     assert markers(leader) == [opened, marker] and history(leader) == history(follower)
     assert marker_at(leader, 99) == marker
 
-    # Reopening in Leader mode writes a marker of its own, at the next sequence.
+    # Reopened in Leader mode, its first write puts a marker of its own first.
     follower.close()
     with ref.DB.open(tmp_path / "follower") as reopened:
+        assert markers(reopened) == [opened, marker] and reopened.durable_sequence() == 4
+        assert reopened.put(b"c", b"3").sequence == 6
         *before, reopen = markers(reopened)
         assert before == [opened, marker]
         assert reopen.since_sequence == 5 and reopen.id not in (opened.id, marker.id)
-        assert reopened.durable_sequence() == 5
-        assert reopened.put(b"c", b"3").sequence == 6
-        assert markers(reopened) == [opened, marker, reopen]
     # Reopening in Follower mode writes none.
     with open_follower(tmp_path / "follower") as reopened:
         assert markers(reopened) == [opened, marker, reopen] and reopened.durable_sequence() == 6
@@ -209,7 +207,7 @@ def test_markers_accumulate_across_promotions_and_survive_reopen(tmp_path):
     a.put(b"k", b"3")
     catch_up(a, b)
     expected = markers(a)
-    # a's open at 1, b's promotion at 3, a's promotion at 5.
+    # a's first write at 1, b's promotion at 3, a's promotion at 5.
     assert [m.since_sequence for m in expected] == [1, 3, 5] and markers(b) == expected
     assert marker_at(a, 0) == ORIGIN and marker_at(a, 2) == expected[0]
     assert marker_at(a, 4) == expected[1] and marker_at(a, 5) == expected[2]
@@ -267,12 +265,13 @@ def test_a_promotion_whose_sync_fails_leaves_the_mode(tmp_path, monkeypatch):
     with open_follower(tmp_path / "f") as reopened:
         found = markers(reopened)
         assert len(found) <= 1
-    # A reopen in Leader mode adds its own, and writes go on after it.
+    # Reopened in Leader mode, its first write adds its own.
     with ref.DB.open(tmp_path / "f") as reopened:
+        assert markers(reopened) == found
+        written = reopened.put(b"a", b"1").sequence
         *kept, opened = markers(reopened)
         assert kept == found and opened not in found
-        assert reopened.put(b"a", b"1").sequence == opened.since_sequence + 1
-        assert markers(reopened) == found + [opened]
+        assert written == opened.since_sequence + 1
 
 
 # ---------------------------------------------------------------------------
@@ -284,7 +283,7 @@ def test_a_gap_is_refused_before_anything_is_written(tmp_path):
     leader = ref.DB.open(tmp_path / "leader")
     for i in range(5):
         leader.put(bytes([97 + i]), b"v", NO_SYNC)
-    leader.put(b"z", b"v")  # 7 entries with the open's marker, all durable
+    leader.put(b"z", b"v")  # 7 entries with the marker, all durable
     follower = open_follower(tmp_path / "follower")
     replicate(leader, follower, max_bytes=1)  # one unit per slice
     replicate(leader, follower, max_bytes=1)
@@ -303,11 +302,11 @@ def test_a_gap_is_refused_before_anything_is_written(tmp_path):
 
 def test_promoting_the_less_advanced_follower_forks_the_one_ahead(tmp_path):
     """The unplanned failover of the design: L dies at 21; N is at 11, F at 21
-    (L's open took sequence 1)."""
+    (L's marker took sequence 1)."""
     L = ref.DB.open(tmp_path / "L")
-    (opened,) = markers(L)
     for i in range(10):
         L.put(f"k{i:02}".encode(), b"L")
+    (opened,) = markers(L)
     N = bootstrap(L, tmp_path / "N")
     G = bootstrap(L, tmp_path / "G")
     for i in range(10, 20):
@@ -356,16 +355,15 @@ def test_promoting_the_less_advanced_follower_forks_the_one_ahead(tmp_path):
 
 def test_a_zombie_leaders_writes_are_refused(tmp_path):
     """An old leader reopened in Leader mode in place keeps writing, under the
-    marker its open appended. Once it steps down and follows the promoted
+    marker its first write appended. Once it steps down and follows the promoted
     node, the two markers at the same sequence give it away."""
     L = ref.DB.open(tmp_path / "L")
-    (opened,) = markers(L)  # 1
-    L.put(b"a", b"1")  # 2
+    L.put(b"a", b"1")  # 2, the marker 1
     N = bootstrap(L, tmp_path / "N")
     L.close()
     N.set_mode(Mode.Leader)  # marker at 3
-    L = ref.DB.open(tmp_path / "L")  # the forbidden reopen in place: its open's marker at 3
-    L.put(b"zombie", b"1")  # 4
+    L = ref.DB.open(tmp_path / "L")  # the forbidden reopen in place
+    L.put(b"zombie", b"1")  # 4, its marker at 3
     L.put(b"zombie", b"2")  # 5
     L.set_mode(Mode.Follower)
     (_, reopened) = markers(L)
@@ -380,7 +378,7 @@ def test_a_zombie_leaders_writes_are_refused(tmp_path):
 
 
 def test_re_delivery_of_the_same_history_is_accepted(tmp_path):
-    leader = ref.DB.open(tmp_path / "leader")  # its open's marker at 1
+    leader = ref.DB.open(tmp_path / "leader")  # its marker at 1
     for i in range(6):
         leader.put(bytes([97 + i]), b"1")  # 2..7
     follower = open_follower(tmp_path / "follower")
@@ -409,10 +407,10 @@ def test_a_slice_cut_before_the_followers_marker_is_accepted(tmp_path):
     """The comparison point stops at the slice's last entry. B holds the marker
     at 7; a re-delivered slice from 2 cut at 4 says nothing about 7 and must
     pass; compared over (from, P] it would be refused."""
-    A = ref.DB.open(tmp_path / "A")  # its open's marker at 1
-    (opened,) = markers(A)
+    A = ref.DB.open(tmp_path / "A")
     for i in range(5):
-        A.put(bytes([97 + i]), b"1")  # 2..6
+        A.put(bytes([97 + i]), b"1")  # 2..6, the marker at 1
+    (opened,) = markers(A)
     G = bootstrap(A, tmp_path / "G")
     B = bootstrap(A, tmp_path / "B")
     A.set_mode(Mode.Follower)
@@ -426,7 +424,7 @@ def test_a_slice_cut_before_the_followers_marker_is_accepted(tmp_path):
     header, entries = slice_from(G, 2, max_bytes=1)
     assert [e.sequence for e in entries] == [3]  # cut well before the marker
     assert header == ChangeHeader(opened, 2)
-    B.ingest(header, entries)  # X = 3: A's open marker on both sides
+    B.ingest(header, entries)  # X = 3: A's marker on both sides
     header, entries = slice_from(G, 2, max_bytes=40)
     assert entries[-1].sequence < 7
     B.ingest(header, entries)

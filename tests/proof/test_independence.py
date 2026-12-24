@@ -244,6 +244,11 @@ def check(world, ops):
                 for k, v in items[i : i + SETUP_BATCH_KEYS]:
                     plan.put(k, v)
                 assert db.apply_batch(plan, sync_opts())
+            # The first write puts a change marker ahead of itself; a plan of
+            # one guard gets it out of the way when the world is empty.
+            marker = bc.WritePlan()
+            marker.ensure_absent(bytes(300))  # longer than any world's key
+            assert db.apply_batch(marker, sync_opts())
             seq_before = db.durable_sequence()
 
             apply_to_db(db, ops)

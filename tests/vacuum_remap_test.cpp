@@ -44,6 +44,7 @@ using bytecask::testing::to_bytes;
 using bytecask::testing::to_string;
 using bytecask::testing::sweep_ops::bytes;
 using bytecask::testing::sweep_ops::KeyValues;
+using bytecask::testing::sweep_ops::seal_open_marker;
 using bytecask::testing::sweep_ops::TempDir;
 
 struct StepStopped : std::runtime_error {
@@ -56,7 +57,7 @@ auto key_at(int i) -> std::string { return std::format("k{:02d}", i); }
 // One sealed file: kKeys live keys and a dead value of each, a batch among
 // them. The open's change marker is sealed in a file of its own.
 void seed_file(DB &db) {
-  (void)db.create_manifest();
+  seal_open_marker(db);
   for (const auto *v : {"old", "new"}) {
     for (int i = 0; i < kKeys - 2; ++i) {
       db.put({.sync = false}, to_bytes(key_at(i)), to_bytes(v));
@@ -639,6 +640,86 @@ TEST_CASE("a vacuum keeps its source when live bytes no key accounts for appear 
     CHECK_FALSE(db.is_degraded());
   }
   db.test_after_vacuum_step_ = nullptr;
+  db.close();
+  check_reopens(dir, expected);
+}
+
+// An open has no active file until something is written, so the steps are on a
+// head no file stands behind when the first write comes.
+TEST_CASE("the first write after an open lands between the steps of a vacuum",
+          "[vacuum][remap]") {
+  TempDir td;
+  const auto dir = td.path / "db";
+  {
+    auto db = DB::open(dir);
+    seed_file(db);
+    db.close();
+  }
+  auto db = DB::open(dir);
+  REQUIRE_FALSE(db.engine_state()->active_file_id);
+  db.test_set_vacuum_step_keys(2);
+  auto expected = key_values(db);
+  const auto before = data_files(dir);
+  const auto between = [&](const auto &op) {
+    db.test_after_vacuum_step_ = [&, steps = 0]() mutable {
+      if (++steps == 3) op();
+    };
+    CHECK(vacuum(db));
+    db.test_after_vacuum_step_ = nullptr;
+  };
+
+  SECTION("no write at all") {
+    between([] {});
+    CHECK_FALSE(db.engine_state()->active_file_id);
+  }
+  SECTION("a write") {
+    const bool sync = GENERATE(false, true);
+    CAPTURE(sync);
+    between([&] {
+      db.put({.sync = sync}, to_bytes(key_at(0)), to_bytes("first"));
+    });
+    expected[key_at(0)] = bytes("first");
+    CHECK(db.engine_state()->active_file_id);
+  }
+  SECTION("a batch over a key that moved and one that did not") {
+    between([&] {
+      WritePlan plan;
+      plan.del(to_bytes(key_at(0)));
+      plan.put(to_bytes(key_at(kKeys - 1)), to_bytes("first"));
+      REQUIRE(db.apply_batch({.sync = false}, std::move(plan)));
+    });
+    expected.erase(key_at(0));
+    expected[key_at(kKeys - 1)] = bytes("first");
+  }
+  SECTION("a manifest, which has nothing to seal") {
+    between([&] { (void)db.create_manifest(); });
+    CHECK_FALSE(db.engine_state()->active_file_id);
+  }
+  SECTION("a promotion") {
+    between([&] {
+      db.set_mode(Mode::Follower);
+      db.set_mode(Mode::Leader);
+    });
+    CHECK(db.engine_state()->active_file_id);
+  }
+  SECTION("a write whose file cannot be created, and a resume") {
+    between([&] {
+      {
+        const ScopedFaultInjector fault{"io_dir_sync_open"};
+        REQUIRE_THROWS(
+            db.put({.sync = false}, to_bytes(key_at(0)), to_bytes("lost")));
+      }
+      REQUIRE(db.is_degraded());
+      db.resume();
+    });
+    CHECK_FALSE(db.engine_state()->active_file_id);
+  }
+
+  CHECK_FALSE(db.is_degraded());
+  CHECK_FALSE(keys_moved(db));
+  CHECK_FALSE(std::ranges::includes(data_files(dir), before));
+  CHECK(key_values(db) == expected);
+  assert_consistent(db);
   db.close();
   check_reopens(dir, expected);
 }
