@@ -595,6 +595,54 @@ TEST_CASE("a vacuum makes again the steps of an earlier call that a failed "
   check_reopens(dir, expected);
 }
 
+// The count goes wrong once vacuum has checked it against its scan. Vacuum
+// can't tell a wrong count from a key it doesn't know of, so it gives up on
+// the source and drops nothing.
+TEST_CASE("a vacuum keeps its source when live bytes no key accounts for appear "
+          "between its steps",
+          "[vacuum][remap]") {
+  TempDir td;
+  const auto dir = td.path / "db";
+  auto db = DB::open(dir);
+  seed_file(db);
+  db.test_set_vacuum_step_keys(2);
+  const auto before = data_files(dir);
+  std::optional<std::uint32_t> source;
+  for (const auto &[fid, fs] : db.file_stats()) {
+    if (fs.live_bytes == 0) continue;
+    REQUIRE_FALSE(source);
+    source = fid;
+  }
+  REQUIRE(source);
+
+  int steps = 0;
+  db.test_after_vacuum_step_ = [&] {
+    if (++steps != kKeys / 2) return;
+    // Publishes the steps, so the count is changed on top of them.
+    db.put({.sync = true}, to_bytes("during"), to_bytes("x"));
+    auto s = std::make_shared<EngineState>(*db.engine_state());
+    auto stats = s->file_stats.transient();
+    stats.patch(*source, {.live_added = 1});
+    s->file_stats = std::move(stats).persistent();
+    db.test_publish(std::move(s));
+  };
+  const auto expected = [&] {
+    auto kv = key_values(db);
+    kv["during"] = bytes("x");
+    return kv;
+  }();
+  for (int attempt = 0; attempt < 2; ++attempt) {
+    CHECK_THROWS_AS(vacuum(db), std::logic_error);
+    CHECK(steps == (attempt + 1) * 2 * (kKeys / 2));  // two passes each
+    CHECK(std::ranges::includes(data_files(dir), before));
+    CHECK(key_values(db) == expected);
+    CHECK_FALSE(db.is_degraded());
+  }
+  db.test_after_vacuum_step_ = nullptr;
+  db.close();
+  check_reopens(dir, expected);
+}
+
 // CONTRACT.md, `vacuum`: the unlink is the last thing that can fail.
 TEST_CASE("a vacuum that fails to unlink its source is finished by the next one, "
           "or undone by an open",
