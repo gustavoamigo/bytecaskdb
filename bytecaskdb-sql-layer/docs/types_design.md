@@ -233,7 +233,10 @@ elements' n, 0 for `TEXT`.
   string constant, `DEFAULT`, or parameter in text format takes it; a
   parameter in binary format is 0A000.
 - **On the wire** its OID is `_text` (1009) or `_varchar` (1015, with the
-  elements' typmod), and its text is `array_out`'s.
+  elements' typmod), and its text is `array_out`'s. A result asked for in
+  binary is `array_send`'s: no dimension for an empty array, else one with
+  lower bound 1, the has-NULL flag, the element OID (`text` or `varchar`),
+  then each element's length and bytes, -1 for a NULL.
 - **Not yet.** More than one dimension, dimension decoration
   (`'[1:2]={a,b}'`) and arrays of other types are 0A000. An array is not
   compared, ordered, grouped, aggregated, cast, computed with or keyed

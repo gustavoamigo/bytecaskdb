@@ -980,6 +980,7 @@ function writes it:
 | `TIME WITH TIME ZONE` | microseconds, 8 bytes, then the zone in seconds west of UTC, 4 bytes |
 | `jsonb` | the version byte 1, then `jsonb_out`'s text |
 | an enum | the label's UTF-8 bytes (`enum_send`) |
+| `text[]`, `varchar(n)[]` | `array_send`: dimensions, has-NULL flag and element OID, then each element's length and bytes (`types_design.md`, *Arrays*) |
 
 Each is computed from the value's text output, or from the integer the layer
 already holds, so a binary result can never disagree with the text one.
@@ -999,7 +1000,8 @@ decodes the bytes:
   bytes are its text, as `textrecv` reads them, and an enum's its label,
   as `enum_recv` reads it; `bytea`'s and `jsonb`'s are as stage 1b reads
   them (`jsonb_design.md`, *Wire format*).
-- **Any other OID**: 0A000, and so is a jsonb path's `text[]`.
+- **Any other OID**: 0A000, and so is a `text[]`: a jsonb path's or an
+  array column's.
 
 The client's type and the layer's are then reconciled as PostgreSQL 17
 casts one to the other when Parse types the parameter and the statement
