@@ -460,8 +460,9 @@ int ha_bytecaskdb::delete_table(const char *name) {
 
   try {
     (void)g_db->apply_batch({.sync = true}, std::move(plan));
-  } catch (const std::exception &) {
+  } catch (const std::exception &e) {
     abort_if_degraded(*g_db, "drop table");
+    sql_print_error("ByteCaskDB: drop of table %s failed: %s", name, e.what());
     return HA_ERR_GENERIC;
   }
 
@@ -490,8 +491,10 @@ int ha_bytecaskdb::delete_all_rows() {
 
   try {
     (void)g_db->apply_batch({.sync = true}, std::move(plan));
-  } catch (const std::exception &) {
+  } catch (const std::exception &e) {
     abort_if_degraded(*g_db, "truncate");
+    sql_print_error("ByteCaskDB: truncate of table id %u failed: %s", table_id_,
+                    e.what());
     return HA_ERR_GENERIC;
   }
 

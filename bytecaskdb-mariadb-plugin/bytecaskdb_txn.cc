@@ -144,9 +144,12 @@ int MariaDBTxn::get(const uint8_t *key, size_t klen, bytecask::Bytes &out) {
       return snap_->get(plugin_read_options(), as_view(key, klen), out) ? 1 : 0;
     }
     return db_->get(plugin_read_options(), as_view(key, klen), out) ? 1 : 0;
+  } catch (const std::exception &e) {
+    sql_print_error("ByteCaskDB: row read failed: %s", e.what());
   } catch (...) {
-    return -1;
+    sql_print_error("ByteCaskDB: row read failed");
   }
+  return -1;
 }
 
 Probe MariaDBTxn::exists(const uint8_t *key, size_t klen) {

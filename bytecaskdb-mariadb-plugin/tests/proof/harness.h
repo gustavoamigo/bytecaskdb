@@ -20,6 +20,7 @@
 #include <filesystem>
 #include <functional>
 #include <memory>
+#include <string>
 #include <vector>
 
 namespace bytecaskdb::testing {
@@ -36,6 +37,10 @@ struct TableSpec {
   bool has_pk{true};
   std::vector<IndexSpec> secondary_indexes;
 };
+
+// Whether a line holding every one of parts was logged with sql_print_error
+// since the log was last cleared.
+bool logged(const std::vector<std::string> &parts);
 
 class PluginTestHarness {
 public:

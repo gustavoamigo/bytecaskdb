@@ -23,6 +23,7 @@
 #include "degraded.h"
 #include "key_encoding.h"
 
+#include <algorithm>
 #include <atomic>
 #include <cinttypes>
 #include <condition_variable>
@@ -440,9 +441,16 @@ void catalog_drop_row_count(uint32_t table_id) {
   s_row_counts.erase(table_id);
 }
 
+// A TableMeta::full_name ("db\0table\0") as "db/table", for a log message.
+static std::string printable_table_name(std::string name) {
+  if (!name.empty() && name.back() == '\0') { name.pop_back(); }
+  std::ranges::replace(name, '\0', '/');
+  return name;
+}
+
 // Rebuilds the in-memory caches by scanning the catalog key range. Called
 // once during plugin init.
-static bool catalog_init(bytecask::DB *db) {
+bool catalog_init(bytecask::DB *db) {
   auto [lower, upper] = table_meta_scan_bounds();
   try {
     for (auto &entry : db->iter_from({}, as_view(lower.data(), lower.size()))) {
@@ -480,7 +488,13 @@ static bool catalog_init(bytecask::DB *db) {
         }
         ++count;
       }
-    } catch (const std::exception &) {
+    } catch (const std::exception &e) {
+      // The count only feeds the optimizer, so the server starts with the
+      // rows counted so far.
+      sql_print_error("ByteCaskDB: counting the rows of table %s failed after "
+                      "%lld; its row estimate is low until a restart: %s",
+                      printable_table_name(meta.full_name).c_str(),
+                      static_cast<long long>(count), e.what());
     }
     row_count_for(tid).store(count);
   }

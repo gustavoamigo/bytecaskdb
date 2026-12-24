@@ -10,10 +10,14 @@
 
 #pragma once
 
+#include <cstdarg>
 #include <cstdint>
 #include <cstddef>
+#include <cstdio>
 #include <cstring>
 #include <atomic>
+#include <string>
+#include <vector>
 
 // MariaDB type aliases.
 typedef unsigned char uchar;
@@ -512,7 +516,19 @@ public:
 
 // Stub: MariaDB logging functions.
 inline void sql_print_information(const char * /*fmt*/, ...) {}
-inline void sql_print_error(const char * /*fmt*/, ...) {}
+// What sql_print_error was given, for a test to check that a failure whose
+// cause MariaDB's own error does not name reaches the log.
+inline std::vector<std::string> g_stub_error_log;
+
+__attribute__((format(printf, 1, 2)))
+inline void sql_print_error(const char *fmt, ...) {
+  char line[1024];
+  va_list args;
+  va_start(args, fmt);
+  std::vsnprintf(line, sizeof(line), fmt, args);
+  va_end(args);
+  g_stub_error_log.emplace_back(line);
+}
 
 // Stub: MariaDB global data directory.
 inline const char *mysql_real_data_home = "/tmp/bytecaskdb_test/";
