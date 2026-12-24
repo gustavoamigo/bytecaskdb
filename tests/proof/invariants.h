@@ -20,6 +20,7 @@
 #include <map>
 #include <optional>
 #include <span>
+#include <stdexcept>
 #include <string>
 #include <utility>
 #include <vector>
@@ -83,6 +84,15 @@ inline auto key_values(const DB &db) -> std::map<std::string, Bytes> {
   return kv;
 }
 
+// Makes a leader that has written nothing since its open create its active
+// file and append its ChangeMarker, and nothing else: the first write does
+// that even when its plan is then refused
+// (docs/bytecask_design.md, "The active file is created by the first write").
+inline void write_open_marker(DB &db) {
+  if (db.del({.sync = false}, to_bytes("no such key")))
+    throw std::logic_error{"write_open_marker: the key exists"};
+}
+
 // Captures a baseline snapshot of the DB for later delta comparison.
 inline auto capture_baseline(const DB &db) -> Baseline {
   Baseline bl;
@@ -123,10 +133,10 @@ inline auto consistency_errors(const DB &db) -> std::vector<std::string> {
                                    file_id, fs.live_bytes, expected_live));
   }
 
-  // 3. Active file exists.
-  if (!state->files.contains(state->active_file_id))
+  // 3. The active file, if there is one, exists.
+  if (state->active_file_id && !state->files.contains(*state->active_file_id))
     errors.push_back(std::format("active file_id={} is not open",
-                                 state->active_file_id));
+                                 *state->active_file_id));
 
   // 4. file_stats covers all files.
   for (const auto [file_id, _] : state->files) {
@@ -759,10 +769,11 @@ inline void assert_vacuum_success(const DB &db, const VacuumBaseline &before,
   }
 
   // total_bytes for active file must match actual file size.
-  auto active_id = state->active_file_id;
-  auto actual_size = (*state->files.get(active_id))->size();
-  INFO("active file total_bytes staleness check");
-  CHECK(state->file_stats.get(active_id)->total_bytes == actual_size);
+  if (const auto active_id = state->active_file_id) {
+    auto actual_size = (*state->files.get(*active_id))->size();
+    INFO("active file total_bytes staleness check");
+    CHECK(state->file_stats.get(*active_id)->total_bytes == actual_size);
+  }
 
   assert_structural_entries_preserved(db, before);
   assert_consistent(db);
@@ -805,10 +816,11 @@ inline void assert_vacuum_no_change(const DB &db, const VacuumBaseline &before,
 
   // total_bytes for active file must match actual file size (no dead bytes
   // were written without updating stats).
-  auto active_id = state->active_file_id;
-  auto actual_size = (*state->files.get(active_id))->size();
-  INFO("active file total_bytes staleness check after failed vacuum");
-  CHECK(state->file_stats.get(active_id)->total_bytes == actual_size);
+  if (const auto active_id = state->active_file_id) {
+    auto actual_size = (*state->files.get(*active_id))->size();
+    INFO("active file total_bytes staleness check after failed vacuum");
+    CHECK(state->file_stats.get(*active_id)->total_bytes == actual_size);
+  }
 
   assert_structural_entries_preserved(db, before);
   assert_consistent(db);

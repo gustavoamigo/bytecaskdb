@@ -3,15 +3,15 @@ clearing it without resume() while flush_error_ stays set. Reverts #170.
 Guarded-by: "pipeline: rotation behind a failed flush stays degraded"
 
 diff --git a/bytecaskdb/db_commit.cpp b/bytecaskdb/db_commit.cpp
-index 07f87ad..091da54 100644
+index af8dc291..38f7031c 100644
 --- a/bytecaskdb/db_commit.cpp
 +++ b/bytecaskdb/db_commit.cpp
-@@ -277,7 +277,7 @@ void DB::commit_appended(TransientEngineState &t,
+@@ -445,7 +445,7 @@ void DB::commit_appended(TransientEngineState &t,
    // flush_error_ set under a healthy-looking state. The batch fails with
    // that flush's error, like every other write appended behind it; resume()
    // recovers its bytes with theirs.
 -  if (refused(*published)) {
 +  if (false) {
-     std::exception_ptr ex;
-     {
-       std::lock_guard<std::mutex> lk{durable_mu_};
+     fail_with_flush_error(batch);
+     return;
+   }

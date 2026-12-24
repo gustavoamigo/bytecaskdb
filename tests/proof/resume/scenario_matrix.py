@@ -33,9 +33,9 @@ class ResumeFailureClass(Enum):
     R1 = "truncate_fails"        # io_resume_truncate
     R1_AFTER_CUT = "truncate_fails_after_cut"  # io_resume_truncate, post-syscall
     R2 = "sync_fails"            # io_resume_sync
-    R3 = "file_creation_fails"   # io_resume_file_creation
+    R3 = "next_file_creation_fails"  # io_dir_sync_open: resume() succeeds, the write after it cannot create the active file
     DOUBLE = "double_resume"     # resume succeeds, then resume again (no-op)
-    CASCADE = "cascade_r2_r3"    # R2 fails, R3 fails, clean succeeds
+    CASCADE = "cascade_r2_r3"    # R2 fails, then R3 after a clean resume(), clean succeeds
 
 
 DEGRADE_SHAPES = [
@@ -79,7 +79,7 @@ def is_valid_combination(
         DegradeVia.B3,
     ):
         return False
-    # R2 (sync) and CASCADE (R2→R3) require the file to NOT be sealed so
+    # R2 (sync) and CASCADE (R2, then R3) require the file to NOT be sealed so
     # that resume() enters the truncate/sync/seal block. degrade_H seals
     # the file during rotation before the fault fires, so resume() skips
     # that block entirely — the sync fault point is unreachable.

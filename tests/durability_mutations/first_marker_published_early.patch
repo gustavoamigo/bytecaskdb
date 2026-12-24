@@ -1,0 +1,21 @@
+A leader's first write publishes its change marker, unsynced, before the write
+is appended. If the write then fails, close() reports a lost write nobody
+made, and resume() refuses for good once the kernel has evicted the marker's
+page (#748).
+Guarded-by: "a first write or promotion that fails leaves its marker unacknowledged"
+
+diff --git a/bytecaskdb/db_commit.cpp b/bytecaskdb/db_commit.cpp
+index af8dc291..fc3f6884 100644
+--- a/bytecaskdb/db_commit.cpp
++++ b/bytecaskdb/db_commit.cpp
+@@ -248,6 +248,10 @@ auto DB::execute_group(std::span<Slot *> batch) -> std::size_t {
+     try {
+       const auto role = quiesce();
+       open_active_file();
++      auto opened = load_state();
++      auto t = opened->transient();
++      append_promotion_marker(t, opened);
++      store_state(opened, std::move(t).persistent());
+     } catch (...) {
+       const auto ex = std::current_exception();
+       for (auto *s : batch) s->err = ex;

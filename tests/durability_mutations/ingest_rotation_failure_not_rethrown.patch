@@ -5,13 +5,13 @@ Reverts #618.
 Guarded-by: "alloc sweep: ingest whose rotation cannot create a file, refuse writes: ingest's post-loop rotation cannot create a file"
 
 diff --git a/bytecaskdb/db_replication.cpp b/bytecaskdb/db_replication.cpp
-index 8b83e51..a9a9bf7 100644
+index 3b6205fb..86cb6d15 100644
 --- a/bytecaskdb/db_replication.cpp
 +++ b/bytecaskdb/db_replication.cpp
-@@ -230,8 +230,8 @@ void DB::ingest_rotate(TransientEngineState &t,
-   try {
+@@ -311,8 +311,8 @@ void DB::ingest_rotate(TransientEngineState &t,
      rotation = prepare_rotation(t);
    } catch (...) {
+     counters_.io_errors.fetch_add(1, std::memory_order_relaxed);
 -    degrade_from(current,
 -                 "ingest post-rotation file creation failed: call resume().");
 +    store_state(current->degraded_copy(

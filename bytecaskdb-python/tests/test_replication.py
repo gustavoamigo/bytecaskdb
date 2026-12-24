@@ -99,13 +99,13 @@ def test_set_mode_back_to_leader(db, nosync):
 
 
 def test_durable_sequence_empty(tmp_path):
-    """An empty database opened as a leader holds its open's change marker,
-    synced; opened as a follower it holds nothing."""
-    leader = bc.DB.open(str(tmp_path / "leader"))
-    (opened,) = markers(leader)
-    assert opened.since_sequence == 1 and leader.durable_sequence() == 1
-    follower = open_follower(tmp_path / "follower")
-    assert follower.durable_sequence() == 0 and history(follower) == []
+    """An empty database holds nothing, whatever mode it is opened in, and an
+    open that writes nothing adds no data file."""
+    for name, node in (("leader", bc.DB.open(str(tmp_path / "leader"))),
+                       ("follower", open_follower(tmp_path / "follower"))):
+        assert node.durable_sequence() == 0 and history(node) == []
+        node.close()
+        assert list((tmp_path / name).glob("*.data")) == []
 
 
 def test_durable_sequence_increments(db):
@@ -168,7 +168,7 @@ def test_changes_since_from_sequence(db):
     db.put(b"a", b"1", opts)
     seq_after_a = db.durable_sequence()
     db.put(b"b", b"2", opts)
-    (opened,) = markers(db)  # the leader's open, at 1
+    (opened,) = markers(db)  # ahead of the first write, at 1
 
     snap = db.snapshot()
     batch = db.changes_since(snap, seq_after_a)
@@ -214,7 +214,7 @@ def test_ingest_idempotency(tmp_path):
     # Re-ingest same entries — should be idempotent.
     follower.ingest(header, entries)
     assert follower.get(b"k1") == b"v1"
-    # The leader's open marker at 1 and k1 at 2, each applied once.
+    # The leader's marker at 1 and k1 at 2, each applied once.
     assert follower.durable_sequence() == 2 and len(history(follower)) == 2
 
 
@@ -321,20 +321,19 @@ def test_change_marker_mismatch_is_a_bytecask_runtime_error():
     assert bytecaskdb.DbChangeMarkerMismatch is bc.DbChangeMarkerMismatch
 
 
-def test_a_promotion_or_a_leaders_open_writes_a_marker_and_nothing_else_does(tmp_path):
+def test_a_promotion_and_a_leaders_first_write_write_a_marker_and_nothing_else_does(tmp_path):
     leader = bc.DB.open(str(tmp_path / "leader"))
-    (opened,) = markers(leader)  # the leader's open writes one, at the first sequence
+    assert markers(leader) == [] and leader.durable_sequence() == 0, "an open writes nothing"
+    assert leader.put(b"a", b"1").sequence == 2
+    (opened,) = markers(leader)  # ahead of the first write, at the first sequence
     assert opened.since_sequence == 1 and opened.id != 0
-    assert leader.durable_sequence() == 1, "the open's marker is synced"
     assert marker_at(leader, 0) == ORIGIN and marker_at(leader, 1) == opened
-    leader.put(b"a", b"1")
     leader.set_mode(bc.Mode.Leader)  # leader to leader: nothing written
     assert leader.durable_sequence() == 2 and markers(leader) == [opened]
 
     follower = open_follower(tmp_path / "follower")
-    assert markers(follower) == [], "a follower's open writes none"
     replicate(leader, follower)
-    assert markers(follower) == [opened]
+    assert markers(follower) == [opened], "received, none of its own"
     assert marker_at(follower, 0) == ORIGIN and marker_at(follower, 2) == opened
 
     leader.set_mode(bc.Mode.Follower)
@@ -347,7 +346,7 @@ def test_a_promotion_or_a_leaders_open_writes_a_marker_and_nothing_else_does(tmp
     (_, marker) = markers(follower)
     assert marker == bc.ChangeMarker(3, MARKER_ID.unpack(value)[0]) and marker.id != 0
 
-    # The header's marker: the open's before the promotion, the promotion's from it on.
+    # The header's marker: the leader's before the promotion, the promotion's from it on.
     assert marker_at(follower, 0) == ORIGIN and marker_at(follower, 2) == opened
     assert marker_at(follower, 3) == marker and marker_at(follower, 99) == marker
     assert follower.changes_since(follower.snapshot(), 3).header == bc.ChangeHeader(marker, 3)
@@ -360,15 +359,14 @@ def test_a_promotion_or_a_leaders_open_writes_a_marker_and_nothing_else_does(tmp
     assert markers(leader) == [opened, marker] and history(leader) == history(follower)
     assert marker_at(leader, 99) == marker
 
-    # Reopening in Leader mode writes a marker of its own, at the next sequence.
+    # Reopened in Leader mode, its first write puts a marker of its own first.
     follower.close()
     reopened = bc.DB.open(str(tmp_path / "follower"))
+    assert markers(reopened) == [opened, marker] and reopened.durable_sequence() == 4
+    assert reopened.put(b"c", b"3").sequence == 6
     *before, reopen = markers(reopened)
     assert before == [opened, marker]
     assert reopen.since_sequence == 5 and reopen.id not in (opened.id, marker.id)
-    assert reopened.durable_sequence() == 5
-    assert reopened.put(b"c", b"3").sequence == 6
-    assert markers(reopened) == [opened, marker, reopen]
     reopened.close()
     # Reopening in Follower mode writes none.
     reopened = open_follower(tmp_path / "follower")
@@ -383,7 +381,7 @@ def test_a_gap_is_refused_before_anything_is_written(tmp_path):
     nosync.sync = False
     for i in range(5):
         leader.put(bytes([97 + i]), b"v", nosync)
-    leader.put(b"z", b"v")  # 7 entries with the open's marker, all durable
+    leader.put(b"z", b"v")  # 7 entries with the marker, all durable
     follower = open_follower(tmp_path / "follower")
     replicate(leader, follower, max_bytes=1)  # one unit per slice
     replicate(leader, follower, max_bytes=1)
@@ -404,11 +402,11 @@ def test_a_gap_is_refused_before_anything_is_written(tmp_path):
 
 def test_promoting_the_less_advanced_follower_forks_the_one_ahead(tmp_path):
     """The unplanned failover of the design: L dies at 21; N is at 11, F at 21
-    (L's open took sequence 1)."""
+    (L's marker took sequence 1)."""
     L = bc.DB.open(str(tmp_path / "L"))
-    (opened,) = markers(L)
     for i in range(10):
         L.put(f"k{i:02}".encode(), b"L")
+    (opened,) = markers(L)
     N = bootstrap(L, tmp_path / "N")
     G = bootstrap(L, tmp_path / "G")
     for i in range(10, 20):
@@ -457,7 +455,7 @@ def test_promoting_the_less_advanced_follower_forks_the_one_ahead(tmp_path):
 
 
 def test_re_delivery_of_the_same_history_is_accepted(tmp_path):
-    leader = bc.DB.open(str(tmp_path / "leader"))  # its open's marker at 1
+    leader = bc.DB.open(str(tmp_path / "leader"))  # its marker at 1
     for i in range(6):
         leader.put(bytes([97 + i]), b"1")  # 2..7
     follower = open_follower(tmp_path / "follower")

@@ -77,11 +77,14 @@ enum class EntryType : std::uint8_t {
   BulkBegin = 0x03,
   BulkEnd   = 0x04,
   RangeDel  = 0x05,
-  ChangeMarker = 0x06,  // a promotion: key empty, value = the marker's 8-byte id
+  // A promotion, or a leader's first write after an open or a resume(): key
+  // empty, value = the marker's 8-byte id.
+  ChangeMarker = 0x06,
 };
 
-// The identity of a history from a promotion on: the ChangeMarker entry's
-// own sequence and a random id. A node's marker at a sequence is its last
+// The identity of a history from a promotion, or from a leader's first write
+// after an open or a resume(), on: the ChangeMarker entry's own sequence and
+// a random id. A node's marker at a sequence is its last
 // marker at or below it, kOriginMarker if it holds none. Two nodes with the
 // same marker at a sequence hold the same history up to it.
 struct ChangeMarker {
@@ -131,8 +134,8 @@ enum class PlanRefusal {
   Conflict,
   // Plans on a read point only: it cannot be checked here. Read on another
   // history (before a crash, across a failover), past the latest sequence,
-  // or needing deletes the engine no longer tracks (from before a reopen, a
-  // promotion, an ingest or a failed append resume() replayed, or more than
+  // or needing deletes the engine no longer tracks (from before a reopen,
+  // an ingest or a failed append resume() replayed, or more than
   // Options::max_delete_log_bytes holds).
   // Take a fresh snapshot.
   TooOld,

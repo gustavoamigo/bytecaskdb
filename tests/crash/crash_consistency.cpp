@@ -437,10 +437,9 @@ auto run_parent(const RunOptions &o) -> int {
 
   std::mt19937_64 rng{o.seed};
   State base;
-  // An open in Leader mode of an empty directory writes one entry, its
-  // ChangeMarker, and syncs it (docs/bytecask_design.md, "Replication mode").
-  constexpr std::uint64_t kEmptyOpenDurable = 1;
-  std::uint64_t base_durable = kEmptyOpenDurable;
+  // An open writes nothing (docs/bytecask_design.md, "The active file is
+  // created by the first write").
+  std::uint64_t base_durable = 0;
   Totals totals;
   const auto started = Clock::now();
 
@@ -448,7 +447,7 @@ auto run_parent(const RunOptions &o) -> int {
     if (iter % o.reset_every == 0) {
       fs::remove_all(db_dir);
       base.clear();
-      base_durable = kEmptyOpenDurable;
+      base_durable = 0;
     }
     const auto child_seed = rng();
     auto cfg = config_for(child_seed);

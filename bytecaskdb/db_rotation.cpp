@@ -50,7 +50,8 @@ void DB::finish_rotation(TransientEngineState &t, PreparedRotation r) {
   if (test_in_finish_rotation_) test_in_finish_rotation_();
 #endif
   const auto next_serial = r.next->serial();
-  t.apply_rotate_file(r.sealed, std::move(r.next));
+  t.apply_seal_active_file(r.sealed);
+  t.apply_open_active_file(std::move(r.next));
   // The sealed file's frames become evictable and the new file's pinned.
   if (pool_) pool_->set_active_file(next_serial);
   dispatch_hint(std::move(r.sealed));

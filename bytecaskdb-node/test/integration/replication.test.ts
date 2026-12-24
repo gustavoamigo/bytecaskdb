@@ -111,7 +111,7 @@ test('changesSince streams every entry type in ascending sequence order', async 
   writeHistory(wasmBackend, leader, 0)
 
   const { header, entries } = slice(leader, 0n)
-  // The leader's open started its history with a marker at sequence 1; a
+  // The leader's first write started its history with a marker at sequence 1; a
   // slice from 0 starts before it, on the origin history.
   expect(header).toEqual(fromOrigin(0n))
   const opened = markerOf(entries[0])
@@ -254,7 +254,7 @@ test('a slice that starts past the follower is a gap, refused before anything is
   writeHistory(wasmBackend, leader, 0)
   const all = stream(leader, 0n)
 
-  // The first five units: the open's marker and four puts, all standalone.
+  // The first five units: the marker and four puts, all standalone.
   follower.ingest(fromOrigin(0n), all.slice(0, 5))
   const reached = follower.durableSequence()
   expect(reached).toBe(all[4].sequence)
@@ -305,7 +305,7 @@ test('a promotion writes a change marker that changesSince streams and names', a
   replicate(leader, follower)
   const before = follower.durableSequence()
 
-  // Not promoted yet: the follower holds only the leader's open's marker.
+  // Not promoted yet: the follower holds only the leader's marker.
   const opened = stream(follower, 0n).filter((e) => e.entryType === 'changeMarker').map(markerOf)
   expect(opened).toEqual([markerOf(stream(leader, 0n)[0])])
 

@@ -44,6 +44,7 @@ using bytecask::testing::capture_baseline;
 using bytecask::testing::ExpectedDelta;
 using bytecask::testing::to_bytes;
 using bytecask::testing::to_string;
+using bytecask::testing::write_open_marker;
 
 struct TempDir {
   std::filesystem::path path;
@@ -82,6 +83,7 @@ TEST_CASE("prove__empty_db__single_put__success", "[prove]") {
   std::uint64_t watermark = 0;
   {
     auto db = bytecask::DB::open(dir);
+    write_open_marker(db);
 
     make_durable(db);
     before = capture_baseline(db);
@@ -126,6 +128,7 @@ TEST_CASE("prove__empty_db__single_put__success_nosync", "[prove]") {
   std::uint64_t watermark = 0;
   {
     auto db = bytecask::DB::open(dir);
+    write_open_marker(db);
 
     make_durable(db);
     before = capture_baseline(db);
@@ -169,6 +172,7 @@ TEST_CASE("prove__empty_db__single_put__append_fails_nothing_written", "[prove]"
   bytecask::testing::EngineFingerprint fp;
   {
     auto db = bytecask::DB::open(dir);
+    write_open_marker(db);
 
     make_durable(db);
     before = capture_baseline(db);
@@ -215,6 +219,7 @@ TEST_CASE("prove__empty_db__single_put__append_fails_partial_write", "[prove]") 
   bytecask::testing::EngineFingerprint fp;
   {
     auto db = bytecask::DB::open(dir);
+    write_open_marker(db);
 
     make_durable(db);
     before = capture_baseline(db);
@@ -262,6 +267,7 @@ TEST_CASE("prove__empty_db__single_put__append_fails_after_full_write", "[prove]
   bytecask::testing::EngineFingerprint fp;
   {
     auto db = bytecask::DB::open(dir);
+    write_open_marker(db);
 
     make_durable(db);
     before = capture_baseline(db);
@@ -309,6 +315,7 @@ TEST_CASE("prove__empty_db__single_put__commit_sync_fails", "[prove]") {
   bytecask::testing::EngineFingerprint fp;
   {
     auto db = bytecask::DB::open(dir);
+    write_open_marker(db);
 
     make_durable(db);
     before = capture_baseline(db);
@@ -358,6 +365,7 @@ TEST_CASE("prove__empty_db__single_delete__success", "[prove]") {
   std::uint64_t watermark = 0;
   {
     auto db = bytecask::DB::open(dir);
+    write_open_marker(db);
 
     make_durable(db);
     before = capture_baseline(db);
@@ -402,6 +410,7 @@ TEST_CASE("prove__empty_db__single_delete__success_nosync", "[prove]") {
   std::uint64_t watermark = 0;
   {
     auto db = bytecask::DB::open(dir);
+    write_open_marker(db);
 
     make_durable(db);
     before = capture_baseline(db);
@@ -445,6 +454,7 @@ TEST_CASE("prove__empty_db__single_delete__append_fails_nothing_written", "[prov
   bytecask::testing::EngineFingerprint fp;
   {
     auto db = bytecask::DB::open(dir);
+    write_open_marker(db);
 
     make_durable(db);
     before = capture_baseline(db);
@@ -491,6 +501,7 @@ TEST_CASE("prove__empty_db__single_delete__append_fails_partial_write", "[prove]
   bytecask::testing::EngineFingerprint fp;
   {
     auto db = bytecask::DB::open(dir);
+    write_open_marker(db);
 
     make_durable(db);
     before = capture_baseline(db);
@@ -538,6 +549,7 @@ TEST_CASE("prove__empty_db__single_delete__append_fails_after_full_write", "[pro
   bytecask::testing::EngineFingerprint fp;
   {
     auto db = bytecask::DB::open(dir);
+    write_open_marker(db);
 
     make_durable(db);
     before = capture_baseline(db);
@@ -585,6 +597,7 @@ TEST_CASE("prove__empty_db__single_delete__commit_sync_fails", "[prove]") {
   bytecask::testing::EngineFingerprint fp;
   {
     auto db = bytecask::DB::open(dir);
+    write_open_marker(db);
 
     make_durable(db);
     before = capture_baseline(db);
@@ -634,6 +647,7 @@ TEST_CASE("prove__empty_db__multi_put__success", "[prove]") {
   std::uint64_t watermark = 0;
   {
     auto db = bytecask::DB::open(dir);
+    write_open_marker(db);
 
     make_durable(db);
     before = capture_baseline(db);
@@ -679,6 +693,7 @@ TEST_CASE("prove__empty_db__multi_put__success_nosync", "[prove]") {
   std::uint64_t watermark = 0;
   {
     auto db = bytecask::DB::open(dir);
+    write_open_marker(db);
 
     make_durable(db);
     before = capture_baseline(db);
@@ -723,6 +738,7 @@ TEST_CASE("prove__empty_db__multi_put__append_fails_nothing_written", "[prove]")
   bytecask::testing::EngineFingerprint fp;
   {
     auto db = bytecask::DB::open(dir);
+    write_open_marker(db);
 
     make_durable(db);
     before = capture_baseline(db);
@@ -770,6 +786,7 @@ TEST_CASE("prove__empty_db__multi_put__append_fails_nothing_written__second_inst
   bytecask::testing::EngineFingerprint fp;
   {
     auto db = bytecask::DB::open(dir);
+    write_open_marker(db);
 
     make_durable(db);
     before = capture_baseline(db);
@@ -837,6 +854,7 @@ TEST_CASE("prove__empty_db__multi_put__append_fails_partial_write", "[prove]") {
   bytecask::testing::EngineFingerprint fp;
   {
     auto db = bytecask::DB::open(dir);
+    write_open_marker(db);
 
     make_durable(db);
     before = capture_baseline(db);
@@ -885,6 +903,7 @@ TEST_CASE("prove__empty_db__multi_put__append_fails_partial_write__second_instan
   bytecask::testing::EngineFingerprint fp;
   {
     auto db = bytecask::DB::open(dir);
+    write_open_marker(db);
 
     make_durable(db);
     before = capture_baseline(db);
@@ -953,6 +972,7 @@ TEST_CASE("prove__empty_db__multi_put__append_fails_after_full_write", "[prove]"
   bytecask::testing::EngineFingerprint fp;
   {
     auto db = bytecask::DB::open(dir);
+    write_open_marker(db);
 
     make_durable(db);
     before = capture_baseline(db);
@@ -1001,6 +1021,7 @@ TEST_CASE("prove__empty_db__multi_put__append_fails_after_full_write__second_ins
   bytecask::testing::EngineFingerprint fp;
   {
     auto db = bytecask::DB::open(dir);
+    write_open_marker(db);
 
     make_durable(db);
     before = capture_baseline(db);
@@ -1069,6 +1090,7 @@ TEST_CASE("prove__empty_db__multi_put__on_bulk_end_append", "[prove]") {
   bytecask::testing::EngineFingerprint fp;
   {
     auto db = bytecask::DB::open(dir);
+    write_open_marker(db);
 
     make_durable(db);
     before = capture_baseline(db);
@@ -1116,6 +1138,7 @@ TEST_CASE("prove__empty_db__multi_put__on_bulk_end_append__second_instance", "[p
   bytecask::testing::EngineFingerprint fp;
   {
     auto db = bytecask::DB::open(dir);
+    write_open_marker(db);
 
     make_durable(db);
     before = capture_baseline(db);
@@ -1183,6 +1206,7 @@ TEST_CASE("prove__empty_db__multi_put__commit_sync_fails", "[prove]") {
   bytecask::testing::EngineFingerprint fp;
   {
     auto db = bytecask::DB::open(dir);
+    write_open_marker(db);
 
     make_durable(db);
     before = capture_baseline(db);
@@ -1232,6 +1256,7 @@ TEST_CASE("prove__empty_db__multi_put__commit_sync_fails__second_instance", "[pr
   bytecask::testing::EngineFingerprint fp;
   {
     auto db = bytecask::DB::open(dir);
+    write_open_marker(db);
 
     make_durable(db);
     before = capture_baseline(db);
@@ -1302,6 +1327,7 @@ TEST_CASE("prove__empty_db__mixed_batch__success", "[prove]") {
   std::uint64_t watermark = 0;
   {
     auto db = bytecask::DB::open(dir);
+    write_open_marker(db);
 
     make_durable(db);
     before = capture_baseline(db);
@@ -1347,6 +1373,7 @@ TEST_CASE("prove__empty_db__mixed_batch__success_nosync", "[prove]") {
   std::uint64_t watermark = 0;
   {
     auto db = bytecask::DB::open(dir);
+    write_open_marker(db);
 
     make_durable(db);
     before = capture_baseline(db);
@@ -1391,6 +1418,7 @@ TEST_CASE("prove__empty_db__mixed_batch__append_fails_nothing_written", "[prove]
   bytecask::testing::EngineFingerprint fp;
   {
     auto db = bytecask::DB::open(dir);
+    write_open_marker(db);
 
     make_durable(db);
     before = capture_baseline(db);
@@ -1438,6 +1466,7 @@ TEST_CASE("prove__empty_db__mixed_batch__append_fails_partial_write", "[prove]")
   bytecask::testing::EngineFingerprint fp;
   {
     auto db = bytecask::DB::open(dir);
+    write_open_marker(db);
 
     make_durable(db);
     before = capture_baseline(db);
@@ -1486,6 +1515,7 @@ TEST_CASE("prove__empty_db__mixed_batch__append_fails_after_full_write", "[prove
   bytecask::testing::EngineFingerprint fp;
   {
     auto db = bytecask::DB::open(dir);
+    write_open_marker(db);
 
     make_durable(db);
     before = capture_baseline(db);
@@ -1534,6 +1564,7 @@ TEST_CASE("prove__empty_db__mixed_batch__on_bulk_end_append", "[prove]") {
   bytecask::testing::EngineFingerprint fp;
   {
     auto db = bytecask::DB::open(dir);
+    write_open_marker(db);
 
     make_durable(db);
     before = capture_baseline(db);
@@ -1581,6 +1612,7 @@ TEST_CASE("prove__empty_db__mixed_batch__commit_sync_fails", "[prove]") {
   bytecask::testing::EngineFingerprint fp;
   {
     auto db = bytecask::DB::open(dir);
+    write_open_marker(db);
 
     make_durable(db);
     before = capture_baseline(db);
@@ -1631,6 +1663,7 @@ TEST_CASE("prove__empty_db__large_batch__success", "[prove]") {
   std::uint64_t watermark = 0;
   {
     auto db = bytecask::DB::open(dir);
+    write_open_marker(db);
 
     make_durable(db);
     before = capture_baseline(db);
@@ -1677,6 +1710,7 @@ TEST_CASE("prove__empty_db__large_batch__success_nosync", "[prove]") {
   std::uint64_t watermark = 0;
   {
     auto db = bytecask::DB::open(dir);
+    write_open_marker(db);
 
     make_durable(db);
     before = capture_baseline(db);
@@ -1722,6 +1756,7 @@ TEST_CASE("prove__empty_db__large_batch__append_fails_nothing_written", "[prove]
   bytecask::testing::EngineFingerprint fp;
   {
     auto db = bytecask::DB::open(dir);
+    write_open_marker(db);
 
     make_durable(db);
     before = capture_baseline(db);
@@ -1770,6 +1805,7 @@ TEST_CASE("prove__empty_db__large_batch__append_fails_partial_write", "[prove]")
   bytecask::testing::EngineFingerprint fp;
   {
     auto db = bytecask::DB::open(dir);
+    write_open_marker(db);
 
     make_durable(db);
     before = capture_baseline(db);
@@ -1819,6 +1855,7 @@ TEST_CASE("prove__empty_db__large_batch__append_fails_after_full_write", "[prove
   bytecask::testing::EngineFingerprint fp;
   {
     auto db = bytecask::DB::open(dir);
+    write_open_marker(db);
 
     make_durable(db);
     before = capture_baseline(db);
@@ -1868,6 +1905,7 @@ TEST_CASE("prove__empty_db__large_batch__on_bulk_end_append", "[prove]") {
   bytecask::testing::EngineFingerprint fp;
   {
     auto db = bytecask::DB::open(dir);
+    write_open_marker(db);
 
     make_durable(db);
     before = capture_baseline(db);
@@ -1916,6 +1954,7 @@ TEST_CASE("prove__empty_db__large_batch__commit_sync_fails", "[prove]") {
   bytecask::testing::EngineFingerprint fp;
   {
     auto db = bytecask::DB::open(dir);
+    write_open_marker(db);
 
     make_durable(db);
     before = capture_baseline(db);
@@ -1967,6 +2006,7 @@ TEST_CASE("prove__empty_db__single_put_with_guards__success", "[prove]") {
   std::uint64_t watermark = 0;
   {
     auto db = bytecask::DB::open(dir);
+    write_open_marker(db);
 
     auto snap = db.snapshot();
 
@@ -2013,6 +2053,7 @@ TEST_CASE("prove__empty_db__single_put_with_guards__success_nosync", "[prove]") 
   std::uint64_t watermark = 0;
   {
     auto db = bytecask::DB::open(dir);
+    write_open_marker(db);
 
     auto snap = db.snapshot();
 
@@ -2058,6 +2099,7 @@ TEST_CASE("prove__empty_db__single_put_with_guards__append_fails_nothing_written
   bytecask::testing::EngineFingerprint fp;
   {
     auto db = bytecask::DB::open(dir);
+    write_open_marker(db);
 
     auto snap = db.snapshot();
 
@@ -2106,6 +2148,7 @@ TEST_CASE("prove__empty_db__single_put_with_guards__append_fails_partial_write",
   bytecask::testing::EngineFingerprint fp;
   {
     auto db = bytecask::DB::open(dir);
+    write_open_marker(db);
 
     auto snap = db.snapshot();
 
@@ -2155,6 +2198,7 @@ TEST_CASE("prove__empty_db__single_put_with_guards__append_fails_after_full_writ
   bytecask::testing::EngineFingerprint fp;
   {
     auto db = bytecask::DB::open(dir);
+    write_open_marker(db);
 
     auto snap = db.snapshot();
 
@@ -2204,6 +2248,7 @@ TEST_CASE("prove__empty_db__single_put_with_guards__commit_sync_fails", "[prove]
   bytecask::testing::EngineFingerprint fp;
   {
     auto db = bytecask::DB::open(dir);
+    write_open_marker(db);
 
     auto snap = db.snapshot();
 
@@ -2255,6 +2300,7 @@ TEST_CASE("prove__empty_db__conflicting_plan__before_any_io", "[prove]") {
   std::uint64_t watermark = 0;
   {
     auto db = bytecask::DB::open(dir);
+    write_open_marker(db);
 
     auto snap = db.snapshot();
     db.put({.sync = false}, to_bytes("k0"), to_bytes("conflict"));
@@ -2303,6 +2349,7 @@ TEST_CASE("prove__empty_db__single_put_with_guards_on_sequence__success", "[prov
   std::uint64_t watermark = 0;
   {
     auto db = bytecask::DB::open(dir);
+    write_open_marker(db);
 
     auto snap = db.snapshot();
 
@@ -2349,6 +2396,7 @@ TEST_CASE("prove__empty_db__single_put_with_guards_on_sequence__success_nosync",
   std::uint64_t watermark = 0;
   {
     auto db = bytecask::DB::open(dir);
+    write_open_marker(db);
 
     auto snap = db.snapshot();
 
@@ -2394,6 +2442,7 @@ TEST_CASE("prove__empty_db__single_put_with_guards_on_sequence__append_fails_not
   bytecask::testing::EngineFingerprint fp;
   {
     auto db = bytecask::DB::open(dir);
+    write_open_marker(db);
 
     auto snap = db.snapshot();
 
@@ -2442,6 +2491,7 @@ TEST_CASE("prove__empty_db__single_put_with_guards_on_sequence__append_fails_par
   bytecask::testing::EngineFingerprint fp;
   {
     auto db = bytecask::DB::open(dir);
+    write_open_marker(db);
 
     auto snap = db.snapshot();
 
@@ -2491,6 +2541,7 @@ TEST_CASE("prove__empty_db__single_put_with_guards_on_sequence__append_fails_aft
   bytecask::testing::EngineFingerprint fp;
   {
     auto db = bytecask::DB::open(dir);
+    write_open_marker(db);
 
     auto snap = db.snapshot();
 
@@ -2540,6 +2591,7 @@ TEST_CASE("prove__empty_db__single_put_with_guards_on_sequence__commit_sync_fail
   bytecask::testing::EngineFingerprint fp;
   {
     auto db = bytecask::DB::open(dir);
+    write_open_marker(db);
 
     auto snap = db.snapshot();
 
@@ -2591,6 +2643,7 @@ TEST_CASE("prove__empty_db__conflicting_plan_on_sequence__before_any_io", "[prov
   std::uint64_t watermark = 0;
   {
     auto db = bytecask::DB::open(dir);
+    write_open_marker(db);
 
     auto snap = db.snapshot();
     db.put({.sync = false}, to_bytes("k0"), to_bytes("conflict"));
@@ -2639,6 +2692,7 @@ TEST_CASE("prove__empty_db__causality_overwrite__success", "[prove]") {
   std::uint64_t watermark = 0;
   {
     auto db = bytecask::DB::open(dir);
+    write_open_marker(db);
 
     make_durable(db);
     before = capture_baseline(db);
@@ -2684,6 +2738,7 @@ TEST_CASE("prove__empty_db__causality_overwrite__success_nosync", "[prove]") {
   std::uint64_t watermark = 0;
   {
     auto db = bytecask::DB::open(dir);
+    write_open_marker(db);
 
     make_durable(db);
     before = capture_baseline(db);
@@ -2728,6 +2783,7 @@ TEST_CASE("prove__empty_db__causality_overwrite__append_fails_nothing_written", 
   bytecask::testing::EngineFingerprint fp;
   {
     auto db = bytecask::DB::open(dir);
+    write_open_marker(db);
 
     make_durable(db);
     before = capture_baseline(db);
@@ -2775,6 +2831,7 @@ TEST_CASE("prove__empty_db__causality_overwrite__append_fails_partial_write", "[
   bytecask::testing::EngineFingerprint fp;
   {
     auto db = bytecask::DB::open(dir);
+    write_open_marker(db);
 
     make_durable(db);
     before = capture_baseline(db);
@@ -2823,6 +2880,7 @@ TEST_CASE("prove__empty_db__causality_overwrite__append_fails_after_full_write",
   bytecask::testing::EngineFingerprint fp;
   {
     auto db = bytecask::DB::open(dir);
+    write_open_marker(db);
 
     make_durable(db);
     before = capture_baseline(db);
@@ -2871,6 +2929,7 @@ TEST_CASE("prove__empty_db__causality_overwrite__on_bulk_end_append", "[prove]")
   bytecask::testing::EngineFingerprint fp;
   {
     auto db = bytecask::DB::open(dir);
+    write_open_marker(db);
 
     make_durable(db);
     before = capture_baseline(db);
@@ -2918,6 +2977,7 @@ TEST_CASE("prove__empty_db__causality_overwrite__commit_sync_fails", "[prove]") 
   bytecask::testing::EngineFingerprint fp;
   {
     auto db = bytecask::DB::open(dir);
+    write_open_marker(db);
 
     make_durable(db);
     before = capture_baseline(db);
@@ -2968,6 +3028,7 @@ TEST_CASE("prove__empty_db__causality_put_del__success", "[prove]") {
   std::uint64_t watermark = 0;
   {
     auto db = bytecask::DB::open(dir);
+    write_open_marker(db);
 
     make_durable(db);
     before = capture_baseline(db);
@@ -3013,6 +3074,7 @@ TEST_CASE("prove__empty_db__causality_put_del__success_nosync", "[prove]") {
   std::uint64_t watermark = 0;
   {
     auto db = bytecask::DB::open(dir);
+    write_open_marker(db);
 
     make_durable(db);
     before = capture_baseline(db);
@@ -3057,6 +3119,7 @@ TEST_CASE("prove__empty_db__causality_put_del__append_fails_nothing_written", "[
   bytecask::testing::EngineFingerprint fp;
   {
     auto db = bytecask::DB::open(dir);
+    write_open_marker(db);
 
     make_durable(db);
     before = capture_baseline(db);
@@ -3104,6 +3167,7 @@ TEST_CASE("prove__empty_db__causality_put_del__append_fails_partial_write", "[pr
   bytecask::testing::EngineFingerprint fp;
   {
     auto db = bytecask::DB::open(dir);
+    write_open_marker(db);
 
     make_durable(db);
     before = capture_baseline(db);
@@ -3152,6 +3216,7 @@ TEST_CASE("prove__empty_db__causality_put_del__append_fails_after_full_write", "
   bytecask::testing::EngineFingerprint fp;
   {
     auto db = bytecask::DB::open(dir);
+    write_open_marker(db);
 
     make_durable(db);
     before = capture_baseline(db);
@@ -3200,6 +3265,7 @@ TEST_CASE("prove__empty_db__causality_put_del__on_bulk_end_append", "[prove]") {
   bytecask::testing::EngineFingerprint fp;
   {
     auto db = bytecask::DB::open(dir);
+    write_open_marker(db);
 
     make_durable(db);
     before = capture_baseline(db);
@@ -3247,6 +3313,7 @@ TEST_CASE("prove__empty_db__causality_put_del__commit_sync_fails", "[prove]") {
   bytecask::testing::EngineFingerprint fp;
   {
     auto db = bytecask::DB::open(dir);
+    write_open_marker(db);
 
     make_durable(db);
     before = capture_baseline(db);
@@ -3297,6 +3364,7 @@ TEST_CASE("prove__empty_db__causality_del_put__success", "[prove]") {
   std::uint64_t watermark = 0;
   {
     auto db = bytecask::DB::open(dir);
+    write_open_marker(db);
 
     make_durable(db);
     before = capture_baseline(db);
@@ -3342,6 +3410,7 @@ TEST_CASE("prove__empty_db__causality_del_put__success_nosync", "[prove]") {
   std::uint64_t watermark = 0;
   {
     auto db = bytecask::DB::open(dir);
+    write_open_marker(db);
 
     make_durable(db);
     before = capture_baseline(db);
@@ -3386,6 +3455,7 @@ TEST_CASE("prove__empty_db__causality_del_put__append_fails_nothing_written", "[
   bytecask::testing::EngineFingerprint fp;
   {
     auto db = bytecask::DB::open(dir);
+    write_open_marker(db);
 
     make_durable(db);
     before = capture_baseline(db);
@@ -3433,6 +3503,7 @@ TEST_CASE("prove__empty_db__causality_del_put__append_fails_partial_write", "[pr
   bytecask::testing::EngineFingerprint fp;
   {
     auto db = bytecask::DB::open(dir);
+    write_open_marker(db);
 
     make_durable(db);
     before = capture_baseline(db);
@@ -3481,6 +3552,7 @@ TEST_CASE("prove__empty_db__causality_del_put__append_fails_after_full_write", "
   bytecask::testing::EngineFingerprint fp;
   {
     auto db = bytecask::DB::open(dir);
+    write_open_marker(db);
 
     make_durable(db);
     before = capture_baseline(db);
@@ -3529,6 +3601,7 @@ TEST_CASE("prove__empty_db__causality_del_put__on_bulk_end_append", "[prove]") {
   bytecask::testing::EngineFingerprint fp;
   {
     auto db = bytecask::DB::open(dir);
+    write_open_marker(db);
 
     make_durable(db);
     before = capture_baseline(db);
@@ -3576,6 +3649,7 @@ TEST_CASE("prove__empty_db__causality_del_put__on_bulk_end_append__second_instan
   bytecask::testing::EngineFingerprint fp;
   {
     auto db = bytecask::DB::open(dir);
+    write_open_marker(db);
 
     make_durable(db);
     before = capture_baseline(db);
@@ -3643,6 +3717,7 @@ TEST_CASE("prove__empty_db__causality_del_put__commit_sync_fails", "[prove]") {
   bytecask::testing::EngineFingerprint fp;
   {
     auto db = bytecask::DB::open(dir);
+    write_open_marker(db);
 
     make_durable(db);
     before = capture_baseline(db);
@@ -3693,6 +3768,7 @@ TEST_CASE("prove__empty_db__causality_put_del_put__success", "[prove]") {
   std::uint64_t watermark = 0;
   {
     auto db = bytecask::DB::open(dir);
+    write_open_marker(db);
 
     make_durable(db);
     before = capture_baseline(db);
@@ -3739,6 +3815,7 @@ TEST_CASE("prove__empty_db__causality_put_del_put__success_nosync", "[prove]") {
   std::uint64_t watermark = 0;
   {
     auto db = bytecask::DB::open(dir);
+    write_open_marker(db);
 
     make_durable(db);
     before = capture_baseline(db);
@@ -3784,6 +3861,7 @@ TEST_CASE("prove__empty_db__causality_put_del_put__append_fails_nothing_written"
   bytecask::testing::EngineFingerprint fp;
   {
     auto db = bytecask::DB::open(dir);
+    write_open_marker(db);
 
     make_durable(db);
     before = capture_baseline(db);
@@ -3832,6 +3910,7 @@ TEST_CASE("prove__empty_db__causality_put_del_put__append_fails_partial_write", 
   bytecask::testing::EngineFingerprint fp;
   {
     auto db = bytecask::DB::open(dir);
+    write_open_marker(db);
 
     make_durable(db);
     before = capture_baseline(db);
@@ -3881,6 +3960,7 @@ TEST_CASE("prove__empty_db__causality_put_del_put__append_fails_after_full_write
   bytecask::testing::EngineFingerprint fp;
   {
     auto db = bytecask::DB::open(dir);
+    write_open_marker(db);
 
     make_durable(db);
     before = capture_baseline(db);
@@ -3930,6 +4010,7 @@ TEST_CASE("prove__empty_db__causality_put_del_put__on_bulk_end_append", "[prove]
   bytecask::testing::EngineFingerprint fp;
   {
     auto db = bytecask::DB::open(dir);
+    write_open_marker(db);
 
     make_durable(db);
     before = capture_baseline(db);
@@ -3978,6 +4059,7 @@ TEST_CASE("prove__empty_db__causality_put_del_put__commit_sync_fails", "[prove]"
   bytecask::testing::EngineFingerprint fp;
   {
     auto db = bytecask::DB::open(dir);
+    write_open_marker(db);
 
     make_durable(db);
     before = capture_baseline(db);
@@ -4029,6 +4111,7 @@ TEST_CASE("prove__empty_db__solo_causality_overwrite__success", "[prove]") {
   std::uint64_t watermark = 0;
   {
     auto db = bytecask::DB::open(dir);
+    write_open_marker(db);
 
     make_durable(db);
     before = capture_baseline(db);
@@ -4074,6 +4157,7 @@ TEST_CASE("prove__empty_db__solo_causality_overwrite__success_nosync", "[prove]"
   std::uint64_t watermark = 0;
   {
     auto db = bytecask::DB::open(dir);
+    write_open_marker(db);
 
     make_durable(db);
     before = capture_baseline(db);
@@ -4118,6 +4202,7 @@ TEST_CASE("prove__empty_db__solo_causality_overwrite__append_fails_nothing_writt
   bytecask::testing::EngineFingerprint fp;
   {
     auto db = bytecask::DB::open(dir);
+    write_open_marker(db);
 
     make_durable(db);
     before = capture_baseline(db);
@@ -4165,6 +4250,7 @@ TEST_CASE("prove__empty_db__solo_causality_overwrite__append_fails_partial_write
   bytecask::testing::EngineFingerprint fp;
   {
     auto db = bytecask::DB::open(dir);
+    write_open_marker(db);
 
     make_durable(db);
     before = capture_baseline(db);
@@ -4213,6 +4299,7 @@ TEST_CASE("prove__empty_db__solo_causality_overwrite__append_fails_after_full_wr
   bytecask::testing::EngineFingerprint fp;
   {
     auto db = bytecask::DB::open(dir);
+    write_open_marker(db);
 
     make_durable(db);
     before = capture_baseline(db);
@@ -4261,6 +4348,7 @@ TEST_CASE("prove__empty_db__solo_causality_overwrite__on_bulk_end_append", "[pro
   bytecask::testing::EngineFingerprint fp;
   {
     auto db = bytecask::DB::open(dir);
+    write_open_marker(db);
 
     make_durable(db);
     before = capture_baseline(db);
@@ -4308,6 +4396,7 @@ TEST_CASE("prove__empty_db__solo_causality_overwrite__commit_sync_fails", "[prov
   bytecask::testing::EngineFingerprint fp;
   {
     auto db = bytecask::DB::open(dir);
+    write_open_marker(db);
 
     make_durable(db);
     before = capture_baseline(db);
@@ -4358,6 +4447,7 @@ TEST_CASE("prove__empty_db__solo_causality_put_del__success", "[prove]") {
   std::uint64_t watermark = 0;
   {
     auto db = bytecask::DB::open(dir);
+    write_open_marker(db);
 
     make_durable(db);
     before = capture_baseline(db);
@@ -4403,6 +4493,7 @@ TEST_CASE("prove__empty_db__solo_causality_put_del__success_nosync", "[prove]") 
   std::uint64_t watermark = 0;
   {
     auto db = bytecask::DB::open(dir);
+    write_open_marker(db);
 
     make_durable(db);
     before = capture_baseline(db);
@@ -4447,6 +4538,7 @@ TEST_CASE("prove__empty_db__solo_causality_put_del__append_fails_nothing_written
   bytecask::testing::EngineFingerprint fp;
   {
     auto db = bytecask::DB::open(dir);
+    write_open_marker(db);
 
     make_durable(db);
     before = capture_baseline(db);
@@ -4494,6 +4586,7 @@ TEST_CASE("prove__empty_db__solo_causality_put_del__append_fails_partial_write",
   bytecask::testing::EngineFingerprint fp;
   {
     auto db = bytecask::DB::open(dir);
+    write_open_marker(db);
 
     make_durable(db);
     before = capture_baseline(db);
@@ -4542,6 +4635,7 @@ TEST_CASE("prove__empty_db__solo_causality_put_del__append_fails_after_full_writ
   bytecask::testing::EngineFingerprint fp;
   {
     auto db = bytecask::DB::open(dir);
+    write_open_marker(db);
 
     make_durable(db);
     before = capture_baseline(db);
@@ -4590,6 +4684,7 @@ TEST_CASE("prove__empty_db__solo_causality_put_del__on_bulk_end_append", "[prove
   bytecask::testing::EngineFingerprint fp;
   {
     auto db = bytecask::DB::open(dir);
+    write_open_marker(db);
 
     make_durable(db);
     before = capture_baseline(db);
@@ -4637,6 +4732,7 @@ TEST_CASE("prove__empty_db__solo_causality_put_del__commit_sync_fails", "[prove]
   bytecask::testing::EngineFingerprint fp;
   {
     auto db = bytecask::DB::open(dir);
+    write_open_marker(db);
 
     make_durable(db);
     before = capture_baseline(db);
@@ -4687,6 +4783,7 @@ TEST_CASE("prove__empty_db__solo_causality_del_put__success", "[prove]") {
   std::uint64_t watermark = 0;
   {
     auto db = bytecask::DB::open(dir);
+    write_open_marker(db);
 
     make_durable(db);
     before = capture_baseline(db);
@@ -4732,6 +4829,7 @@ TEST_CASE("prove__empty_db__solo_causality_del_put__success_nosync", "[prove]") 
   std::uint64_t watermark = 0;
   {
     auto db = bytecask::DB::open(dir);
+    write_open_marker(db);
 
     make_durable(db);
     before = capture_baseline(db);
@@ -4776,6 +4874,7 @@ TEST_CASE("prove__empty_db__solo_causality_del_put__append_fails_nothing_written
   bytecask::testing::EngineFingerprint fp;
   {
     auto db = bytecask::DB::open(dir);
+    write_open_marker(db);
 
     make_durable(db);
     before = capture_baseline(db);
@@ -4823,6 +4922,7 @@ TEST_CASE("prove__empty_db__solo_causality_del_put__append_fails_partial_write",
   bytecask::testing::EngineFingerprint fp;
   {
     auto db = bytecask::DB::open(dir);
+    write_open_marker(db);
 
     make_durable(db);
     before = capture_baseline(db);
@@ -4871,6 +4971,7 @@ TEST_CASE("prove__empty_db__solo_causality_del_put__append_fails_after_full_writ
   bytecask::testing::EngineFingerprint fp;
   {
     auto db = bytecask::DB::open(dir);
+    write_open_marker(db);
 
     make_durable(db);
     before = capture_baseline(db);
@@ -4919,6 +5020,7 @@ TEST_CASE("prove__empty_db__solo_causality_del_put__on_bulk_end_append", "[prove
   bytecask::testing::EngineFingerprint fp;
   {
     auto db = bytecask::DB::open(dir);
+    write_open_marker(db);
 
     make_durable(db);
     before = capture_baseline(db);
@@ -4966,6 +5068,7 @@ TEST_CASE("prove__empty_db__solo_causality_del_put__commit_sync_fails", "[prove]
   bytecask::testing::EngineFingerprint fp;
   {
     auto db = bytecask::DB::open(dir);
+    write_open_marker(db);
 
     make_durable(db);
     before = capture_baseline(db);
@@ -5016,6 +5119,7 @@ TEST_CASE("prove__empty_db__solo_causality_put_del_put__success", "[prove]") {
   std::uint64_t watermark = 0;
   {
     auto db = bytecask::DB::open(dir);
+    write_open_marker(db);
 
     make_durable(db);
     before = capture_baseline(db);
@@ -5062,6 +5166,7 @@ TEST_CASE("prove__empty_db__solo_causality_put_del_put__success_nosync", "[prove
   std::uint64_t watermark = 0;
   {
     auto db = bytecask::DB::open(dir);
+    write_open_marker(db);
 
     make_durable(db);
     before = capture_baseline(db);
@@ -5107,6 +5212,7 @@ TEST_CASE("prove__empty_db__solo_causality_put_del_put__append_fails_nothing_wri
   bytecask::testing::EngineFingerprint fp;
   {
     auto db = bytecask::DB::open(dir);
+    write_open_marker(db);
 
     make_durable(db);
     before = capture_baseline(db);
@@ -5155,6 +5261,7 @@ TEST_CASE("prove__empty_db__solo_causality_put_del_put__append_fails_partial_wri
   bytecask::testing::EngineFingerprint fp;
   {
     auto db = bytecask::DB::open(dir);
+    write_open_marker(db);
 
     make_durable(db);
     before = capture_baseline(db);
@@ -5204,6 +5311,7 @@ TEST_CASE("prove__empty_db__solo_causality_put_del_put__append_fails_after_full_
   bytecask::testing::EngineFingerprint fp;
   {
     auto db = bytecask::DB::open(dir);
+    write_open_marker(db);
 
     make_durable(db);
     before = capture_baseline(db);
@@ -5253,6 +5361,7 @@ TEST_CASE("prove__empty_db__solo_causality_put_del_put__on_bulk_end_append", "[p
   bytecask::testing::EngineFingerprint fp;
   {
     auto db = bytecask::DB::open(dir);
+    write_open_marker(db);
 
     make_durable(db);
     before = capture_baseline(db);
@@ -5301,6 +5410,7 @@ TEST_CASE("prove__empty_db__solo_causality_put_del_put__commit_sync_fails", "[pr
   bytecask::testing::EngineFingerprint fp;
   {
     auto db = bytecask::DB::open(dir);
+    write_open_marker(db);
 
     make_durable(db);
     before = capture_baseline(db);
@@ -5352,6 +5462,7 @@ TEST_CASE("prove__empty_db__sequential_overwrite__success", "[prove]") {
   std::uint64_t watermark = 0;
   {
     auto db = bytecask::DB::open(dir);
+    write_open_marker(db);
 
     make_durable(db);
     before = capture_baseline(db);
@@ -5396,6 +5507,7 @@ TEST_CASE("prove__empty_db__sequential_overwrite__success_nosync", "[prove]") {
   std::uint64_t watermark = 0;
   {
     auto db = bytecask::DB::open(dir);
+    write_open_marker(db);
 
     make_durable(db);
     before = capture_baseline(db);
@@ -5439,6 +5551,7 @@ TEST_CASE("prove__empty_db__sequential_overwrite__append_fails_nothing_written",
   bytecask::testing::EngineFingerprint fp;
   {
     auto db = bytecask::DB::open(dir);
+    write_open_marker(db);
 
     make_durable(db);
     before = capture_baseline(db);
@@ -5485,6 +5598,7 @@ TEST_CASE("prove__empty_db__sequential_overwrite__append_fails_nothing_written__
   bytecask::testing::EngineFingerprint fp;
   {
     auto db = bytecask::DB::open(dir);
+    write_open_marker(db);
 
     make_durable(db);
     before = capture_baseline(db);
@@ -5551,6 +5665,7 @@ TEST_CASE("prove__empty_db__sequential_overwrite__append_fails_partial_write", "
   bytecask::testing::EngineFingerprint fp;
   {
     auto db = bytecask::DB::open(dir);
+    write_open_marker(db);
 
     make_durable(db);
     before = capture_baseline(db);
@@ -5598,6 +5713,7 @@ TEST_CASE("prove__empty_db__sequential_overwrite__append_fails_partial_write__se
   bytecask::testing::EngineFingerprint fp;
   {
     auto db = bytecask::DB::open(dir);
+    write_open_marker(db);
 
     make_durable(db);
     before = capture_baseline(db);
@@ -5665,6 +5781,7 @@ TEST_CASE("prove__empty_db__sequential_overwrite__append_fails_after_full_write"
   bytecask::testing::EngineFingerprint fp;
   {
     auto db = bytecask::DB::open(dir);
+    write_open_marker(db);
 
     make_durable(db);
     before = capture_baseline(db);
@@ -5712,6 +5829,7 @@ TEST_CASE("prove__empty_db__sequential_overwrite__append_fails_after_full_write_
   bytecask::testing::EngineFingerprint fp;
   {
     auto db = bytecask::DB::open(dir);
+    write_open_marker(db);
 
     make_durable(db);
     before = capture_baseline(db);
@@ -5779,6 +5897,7 @@ TEST_CASE("prove__empty_db__sequential_overwrite__commit_sync_fails", "[prove]")
   bytecask::testing::EngineFingerprint fp;
   {
     auto db = bytecask::DB::open(dir);
+    write_open_marker(db);
 
     make_durable(db);
     before = capture_baseline(db);
@@ -5827,6 +5946,7 @@ TEST_CASE("prove__empty_db__sequential_overwrite__commit_sync_fails__second_inst
   bytecask::testing::EngineFingerprint fp;
   {
     auto db = bytecask::DB::open(dir);
+    write_open_marker(db);
 
     make_durable(db);
     before = capture_baseline(db);
@@ -5896,6 +6016,7 @@ TEST_CASE("prove__empty_db__solo_sequential_overwrite__success", "[prove]") {
   std::uint64_t watermark = 0;
   {
     auto db = bytecask::DB::open(dir);
+    write_open_marker(db);
 
     make_durable(db);
     before = capture_baseline(db);
@@ -5940,6 +6061,7 @@ TEST_CASE("prove__empty_db__solo_sequential_overwrite__success_nosync", "[prove]
   std::uint64_t watermark = 0;
   {
     auto db = bytecask::DB::open(dir);
+    write_open_marker(db);
 
     make_durable(db);
     before = capture_baseline(db);
@@ -5983,6 +6105,7 @@ TEST_CASE("prove__empty_db__solo_sequential_overwrite__append_fails_nothing_writ
   bytecask::testing::EngineFingerprint fp;
   {
     auto db = bytecask::DB::open(dir);
+    write_open_marker(db);
 
     make_durable(db);
     before = capture_baseline(db);
@@ -6029,6 +6152,7 @@ TEST_CASE("prove__empty_db__solo_sequential_overwrite__append_fails_partial_writ
   bytecask::testing::EngineFingerprint fp;
   {
     auto db = bytecask::DB::open(dir);
+    write_open_marker(db);
 
     make_durable(db);
     before = capture_baseline(db);
@@ -6076,6 +6200,7 @@ TEST_CASE("prove__empty_db__solo_sequential_overwrite__append_fails_after_full_w
   bytecask::testing::EngineFingerprint fp;
   {
     auto db = bytecask::DB::open(dir);
+    write_open_marker(db);
 
     make_durable(db);
     before = capture_baseline(db);
@@ -6123,6 +6248,7 @@ TEST_CASE("prove__empty_db__solo_sequential_overwrite__commit_sync_fails", "[pro
   bytecask::testing::EngineFingerprint fp;
   {
     auto db = bytecask::DB::open(dir);
+    write_open_marker(db);
 
     make_durable(db);
     before = capture_baseline(db);
@@ -6172,6 +6298,7 @@ TEST_CASE("prove__empty_db__range_del__success", "[prove]") {
   std::uint64_t watermark = 0;
   {
     auto db = bytecask::DB::open(dir);
+    write_open_marker(db);
 
     make_durable(db);
     before = capture_baseline(db);
@@ -6216,6 +6343,7 @@ TEST_CASE("prove__empty_db__range_del__success_nosync", "[prove]") {
   std::uint64_t watermark = 0;
   {
     auto db = bytecask::DB::open(dir);
+    write_open_marker(db);
 
     make_durable(db);
     before = capture_baseline(db);
@@ -6259,6 +6387,7 @@ TEST_CASE("prove__empty_db__range_del__append_fails_nothing_written", "[prove]")
   bytecask::testing::EngineFingerprint fp;
   {
     auto db = bytecask::DB::open(dir);
+    write_open_marker(db);
 
     make_durable(db);
     before = capture_baseline(db);
@@ -6305,6 +6434,7 @@ TEST_CASE("prove__empty_db__range_del__append_fails_partial_write", "[prove]") {
   bytecask::testing::EngineFingerprint fp;
   {
     auto db = bytecask::DB::open(dir);
+    write_open_marker(db);
 
     make_durable(db);
     before = capture_baseline(db);
@@ -6352,6 +6482,7 @@ TEST_CASE("prove__empty_db__range_del__append_fails_after_full_write", "[prove]"
   bytecask::testing::EngineFingerprint fp;
   {
     auto db = bytecask::DB::open(dir);
+    write_open_marker(db);
 
     make_durable(db);
     before = capture_baseline(db);
@@ -6399,6 +6530,7 @@ TEST_CASE("prove__empty_db__range_del__commit_sync_fails", "[prove]") {
   bytecask::testing::EngineFingerprint fp;
   {
     auto db = bytecask::DB::open(dir);
+    write_open_marker(db);
 
     make_durable(db);
     before = capture_baseline(db);
@@ -6448,6 +6580,7 @@ TEST_CASE("prove__empty_db__range_del_then_put__success", "[prove]") {
   std::uint64_t watermark = 0;
   {
     auto db = bytecask::DB::open(dir);
+    write_open_marker(db);
 
     make_durable(db);
     before = capture_baseline(db);
@@ -6493,6 +6626,7 @@ TEST_CASE("prove__empty_db__range_del_then_put__success_nosync", "[prove]") {
   std::uint64_t watermark = 0;
   {
     auto db = bytecask::DB::open(dir);
+    write_open_marker(db);
 
     make_durable(db);
     before = capture_baseline(db);
@@ -6537,6 +6671,7 @@ TEST_CASE("prove__empty_db__range_del_then_put__append_fails_nothing_written", "
   bytecask::testing::EngineFingerprint fp;
   {
     auto db = bytecask::DB::open(dir);
+    write_open_marker(db);
 
     make_durable(db);
     before = capture_baseline(db);
@@ -6584,6 +6719,7 @@ TEST_CASE("prove__empty_db__range_del_then_put__append_fails_partial_write", "[p
   bytecask::testing::EngineFingerprint fp;
   {
     auto db = bytecask::DB::open(dir);
+    write_open_marker(db);
 
     make_durable(db);
     before = capture_baseline(db);
@@ -6632,6 +6768,7 @@ TEST_CASE("prove__empty_db__range_del_then_put__append_fails_after_full_write", 
   bytecask::testing::EngineFingerprint fp;
   {
     auto db = bytecask::DB::open(dir);
+    write_open_marker(db);
 
     make_durable(db);
     before = capture_baseline(db);
@@ -6680,6 +6817,7 @@ TEST_CASE("prove__empty_db__range_del_then_put__on_bulk_end_append", "[prove]") 
   bytecask::testing::EngineFingerprint fp;
   {
     auto db = bytecask::DB::open(dir);
+    write_open_marker(db);
 
     make_durable(db);
     before = capture_baseline(db);
@@ -6727,6 +6865,7 @@ TEST_CASE("prove__empty_db__range_del_then_put__commit_sync_fails", "[prove]") {
   bytecask::testing::EngineFingerprint fp;
   {
     auto db = bytecask::DB::open(dir);
+    write_open_marker(db);
 
     make_durable(db);
     before = capture_baseline(db);
@@ -6777,6 +6916,7 @@ TEST_CASE("prove__empty_db__put_then_range_del__success", "[prove]") {
   std::uint64_t watermark = 0;
   {
     auto db = bytecask::DB::open(dir);
+    write_open_marker(db);
 
     make_durable(db);
     before = capture_baseline(db);
@@ -6822,6 +6962,7 @@ TEST_CASE("prove__empty_db__put_then_range_del__success_nosync", "[prove]") {
   std::uint64_t watermark = 0;
   {
     auto db = bytecask::DB::open(dir);
+    write_open_marker(db);
 
     make_durable(db);
     before = capture_baseline(db);
@@ -6866,6 +7007,7 @@ TEST_CASE("prove__empty_db__put_then_range_del__append_fails_nothing_written", "
   bytecask::testing::EngineFingerprint fp;
   {
     auto db = bytecask::DB::open(dir);
+    write_open_marker(db);
 
     make_durable(db);
     before = capture_baseline(db);
@@ -6913,6 +7055,7 @@ TEST_CASE("prove__empty_db__put_then_range_del__append_fails_partial_write", "[p
   bytecask::testing::EngineFingerprint fp;
   {
     auto db = bytecask::DB::open(dir);
+    write_open_marker(db);
 
     make_durable(db);
     before = capture_baseline(db);
@@ -6961,6 +7104,7 @@ TEST_CASE("prove__empty_db__put_then_range_del__append_fails_after_full_write", 
   bytecask::testing::EngineFingerprint fp;
   {
     auto db = bytecask::DB::open(dir);
+    write_open_marker(db);
 
     make_durable(db);
     before = capture_baseline(db);
@@ -7009,6 +7153,7 @@ TEST_CASE("prove__empty_db__put_then_range_del__on_bulk_end_append", "[prove]") 
   bytecask::testing::EngineFingerprint fp;
   {
     auto db = bytecask::DB::open(dir);
+    write_open_marker(db);
 
     make_durable(db);
     before = capture_baseline(db);
@@ -7056,6 +7201,7 @@ TEST_CASE("prove__empty_db__put_then_range_del__commit_sync_fails", "[prove]") {
   bytecask::testing::EngineFingerprint fp;
   {
     auto db = bytecask::DB::open(dir);
+    write_open_marker(db);
 
     make_durable(db);
     before = capture_baseline(db);

@@ -283,7 +283,7 @@ class TestExtTransactionSafety:
 
     def test_result_holds_the_commit(self, tmp_path):
         db = ext.DB.open(str(tmp_path / "ext_txn_result"))
-        db[b"a"] = b"1"  # sequence 2: the leader's open took 1 for its change marker
+        db[b"a"] = b"1"  # sequence 2: its change marker took 1
 
         with db.transaction() as txn:
             txn[b"a"] = b"2"

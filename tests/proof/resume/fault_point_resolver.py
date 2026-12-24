@@ -14,11 +14,11 @@ _RESUME_FAULT_NAMES = {
     ResumeFailureClass.R1: "io_resume_truncate",
     ResumeFailureClass.R1_AFTER_CUT: "io_resume_truncate",
     ResumeFailureClass.R2: "io_resume_sync",
-    ResumeFailureClass.R3: "io_resume_file_creation",
+    ResumeFailureClass.R3: "io_dir_sync_open",
 }
 
 # CASCADE injects R2 then R3 sequentially.
-_CASCADE_FAULTS = ("io_resume_sync", "io_resume_file_creation")
+_CASCADE_FAULTS = ("io_resume_sync", "io_dir_sync_open")
 
 
 def resolve_resume_fault(

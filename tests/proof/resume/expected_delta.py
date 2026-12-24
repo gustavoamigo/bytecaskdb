@@ -20,7 +20,8 @@ class ResumeDelta:
     keys_present: Dict[str, str]
     # Keys that must be absent after all resume() calls complete.
     keys_absent: List[str]
-    # Did the fault-injected resume() throw? (False for SUCCESS.)
+    # Was a fault injected, in resume() or in the write after it, before the
+    # clean one? (False for SUCCESS and DOUBLE.)
     first_threw: bool
     # Keys published before the degrade, mapped to their value. The degraded
     # contract keeps them readable while resume() fails.
@@ -34,7 +35,7 @@ def resume_delta(degrade: DegradeShape, failure: ResumeFailureClass) -> ResumeDe
 
     degrade_H: k0 was committed before degradation; p0 was also committed
                (it triggered the rotation fault after the write succeeded).
-               The threshold leaves room for the open's ChangeMarker, so p0,
+               The threshold leaves room for the ChangeMarker, so p0,
                not k0, is the write that rotates.
                Both survive resume().
 
@@ -75,7 +76,7 @@ def resume_delta(degrade: DegradeShape, failure: ResumeFailureClass) -> ResumeDe
     degrade_F_batch: a 2-op batch committed (sync=false), so the active file
                holds BulkBegin, p0, p1, BulkEnd below the failure point; then
                k0's commit sync fails. All three keys survive. What this shape
-               is really for is the file's sequence bounds: the open's
+               is really for is the file's sequence bounds: the
                ChangeMarker (sequence 1) is sealed in a file of its own, so
                the active file starts with the batch markers' 2 and ends past
                their 5, and a resume() that did not collect them reported
@@ -84,6 +85,13 @@ def resume_delta(degrade: DegradeShape, failure: ResumeFailureClass) -> ResumeDe
                computes differently.
     """
     keys_published = {"k0": "v0"}
+    # R3 and CASCADE fail the write after a clean resume(), which must leave
+    # nothing: resume() leaves no active file, and the write cannot create it.
+    never_written = (
+        ["n0"]
+        if failure in (ResumeFailureClass.R3, ResumeFailureClass.CASCADE)
+        else []
+    )
     if degrade.degrade_via in (DegradeVia.H, DegradeVia.F, DegradeVia.G):
         keys_present = {"k0": "v0", "p0": "new0"}
         keys_absent: List[str] = []
@@ -106,4 +114,6 @@ def resume_delta(degrade: DegradeShape, failure: ResumeFailureClass) -> ResumeDe
         ResumeFailureClass.SUCCESS,
         ResumeFailureClass.DOUBLE,
     )
-    return ResumeDelta(keys_present, keys_absent, first_threw, keys_published)
+    return ResumeDelta(
+        keys_present, keys_absent + never_written, first_threw, keys_published
+    )

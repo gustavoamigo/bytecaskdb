@@ -21,6 +21,7 @@
 #include <string>
 #include <string_view>
 #include <thread>
+#include <utility>
 #include <vector>
 
 #include "fault_injector.h"
@@ -401,9 +402,12 @@ inline auto rotation_operation() -> Operation {
           }};
 }
 
-// The open's ChangeMarker shares the first file with the first write: sealed
-// on its own first, the setups below lay out their files as without it.
-inline void seal_open_marker(DB &db) { (void)db.create_manifest(); }
+// The first write's ChangeMarker shares its file: sealed on its own first,
+// the setups below lay out their files as without it.
+inline void seal_open_marker(DB &db) {
+  write_open_marker(db);
+  (void)db.create_manifest();
+}
 
 inline auto vacuum_operation() -> Operation {
   return {.name = "vacuum",
@@ -453,8 +457,9 @@ inline auto ingest_slices() -> IngestSlices {
   return slices;
 }
 
-inline auto ingest_operation() -> Operation {
-  const auto [first, second] = ingest_slices();
+inline auto ingest_operation(IngestSlices slices = ingest_slices())
+    -> Operation {
+  const auto [first, second] = std::move(slices);
 
   return {.name = "ingest",
           .opts = {.initial_mode = Mode::Follower},
@@ -640,6 +645,93 @@ inline auto promotion_failed_rotation_operation() -> Operation {
   op.name = "set_mode(Leader) whose rotation cannot create a file";
   op.opts.max_file_bytes = slice_bytes + 1;
   op.io_fault = failed_rotation_fault;
+  return op;
+}
+
+// The operations that find no active file, as after an open and after
+// resume(): each creates it before doing its own work, and a leader's first
+// write goes in behind its ChangeMarker. The setups come from resume()
+// rather than an open because the sweeps set up and run on one DB.
+// docs/bytecask_design.md, "The active file is created by the first write".
+inline void leave_no_active_file(DB &db) {
+  db.resume();
+  REQUIRE_FALSE(db.engine_state()->active_file_id);
+}
+
+inline auto first_write_operation() -> Operation {
+  auto op = put_operation();
+  op.name = "first write";
+  const auto before = std::make_shared<bytecask::ChangeMarker>();
+  op.setup = [before](DB &db) {
+    seed(db);
+    degrade(db, PostWriteMode::none);
+    leave_no_active_file(db);
+    *before = db.snapshot().marker();
+  };
+  // Whatever step failed, the write that follows is in a history of its own:
+  // CONTRACT.md, "A leader's first write starts a new history".
+  op.retry = [before, run = op.run](DB &db) {
+    REQUIRE(run(db));
+    REQUIRE(db.snapshot().marker() != *before);
+  };
+  return op;
+}
+
+// A follower whose first slice reached its file but failed its fdatasync.
+inline auto resumed_follower_setup(std::shared_ptr<OwnedEntries> first)
+    -> std::function<void(DB &)> {
+  return [first](DB &db) {
+    {
+      ScopedFaultInjector fi{"io_data_file_sync"};
+      REQUIRE_THROWS_AS(db.ingest(first->header, first->views()),
+                        std::system_error);
+    }
+    leave_no_active_file(db);
+    REQUIRE(db.durable_sequence() == first->entries.back().sequence);
+  };
+}
+
+inline auto first_ingest_operation() -> Operation {
+  const auto slices = ingest_slices();
+  auto op = ingest_operation(slices);
+  op.name = "first ingest";
+  op.setup = resumed_follower_setup(slices.first);
+  return op;
+}
+
+inline auto first_promotion_operation() -> Operation {
+  auto op = promotion_failed_append_operation();
+  op.name = "set_mode(Leader) with no active file";
+  op.setup = resumed_follower_setup(ingest_slices().first);
+  op.io_fault = {};
+  return op;
+}
+
+// The new file's name cannot be made durable.
+inline auto failed_first_file_fault() -> std::unique_ptr<ScopedFaultInjector> {
+  return std::make_unique<ScopedFaultInjector>("io_dir_sync_open");
+}
+
+inline auto first_write_failed_creation_operation() -> Operation {
+  auto op = first_write_operation();
+  op.name = "first write whose file cannot be created";
+  op.io_fault = failed_first_file_fault;
+  return op;
+}
+
+// One append carries the ChangeMarker and the write.
+inline auto first_write_failed_append_operation() -> Operation {
+  auto op = first_write_operation();
+  op.name = "first write whose append fails";
+  op.io_fault = failed_append_fault;
+  return op;
+}
+
+inline auto first_ingest_failed_creation_operation() -> Operation {
+  auto op = first_ingest_operation();
+  op.name = "first ingest whose file cannot be created";
+  op.io_fault = failed_first_file_fault;
+  promote_after_retry(op);
   return op;
 }
 

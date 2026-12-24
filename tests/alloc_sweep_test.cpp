@@ -856,6 +856,33 @@ TEST_CASE("alloc sweep: create_manifest whose fdatasync fails",
   alloc_sweep(manifest_failed_sync_operation());
 }
 
+TEST_CASE("alloc sweep: first write", "[alloc_sweep]") {
+  alloc_sweep(first_write_operation());
+}
+
+TEST_CASE("alloc sweep: first write whose file cannot be created",
+          "[alloc_sweep]") {
+  alloc_sweep(first_write_failed_creation_operation());
+}
+
+TEST_CASE("alloc sweep: first write whose append fails",
+          "[alloc_sweep]") {
+  alloc_sweep(first_write_failed_append_operation());
+}
+
+TEST_CASE("alloc sweep: first ingest", "[alloc_sweep]") {
+  alloc_sweep(first_ingest_operation());
+}
+
+TEST_CASE("alloc sweep: first ingest whose file cannot be created",
+          "[alloc_sweep]") {
+  alloc_sweep(first_ingest_failed_creation_operation());
+}
+
+TEST_CASE("alloc sweep: first promotion", "[alloc_sweep]") {
+  alloc_sweep(first_promotion_operation());
+}
+
 TEST_CASE("alloc sweep: resume after a failed sync", "[alloc_sweep]") {
   alloc_sweep(resume_unsynced_operation());
 }
