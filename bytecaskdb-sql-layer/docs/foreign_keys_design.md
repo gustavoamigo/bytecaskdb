@@ -36,13 +36,20 @@ without them stay readable):
   and `on_delete`: `NoAction`, `Restrict` or `Cascade`. `ON UPDATE` stays
   `NO ACTION` or `RESTRICT`; any other action, `SET NULL`, `SET DEFAULT`,
   `MATCH FULL` or `PARTIAL` and `DEFERRABLE` stay refused (0A000).
-- the id of a **hidden index** on the child columns, created with the
-  constraint in the same batch. It finds a parent's children with one range
-  probe, so a parent delete costs the same however large the child table
-  is. No statement names it: `DROP INDEX` can't reach it, the planner may
-  read it as any index. PostgreSQL makes no such index; Mattermost declares
-  its own on most keys, which this one duplicates (a cost in writes, not in
-  correctness).
+- the id of the **child index** that finds a parent's children with one
+  range probe, so a parent delete costs the same however large the child
+  table is. PostgreSQL makes no such index and scans the child table when
+  none exists. The key **reuses an index the table already has** when one
+  serves: a non-partial index of plain columns (no `lower(…)` part) whose
+  leading parts are the key's child columns, in any order. Mattermost and
+  Campfire declare one on most keys, so most keys add nothing to a write.
+  Only where none serves is a **hidden index** created with the constraint
+  in the same batch. No statement names a hidden index: `DROP INDEX` can't
+  reach it, and the planner may read it as any index.
+- `DROP INDEX` of an index a key reuses succeeds, as in PostgreSQL: the
+  drop creates the key's hidden index in its own batch, a backfill of the
+  child table bounded as `CREATE INDEX`'s is (`catalog_design.md`). An
+  index created after the key is not adopted: the hidden one stays.
 
 The in-memory catalog keeps the reverse map, parent table to the keys that
 reference it, built when a version is published.
@@ -87,7 +94,8 @@ change, so every plan, old or new, enforces every key.
   existing row is checked.
 - `DROP TABLE` of a table another table's key references is 2BP01, a
   self-reference excepted; dropping the child drops its keys.
-- `DROP INDEX` of a unique index a key references is 2BP01.
+- `DROP INDEX` of a unique index a key references is 2BP01. `DROP INDEX` of
+  the child index a key reuses is taken (*The catalog record*).
 - `ALTER TABLE … ADD CONSTRAINT … FOREIGN KEY` stays refused: it would
   check every existing row.
 
@@ -100,6 +108,9 @@ change, so every plan, old or new, enforces every key.
 - The transaction tests: a child insert racing its parent's delete, and a
   parent delete racing a child insert, each loser 40001 and no orphan
   committed.
+- Child index choice: a key over columns an index already leads with adds
+  no index; one without gets a hidden one; dropping the reused index
+  creates it, and parent deletes still find the children.
 - A reopen test: the keys and hidden indexes survive, and an old record
   without keys reads.
 
