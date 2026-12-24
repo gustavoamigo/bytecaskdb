@@ -361,7 +361,11 @@ auto DB::execute_group(std::span<Slot *> batch) -> std::size_t {
     file.append_entries(all_entries, io_offsets, scratch_bytes_);
   } catch (...) {
     auto ex = std::current_exception();
-    try { file.sync(); } catch (...) {}
+    // No fdatasync here. One that fails takes the error with it: Linux marks
+    // the pages it covered clean without writing them and reports that to
+    // this call alone, so the next flush, which syncs a waiting sync=true
+    // write, would succeed over pages the device never got and report that
+    // write durable (#955). resume() rewrites the file durably anyway.
     counters_.io_errors.fetch_add(1, std::memory_order_relaxed);
     // An append that failed partway leaves the chunks it wrote in the file,
     // unpublished: the next write must not be appended after them.

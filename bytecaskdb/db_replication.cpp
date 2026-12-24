@@ -47,8 +47,9 @@ void DB::append_promotion_marker(
         file.append_entry(marker.since_sequence, EntryType::ChangeMarker, {},
                           encode_marker_id(marker.id));
   } catch (...) {
+    // No fdatasync: a failed one would hide its error from the next
+    // (#955, see execute_group).
     const auto ex = std::current_exception();
-    try { file.sync(); } catch (...) {}
     counters_.io_errors.fetch_add(1, std::memory_order_relaxed);
     degrade_from(current, "set_mode(Leader) marker append IO error: call "
                           "resume() to recover.");
@@ -491,9 +492,10 @@ void DB::ingest(const ChangeHeader &header,
       try {
         file.append_entries(chunk, io_offsets, scratch_bytes_);
       } catch (...) {
+        // No fdatasync: a failed one would hide its error from the next
+        // (#955, see execute_group).
         auto ex = std::current_exception();
         counters_.io_errors.fetch_add(1, std::memory_order_relaxed);
-        try { file.sync(); } catch (...) {}
         degrade_from(current,
                      "ingest append IO error: call resume() to recover.");
         std::rethrow_exception(ex);

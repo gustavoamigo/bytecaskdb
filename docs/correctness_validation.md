@@ -1996,13 +1996,11 @@ With that budget the chained run catches `resume_trusts_page_cache.patch`:
 without `rewrite_durably`, `resume()` publishes and seals an entry whose pages
 a failed `fdatasync` left off the device, and `assert_hints_durable` rejects
 the hint written over them. It does not catch
-`truncate_lowers_end_after.patch` or `no_sync_before_degrade.patch`, and the
-chaos rig does not either. The first needs a failed `fdatasync` and then an
-eviction, which the page-cache model does not perform while the process runs;
-the second changes nothing `resume()` publishes, because `resume()` rewrites
-and syncs the tail before trusting it (#240). Both keep their
-`Expected: NOT caught` headers, and the `prove_resume` cell that fails
-`io_resume_truncate` after the cut lands remains the guard for the first.
+`truncate_lowers_end_after.patch`, and the chaos rig does not either: it needs
+a failed `fdatasync` and then an eviction, which the page-cache model does not
+perform while the process runs. It keeps its `Expected: NOT caught` header,
+and the `prove_resume` cell that fails `io_resume_truncate` after the cut
+lands remains its guard.
 
 **Limits.**
 
@@ -2829,7 +2827,6 @@ focuses the run with `Disable:`.
 | `vacuum_drops_before_durable`: vacuum drops records superseded by non-durable writes | #261 (#245) | caught in 2 of 5 runs of 10 min: rare |
 | `vacuum_drops_highest_tombstone`: vacuum drops the tombstone at the highest sequence open found | #949 | not run yet; the nightly found it once in 40 min under ASan: rare |
 | `hint_written_in_place`: hints written in place, not renamed | — | caught twice in ~45 min before #476, in 6 min after: rare |
-| `no_sync_before_degrade`: a failed append degrades without syncing | — | not caught: #240's rewrite in `resume()` covers it |
 | `truncate_lowers_end_after`: the logical end drops after `ftruncate`, not before | #248 (#236) | not caught: the stale end lasts one `resume()` retry; #248's `prove_resume` cell guards it |
 | `blind_split_leaks_on_read_error`: a blind leaf split allocates its halves before the separator read, so a read error leaks both | #652 | not caught: the check's release worker runs without LeakSanitizer; the nightly ASan isolation chaos run found it, and `blind tree: a read that fails during a write leaks no node` guards it |
 
@@ -2939,7 +2936,7 @@ A site whose break nothing has to catch says why instead.
 | `kd_put`: an overwrite replaced where its path found the key accounts for the displaced record's value size, as recovery does | `write paths: overwrites replaced where their path found the key keep the file stats recovery rebuilds` | `path_found_size_lost` | #754 |
 | `resume`: derives from the published state only once no writer preparing its paths still holds a head built on the failed write, waiting for it rather than failing | `resume: waits for a writer still holding a head built on the failed write` | `resume_ignores_head_holders` | #754 |
 | `execute_slots`: a failed append degrades | `*__group_append_fails` (`prove_group_commit`) | `append_failure_not_degraded` | BC-163 |
-| `execute_slots`: a failed append syncs what it can before it degrades | not needed: `resume()` rewrites and syncs the file before trusting it (#240) | `no_sync_before_degrade` (chaos, not caught) | — |
+| `execute_group`, `set_mode(Leader)`, `ingest`: a failed append degrades without an `fdatasync`, whose failure would leave a waiting `sync = true` write's pages clean and let the next flush report it durable | `a sync write is not reported durable when another writer's failed append consumed the fdatasync error covering it` | `failed_append_swallows_sync` | #955 |
 | `execute_slots`: a rotation behind a failed flush stays degraded | `pipeline: rotation behind a failed flush stays degraded` | `rotation_publishes_over_degrade` | #170 |
 | `execute_slots`: a sync write that appends nothing makes earlier unsynced writes durable | `apply_batch: an empty sync plan makes earlier unsynced writes …` | `sync_only_write_skips_sync` | #192 |
 | `degrade`: writes are refused by the flag, whether or not the degraded state can be built | `alloc sweep: set_mode(Leader) whose marker append fails` (and every other I/O sweep) | `degrade_does_not_refuse` | #583, #618 |
