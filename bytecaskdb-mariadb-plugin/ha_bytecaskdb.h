@@ -260,6 +260,8 @@ private:
   // Seeds autoinc counter on first open of a table with AUTO_INCREMENT.
   void seed_autoinc_counter_if_needed() const;
   void seed_cached_autoinc(uint64_t high_water) const;
+  // Raises the counter past the AUTO_INCREMENT value of the row just written.
+  void note_explicit_autoinc() const;
 
   uint32_t table_id_{0};
   uint16_t schema_version_{1};

@@ -278,6 +278,11 @@ After `savepoint_rollback(sp)`:
   those ops.
 - Subsequent commit produces the same engine state as if the
   rolled-back ops had never been buffered.
+- Savepoints set before `sp`, and `sp` itself, stay valid. Releasing or
+  re-setting one leaves every other valid.
+
+`savepoint_rollback` of a savepoint the transaction does not hold fails and
+changes nothing.
 
 ### P-INV-6 — OCC error mapping
 
@@ -366,6 +371,16 @@ that the commit after it writes nothing:
 | P-READ-8 | a duplicate check with `bytecaskdb_verify_checksums` off, on a damaged key |
 | P-READ-9 | CHECK TABLE's probe of an index entry (reported as corruption) |
 | P-READ-10 | the row count at startup (logged; startup goes on with the rows counted so far) |
+| P-READ-13 | a row met by a table scan |
+
+The others cover data that reads but is wrong. It is refused as well:
+
+| Proof | What is wrong |
+|---|---|
+| P-READ-11 | a catalog entry that cannot be decoded (logged by name; the plugin does not load) |
+| P-READ-12 | table metadata that could not be decoded again (not written) |
+| P-READ-14 | a row value shorter than the table's row |
+| P-READ-15 | an index entry whose row does not exist (an error to a scan, corruption to CHECK TABLE) |
 
 P-READ-7 also checks that the log names the cause, since the client only
 sees a generic error.

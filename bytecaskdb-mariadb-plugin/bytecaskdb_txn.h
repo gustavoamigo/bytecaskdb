@@ -295,7 +295,9 @@ public:
   void rollback(THD *thd, bool all);
 
   void savepoint_set(void *sv);
-  void savepoint_rollback(void *sv);
+  // False, with nothing rolled back, if sv names no savepoint of this
+  // transaction.
+  [[nodiscard]] bool savepoint_rollback(void *sv);
   void savepoint_release(void *sv);
 
   // Row count tracking — called by write_row/delete_row to record the
@@ -391,7 +393,10 @@ private:
     std::size_t ops_mark;
     RowCountDeltas row_count_deltas;
   };
-  std::vector<Savepoint> savepoints_;
+  // By id, which grows with each SAVEPOINT. Not a stack: setting a name again
+  // releases the old one and leaves those set after it valid.
+  std::map<uint32_t, Savepoint> savepoints_;
+  uint32_t next_savepoint_id_{0};
 
   bool registered_stmt_{false};
   bool registered_all_{false};

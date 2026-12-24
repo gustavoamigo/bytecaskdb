@@ -78,6 +78,8 @@ struct ColumnMeta {
   uint16_t field_length;
   uint8_t  is_nullable;
   uint16_t charset_id;
+
+  bool operator==(const ColumnMeta &) const = default;
 };
 
 struct IndexMeta {
@@ -85,6 +87,8 @@ struct IndexMeta {
   uint16_t key_parts;                     // user_defined_key_parts
   uint8_t  is_unique;                     // unique constraint flag
   std::vector<uint16_t> column_indexes;   // fieldnr for each key part
+
+  bool operator==(const IndexMeta &) const = default;
 };
 
 struct FKMeta {

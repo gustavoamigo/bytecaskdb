@@ -423,7 +423,9 @@ bool deserialize_table_meta(const uint8_t *data, std::size_t len,
   remaining = len - static_cast<std::size_t>(p - data);
   out.key_format = remaining >= 1 ? *p : kKeyFormatLengthPrefixedPk;
 
-  return true;
+  // Keys in a format this plugin does not know would be searched in the
+  // wrong order.
+  return out.key_format <= kKeyFormatCurrent;
 }
 
 } // namespace bytecaskdb

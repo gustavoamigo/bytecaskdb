@@ -119,3 +119,36 @@
   teardown:
     - SET GLOBAL bytecaskdb_bulk_copy_flush_bytes = DEFAULT
     - DROP DATABASE IF EXISTS ddl_bulk_u
+
+- name: Renaming a column alone is inplace, and with another change is not
+  setup:
+    - DROP DATABASE IF EXISTS ddl_rename
+    - CREATE DATABASE ddl_rename
+    - CREATE TABLE ddl_rename.t (id INT PRIMARY KEY, v INT) ENGINE=bytecaskdb
+    - INSERT INTO ddl_rename.t VALUES (1, 70000), (2, 80000)
+  steps:
+    - sql: ALTER TABLE ddl_rename.t RENAME COLUMN v TO w, ALGORITHM=INPLACE
+    - sql: ALTER TABLE ddl_rename.t CHANGE w x INT, ALGORITHM=INPLACE
+    - sql: ALTER TABLE ddl_rename.t CHANGE x y BIGINT, ALGORITHM=INPLACE
+      error: 1845
+    - sql: ALTER TABLE ddl_rename.t CHANGE x y BIGINT
+    - sql: SELECT * FROM ddl_rename.t ORDER BY id
+      expected: [[1, 70000], [2, 80000]]
+    - sql: ALTER TABLE ddl_rename.t RENAME COLUMN y TO z, ADD INDEX iz (z)
+    - sql: SELECT id FROM ddl_rename.t FORCE INDEX (iz) WHERE z = 80000
+      expected: [[2]]
+    - sql: CHECK TABLE ddl_rename.t
+      expected: [['ddl_rename.t', 'check', 'status', 'OK']]
+  teardown:
+    - DROP DATABASE IF EXISTS ddl_rename
+
+- name: DROP TABLE of a table that does not exist fails
+  setup:
+    - DROP DATABASE IF EXISTS ddl_missing
+    - CREATE DATABASE ddl_missing
+  steps:
+    - sql: DROP TABLE ddl_missing.t
+      error: 1051
+    - sql: DROP TABLE IF EXISTS ddl_missing.t
+  teardown:
+    - DROP DATABASE IF EXISTS ddl_missing

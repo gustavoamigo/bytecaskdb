@@ -4,12 +4,11 @@
 # test_backup.py — Functional tests for ByteCaskDB backup hooks.
 #
 # Tests the BACKUP STAGE START / BACKUP STAGE END protocol, the
-# backup_manifest.txt file, the restore-time manifest cleanup,
+# backup_manifest.txt file, the manifest check at startup,
 # and end-to-end backup + restore via script and mariabackup.
 
 import os
 import shutil
-import signal
 import subprocess
 import time
 import pytest
@@ -92,6 +91,7 @@ class _StandaloneMariaDB:
         self.plugin_dir = os.path.join(root, "bytecaskdb-mariadb-plugin", "build")
         self.port = port
         self.skip_grant_tables = skip_grant_tables
+        self._proc = None
 
     def init_and_start(self):
         os.makedirs(self.data_dir, exist_ok=True)
@@ -119,27 +119,24 @@ class _StandaloneMariaDB:
         ]
         if self.skip_grant_tables:
             cmd.append("--skip-grant-tables")
-        subprocess.Popen(
+        self._proc = subprocess.Popen(
             cmd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
         )
         self._wait_for_connection()
 
+    def kill(self):
+        """SIGKILL: a crash. Waits for the process, which holds the DB lock."""
+        self._proc.kill()
+        self._proc.wait()
+
     def stop(self):
-        if not os.path.exists(self.pid_file):
+        if self._proc is None:
             return
-        with open(self.pid_file) as f:
-            pid = int(f.read().strip())
+        self._proc.terminate()
         try:
-            os.kill(pid, signal.SIGTERM)
-        except ProcessLookupError:
-            return
-        for _ in range(30):
-            try:
-                os.kill(pid, 0)
-            except ProcessLookupError:
-                return
-            time.sleep(0.5)
-        os.kill(pid, signal.SIGKILL)
+            self._proc.wait(30)
+        except subprocess.TimeoutExpired:
+            self.kill()
 
     def restart_with_data(self, new_data_dir):
         """Stop, replace data directory, and restart."""
@@ -427,91 +424,114 @@ def test_script_backup_and_restore():
 
 
 # ---------------------------------------------------------------------------
-# Test 7 — Restore discards unlisted files
+# Test 7 — A manifest that does not match the directory stops the engine
 # ---------------------------------------------------------------------------
 
-def test_restore_discards_unlisted_files():
-    """On restore, .data/.hint files not in the manifest are moved to discarded/."""
-    root = _find_bytecask_root()
-    test_dir = os.path.join(root, ".mariadb_discard_test")
-    backup_dir = os.path.join(test_dir, "backup_bytecaskdb")
+_ENGINE_MISSING = 1286  # ER_UNKNOWN_STORAGE_ENGINE
 
-    server = _StandaloneMariaDB(root, test_dir, port=3311)
+
+def _query(server, sql):
+    conn = server.connect()
+    try:
+        with conn.cursor() as cur:
+            cur.execute(sql)
+            return cur.fetchall()
+    finally:
+        conn.close()
+
+
+def _assert_refused(server, *logged):
+    with pytest.raises(pymysql.err.MySQLError) as e:
+        _query(server, "SELECT id FROM bak.t")
+    assert e.value.args[0] == _ENGINE_MISSING
+    with open(server.log_file, errors="replace") as f:
+        log = f.read()
+    for text in logged:
+        assert text in log
+
+
+def _files(db_dir):
+    return {n: os.path.getsize(os.path.join(db_dir, n)) for n in os.listdir(db_dir)
+            if n.endswith((".data", ".hint"))}
+
+
+@pytest.fixture
+def server_with_row():
+    """A server whose table bak.t holds row 1, torn down after the test."""
+    root = _find_bytecask_root()
+    server = _StandaloneMariaDB(
+        root, os.path.join(root, ".mariadb_manifest_test"), port=3311)
     try:
         server.init_and_start()
-
-        # Insert data so sealed files exist.
-        conn = server.connect()
-        with conn.cursor() as cur:
-            cur.execute("CREATE DATABASE bak_discard")
-            cur.execute(
-                "CREATE TABLE bak_discard.t (id INT PRIMARY KEY) ENGINE=bytecaskdb"
-            )
-            cur.execute("INSERT INTO bak_discard.t VALUES (1)")
-        conn.close()
-
-        # Take a backup.
-        backup_conn = server.connect()
-        with backup_conn.cursor() as cur:
-            cur.execute("BACKUP STAGE START")
-
-        bcdb_dir = os.path.join(server.data_dir, "bytecaskdb")
-        manifest_path = os.path.join(bcdb_dir, "backup_manifest.txt")
-        file_lines, _ = _read_manifest(manifest_path)
-
-        # Copy the whole bytecaskdb/ directory (simulates mariabackup).
-        shutil.copytree(bcdb_dir, backup_dir)
-
-        with backup_conn.cursor() as cur:
-            cur.execute("BACKUP STAGE END")
-        backup_conn.close()
-
-        # Inject extra .data and .hint files NOT in the manifest.
-        extra_name = "999999.data"
-        with open(os.path.join(backup_dir, extra_name), "wb") as f:
-            f.write(b"fake data file for testing")
-
-        extra_hint = "999999.hint"
-        with open(os.path.join(backup_dir, extra_hint), "wb") as f:
-            f.write(b"fake hint file for testing")
-
-        assert extra_name not in file_lines
-        assert extra_hint not in file_lines
-
-        # Restore: replace bytecaskdb/ with backup + extras.
-        server.stop()
-        shutil.rmtree(bcdb_dir)
-        shutil.copytree(backup_dir, bcdb_dir)
-        server._start_daemon()
-
-        # Manifest consumed.
-        assert not os.path.exists(
-            os.path.join(bcdb_dir, "backup_manifest.txt")
-        )
-
-        # Extra files should be in discarded/.
-        discarded_dir = os.path.join(bcdb_dir, "discarded")
-        assert os.path.isdir(discarded_dir), \
-            "discarded/ directory should exist after filtering unlisted files"
-        discarded_files = set(os.listdir(discarded_dir))
-        assert extra_name in discarded_files, \
-            f"{extra_name} should be in discarded/"
-        assert extra_hint in discarded_files, \
-            f"{extra_hint} should be in discarded/"
-
-        # The extra files should NOT be in the main directory.
-        assert not os.path.exists(os.path.join(bcdb_dir, extra_name))
-        assert not os.path.exists(os.path.join(bcdb_dir, extra_hint))
-
-        # Data still intact.
-        conn = server.connect()
-        with conn.cursor() as cur:
-            cur.execute("SELECT id FROM bak_discard.t")
-            assert cur.fetchone()[0] == 1
-        conn.close()
-
+        for sql in ("CREATE DATABASE bak",
+                    "CREATE TABLE bak.t (id INT PRIMARY KEY) ENGINE=bytecaskdb",
+                    "INSERT INTO bak.t VALUES (1)"):
+            _query(server, sql)
+        yield server
     finally:
         server.cleanup()
+
+
+def test_crash_during_backup_loses_nothing(server_with_row):
+    """A server killed during a backup refuses its data until the manifest is
+    deleted, then opens it with the writes made since the backup began."""
+    server = server_with_row
+    db_dir = os.path.join(server.data_dir, "bytecaskdb")
+    manifest = os.path.join(db_dir, "backup_manifest.txt")
+    backup_conn = server.connect()
+    with backup_conn.cursor() as cur:
+        cur.execute("BACKUP STAGE START")
+    _query(server, "INSERT INTO bak.t VALUES (2)")
+    server.kill()
+    before = _files(db_dir)
+
+    server._start_daemon()
+    _assert_refused(server, "is not listed in backup_manifest.txt",
+                    "refusing to open")
+    assert _files(db_dir) == before
+    assert not os.path.exists(os.path.join(db_dir, "discarded"))
+
+    server.stop()
+    os.remove(manifest)
+    server._start_daemon()
+    assert _query(server, "SELECT id FROM bak.t ORDER BY id") == ((1,), (2,))
+
+
+@pytest.mark.parametrize("damage", ["empty", "cut", "file missing", "unreadable"])
+def test_bad_manifest_is_refused(server_with_row, damage):
+    """Taken as it stands, each of these would open with files left out."""
+    server = server_with_row
+    db_dir = os.path.join(server.data_dir, "bytecaskdb")
+    manifest = os.path.join(db_dir, "backup_manifest.txt")
+    server.stop()
+    names = sorted(_files(db_dir))
+    if damage == "unreadable":
+        os.mkdir(manifest)
+    else:
+        listed = {"empty": [], "cut": names[:-1],
+                  "file missing": names + ["data_x.data"]}[damage]
+        with open(manifest, "w") as f:
+            f.writelines(n + "\n" for n in listed)
+    before = _files(db_dir)
+
+    server._start_daemon()
+    _assert_refused(server, "backup_manifest.txt")
+    assert _files(db_dir) == before
+
+
+def test_backup_start_fails_when_the_manifest_cannot_be_written(server_with_row):
+    server = server_with_row
+    manifest = os.path.join(server.data_dir, "bytecaskdb", "backup_manifest.txt")
+    os.makedirs(os.path.join(manifest, "x"))
+    with pytest.raises(pymysql.err.MySQLError, match="backup failed"):
+        _query(server, "BACKUP STAGE START")
+    shutil.rmtree(manifest)
+    conn = server.connect()
+    with conn.cursor() as cur:
+        cur.execute("BACKUP STAGE START")
+        assert os.path.getsize(manifest) > 0
+        cur.execute("BACKUP STAGE END")
+    conn.close()
 
 
 # ---------------------------------------------------------------------------

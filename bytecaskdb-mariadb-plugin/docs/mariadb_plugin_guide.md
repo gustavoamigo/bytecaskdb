@@ -237,6 +237,16 @@ and handles all of this:
   that a secondary index names but that cannot be read is `HA_ERR_GENERIC`
   too, not `HA_ERR_KEY_NOT_FOUND`, so an UPDATE or DELETE does not skip it.
   CHECK TABLE reports an index entry it cannot read as corruption (#524).
+- **Failed scans** — an exception from the engine or from `decode_row` stops
+  at the handler entry point the server called (`read_failed`), which logs it
+  and returns `HA_ERR_GENERIC`. Past it, the exception would end the server.
+  `decode_row` throws on a value shorter than the row it should hold. An
+  index entry whose row does not exist is logged and is `HA_ERR_GENERIC`
+  too: the server takes `HA_ERR_KEY_NOT_FOUND` from a scan as its end, and
+  would return the rows before it as the whole result.
+- **CHECK TABLE** — reads and decodes every row, looks each up in every
+  secondary index, then compares each index's entry count with the row
+  count, which finds entries that name no row.
 - **Read-your-own-writes** — `get()` checks the buffer first, then the
   snapshot. `MergeIterator` merge-walks buffer + snapshot so scans also
   see buffered writes.
@@ -250,8 +260,11 @@ and handles all of this:
   the mark recorded when the statement was registered, and the row
   counters are restored to the checkpoint taken at the same time.
 - **Savepoints** — each `SAVEPOINT` records the op-log mark and a
-  row-counter checkpoint on a stack in `MariaDBTxn`; the server's
-  savepoint slot holds the stack index. `ROLLBACK TO` restores both.
+  row-counter checkpoint in `MariaDBTxn` under an id that only grows; the
+  server's savepoint slot holds the id. `ROLLBACK TO` restores both and
+  drops the savepoints with later ids. They are not a stack: when a name is
+  set again the server releases the old savepoint and keeps those set after
+  it. An id the transaction does not hold fails the `ROLLBACK TO`.
 
 The dual-structure buffer (`ops_` ordered log + `lookup_` sorted map) is
 the core of `bytecaskdb_txn.h`. `ops_` preserves causality for commit;
@@ -360,6 +373,28 @@ rebuilds two in-memory maps:
 
 - `s_name_to_id` — `"db\0table\0"` → `table_id`
 - `s_id_to_meta` — `table_id` → `TableMeta`
+
+An entry that cannot be decoded, because it is damaged or a newer plugin
+wrote it, is logged by table name and stops the plugin from loading. A
+table left out of the maps would read as absent: `DROP` would report success
+and leave its rows, and `CREATE` would write over its entry. A counting read
+that fails is only logged, since the row count feeds the optimizer alone.
+
+When the plugin does not load, MariaDB starts without it and every statement
+on its tables fails with error 1286. Load it with `--bytecaskdb=FORCE` to
+stop the server from starting instead.
+
+`open()` compares the columns and indexes in `TableMeta` with MariaDB's
+definition of the table and refuses with `HA_ERR_INCOMPATIBLE_DEFINITION` if
+they differ, since rows decoded by another definition give wrong values with
+no error.
+
+Only `DROP FOREIGN KEY` and a column rename are inplace `ALTER`s, together
+or alone. An `ALTER` that does anything else as well copies the table.
+
+`delete_table()` returns `HA_ERR_NO_SUCH_TABLE` for a table the catalog does
+not hold. The server asks every engine in turn to drop a table that has no
+`.frm`, and stops at the first that reports success.
 
 Protected by `s_catalog_mu` (a plain mutex; catalog mutations are DDL, rare).
 

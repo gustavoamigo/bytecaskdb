@@ -19,6 +19,7 @@
 #include <cassert>
 #include <cstring>
 #include <exception>
+#include <iterator>
 
 namespace bytecaskdb {
 
@@ -395,7 +396,7 @@ int MariaDBTxn::commit(THD * /*thd*/, bool all) {
     return 0;
   } catch (const std::exception &e) {
     abort_if_degraded(*db_, "commit");
-    fprintf(stderr, "[bytecaskdb] commit failed: %s\n", e.what());
+    sql_print_error("ByteCaskDB: commit failed: %s", e.what());
     revert_row_count_deltas();
     reset();
     return HA_ERR_INTERNAL_ERROR;
@@ -564,12 +565,14 @@ int MariaDBTxn::bulk_flush(bool sync) {
     bulk_seen_.clear();
     if (!committed) {
       // A snapshot-less plan cannot conflict; a false here is an engine fault.
+      sql_print_error("ByteCaskDB: bulk flush failed: the engine reported a "
+                      "conflict on a plan that cannot have one");
       return HA_ERR_INTERNAL_ERROR;
     }
     return 0;
   } catch (const std::exception &e) {
     abort_if_degraded(*db_, "bulk flush");
-    fprintf(stderr, "[bytecaskdb] bulk flush failed: %s\n", e.what());
+    sql_print_error("ByteCaskDB: bulk flush failed: %s", e.what());
     bulk_plan_ = bytecask::WritePlan{kPluginSizeLimits};
     bulk_bytes_ = 0;
     bulk_seen_.clear();
@@ -602,27 +605,31 @@ Probe MariaDBTxn::bulk_unique_prefix_exists(const uint8_t *prefix,
 // ---------------------------------------------------------------------------
 
 // The server hands each savepoint a hton-sized slot (savepoint_offset =
-// sizeof(uint32_t)); it holds an index into savepoints_, whose entry
-// records where the op log stood and what the row counters were.
+// sizeof(uint32_t)); it holds a key of savepoints_, whose entry records where
+// the op log stood and what the row counters were.
 
 void MariaDBTxn::savepoint_set(void *sv) {
-  savepoints_.push_back({ops_.size(), row_count_deltas_});
-  *static_cast<uint32_t *>(sv) = static_cast<uint32_t>(savepoints_.size() - 1);
+  const auto id = next_savepoint_id_++;
+  savepoints_.emplace(id, Savepoint{ops_.size(), row_count_deltas_});
+  *static_cast<uint32_t *>(sv) = id;
 }
 
-void MariaDBTxn::savepoint_rollback(void *sv) {
-  const auto idx = *static_cast<const uint32_t *>(sv);
-  if (idx >= savepoints_.size()) { return; }
-  const auto &sp = savepoints_[idx];
-  restore_row_count_deltas(sp.row_count_deltas);
-  truncate_ops(sp.ops_mark);
+bool MariaDBTxn::savepoint_rollback(void *sv) {
+  const auto it = savepoints_.find(*static_cast<const uint32_t *>(sv));
+  if (it == savepoints_.end()) {
+    sql_print_error("ByteCaskDB: rollback to a savepoint this transaction "
+                    "does not hold");
+    return false;
+  }
+  restore_row_count_deltas(it->second.row_count_deltas);
+  truncate_ops(it->second.ops_mark);
   // The savepoint itself survives ROLLBACK TO; later ones are gone.
-  savepoints_.resize(idx + 1);
+  savepoints_.erase(std::next(it), savepoints_.end());
+  return true;
 }
 
 void MariaDBTxn::savepoint_release(void *sv) {
-  const auto idx = *static_cast<const uint32_t *>(sv);
-  if (idx < savepoints_.size()) { savepoints_.resize(idx); }
+  savepoints_.erase(*static_cast<const uint32_t *>(sv));
 }
 
 namespace {

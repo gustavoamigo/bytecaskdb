@@ -89,7 +89,11 @@ BACKUP STAGE END;
 
 1. Stop MariaDB.
 2. Replace `datadir/bytecaskdb/` with the backup copy (which includes `backup_manifest.txt`).
-3. Start MariaDB. The plugin detects the manifest, moves any unlisted `.data`/`.hint` files to `discarded/`, deletes the manifest, and opens normally.
+3. Start MariaDB. The plugin checks the directory against the manifest, deletes the manifest, and opens normally.
+
+The plugin does not load if the directory holds a `.data` or `.hint` file the manifest does not list, or lacks a `.data` file it does. The error log names the files.
+
+**If the server stops during a backup**, the manifest is left in the live directory and the plugin does not load at the next start, because writes made since the backup began are in files the manifest does not list. Delete `backup_manifest.txt` and restart: nothing is lost. MariaDB itself starts without the plugin; load it with `--bytecaskdb=FORCE` to stop the server from starting instead.
 
 ### Method 2: mariabackup
 
@@ -122,9 +126,8 @@ systemctl stop mariadb
 mariabackup --copy-back --target-dir=/backup
 # or: rm -rf /var/lib/mysql && cp -r /backup /var/lib/mysql
 
-# 3. Start MariaDB. The plugin applies the manifest automatically:
-#    unlisted files are moved to bytecaskdb/discarded/, the manifest
-#    is deleted, and the database opens with only the sealed files.
+# 3. Start MariaDB. The plugin checks bytecaskdb/ against the manifest,
+#    deletes the manifest, and opens the database.
 systemctl start mariadb
 ```
 

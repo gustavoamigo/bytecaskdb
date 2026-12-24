@@ -207,23 +207,24 @@ The plugin registers two handlerton callbacks — `prepare_for_backup` (called a
 2. Removes `backup_manifest.txt` from the data directory.
 3. Decrements the vacuum pause counter. Resumes vacuum when counter reaches zero.
 
-**Restore-time manifest cleanup:**
+If the manifest cannot be written in full, `BACKUP STAGE START` fails, and no backup goes on with a short list.
 
-On startup, before `DB::open()`, the plugin checks for `backup_manifest.txt` in the data directory. If present:
+**Manifest check at startup:**
 
-1. Reads the allowed file list from the manifest.
-2. Moves any `.data`/`.hint` files NOT in the manifest to a `discarded/` subfolder.
-3. Deletes `backup_manifest.txt`.
+Before `DB::open()`, the plugin looks for `backup_manifest.txt` in the data directory. If it is there, the directory is either a restored backup or a live one whose server stopped during a backup.
 
-This enables **mariabackup compatibility** without mariabackup-side changes: mariabackup copies the entire directory (including the post-seal active file that may have torn entries), and the manifest-based cleanup removes that file before `DB::open()` sees it.
+1. Reads the file list. A manifest that cannot be read stops the plugin from loading.
+2. If the directory holds a `.data` or `.hint` file the manifest does not list, or lacks a `.data` file it does, logs each one and stops the plugin from loading. Nothing is moved or deleted. A missing `.hint` is fine: the engine rebuilds it.
+3. Otherwise deletes the manifest and opens.
 
-**Crash safety of the manifest file:**
+An unlisted file may be surplus that a restore copied, such as the active file of a directory copied whole, or it may hold every write committed since `BACKUP STAGE START` on a server that then crashed. Nothing in the directory tells the two apart, so the operator decides:
 
-The manifest must be deleted in exactly two places:
-- After `BACKUP STAGE END` — `end_backup()` removes it from the live data directory.
-- On startup (restore) — `bytecaskdb_init()` removes it after filtering files.
+- After a crash during a backup, delete `backup_manifest.txt`. Every file belongs to the database.
+- After a restore, move the files named in the log out of the directory. Copying only the files the manifest lists, as the README shows, avoids this.
 
-If neither fires (e.g. crash between `BACKUP STAGE START` and `END`), the manifest remains. On next startup the plugin sees it and runs the discard logic — but since no restore happened (the files are the originals), the manifest lists exactly the files present, nothing gets discarded, and the manifest is deleted. Safe no-op.
+A crash during a backup always needs this step, since the backup itself opens a new active file.
+
+The manifest is deleted by `end_backup()` and by the check above, nowhere else.
 
 ### Future: production version (binlog-coordinated, incremental)
 

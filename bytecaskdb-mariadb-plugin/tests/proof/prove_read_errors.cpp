@@ -227,8 +227,8 @@ TEST_CASE("P-READ-8: a duplicate check verifies checksums whatever the setting s
 
 TEST_CASE("P-READ-9: CHECK TABLE reports an index entry it cannot read as corrupt",
           "[proof][read_errors][check]") {
-  // The second entry: a table scan reads one key past the rows, the first
-  // index entry, and a scan's read failure is outside this check.
+  // The second entry: a table scan reads one key past the rows, which is the
+  // first, and would report the damage before the index is looked at.
   Damaged d(indexed_spec(/*unique=*/false), {{7, 70, 0}, {8, 80, 0}});
   d.damage_index_entry(1);
   CHECK(d.h.handler().check(nullptr, nullptr) == HA_ADMIN_CORRUPT);
@@ -243,4 +243,105 @@ TEST_CASE("P-READ-10: a row count that startup cannot finish is logged",
   CHECK(catalog_init(&d.h.db()));
   CHECK(logged({"counting the rows of table test/proof_t", "CRC"}));
   CHECK(d.h.row_counter() < 3);
+}
+
+TEST_CASE("P-READ-11: startup refuses a catalog entry it cannot decode",
+          "[proof][read_errors][catalog]") {
+  PluginTestHarness h{plain_spec()};
+  std::vector<std::vector<uint8_t>> keys;
+  for (auto name : {"test/newer", "test/cut", "test/keys"}) {
+    TableMeta meta{};
+    meta.table_id = 900 + static_cast<uint32_t>(keys.size());
+    meta.schema_version = 2;
+    meta.full_name = normalize_table_name(name);
+    REQUIRE(catalog_put_table_meta(&h.db(), meta, name));
+    keys.push_back(table_meta_key(name));
+  }
+  REQUIRE(catalog_init(&h.db()));
+
+  bytecask::Bytes value;
+  REQUIRE(h.db().get({}, as_view(keys[0]), value));
+  value[4] = std::byte{99};  // schema_version, as a newer plugin would write it
+  h.db().put({}, as_view(keys[0]), value);
+  REQUIRE(h.db().get({}, as_view(keys[1]), value));
+  value.resize(value.size() / 2);
+  h.db().put({}, as_view(keys[1]), value);
+  REQUIRE(h.db().get({}, as_view(keys[2]), value));
+  value.back() = std::byte{99};  // key_format
+  h.db().put({}, as_view(keys[2]), value);
+
+  g_stub_error_log.clear();
+  CHECK_FALSE(catalog_init(&h.db()));
+  CHECK(logged({"catalog entry of table test/newer cannot be decoded"}));
+  CHECK(logged({"catalog entry of table test/cut cannot be decoded"}));
+  CHECK(logged({"catalog entry of table test/keys cannot be decoded"}));
+}
+
+TEST_CASE("P-READ-12: metadata startup could not decode is not stored",
+          "[proof][read_errors][catalog]") {
+  PluginTestHarness h{plain_spec()};
+  TableMeta meta{};
+  meta.table_id = 900;
+  meta.schema_version = 99;
+  meta.full_name = normalize_table_name("test/bad");
+  g_stub_error_log.clear();
+  CHECK_FALSE(catalog_put_table_meta(&h.db(), meta, "test/bad"));
+  CHECK(logged({"metadata of table test/bad cannot be encoded"}));
+  CHECK_FALSE(h.db().contains_key({}, as_view(table_meta_key("test/bad"))));
+}
+
+TEST_CASE("P-READ-13: a scan that meets an unreadable row is an error",
+          "[proof][read_errors][scan]") {
+  Damaged d(plain_spec(), {{7, 70}, {8, 80}, {9, 90}});
+  d.damage_row({8, 80});
+  std::vector<uchar> buf(64, 0);
+  g_stub_error_log.clear();
+  int rc = d.h.handler().rnd_init(true);
+  while (rc == 0) rc = d.h.handler().rnd_next(buf.data());
+  (void)d.h.handler().rnd_end();
+  // Not HA_ERR_END_OF_FILE, and not an exception, which would end the server.
+  CHECK(rc == HA_ERR_GENERIC);
+  CHECK(logged({"table scan failed", "CRC"}));
+}
+
+TEST_CASE("P-READ-14: a stored row shorter than its table's is an error",
+          "[proof][read_errors][scan]") {
+  PluginTestHarness h{plain_spec()};
+  REQUIRE(h.insert_row({7, 70}) == 0);
+  REQUIRE(h.commit() == 0);
+  const auto key = h.pk_key({7, 70});
+  bytecask::Bytes value;
+  REQUIRE(h.db().get({}, as_view(key), value));
+  value.resize(value.size() - 1);
+  h.db().put({}, as_view(key), value);
+  REQUIRE(h.commit() == 0);  // the next statement reads what was just written
+
+  std::vector<uchar> buf(64, 0);
+  g_stub_error_log.clear();
+  int rc = h.handler().rnd_init(true);
+  if (rc == 0) rc = h.handler().rnd_next(buf.data());
+  (void)h.handler().rnd_end();
+  CHECK(rc == HA_ERR_GENERIC);
+  CHECK(logged({"shorter than the table's definition"}));
+  CHECK(h.handler().check(nullptr, nullptr) == HA_ADMIN_CORRUPT);
+}
+
+TEST_CASE("P-READ-15: an index entry whose row is gone is an error, not the end",
+          "[proof][read_errors][index][check]") {
+  PluginTestHarness h{indexed_spec(/*unique=*/false)};
+  REQUIRE(h.insert_row({7, 70, 0}) == 0);
+  REQUIRE(h.insert_row({8, 80, 0}) == 0);
+  REQUIRE(h.commit() == 0);
+  REQUIRE(h.handler().check(nullptr, nullptr) == HA_ADMIN_OK);
+  (void)h.db().del({}, as_view(h.pk_key({7, 70, 0})));
+  REQUIRE(h.commit() == 0);  // the next statement reads what was just deleted
+
+  std::vector<uchar> buf(64, 0);
+  REQUIRE(h.handler().index_init(1, true) == 0);
+  g_stub_error_log.clear();
+  // HA_ERR_KEY_NOT_FOUND would end the scan with row 8 unread.
+  CHECK(h.handler().index_first(buf.data()) == HA_ERR_GENERIC);
+  CHECK(logged({"names a row that does not exist"}));
+  (void)h.handler().index_end();
+  CHECK(h.handler().check(nullptr, nullptr) == HA_ADMIN_CORRUPT);
 }

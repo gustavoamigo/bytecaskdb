@@ -762,14 +762,14 @@ TEST_CASE_METHOD(MariaDBTxnFixture,
   REQUIRE(rows.load() == 3);
 
   SECTION("rollback to the inner savepoint") {
-    txn->savepoint_rollback(&sp2);
+    REQUIRE(txn->savepoint_rollback(&sp2));
     REQUIRE(rows.load() == 2);
     REQUIRE(txn->exists(k2.data(), k2.size()) == Probe::Present);
     REQUIRE(txn->exists(k3.data(), k3.size()) == Probe::Absent);
   }
 
   SECTION("rollback to the outer savepoint, then keep working") {
-    txn->savepoint_rollback(&sp1);
+    REQUIRE(txn->savepoint_rollback(&sp1));
     REQUIRE(rows.load() == 1);
     REQUIRE(txn->exists(k2.data(), k2.size()) == Probe::Absent);
 
@@ -778,7 +778,7 @@ TEST_CASE_METHOD(MariaDBTxnFixture,
     REQUIRE(rows.load() == 2);
 
     // The savepoint survives ROLLBACK TO and can be rolled back to again.
-    txn->savepoint_rollback(&sp1);
+    REQUIRE(txn->savepoint_rollback(&sp1));
     REQUIRE(rows.load() == 1);
     REQUIRE(txn->exists(k3.data(), k3.size()) == Probe::Absent);
   }
@@ -791,8 +791,45 @@ TEST_CASE_METHOD(MariaDBTxnFixture,
   }
 
   SECTION("full rollback after a savepoint rollback reverts everything") {
-    txn->savepoint_rollback(&sp2);
+    REQUIRE(txn->savepoint_rollback(&sp2));
     txn->rollback(&thd, true);
     REQUIRE(rows.load() == 0);
   }
+}
+
+TEST_CASE_METHOD(MariaDBTxnFixture,
+                 "MariaDBTxn savepoint set again leaves later ones valid",
+                 "[txn][savepoint]") {
+  // SAVEPOINT a; SAVEPOINT b; SAVEPOINT a: the server releases the first a and
+  // keeps b, whose rollback must still undo what came after it.
+  const auto v = make_value("x");
+  const auto k = [this](int i) { return make_key(("r:" + std::to_string(i)).c_str()); };
+  THD thd{};
+  auto txn = create_txn();
+  const auto put = [&](int i) {
+    const auto key = k(i);
+    txn->buffer_put(key.data(), key.size(), v.data(), v.size());
+  };
+  uint32_t a1 = 0, b = 0, a2 = 0;
+  put(1);
+  txn->savepoint_set(&a1);
+  put(2);
+  txn->savepoint_set(&b);
+  put(3);
+  txn->savepoint_release(&a1);
+  txn->savepoint_set(&a2);
+  put(4);
+
+  REQUIRE(txn->savepoint_rollback(&b));
+  for (int i = 1; i <= 4; ++i) {
+    const auto key = k(i);
+    CHECK(txn->exists(key.data(), key.size()) ==
+          (i <= 2 ? Probe::Present : Probe::Absent));
+  }
+
+  // a2 went with the rollback: naming it is an error and undoes nothing.
+  REQUIRE_FALSE(txn->savepoint_rollback(&a2));
+  const auto k2 = k(2);
+  CHECK(txn->exists(k2.data(), k2.size()) == Probe::Present);
+  REQUIRE(txn->commit(&thd, true) == 0);
 }

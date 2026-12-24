@@ -145,10 +145,15 @@ void decode_row(const RowPlan &plan, const uint8_t *value,
                 std::size_t value_len, uchar *buf) {
   using Kind = RowPlan::Kind;
 
-  if (value_len < kEnvelopeSize) {
-    std::memset(buf, 0, plan.reclength);
-    return;
-  }
+  // A value that ends before the row does is damage, or a row written under
+  // another definition of the table. Its missing columns are not zeros.
+  const auto require = [](bool held) {
+    if (!held) {
+      throw std::runtime_error(
+          "stored row is shorter than the table's definition");
+    }
+  };
+  require(value_len >= kEnvelopeSize);
 
   if (value[0] != kRowFormatV2) {
     throw std::runtime_error("unsupported row format version");
@@ -156,23 +161,24 @@ void decode_row(const RowPlan &plan, const uint8_t *value,
 
   const uint8_t *src = value + kEnvelopeSize;
   const uint8_t *end = value + value_len;
+  const auto left = [&] { return static_cast<std::size_t>(end - src); };
 
   // Zero the buffer first so uninitialized gaps are clean.
   std::memset(buf, 0, plan.reclength);
 
   // Null bitmap.
-  if (src + plan.null_bytes > end) return;
+  require(plan.null_bytes <= left());
   std::memcpy(buf, src, plan.null_bytes);
   src += plan.null_bytes;
 
   // Fields.
   for (const auto &c : plan.columns) {
     if (c.kind == Kind::kCompactChar) {
-      if (src + 2 > end) return;
+      require(left() >= 2);
       uint16_t actual_len = static_cast<uint16_t>(src[0]) |
                             (static_cast<uint16_t>(src[1]) << 8);
       src += 2;
-      if (src + actual_len > end) return;
+      require(actual_len <= left() && actual_len <= c.field_length);
       std::memcpy(buf + c.offset, src, actual_len);
       // Pad remainder with 0x20 (space).
       if (actual_len < c.field_length) {
@@ -181,7 +187,7 @@ void decode_row(const RowPlan &plan, const uint8_t *value,
       }
       src += actual_len;
     } else {
-      if (src + c.pack_length > end) return;
+      require(c.pack_length <= left());
       std::memcpy(buf + c.offset, src, c.pack_length);
       src += c.pack_length;
     }
@@ -191,8 +197,8 @@ void decode_row(const RowPlan &plan, const uint8_t *value,
   for (const auto &c : plan.columns) {
     if (c.kind != Kind::kBlob) continue;
     uint32_t blob_len = blob_length(buf + c.offset, c.blob_len_bytes);
-    const uchar *ptr = (src + blob_len <= end) ? src : nullptr;
-    std::memcpy(buf + c.offset + c.blob_len_bytes, &ptr, sizeof(ptr));
+    require(blob_len <= left());
+    std::memcpy(buf + c.offset + c.blob_len_bytes, &src, sizeof(src));
     src += blob_len;
   }
 }
