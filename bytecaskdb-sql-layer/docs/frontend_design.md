@@ -1071,6 +1071,10 @@ and `REVOKE` on tables and views (#653, its first step):
 and `DROP DOMAIN`, `DROP TYPE` and `DROP SEQUENCE [IF EXISTS]`. They are
 stored and granted on, with PostgreSQL's namespaces and errors. None is
 usable yet.
+
+**Enums**: `CREATE TYPE name AS ENUM ('label', …)` makes a type a column,
+a cast (`'O'::mood`, `'O'::public.mood`, `$1::mood`) and a parameter can
+have, dropped by `DROP TYPE` (`types_design.md`, *Enums*).
 - Refused (42601): a domain's `DEFAULT`, `NOT NULL`, `CHECK` and
   `COLLATE`, a column of a domain's type, a sequence's options,
   `nextval`, `currval`, `setval` and `SERIAL`, and every other form of
@@ -1120,12 +1124,13 @@ column `s.t.c`. A missing schema is 42P01 where a statement reads
 
 **Type names.** A type in a column definition, a cast, `CREATE DOMAIN`, a
 procedure's argument or a procedure's variable is named alone or qualified
-by `pg_catalog.` (`pg_catalog.int4`, as libpg_query spells `INTEGER`). No
-other schema holds a type the layer can use, so any other qualifier is
-refused as PostgreSQL 17 refuses it (`type_schema` in `sql/parser.cppm`,
-then the binder): `public.`, `information_schema.` and `pg_toast.`,
-schemas PostgreSQL always has, are 42704 `type "public.int4" does not
-exist`; a user schema's is 42704 `type "s.d" does not exist` (0A000 when
+by `pg_catalog.` (`pg_catalog.int4`, as libpg_query spells `INTEGER`),
+or an enum named by its schema (`types_design.md`, *Enums*). Any other qualifier is refused
+as PostgreSQL 17 refuses it (`type_schema` in `sql/parser.cppm`, then the
+binder): `information_schema.` and `pg_toast.`, schemas PostgreSQL always
+has, are 42704 `type "information_schema.int4" does not exist`; `public.`
+or a user schema's, the binder's as either can hold an enum, is 42704
+`type "public.int4" does not exist` when it names no enum (0A000 when
 `s.d` is a domain or shell type, which no column takes yet), and a schema
 that does not exist 3F000 `schema "foo" does not exist`, before an array's
 brackets are refused;
@@ -1136,7 +1141,8 @@ into a type (`integer`, `int`, `smallint`, `bigint`, `boolean`, `real`,
 `float`, `double`, `decimal`, `dec`, `character`), quoted or not, is 42704
 `type "pg_catalog.integer" does not exist`, as no type of pg_catalog has
 that name. A `CREATE PROCEDURE` argument's type is named without quotes
-(`type public.int4 does not exist`), as PostgreSQL names it there. A
+(`type public.int4 does not exist`), as PostgreSQL names it there; the
+binder, which resolves it, drops the quotes. A
 procedure's variable is checked at its call, as the rest of its
 declaration is (*Known differences*); an integer `FOR` loop's own
 variable, which libpg_query writes as `pg_catalog."integer"`, is `int4`.
@@ -2604,7 +2610,8 @@ internal error (XX000). Found while building it:
 | of a value to `VARCHAR(n)` or `CHAR(n)` | 42601, as a constant's is today | PG truncates and pads; open question 3 |
 | of a REAL or DOUBLE PRECISION to text | 42601, as a constant's is today (`cast_typed`, :1460) | the layer's float text is not `float8out`'s; open question 4 |
 | to `text[]`, `varchar[]` or any array | as today (*ARRAY[ARRAY[…]] and casts to text[]*) | not a type the layer has |
-| of a value to a domain or enum | as today | no such types |
+| of a value to a domain | as today | no such type |
+| of a text value computed per row to an enum | 0A000 | an enum's labels are the binder's; a literal or a `$n` cast to one is read as it (`types_design.md`, *Enums*) |
 
 **Naming.** A cast's column is named as PG 17's `FigureColname`: the
 operand's name when that name is strong (a column, a function other than

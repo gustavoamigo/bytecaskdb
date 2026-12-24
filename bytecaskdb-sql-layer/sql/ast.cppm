@@ -675,9 +675,11 @@ struct CreateDomain {
   std::int32_t pos{-1};
 };
 
-// CREATE TYPE name: a shell type, which nothing can use, as in PostgreSQL.
+// CREATE TYPE name: a shell type, which nothing can use, as in PostgreSQL;
+// or CREATE TYPE name AS ENUM (labels), an enum.
 struct CreateType {
   ObjectName type;
+  std::optional<std::vector<std::string>> labels;  // an enum's, in declared order
   std::int32_t pos{-1};
 };
 

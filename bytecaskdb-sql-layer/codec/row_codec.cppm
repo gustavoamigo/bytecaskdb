@@ -32,9 +32,11 @@ module;
 #include <cstdint>
 #include <cstring>
 #include <expected>
+#include <memory>
 #include <optional>
 #include <span>
 #include <stdexcept>
+#include <string>
 #include <utility>
 #include <vector>
 
@@ -103,8 +105,14 @@ enum class SqlKind : std::uint8_t {
   // layout (PhysType::Jsonb). Appended; a catalog that holds it is closed to
   // an earlier build, which reads the kind as an invalid type.
   Jsonb,
+  // A value of an enum type (CREATE TYPE … AS ENUM): its label's position in
+  // the type, from 0, so integer order is the declared order PostgreSQL
+  // compares in. The SqlType's `length` is the type's catalog id and its
+  // `enum_type` the labels. Appended; a catalog that holds it is closed to an
+  // earlier build.
+  Enum,
 };
-static_assert(static_cast<int>(SqlKind::Jsonb) == 19);
+static_assert(static_cast<int>(SqlKind::Enum) == 20);
 
 // NAMEDATALEN - 1: the most bytes a NAME holds.
 inline constexpr std::size_t kNameBytes = 63;
@@ -122,16 +130,30 @@ inline constexpr std::size_t kNameBytes = 63;
 // DECIMAL(p, s) is a scaled i64: p of at most 18 digits fits.
 inline constexpr std::uint8_t kMaxDecimalPrecision = 18;
 
+// An enum type's name and labels, in declared order: what reading a label
+// as its position, and writing a position as its label, need. Shared, never
+// changed: the catalog version that made it and every SqlType of the type
+// hold it, so a value's labels outlive the catalog it was bound against.
+struct EnumType {
+  std::string name;
+  std::vector<std::string> labels;
+};
+
 struct SqlType {
   SqlKind kind;
-  std::uint32_t length{0};    // VARCHAR(n), CHAR(n): n, in code points
+  std::uint32_t length{0};    // VARCHAR(n), CHAR(n): n, in code points; an Enum: its type's id
   std::uint8_t precision{0};  // DECIMAL(p, s): p, 1..18
   std::uint8_t scale{0};      // DECIMAL(p, s): s, 0..p
-  auto operator==(const SqlType&) const -> bool = default;
+  // An Enum's name and labels, which its catalog fills from its types; not
+  // part of its identity, which its id is. Null for every other kind.
+  std::shared_ptr<const EnumType> enum_type{};
+  auto operator==(const SqlType& o) const -> bool {
+    return kind == o.kind && length == o.length && precision == o.precision && scale == o.scale;
+  }
 };
 
 // The places after the point a type holds: a DECIMAL's scale, 0 for an integer.
-[[nodiscard]] constexpr auto decimal_scale(SqlType t) -> std::uint8_t { return t.kind == SqlKind::Decimal ? t.scale : std::uint8_t{0}; }
+[[nodiscard]] inline auto decimal_scale(SqlType t) -> std::uint8_t { return t.kind == SqlKind::Decimal ? t.scale : std::uint8_t{0}; }
 
 [[nodiscard]] auto phys_type(SqlType t) -> PhysType;
 // The bytes a column of this type takes in a row's fixed region: its
@@ -473,7 +495,8 @@ auto phys_type(SqlType t) -> PhysType {
     case SqlKind::TimestampTz:
     case SqlKind::Date:
     case SqlKind::Time:
-    case SqlKind::TimeTz: return PhysType::I64;
+    case SqlKind::TimeTz:
+    case SqlKind::Enum: return PhysType::I64;
     case SqlKind::Real:
     case SqlKind::Double: return PhysType::F64;
     case SqlKind::Boolean: return PhysType::Bool;
@@ -494,7 +517,8 @@ auto fixed_width(SqlType t) -> std::uint32_t {
     case SqlKind::SmallInt: return 2;
     case SqlKind::Integer:
     case SqlKind::Date:
-    case SqlKind::Real: return 4;
+    case SqlKind::Real:
+    case SqlKind::Enum: return 4;
     case SqlKind::Decimal: return t.precision <= 4 ? 2 : t.precision <= 9 ? 4 : 8;
     case SqlKind::BigInt:
     case SqlKind::Double:
@@ -516,7 +540,7 @@ auto fixed_width(SqlType t) -> std::uint32_t {
 auto key_part_of(SqlType t, bool nullable, bool desc) -> KeyPart {
   auto part = KeyPart{phys_type(t), nullable, desc};
   if (t.kind == SqlKind::SmallInt || t.kind == SqlKind::Integer || t.kind == SqlKind::Date ||
-      t.kind == SqlKind::Real) {
+      t.kind == SqlKind::Real || t.kind == SqlKind::Enum) {
     part.width = static_cast<std::uint8_t>(fixed_width(t));
   }
   return part;

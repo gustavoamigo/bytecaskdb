@@ -1954,9 +1954,10 @@ private:
       case SqlKind::Name: return "bc_jsonb_of_text(cx, " + x.value + ")";
       case SqlKind::Bytea: return "bc_jsonb_of_text(cx, bc_bytea_text(cx, " + x.value + "))";
       case SqlKind::Numeric: return "bc_jsonb_of_num(cx, " + x.value + ")";
-      case SqlKind::Char: break;
+      case SqlKind::Char:
+      case SqlKind::Enum: break;
     }
-    throw std::logic_error{"physical plan: to_jsonb of a CHAR(n)"};
+    throw std::logic_error{"physical plan: to_jsonb of a CHAR(n) or an enum"};
   }
 
   // jsonb's operators and functions of stage 4: strict calls guarded by
@@ -2130,7 +2131,8 @@ private:
       case SqlKind::Time:
       case SqlKind::TimeTz:
       case SqlKind::Timestamp:
-      case SqlKind::TimestampTz: throw std::logic_error{"physical plan: - or abs of other than an integer or a DECIMAL"};
+      case SqlKind::TimestampTz:
+      case SqlKind::Enum: throw std::logic_error{"physical plan: - or abs of other than an integer or a DECIMAL"};
     }
     // The operand is a local or a column read: evaluated once, and the
     // negation only where it is taken.
@@ -2160,6 +2162,8 @@ private:
       case SqlKind::Name: return "BC_TYPE_NAME";
       case SqlKind::TimeTz: return "BC_TYPE_TIMETZ";
       case SqlKind::Jsonb: return "BC_TYPE_JSONB";
+      // An enum's labels are the binder's: no plan converts one.
+      case SqlKind::Enum: break;
     }
     throw std::logic_error{"physical plan: an unknown SQL type"};
   }

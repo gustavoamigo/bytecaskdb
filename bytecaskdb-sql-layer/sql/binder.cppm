@@ -243,12 +243,51 @@ auto type_name(PhysType t) -> std::string {
   return "?";
 }
 
+// The catalog of the bind in progress, which a type name that is no
+// built-in type's is looked up in (an enum's). Set by TypeScope for the
+// span of one bind entry point, on its stack, and restored when it returns:
+// a constant folded anywhere in the statement resolves its cast's type
+// without the catalog passed down to every folding function.
+#pragma clang diagnostic push
+#pragma clang diagnostic ignored "-Wexit-time-destructors"
+// TLS: scratch — a pointer to the catalog of the bind running on this
+// thread, never read once that bind returns (TypeScope restores it).
+thread_local const Catalog* bind_types = nullptr;
+#pragma clang diagnostic pop
+
+class TypeScope {
+public:
+  explicit TypeScope(const Catalog& cat) noexcept : prev_{bind_types} { bind_types = &cat; }
+  TypeScope(const TypeScope&) = delete;
+  TypeScope& operator=(const TypeScope&) = delete;
+  ~TypeScope() { bind_types = prev_; }
+
+private:
+  const Catalog* prev_;
+};
+
+// An enum named `c` in the catalog of the bind in progress, unqualified in
+// public: its type, its labels with it. A modifier is PostgreSQL's 42601.
+auto enum_type_of(const ast::ColumnDefAst& c) -> std::optional<SqlType> {
+  if (bind_types == nullptr) return std::nullopt;
+  auto schema = schema_id(c.type_schema, *bind_types);
+  if (!schema) return std::nullopt;
+  const auto* t = bind_types->type(QualifiedName{*schema, c.type});
+  if (t == nullptr || t->kind != TypeObject::Kind::Enum) return std::nullopt;
+  if (!c.typmods.empty()) throw SqlError{"type modifier is not allowed for type \"" + c.type + "\"", c.pos};
+  return t->as_column_type();
+}
+
 // SQL type names as libpg_query canonicalises them, onto the stage-1 types of
-// docs/types_design.md.
+// docs/types_design.md, and the enums of the catalog being bound against.
 auto sql_type(const ast::ColumnDefAst& c) -> SqlType {
-  // A user schema's type: none is usable, so only whether the schema exists
-  // is left to tell, which bind's caller does (ast::QualifiedTypeName).
-  if (!c.type_schema.empty()) throw ast::QualifiedTypeName{c.type_schema, c.type, c.pos};
+  // A user schema's type: an enum, or none usable, when only whether the
+  // schema exists is left to tell, which bind's caller does
+  // (ast::QualifiedTypeName).
+  if (!c.type_schema.empty()) {
+    if (auto e = enum_type_of(c)) return *e;
+    throw ast::QualifiedTypeName{c.type_schema, c.type, c.pos};
+  }
   auto no_mods = [&](SqlKind k) {
     if (!c.typmods.empty()) throw SqlError{"type " + c.type + " takes no modifier", c.pos};
     return SqlType{k};
@@ -315,6 +354,7 @@ auto sql_type(const ast::ColumnDefAst& c) -> SqlType {
     if (!sql_type_valid(t)) throw SqlError{"length for type char must be at least 1", c.pos};
     return t;
   }
+  if (auto e = enum_type_of(c)) return *e;
   throw SqlError{"type " + c.type + " is not supported", c.pos};
 }
 
@@ -470,6 +510,15 @@ auto fold_default(const ast::Literal& l, SqlType t, std::string_view column) -> 
     case SqlKind::Time:
     case SqlKind::TimeTz:
       throw SqlError{"a DEFAULT for type " + sql_type_name(t) + " is not supported yet", l.pos};
+    case SqlKind::Enum: {
+      // A label, read as enum_in reads it (22P02 for one the type lacks).
+      if (l.kind != K::String) bad();
+      try {
+        return from_text(l.text, t, true);
+      } catch (const TextError& e) {
+        throw SqlError{e.what(), l.pos, known_sqlstate(e.sqlstate()).value_or(kInvalidTextRepresentation)};
+      }
+    }
   }
   bad();
 }
@@ -479,7 +528,9 @@ auto fold_default(const ast::Literal& l, SqlType t, std::string_view column) -> 
 // on assignment; no other pair meets.
 // jsonb is a class of its own: PostgreSQL puts it in category U, and it
 // meets no other type but text in a cast and a string column on assignment.
-enum class TypeClass { Number, Temporal, Boolean, String, Bytea, Jsonb };
+// An enum is a class of its own too: it meets only its own type, and a
+// string in a cast or on assignment to a string column.
+enum class TypeClass { Number, Temporal, Boolean, String, Bytea, Jsonb, Enum };
 
 constexpr auto type_class(SqlKind k) -> TypeClass {
   switch (k) {
@@ -502,6 +553,7 @@ constexpr auto type_class(SqlKind k) -> TypeClass {
     case SqlKind::Name: return TypeClass::String;
     case SqlKind::Bytea: return TypeClass::Bytea;
     case SqlKind::Jsonb: return TypeClass::Jsonb;
+    case SqlKind::Enum: return TypeClass::Enum;
   }
   std::unreachable();
 }
@@ -515,6 +567,14 @@ auto type_refusal(SqlKind from, SqlKind to, bool assignment) -> std::optional<Sq
   auto b = type_class(to);
   if (a == b || (assignment && b == TypeClass::String)) return std::nullopt;
   return assignment ? kDatatypeMismatch : kUndefinedFunction;
+}
+
+// type_refusal of two types, which two enums of different types are too.
+auto type_refusal(const SqlType& from, const SqlType& to, bool assignment) -> std::optional<SqlState> {
+  if (from.kind == SqlKind::Enum && to.kind == SqlKind::Enum && from.length != to.length) {
+    return assignment ? kDatatypeMismatch : kUndefinedFunction;
+  }
+  return type_refusal(from.kind, to.kind, assignment);
 }
 
 // PostgreSQL's 42804 for a value of type `from` assigned to a column of
@@ -586,7 +646,8 @@ auto pg_type_name(SqlType t) -> std::string {
     case SqlKind::Name:
     case SqlKind::Bytea:
     case SqlKind::Jsonb:
-    case SqlKind::Date: return sql_type_name(t);
+    case SqlKind::Date:
+    case SqlKind::Enum: return sql_type_name(t);
   }
   return sql_type_name(t);
 }
@@ -617,8 +678,9 @@ auto clock_words(const ast::Expr& e) -> std::string {
 // being a usable type yet (docs/catalog_design.md, *A type name is resolved
 // whole*).
 auto qualified_type_error(const ast::QualifiedTypeName& e, const Catalog& cat) -> SqlError {
-  if (cat.schema(e.schema()) == nullptr) return e;
-  const auto* t = cat.type(QualifiedName{cat.schema(e.schema())->id, e.name()});
+  auto schema = schema_id(e.schema(), cat);
+  if (!schema) return e;
+  const auto* t = cat.type(QualifiedName{*schema, e.name()});
   if (t != nullptr) return SqlError{"type " + e.schema() + "." + e.name() + " is not supported", e.pos(), kFeatureNotSupported};
   return SqlError{"type \"" + e.schema() + "." + e.name() + "\" does not exist", e.pos(), kUndefinedObject};
 }
@@ -1266,6 +1328,10 @@ auto order(const Constant& x, const Constant& y, ast::ValueCompare op, std::int3
   if (x.type.kind == SqlKind::Boolean && y.type.kind == SqlKind::Boolean) {
     return sign(std::get<bool>(x.value) ? 1 : 0, std::get<bool>(y.value) ? 1 : 0);
   }
+  // Two of one enum: by position, the declared order.
+  if (x.type.kind == SqlKind::Enum && x.type == y.type) {
+    return sign(std::get<std::int64_t>(x.value), std::get<std::int64_t>(y.value));
+  }
   if (type_class(x.type.kind) == TypeClass::Temporal && type_class(y.type.kind) == TypeClass::Temporal) {
     // PostgreSQL compares a date or a timestamp with a timestamptz as
     // timestamptz, and a time with a time with time zone as the latter; a
@@ -1304,7 +1370,7 @@ auto jsonb_order(const Constant& x, const Constant& y) -> int {
 // takes the other side's type; two compare as text; two jsonb by their sort
 // keys.
 auto compare_constants(Constant x, Constant y, ast::ValueCompare op, std::int32_t pos) -> Constant {
-  if (!x.unknown && !y.unknown && type_class(x.type.kind) != type_class(y.type.kind)) {
+  if (!x.unknown && !y.unknown && type_refusal(x.type, y.type, false)) {
     throw SqlError{"operator does not exist: " + pg_type_name(x.type) + " " + std::string{value_op_text(op)} + " " +
                        pg_type_name(y.type),
                    pos, kUndefinedFunction};
@@ -2686,7 +2752,7 @@ auto coerce_value(const Constant& k, const Column& c, bool assigned, std::string
     }
     return d;
   }
-  if (auto refusal = type_refusal(k.type.kind, c.sql.kind, assigned)) {
+  if (auto refusal = type_refusal(k.type, c.sql, assigned)) {
     if (assigned) throw assignment_mismatch(c.name, pg_type_name(c.sql), pg_type_name(k.type), k.pos);
     throw SqlError{"operator does not exist: " + pg_type_name(c.sql) + " " + std::string{op} + " " + pg_type_name(k.type),
                    k.pos, *refusal};
@@ -2803,7 +2869,8 @@ auto coerce_value(const Constant& k, const Column& c, bool assigned, std::string
     case SqlKind::Time:
     case SqlKind::TimeTz:
     case SqlKind::Numeric:
-    case SqlKind::Jsonb: break;  // refused by type_refusal
+    case SqlKind::Jsonb:
+    case SqlKind::Enum: break;  // refused by type_refusal
   }
   throw SqlError{"expression not supported", k.pos};
 }
@@ -4173,7 +4240,8 @@ public:
       case SqlKind::Time:
       case SqlKind::TimeTz:
       case SqlKind::Numeric:
-      case SqlKind::Jsonb: break;
+      case SqlKind::Jsonb:
+      case SqlKind::Enum: break;
     }
     return 0;
   }
@@ -4587,9 +4655,7 @@ public:
       return v;
     }
     if (kind == CastKind::Relabel && v.type == to) return v;
-    auto out = logical::expr(logical::Expr::Kind::Cast, to);
-    out.args.push_back(std::move(v));
-    return strict_null(std::move(out));
+    return cast_node(std::move(v), to);
   }
 
   auto arithmetic_value(const ast::Expr& e, const Resolve& resolve) -> logical::Expr {
@@ -5024,7 +5090,7 @@ public:
     // any other pair is its answer to a different statement, so 42601.
     auto clash = [&] {
       if (!p.first || p.first->use != Use::Compared || use != Use::Compared) return kSyntaxError;
-      return type_refusal(p.first->col->sql.kind, col.sql.kind, false).value_or(kSyntaxError);
+      return type_refusal(p.first->col->sql, col.sql, false).value_or(kSyntaxError);
     };
     if (p.first && (p.first->phys != t || compared_type(p.first->col->sql).identity != compared_type(col.sql).identity)) {
       if (auto e = inconsistent_param(n, p, pos, col, bare)) throw std::move(*e);
@@ -5100,7 +5166,7 @@ public:
   [[noreturn]] static void fixed_misfit(std::uint32_t n, SqlType fixed, const Column& col, Use use, std::int32_t pos) {
     auto param = "parameter $" + std::to_string(n + 1) + " of type " + sql_type_name(fixed);
     auto assigned = use == Use::Assigned;
-    auto refusal = type_refusal(fixed.kind, col.sql.kind, assigned);
+    auto refusal = type_refusal(fixed, col.sql, assigned);
     if (refusal && assigned) throw assignment_mismatch(col.name, sql_type_name(col.sql), sql_type_name(fixed), pos);
     auto with = (assigned ? " assigned to " : " used with ") + col.name + " (" + sql_type_name(col.sql) + ")";
     if (refusal) throw SqlError{param + " cannot be" + with, pos, *refusal};
@@ -5142,7 +5208,8 @@ public:
       case SqlKind::Timestamp:
       case SqlKind::TimestampTz:
       case SqlKind::Date:
-      case SqlKind::TimeTz: return {!sum, kUndefinedFunction};
+      case SqlKind::TimeTz:
+      case SqlKind::Enum: return {!sum, kUndefinedFunction};  // an enum's MIN and MAX by position
       case SqlKind::Time: return {!sum, kSyntaxError};
       case SqlKind::Numeric: return {false, kFeatureNotSupported};  // a column's text: refuse_numeric
       case SqlKind::Jsonb: return {false, kUndefinedFunction};       // PostgreSQL has no SUM, AVG, MIN or MAX of jsonb
@@ -5253,7 +5320,8 @@ public:
       case SqlKind::Time:
       case SqlKind::TimeTz:
       case SqlKind::Numeric:
-      case SqlKind::Jsonb: return t;
+      case SqlKind::Jsonb:
+      case SqlKind::Enum: return t;
     }
     std::unreachable();
   }
@@ -5442,7 +5510,7 @@ public:
     if (uncompared(from.kind) || uncompared(to.kind) || from.kind == SqlKind::Jsonb || to.kind == SqlKind::Jsonb) {
       if (from.kind == to.kind) return v;  // its text or its jsonb value, as it is stored
       if (from.kind == SqlKind::Jsonb && type_class(to.kind) == TypeClass::String) return cast_node(std::move(v), text_for(to));
-      if (type_refusal(from.kind, to.kind, true)) throw assignment_mismatch(c.name, pg_type_name(to), pg_type_name(from), pos);
+      if (type_refusal(from, to, true)) throw assignment_mismatch(c.name, pg_type_name(to), pg_type_name(from), pos);
       refuse_numeric(value_into(), pos);
     }
     if (is_integer(from) && is_integer(to)) return v;
@@ -5458,10 +5526,23 @@ public:
       if (is_float(from)) not_supported(value_into(), pos);  // its text is not float8out's yet
       return cast_node(std::move(v), text_for(to));
     }
-    if (type_refusal(from.kind, to.kind, true) || cast_kind(from, to) == CastKind::None) {
+    if (type_refusal(from, to, true) || cast_kind(from, to) == CastKind::None) {
       throw assignment_mismatch(c.name, pg_type_name(to), pg_type_name(from), pos);
     }
     return cast_node(std::move(v), to);
+  }
+
+  // An enum's label per row, as a value of string type `to`: one WHEN per
+  // label, so a NULL is no label's and the CASE's NULL.
+  auto enum_label_value(const logical::Expr& v, SqlType to) -> logical::Expr {
+    auto out = logical::expr(logical::Expr::Kind::Case, to);
+    const auto& labels = v.type.enum_type->labels;
+    for (std::size_t i = 0; i < labels.size(); ++i) {
+      out.args.push_back(logical::compare(logical::Op::Eq, v, logical::constant(static_cast<std::int64_t>(i), v.type)));
+      out.args.push_back(fixed(bytes_of(labels[i]), to));
+    }
+    if (labels.empty()) return fixed(std::monostate{}, to);
+    return out;
   }
 
   // The type a value's text is assigned to string column `to` through: a
@@ -5471,8 +5552,12 @@ public:
     return to.kind == SqlKind::Name ? SqlType{SqlKind::Name} : SqlType{SqlKind::Text};
   }
 
-  // v cast to `to` by C1's cast, a node of its own.
+  // v cast to `to` by C1's cast, a node of its own. An enum's text is its
+  // label, which only the binder knows: CASE v WHEN 0 THEN 'first' … END.
+  // A string computed per row read as an enum is not built (0A000).
   auto cast_node(logical::Expr v, SqlType to) -> logical::Expr {
+    if (v.type.kind == SqlKind::Enum && is_string(to)) return enum_label_value(std::move(v), to);
+    if (to.kind == SqlKind::Enum) not_supported("a cast to " + pg_type_name(to) + " of a value computed per row", -1);
     auto out = logical::expr(logical::Expr::Kind::Cast, to);
     out.args.push_back(std::move(v));
     return strict_null(std::move(out));
@@ -5981,7 +6066,7 @@ public:
   // the caller's to refuse.
   static void no_operator(SqlType a, std::string_view written, SqlType b, std::int32_t pos) {
     auto time = [](SqlType t) { return t.kind == SqlKind::Time || t.kind == SqlKind::TimeTz; };
-    if (type_class(a.kind) == type_class(b.kind) && time(a) == time(b)) return;
+    if (!type_refusal(a, b, false) && time(a) == time(b)) return;
     throw SqlError{"operator does not exist: " + pg_type_name(a) + " " + std::string{written} + " " + pg_type_name(b), pos,
                    kUndefinedFunction};
   }
@@ -8972,6 +9057,7 @@ void to_frame(logical::Expr& e, const Table& frame, std::uint32_t first) {
 
 auto bind_procedure_expr(const std::string& text, const Table& frame, const Catalog& cat, std::uint32_t first_constant,
                          ProcedureConstants& constants, const Column* target) -> logical::Expr {
+  TypeScope types{cat};
   Binder b{cat, 0};
   auto e = b.frame_value(frame, text, target);
   if (!b.take_clocks().empty() || !b.take_subqueries().empty()) not_yet("this expression in a procedure", -1);
@@ -9028,8 +9114,10 @@ auto declared_type(const std::string& text, const Catalog& cat) -> SqlType {
   c.type = q->targets[0].cast_type;
   c.typmods = q->targets[0].cast_typmods;
   c.type_schema = q->targets[0].cast_schema;
+  TypeScope types{cat};
   try {
     auto t = sql_type(c);
+    if (t.kind == SqlKind::Enum) not_supported("a PL/pgSQL variable of an enum type", -1);
     if (t.kind == SqlKind::Jsonb) not_supported("a PL/pgSQL variable of type jsonb", -1);
     return t;
   } catch (const ast::QualifiedTypeName& e) {
@@ -9254,7 +9342,7 @@ auto conflict_update(Binder& b, const Table& t, const std::vector<ast::Assignmen
     if (e.kind == ast::Expr::Kind::Column && e.table == kExcluded) {
       const auto* x = excluded_column(e);
       if (x->sql != c->sql && !(is_integer(x->sql) && is_integer(c->sql))) {
-        if (auto state = type_refusal(x->sql.kind, c->sql.kind, true)) {
+        if (auto state = type_refusal(x->sql, c->sql, true)) {
           throw SqlError{"column \"" + c->name + "\" is of type " + pg_type_name(c->sql) + " but expression is of type " +
                              pg_type_name(x->sql),
                          e.pos, *state}
@@ -9345,6 +9433,7 @@ auto bind_statement(const ast::Statement& stmt, const Catalog& cat, std::span<co
 }  // namespace
 
 auto bind(const ast::Statement& stmt, const Catalog& cat, std::span<const SqlType> fixed_params) -> Bound {
+  TypeScope types{cat};
   try {
     return bind_statement(stmt, cat, fixed_params);
   } catch (const ast::QualifiedTypeName& e) {
@@ -9448,7 +9537,16 @@ auto bind_statement(const ast::Statement& stmt, const Catalog& cat, std::span<co
             auto mode = a.mode == ast::ProcedureArgAst::Mode::In      ? ProcedureArg::Mode::In
                         : a.mode == ast::ProcedureArgAst::Mode::InOut ? ProcedureArg::Mode::InOut
                                                                       : ProcedureArg::Mode::Out;
-            auto t = sql_type(a.def);
+            auto t = [&] {
+              try {
+                return sql_type(a.def);
+              } catch (const ast::QualifiedTypeName& e) {
+                // PostgreSQL 17 names a missing argument type without quotes.
+                auto error = qualified_type_error(e, cat);
+                if (error.sqlstate() != kUndefinedObject.view()) throw error;
+                throw SqlError{"type " + e.schema() + "." + e.name() + " does not exist", e.pos(), kUndefinedObject};
+              }
+            }();
             // Only table records hold a jsonb (docs/jsonb_design.md, *Type names, columns and the type classes*).
             if (t.kind == SqlKind::Jsonb) not_supported("a procedure argument of type jsonb", a.def.pos);
             out.args.push_back({mode, a.def.name, t});
@@ -9479,7 +9577,7 @@ auto bind_statement(const ast::Statement& stmt, const Catalog& cat, std::span<co
           if (base.kind == SqlKind::Jsonb) not_supported("a domain over jsonb", s.base.pos);
           return {Ddl{CreateDomainDdl{std::move(name), base}}, s.pos};
         } else if constexpr (std::is_same_v<T, ast::CreateType>) {
-          return {Ddl{CreateTypeDdl{created_name(s.type, false, cat, s.pos)}}, s.pos};
+          return {Ddl{CreateTypeDdl{created_name(s.type, false, cat, s.pos), s.labels}}, s.pos};
         } else if constexpr (std::is_same_v<T, ast::CreateSequence>) {
           return {Ddl{CreateSequenceDdl{created_name(s.sequence, true, cat, s.pos), s.if_not_exists}}, s.pos};
         } else if constexpr (std::is_same_v<T, ast::DropTypeOrSequence>) {

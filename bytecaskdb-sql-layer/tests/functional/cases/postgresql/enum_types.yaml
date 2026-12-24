@@ -1,0 +1,131 @@
+# Enum types, as Mattermost's schema declares eight (channel_type,
+# permission_level, …) and its queries read, write and cast them
+# (docs/mattermost_schema_design.md, PR 2b). Expected values are PostgreSQL's.
+
+- name: CREATE TYPE AS ENUM and its refusals
+  features: [pg:enum]
+  steps:
+    - sql: CREATE TYPE mood AS ENUM ('sad', 'ok', 'happy')
+    - sql: CREATE TYPE mood AS ENUM ('x')
+      error: "42710"
+    - sql: CREATE TYPE dup AS ENUM ('a', 'a')
+      error: "23505"
+    - sql: CREATE TYPE longl AS ENUM ('aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa')
+      error: "42602"
+    - sql: CREATE TYPE empty_e AS ENUM ()
+    - sql: SELECT 'happy'::mood, 'happy'::mood < 'sad'::mood
+      expected: [["happy", false]]
+    - sql: SELECT 'x'::mood
+      error: "22P02"
+    - sql: SELECT ' ok'::mood
+      error: "22P02"
+    - sql: SELECT 1::mood
+      error: "42846"
+  teardown:
+    - DROP TYPE mood
+    - DROP TYPE empty_e
+
+- name: an enum column read and written by its labels, ordered by declaration
+  features: [pg:enum]
+  setup:
+    - CREATE TYPE mood AS ENUM ('sad', 'ok', 'happy')
+    - CREATE TYPE ct AS ENUM ('P', 'G', 'O', 'D')
+    - >-
+      CREATE TABLE person (id INTEGER PRIMARY KEY, name TEXT, m mood,
+      c ct DEFAULT 'O'::ct)
+  steps:
+    - sql: INSERT INTO person VALUES (1, 'a', 'happy', 'P'), (2, 'b', 'sad', 'G'), (3, 'c', 'ok', DEFAULT), (4, 'd', NULL, 'D')
+      rowcount: 4
+    - sql: INSERT INTO person VALUES (5, 'e', 'bogus', 'P')
+      error: "22P02"
+    - sql: INSERT INTO person VALUES (6, 'f', 'ok'::text, 'P')
+      error: "42804"
+    - sql: INSERT INTO person VALUES (7, 'g', 'ok'::mood, 'P'::ct)
+      rowcount: 1
+    - sql: SELECT id, m, c FROM person ORDER BY m, id
+      ordered: true
+      expected: [[2, "sad", "G"], [3, "ok", "O"], [7, "ok", "P"], [1, "happy", "P"], [4, null, "D"]]
+    - sql: SELECT id FROM person WHERE m > 'sad'
+      expected: [[1], [3], [7]]
+    - sql: SELECT id FROM person WHERE m IN ('ok', 'sad')
+      expected: [[2], [3], [7]]
+    - sql: SELECT id FROM person WHERE m = 'nope'
+      error: "22P02"
+    - sql: SELECT id FROM person WHERE m = 'ok'::text
+      error: "42883"
+    - sql: SELECT id FROM person WHERE m = c
+      error: "42883"
+    - sql: SELECT max(m), min(m) FROM person
+      expected: [["happy", "sad"]]
+    - sql: SELECT sum(m) FROM person
+      error: "42883"
+    - sql: SELECT m + 1 FROM person
+      error: "42883"
+    - sql: SELECT m, count(*) FROM person GROUP BY m ORDER BY m
+      ordered: true
+      expected: [["sad", 1], ["ok", 2], ["happy", 1], [null, 1]]
+    - sql: UPDATE person SET m = 'sad' WHERE id = 3
+      rowcount: 1
+    - sql: UPDATE person SET m = 'zzz' WHERE id = 3
+      error: "22P02"
+    - sql: DELETE FROM person WHERE m = 'sad'
+      rowcount: 2
+    - sql: SELECT id FROM person
+      expected: [[1], [4], [7]]
+  teardown:
+    - DROP TABLE person
+    - DROP TYPE mood
+    - DROP TYPE ct
+
+- name: an enum's text, cast per row, and its labels as parameters
+  features: [pg:enum]
+  setup:
+    - CREATE TYPE permission_level AS ENUM ('none', 'sysadmin', 'member')
+    - CREATE TABLE pf (id INTEGER PRIMARY KEY, pl permission_level)
+  steps:
+    - sql: INSERT INTO pf VALUES ($1, $2), (2, NULL)
+      params: [1, "member"]
+      rowcount: 2
+    - sql: INSERT INTO pf VALUES (3, $1)
+      params: ["bogus"]
+      error: "22P02"
+    - sql: SELECT id FROM pf WHERE pl = $1
+      params: ["member"]
+      expected: [[1]]
+    - sql: SELECT id, coalesce(pl::text, '') || '!' FROM pf
+      expected: [[1, "member!"], [2, "!"]]
+    - sql: UPDATE pf SET pl = CASE id WHEN 1 THEN $1::permission_level WHEN 2 THEN $2::permission_level END
+      params: ["sysadmin", "none"]
+      rowcount: 2
+    - sql: SELECT id, pl FROM pf
+      expected: [[1, "sysadmin"], [2, "none"]]
+  teardown:
+    - DROP TABLE pf
+    - DROP TYPE permission_level
+
+- name: an enum as a key, in an index and in information_schema
+  features: [pg:enum, pg:information-schema]
+  setup:
+    - CREATE TYPE mood AS ENUM ('sad', 'ok', 'happy')
+    - CREATE TABLE pk_e (k mood PRIMARY KEY, v INTEGER, w mood DEFAULT 'happy')
+  steps:
+    - sql: INSERT INTO pk_e VALUES ('ok', 1), ('sad', 2), ('happy', 3)
+      rowcount: 3
+    - sql: CREATE INDEX pk_e_w ON pk_e (w)
+    - sql: SELECT k, v FROM pk_e ORDER BY k
+      ordered: true
+      expected: [["sad", 2], ["ok", 1], ["happy", 3]]
+    - sql: SELECT v FROM pk_e WHERE k = 'sad'
+      expected: [[2]]
+    - sql: SELECT count(*) FROM pk_e WHERE w = 'happy'
+      expected: [[3]]
+    - sql: >-
+        SELECT column_name, data_type, column_default FROM information_schema.columns
+        WHERE table_name = 'pk_e' ORDER BY ordinal_position
+      ordered: true
+      expected: [["k", "USER-DEFINED", null], ["v", "integer", null], ["w", "USER-DEFINED", "'happy'::mood"]]
+    - sql: DROP TYPE mood
+      error: "2BP01"
+  teardown:
+    - DROP TABLE pk_e
+    - DROP TYPE mood

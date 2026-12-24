@@ -59,6 +59,7 @@
 
 import bytecask.sql.api;
 import bytecask.sql.jsonb;
+import bytecask.sql.text;
 
 namespace nb = nanobind;
 using namespace nb::literals;
@@ -169,6 +170,7 @@ auto to_python(const sql::Value& v, sql::SqlType t) -> nb::object {
     return nb::bytes(bytes_view(*b).data(), b->size());
   }
   if (const auto* i = std::get_if<std::int64_t>(&v)) {
+    if (t.kind == sql::SqlKind::Enum) return nb::str(sql::to_text(v, t).c_str());  // its label
     if (t.kind == sql::SqlKind::Decimal) {
       // Built from its digits, so no decimal context can round it or raise.
       auto magnitude = *i < 0 ? 0 - static_cast<std::uint64_t>(*i) : static_cast<std::uint64_t>(*i);

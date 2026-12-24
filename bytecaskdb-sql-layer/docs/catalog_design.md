@@ -135,7 +135,7 @@ Namespace `0x01`, as the plugin's catalog is:
 | `01 07 <id:4>` | The role record (*Roles and privileges*). |
 | `01 08 <name>` | Role name entry: kind 5 and id (4, big-endian). Roles have a namespace of their own. |
 | `01 09 <id:4>` | The privileges (ACL) of the table, view, sequence or type of that id (*Roles and privileges*). |
-| `01 0A <id:4>` | A type record: a domain or a shell type (*Domains, shell types and sequences*). |
+| `01 0A <id:4>` | A type record: a domain, a shell type or an enum (*Domains, shell types and sequences*). |
 | `01 0B <name>` | Type name entry: kind 7 and id. Domains and shell types share this namespace, and a table's or view's name counts in it, as its row type does in PostgreSQL. |
 | `01 0C <id:4>` | A sequence record. Its name entry is `01 03`, kind 6: sequences are relations, with no row type. |
 | `01 0D <id:4>` | The schema record (*Schemas*). |
@@ -406,12 +406,23 @@ records are.
 
 ## Domains, shell types and sequences
 
-Objects of their own, stored and granted on. None is usable yet: a domain
-is not a column's type, a shell type is for nothing (as in PostgreSQL),
-and a sequence gives no values.
+Objects of their own, stored and granted on. An enum is a column's type
+(`types_design.md`, *Enums*); the others are not usable yet: a domain is
+not a column's type, a shell type is for nothing (as in PostgreSQL), and a
+sequence gives no values.
 - **A type record**: `u16` format (1), `u32` id, `str` name, `u8` kind (1
-  shell, 2 domain). A domain adds its base type: `u8` kind, `u32` length,
-  `u8` precision, `u8` scale.
+  shell, 2 domain, 3 enum). A domain adds its base type: `u8` kind, `u32`
+  length, `u8` precision, `u8` scale. An enum adds a `u32` count and its
+  labels, each a `str`, in declared order. A build from before enums
+  refuses kind 3 as corruption, and a column of `SqlKind::Enum` (20) as an
+  invalid type.
+- **An enum's labels** are at most 63 bytes each (42602 `invalid enum label`,
+  DETAIL `Labels must be 63 bytes or less.`) and none twice (23505, as
+  `pg_enum`'s unique index refuses it); none at all, and an empty label,
+  are taken, as in PostgreSQL 17. A column of an enum names it by id
+  (`SqlType::length`); each catalog version gives every such column, in
+  its table and in each layout, the type's labels, and `CREATE TABLE` or
+  `ADD COLUMN` of an enum dropped since the binder saw it is 42704.
 - **A sequence record**: `u16` format (1), `u32` id, `str` name. Its
   options and its counter are not built.
 - **Namespaces.**
@@ -419,15 +430,20 @@ and a sequence gives no values.
     the name (42710), and a `CREATE TABLE` or `CREATE VIEW` where a type
     does (42710).
   - A sequence is refused where any relation holds the name (42P07).
-  - `CREATE DOMAIN` over a shell type fills it in: the domain takes the
-    shell's id.
+  - `CREATE DOMAIN` or `CREATE TYPE … AS ENUM` over a shell type fills it
+    in: the domain or enum takes the shell's id.
 - **Privileges.** A domain or a type takes `USAGE`, a sequence `USAGE`,
   `SELECT` and `UPDATE`, in the ACL record a table's would be in. A shell
   type takes none: a grant on one is 42704 (*only a shell*), as in
   PostgreSQL.
-- **Drops.** `DROP DOMAIN` drops a domain, `DROP TYPE` a domain or a shell
-  type, `DROP SEQUENCE` a sequence, each with its ACL. A drop by the wrong
-  statement is 42809.
+- **Drops.** `DROP DOMAIN` drops a domain, `DROP TYPE` a domain, a shell
+  type or an enum, `DROP SEQUENCE` a sequence, each with its ACL. A drop by
+  the wrong statement is 42809. An enum a column has is not dropped: 2BP01
+  `cannot drop type mood because other objects depend on it`, DETAIL one
+  line per column (`column m of table t depends on type mood`), as
+  PostgreSQL's RESTRICT. `DROP SCHEMA … CASCADE` of a schema whose enum a
+  table outside it has is 0A000: PostgreSQL drops the column, and the layer
+  has no `DROP COLUMN`.
 - **Load checks** refuse as corruption:
   - a type or sequence record under another id's key, or a later format;
   - a missing, extra or mistyped name entry;
@@ -952,8 +968,11 @@ gives 3F000. That bug is fixed on its own before stage 1 (*Stages*, built):
 a qualifier other than `pg_catalog.` is refused (`check_type_schema` in
 `sql/parser.cppm`; `frontend_design.md`, *Type names*). Stage 1b then widens it: `s.d` names the domain or shell type `d`
 of `s` (which is not a column's type yet, *Domains, shell types and
-sequences*). `pg_catalog.int4` and the other built-in types stay accepted;
-`public.int4` is 42704 `type "public.int4" does not exist` (PG 17).
+sequences*), and `s.e` or `public.e` the enum `e`, a column's type. An
+unqualified name that is no built-in type's is an enum of `public`.
+`pg_catalog.int4` and the other built-in types stay accepted;
+`public.int4` is 42704 `type "public.int4" does not exist` (PG 17), now
+from the binder, as public holds enums.
 
 **The path.** An unqualified name resolves against a path of schemas. The
 first schema that holds a relation of the name, of any kind (table, view,
@@ -1586,9 +1605,14 @@ As built, with what the code made different:
   session that has made no temporary object: a read of `pg_temp.x` is
   42P01, a `DROP` 3F000, a `CREATE` 0A000.
 - **A user schema's type** (`s.d`, a column's type or a cast) is kept by
-  the parser (`ColumnDefAst::type_schema`, `Expr::cast_schema`) and refused
-  by the binder: 3F000 when the schema does not exist, 42704 when it holds
-  no type of the name, 0A000 when it does (a domain is no usable type yet).
+  the parser (`ColumnDefAst::type_schema`, `Expr::cast_schema`) and
+  resolved by the binder: an enum is its type; else 3F000 when the schema
+  does not exist, 42704 when it holds no type of the name, 0A000 when it
+  does (a domain is no usable type yet). `public.` is resolved the same
+  way. The binder resolves a type name against the catalog of the bind in
+  progress, which a scoped thread-local (`TypeScope`, `TLS: scratch`) holds
+  for the bind's duration, so a constant folded deep in an expression
+  reads `'x'::mood` without the catalog passed to every folding function.
 - **Only a `CREATE`'s schema is checked by `next_version`**; a `DROP`,
   `ALTER` or `GRANT` naming a schema that does not exist finds nothing, as
   a lookup does (42P01, 42704, 42883).
