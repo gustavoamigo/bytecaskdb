@@ -36,66 +36,90 @@ without them stay readable):
   and `on_delete`: `NoAction`, `Restrict` or `Cascade`. `ON UPDATE` stays
   `NO ACTION` or `RESTRICT`; any other action, `SET NULL`, `SET DEFAULT`,
   `MATCH FULL` or `PARTIAL` and `DEFERRABLE` stay refused (0A000).
-- the id of the **child index** that finds a parent's children with one
-  range probe, so a parent delete costs the same however large the child
-  table is. PostgreSQL makes no such index and scans the child table when
-  none exists. The key **reuses an index the table already has** when one
-  serves: a non-partial index of plain columns (no `lower(…)` part) whose
-  leading parts are the key's child columns, in any order. Mattermost and
-  Campfire declare one on most keys, so most keys add nothing to a write.
-  Only where none serves is a **hidden index** created with the constraint
-  in the same batch. No statement names a hidden index: `DROP INDEX` can't
-  reach it, and the planner may read it as any index.
-- `DROP INDEX` of an index a key reuses succeeds, as in PostgreSQL: the
-  drop creates the key's hidden index in its own batch, a backfill of the
-  child table bounded as `CREATE INDEX`'s is (`catalog_design.md`). An
-  index created after the key is not adopted: the hidden one stays.
+- no index of its own, as in PostgreSQL (owner decision, 2026-12-24): the
+  catalog and `pg_dump` show only the indexes the user made. A parent's
+  children are found through the **child index**, any index the child
+  table has that serves: a non-partial index of plain columns (no
+  `lower(…)` part) whose leading parts are the key's child columns, in any
+  order. The choice is made when a catalog version is published, so an
+  index created or dropped later is picked up or let go, and `DROP INDEX`
+  of it succeeds as in PostgreSQL. Where none serves, the child table is
+  **scanned**. Mattermost and Campfire declare such an index on most keys.
 
 The in-memory catalog keeps the reverse map, parent table to the keys that
 reference it, built when a version is published.
 
-### Who checks
+### Who checks, and when
 
-The runtime, at each write, against the pinned catalog: no plan API
-change, so every plan, old or new, enforces every key.
+The runtime, against the pinned catalog: no plan API change, so every
+plan, old or new, enforces every key. As in PostgreSQL, the actions run
+**at the end of the statement**: a write only queues what it owes, and
+the queue is worked when the statement's plan returns (in `bc_ctx_run`,
+and after each statement of a procedure, which runs without it), before
+the statement's effects join the transaction or commit. One statement may
+so break a reference and repair it.
 
-- **Child write** (`bc_insert`, the upserts, `bc_update` when a key column
-  changes): each key whose child columns have no NULL reads the parent key
-  in the view. Absent is `BC_C_FOREIGN_KEY` (23503, with the constraint's
-  name and PostgreSQL's detail). Present pushes `GuardPresent` on it, so a
-  commit after the parent's concurrent delete fails with 40001.
-- **Parent write** (`bc_delete`, `del_range`, `bc_update` when a
-  referenced column changes): each key referencing the table probes the
-  hidden index for the old key's children in the view.
-  - `NO ACTION` and `RESTRICT`: a child is `BC_C_FOREIGN_KEY`. None pushes
-    `GuardRange` over the probe, so a concurrent child insert loses (40001).
-  - `CASCADE` on delete: each child is deleted as `bc_delete` deletes a
-    row, its own keys applied in turn, depth first. A key update of a
-    parent with children is 23503 (`ON UPDATE CASCADE` is not built).
+- **Queued by a child write** (`bc_insert`, the upserts, `bc_update` when a
+  key column changes): for each key whose child columns have no NULL, the
+  key and the parent key the row names.
+- **Queued by a parent write** (`bc_delete`, `del_range`, `bc_update` when
+  a referenced column changes): for each key referencing the table, the
+  key and the old parent key.
+
+At the end of the statement, in queue order, each entry is checked
+against the view with the statement's own writes applied:
+
+- **A parent entry, `CASCADE` on delete:** the children of the old key are
+  deleted as `bc_delete` deletes a row, which queues their own entries, so
+  the cascade runs breadth first until the queue is empty. A row is
+  deleted once, so a cycle of `CASCADE` keys, a self-reference included,
+  ends; it is not refused.
+- **A parent entry, `NO ACTION`:** a child still pointing at the old key is
+  `BC_C_FOREIGN_KEY` (23503, with the constraint's name and PostgreSQL's
+  detail), unless the statement wrote a parent row with that key again.
+  `RESTRICT` is the same without that exception, as in PostgreSQL. A key
+  update of a parent with children is 23503 (`ON UPDATE CASCADE` is not
+  built).
+- **A child entry:** the parent key must be present: absent is
+  `BC_C_FOREIGN_KEY`. Present pushes `GuardPresent` on it, so a commit
+  after the parent's concurrent delete fails with 40001. A child row the
+  statement deleted again owes nothing.
+
+Finding a parent's children: one probe of the child index per old key, or,
+without one, **one scan of the child table per key and statement**,
+matching each row against the statement's old keys as a set: a `DELETE`
+of many parents reads the child table once, not once per parent.
+
+**Conflicts.** A parent check or cascade pushes `GuardRange` over what it
+read, so a concurrent commit that adds a child loses (40001). With a child
+index that is the old key's prefix of it. Without one it is the whole
+child table: a parent delete then also retries (40001) when a concurrent
+commit wrote any row of the child table, the price of the scan.
+
+**Cost.** The queue holds one entry per key per row written that has
+work to do, charged to the execution's budget as its effects are; a
+single-row write queues one or two. The reads are the ones an immediate
+check makes, moved later, plus a lookup of the statement's own writes.
 
 ### Differences from PostgreSQL
 
-- **Every check is immediate.** The layer checks each row as it is written,
-  where PostgreSQL checks at the end of the statement. The
-  layer refuses more, never less: one statement that writes a child before
-  its parent (a multi-row `INSERT` into a self-referencing table), or
-  deletes a parent before its children, is 23503 here and succeeds there.
-- **A cycle of `CASCADE` keys is refused** when the key that closes it is
-  created (0A000), a self-referencing one included: an immediate cascade
-  could reach a row the statement's own scan has yet to delete. Mattermost
-  has none.
 - **Races are 40001**, as #657 chose: the commit-time guards decide them,
-  where PostgreSQL makes the second writer wait.
+  where PostgreSQL makes the second writer wait (`FOR KEY SHARE`). Without
+  a child index, a parent delete also conflicts with any concurrent write
+  to the child table.
+- **The order of the actions in one statement** is the queue's. PostgreSQL
+  fires one trigger per row in event order too; a difference would show
+  only in which of two 23503s is reported.
 
 ### DDL
 
-- `CREATE TABLE` with a key: the checks it has today, then the key and its
-  hidden index are kept. A table created in a transaction is empty, so no
+- `CREATE TABLE` with a key: the checks it has today, then the key is
+  kept. A table created in a transaction is empty, so no
   existing row is checked.
 - `DROP TABLE` of a table another table's key references is 2BP01, a
   self-reference excepted; dropping the child drops its keys.
 - `DROP INDEX` of a unique index a key references is 2BP01. `DROP INDEX` of
-  the child index a key reuses is taken (*The catalog record*).
+  a child index is taken: the key scans the child table from then on.
 - `ALTER TABLE … ADD CONSTRAINT … FOREIGN KEY` stays refused: it would
   check every existing row.
 
@@ -108,11 +132,16 @@ change, so every plan, old or new, enforces every key.
 - The transaction tests: a child insert racing its parent's delete, and a
   parent delete racing a child insert, each loser 40001 and no orphan
   committed.
-- Child index choice: a key over columns an index already leads with adds
-  no index; one without gets a hidden one; dropping the reused index
-  creates it, and parent deletes still find the children.
-- A reopen test: the keys and hidden indexes survive, and an old record
-  without keys reads.
+- End of statement, recorded from PostgreSQL 17: a multi-row `INSERT` into
+  a self-referencing table with a child before its parent, a `DELETE` of a
+  whole self-referencing table, a parent deleted and inserted again in one
+  statement under `NO ACTION` (taken) and `RESTRICT` (23503), a cycle of
+  `CASCADE` keys.
+- Child index: the same parent deletes with an index on the child columns,
+  without one, and after `DROP INDEX` of it, give the same results; the
+  conflict test without one: a parent delete racing a write to an
+  unrelated child row is 40001.
+- A reopen test: the keys survive, and an old record without keys reads.
 
 ## Guarantees
 
