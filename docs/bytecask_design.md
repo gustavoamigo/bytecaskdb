@@ -916,7 +916,7 @@ For 1 KiB values a needed tombstone (`~19 + key_size` bytes) is negligible relat
 
 #### Concurrency guarantee
 
-Vacuum never holds `write_mu_` during file I/O on the file it compacts. Each hold of `write_mu_` is bounded: a step moves at most 256 keys in memory, and dropping the source is a change to two maps. The exception is a flush of the active file when writes are not yet durable (see **What supersedes must be durable**), which writers wait for as they would for a group commit's. No hold grows with the size of the file being vacuumed. `bytecask.vacuum_longest_hold_us` in `stats()` is the longest hold a step or the drop of a source took since open.
+Vacuum never holds `write_mu_` during file I/O on the file it compacts. Each hold of `write_mu_` is bounded: a step moves at most 256 keys in memory, and dropping the source is a change to two maps. The exceptions are two waits for a flush of the active file, which writers wait for as they would for a group commit's: when writes are not yet durable (see **What supersedes must be durable**), and when the drop of the source finds a flush in flight, whose `fdatasync` it waits out. No hold grows with the size of the file being vacuumed. `bytecask.vacuum_longest_hold_us` in `stats()` is the longest hold a step or the drop of a source took since open.
 
 ## Data File Format (.data)
 

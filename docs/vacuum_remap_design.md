@@ -94,7 +94,17 @@ HammerDB TPROC-C through the MariaDB plugin: 512 MiB files, 32 warehouses, 16 us
 
 One extra client updated a row of its own throughout. At 0.5, 17–21 of its updates per run took 400 ms or more before, about one per vacuumed file, and 0–2 after. #337 asked for 0.5 within a few percent of 0.9. The rest of the gap was not broken down; it includes the reads and writes of compacting about 20 files instead of 2.
 
-`stats()` has `bytecask.vacuum_longest_hold_us`: the longest a step or the drop of the source has held writers out.
+The same test through the SQL layer, with 64 MiB files, on the same machine (4 rounds). At 0.9 vacuum removed no file:
+
+| Vacuum threshold | Files vacuumed | Before | After | |
+|---|---:|---:|---:|---:|
+| 0.5 | 106–118 | 356,556 | 397,032 | +11.4% |
+| 0.9, without round 1 | 0 | 412,745 | 411,412 | −0.3% |
+| 0.5 against 0.9, without round 1 | | −13.3% | −3.7% | |
+
+Round 1 is left out of the last two rows: its first cell, right after the data load, was 16% below the same cell later. With it, 0.5 is 9.9% below 0.9 before and 2.8% after. The spread of the 0.9 rounds after is 8.4%, so the last figure is rough.
+
+`stats()` has `bytecask.vacuum_longest_hold_us`: the longest a step or the drop of the source has held writers out. It was 1–3 ms in most of those runs at 0.5, and 23–84 ms in 3 of 8. A step does no I/O; the drop waits for a flush in flight. In a probe with each `fdatasync` slowed by 50 ms the longest step took 0.9 ms and the longest drop 63 ms, so a sync in flight is the likely cause of the three; it was not traced on that machine.
 
 ## Alternatives rejected
 
