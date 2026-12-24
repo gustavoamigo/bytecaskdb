@@ -3012,12 +3012,60 @@ auto clock_default(const std::string& name, std::int64_t precision, SqlType t, c
   return {fn, static_cast<std::uint8_t>(precision < 0 || precision > 6 ? 6 : precision)};
 }
 
+// A DEFAULT of a constant cast to a type (pg_dump writes every string
+// default so: ''::character varying, '0'::bigint): the constant read as
+// the cast's type, as its input function reads it, then assigned to the
+// column. Taken where that assignment keeps the value's type class: string
+// to string, integer to integer, or the column's own type; jsonb only to
+// jsonb. A string to another type is PG 17's 42804; any other pair
+// PostgreSQL assigns is refused, as not built yet.
+auto cast_default(const ast::ColumnDefAst& c, SqlType t) -> Datum {
+  using K = ast::Literal::Kind;
+  ast::ColumnDefAst ct{"", c.default_cast, c.default_cast_typmods, false, false, std::nullopt, c.pos, {}};
+  ct.type_schema = c.default_cast_schema;
+  auto cast_t = sql_type(ct);
+  const auto& l = *c.default_value;
+  // A string has no assignment cast to a type outside the strings: PG 17's
+  // 42804, as for an INSERT of a text value.
+  if (is_string(cast_t) && !is_string(t) && t.kind != SqlKind::Char) {
+    throw SqlError{"column \"" + c.name + "\" is of type " + pg_type_name(t) + " but default expression is of type " + pg_type_name(cast_t),
+                   c.pos, kDatatypeMismatch}
+        .with_notes("", "You will need to rewrite or cast the expression.");
+  }
+  if (cast_t.kind == SqlKind::Jsonb || t.kind == SqlKind::Jsonb) {
+    if (cast_t.kind != t.kind || l.kind != K::String) {
+      not_supported("a DEFAULT cast to " + pg_type_name(cast_t) + " for a column of type " + pg_type_name(t), c.pos);
+    }
+    return fold_default(l, t, c.name);
+  }
+  auto strings = is_string(cast_t) && is_string(t);
+  if (!strings && !(is_integer(cast_t) && is_integer(t)) && cast_t != t) {
+    not_supported("a DEFAULT cast to " + pg_type_name(cast_t) + " for a column of type " + pg_type_name(t), c.pos);
+  }
+  if (l.kind == K::Null) return std::monostate{};
+  auto text = l.kind == K::Bool ? std::string{l.b ? "true" : "false"} : l.text;
+  Datum v;
+  try {
+    v = cast_from_text(text, cast_t);
+  } catch (const TextError& e) {
+    throw input_error(e, l.pos);
+  }
+  if (strings) {
+    const auto& b = std::get<Bytes>(v);
+    std::string read(b.size(), '\0');
+    std::ranges::transform(b, read.begin(), [](std::byte x) { return static_cast<char>(x); });
+    return fold_default(ast::Literal{K::String, std::move(read), false, l.pos}, t, c.name);
+  }
+  if (is_integer(t) && out_of_range(t, std::get<std::int64_t>(v))) {
+    throw SqlError{"DEFAULT out of range for type " + sql_type_name(t), l.pos};
+  }
+  return v;
+}
+
 auto column_spec(const ast::ColumnDefAst& c) -> ColumnSpec {
   auto t = column_type(c);
-  if (!c.default_cast.empty() && t.kind != SqlKind::Jsonb) {
-    not_supported("a DEFAULT cast to " + c.default_cast + " for a column of type " + pg_type_name(t), c.pos);
-  }
-  ColumnSpec out{c.name, t, !c.not_null && !c.primary_key, c.default_value ? fold_default(*c.default_value, t, c.name) : Datum{}, {}};
+  auto value = !c.default_value ? Datum{} : !c.default_cast.empty() ? cast_default(c, t) : fold_default(*c.default_value, t, c.name);
+  ColumnSpec out{c.name, t, !c.not_null && !c.primary_key, std::move(value), {}};
   if (!c.default_clock.empty()) out.clock_default = clock_default(c.default_clock, c.default_clock_precision, t, c.name, c.pos, false);
   return out;
 }
@@ -3579,6 +3627,10 @@ public:
   // A scalar subquery in a select list: its value, named as PostgreSQL
   // names it, by its own column's name.
   auto subquery_output(const ast::Expr& e) -> logical::Output {
+    if (e.exists) {
+      auto s = subquery(*e.subquery, logical::Subquery::Kind::Exists, e.pos);
+      return {logical::param(s.param, SqlType{SqlKind::Boolean}), "exists"};
+    }
     auto s = subquery(*e.subquery, logical::Subquery::Kind::Value, e.pos);
     // MIN or MAX of a CHAR(n): PostgreSQL's value is padded to n, which the
     // parameter does not carry. Compared with a column it is not needed.
@@ -5732,7 +5784,7 @@ public:
       return columns_compare(w, op, lt->id, *lc, *rc);
     }
     // A scalar subquery: its value, a parameter it sets before the plan runs.
-    if (col->kind == ast::Expr::Kind::Column && rhs->kind == ast::Expr::Kind::Subquery) {
+    if (col->kind == ast::Expr::Kind::Column && rhs->kind == ast::Expr::Kind::Subquery && !rhs->exists) {
       auto [t, c] = resolve(*col);
       auto s = subquery(*rhs->subquery, logical::Subquery::Kind::Value, rhs->pos);
       comparable(s.type, *c, rhs->pos);
@@ -7788,6 +7840,7 @@ auto input_column(const ast::Select& s, const std::string& name, const Catalog& 
 // scalar subquery's is its column's.
 auto implicit_name(const ast::Expr& e) -> std::string {
   if (e.kind == ast::Expr::Kind::Subquery) {
+    if (e.exists) return "exists";
     const auto& q = *e.subquery;
     if (q.set || q.targets.size() != 1 || q.targets[0].kind == ast::Expr::Kind::Star) return "?column?";
     return q.targets[0].alias.empty() ? implicit_name(q.targets[0]) : q.targets[0].alias;

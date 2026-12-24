@@ -1,0 +1,93 @@
+# DEFAULT of a constant cast to a type, as pg_dump writes every string
+# default (''::character varying), and EXISTS (…) as a select-list value,
+# as Mattermost asks whether a table or a migration exists
+# (docs/mattermost_schema_design.md, PR 2a). Expected values are PostgreSQL's.
+
+- name: a DEFAULT of a constant cast to the column's type or a type of its class
+  features: [E141-01]
+  setup:
+    - >-
+      CREATE TABLE cd (id INTEGER PRIMARY KEY,
+      a VARCHAR(5) DEFAULT ''::character varying,
+      b VARCHAR(26) DEFAULT NULL::character varying,
+      c BIGINT DEFAULT '0'::bigint,
+      d TEXT DEFAULT ''::text,
+      e VARCHAR(10) DEFAULT 'pending'::character varying NOT NULL,
+      f JSONB DEFAULT '[]'::jsonb,
+      g BOOLEAN DEFAULT 'true'::boolean,
+      h INTEGER DEFAULT 7::integer,
+      i BIGINT DEFAULT 5::smallint,
+      j TEXT DEFAULT 'x'::pg_catalog.text)
+  steps:
+    - sql: INSERT INTO cd (id) VALUES (1)
+      rowcount: 1
+    - sql: SELECT a, b, c, d, e, g, h, i, j FROM cd
+      expected: [["", null, 0, "", "pending", true, 7, 5, "x"]]
+    - sql: SELECT f::text FROM cd
+      expected: [["[]"]]
+  teardown:
+    - DROP TABLE cd
+
+- name: a cast DEFAULT whose constant its type does not read, or a string for another type
+  features: [E141-01]
+  steps:
+    - sql: CREATE TABLE cd (a BIGINT DEFAULT ''::bigint)
+      error: "22P02"
+    - sql: CREATE TABLE cd (a BIGINT DEFAULT 'x'::text)
+      error: "42804"
+    - sql: CREATE TABLE cd (a JSONB DEFAULT '1'::text)
+      error: "42804"
+
+- name: a cast DEFAULT of a type of another class that PostgreSQL assigns
+  features: [E141-01]
+  # an integer cast assigned to a text column, or a numeric to an integer
+  # one: PostgreSQL assigns them; the layer refuses them (0A000)
+  unimplemented: true
+  steps:
+    - sql: CREATE TABLE cd (a TEXT DEFAULT 1::bigint, b INTEGER DEFAULT '1.5'::numeric(3,1))
+    - sql: INSERT INTO cd DEFAULT VALUES
+      rowcount: 1
+    - sql: SELECT a, b FROM cd
+      expected: [["1", 2]]
+  teardown:
+    - DROP TABLE cd
+
+- name: EXISTS of an uncorrelated subquery as a select-list value
+  features: [E061-08]
+  setup:
+    - CREATE TABLE ex (version BIGINT PRIMARY KEY, name VARCHAR(64))
+  steps:
+    - sql: INSERT INTO ex VALUES (1, 'a'), (2, 'b')
+      rowcount: 2
+    - sql: SELECT EXISTS (SELECT 1 FROM ex WHERE version >= $1)
+      params: [2]
+      expected: [[true]]
+    - sql: SELECT EXISTS (SELECT 1 FROM ex WHERE version >= $1)
+      params: [3]
+      expected: [[false]]
+    - sql: SELECT NOT EXISTS (SELECT 1 FROM ex WHERE name = 'z'), 3
+      expected: [[true, 3]]
+    - sql: SELECT EXISTS (SELECT * FROM ex LIMIT 0) AND true
+      expected: [[false]]
+    - sql: SELECT version, EXISTS (SELECT 1 FROM ex WHERE name = 'a') FROM ex ORDER BY version
+      ordered: true
+      expected: [[1, true], [2, true]]
+    - sql: SELECT CASE WHEN EXISTS (SELECT 1 FROM ex) THEN 'y' ELSE 'n' END
+      expected: [["y"]]
+  teardown:
+    - DROP TABLE ex
+
+- name: EXISTS of a correlated subquery as a select-list value
+  features: [E061-08]
+  # the layer runs a correlated subquery in a WHERE only (#836)
+  unimplemented: true
+  setup:
+    - CREATE TABLE ex (version BIGINT PRIMARY KEY, name VARCHAR(64))
+  steps:
+    - sql: INSERT INTO ex VALUES (1, 'a'), (2, NULL)
+      rowcount: 2
+    - sql: SELECT version, EXISTS (SELECT 1 FROM ex x WHERE x.version = ex.version AND x.name IS NOT NULL) FROM ex ORDER BY version
+      ordered: true
+      expected: [[1, true], [2, false]]
+  teardown:
+    - DROP TABLE ex

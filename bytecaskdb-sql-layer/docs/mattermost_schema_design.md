@@ -1,7 +1,9 @@
 # Loading Mattermost's schema
 
 Status: **design, approved by the owner on 2026-12-08.** Phase 2 of the
-Mattermost plan (#889). Nothing here is built.
+Mattermost plan (#889). Built: 2a's cast `DEFAULT`s and `EXISTS` in a
+select list (`frontend_design.md`, *The dialect*); its `information_schema`
+views follow in a PR of their own. Nothing else here is built.
 
 ## What Mattermost does at startup
 
