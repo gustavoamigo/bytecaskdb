@@ -722,14 +722,21 @@ public:
   // with (DB::reserve_file_id), which it holds for its life.
   void apply_open_active_file(std::shared_ptr<DataFile> new_file);
 
-  // State transition: remap keys after vacuum scan+copy.
-  // Cannot fail.
-  // Remaps the scan's live entries from old_file_id to new_sealed_file,
-  // registered under the id it was opened with (DB::reserve_file_id). A null
-  // new_sealed_file removes old_file_id outright: its scan must hold no live
-  // entries.
-  void apply_vacuum(std::uint32_t old_file_id, const VacuumScanResult &scan,
-                    std::shared_ptr<DataFile> new_sealed_file);
+  // State transition: move `keys`, some of the remap's, from its source to
+  // its copy, and their live bytes with them. Registers the copy beside the
+  // source first if this state does not have it. A key that no longer points
+  // at the record copied was written since, and is left alone. Returns how
+  // many moved. Reads no record.
+  auto apply_vacuum_move(const VacuumRemap &remap,
+                         std::span<const VacuumMapping> keys) -> std::size_t;
+
+  // State transition: every key has moved, so drop the source. Returns false,
+  // and the transient is to be discarded, if the source still has live bytes.
+  [[nodiscard]] auto apply_vacuum_finish(const VacuumRemap &remap) -> bool;
+
+  // State transition: drop a sealed file with no live entry. Throws
+  // std::logic_error if this state counts live bytes in it.
+  void apply_remove_file(std::uint32_t file_id);
 
   // State transition: replay valid committed entries from a resume() scan.
   // Uses sequence-wins resolution to update key_dir and file_stats. Advances
@@ -894,6 +901,7 @@ private:
   std::size_t scratch_bytes_;
   // The database's, from the state this transient came from (EngineState).
   std::shared_ptr<RecentWrites> recent_writes_;
+  std::optional<VacuumCopy> vacuum_copy_;
   // The deletes this transient's writes made: staged here so a group that
   // fails before it is appended leaves none in the DeleteLog, and so the
   // group's later slots see them. The writer hands them over with
@@ -1022,6 +1030,8 @@ struct ReadCacheEntry {
   // read by the scrape, hence atomic; nothing else in the entry is touched
   // by anyone but the holder of the claim.
   std::atomic<std::uint64_t> used_epoch{0};
+  // Links the entries ReadCacheRegistry::take is about to free.
+  ReadCacheEntry *next_taken{nullptr};
 };
 
 class ReadCacheRegistry;
@@ -1081,7 +1091,7 @@ public:
 
   // Advances the epoch and takes the entry from every slot that has not
   // been used for `idle_epochs` epochs.
-  void scrape(std::uint64_t idle_epochs) {
+  void scrape(std::uint64_t idle_epochs) noexcept {
     const auto now = epoch_.fetch_add(1, std::memory_order_relaxed) + 1;
     (void)take([&](const ReadCacheEntry &e) {
       return now - e.used_epoch.load(std::memory_order_relaxed) > idle_epochs;
@@ -1110,9 +1120,11 @@ private:
   // middle of a read — and a claim that lands between the load and the
   // swap makes the swap fail, so an entry is only ever freed once no reader
   // can be holding it. Returns whether a slot was skipped as kInUse.
+  // Allocates nothing: a publish scrapes once its state is out, where a
+  // throw would report a failure that did not happen.
   template <typename Select>
-  [[nodiscard]] auto take(const Select &select) -> bool {
-    std::vector<ReadCacheEntry *> taken;
+  [[nodiscard]] auto take(const Select &select) noexcept -> bool {
+    ReadCacheEntry *taken = nullptr;
     auto claimed = false;
     {
       std::lock_guard<std::mutex> lk{mu_};
@@ -1122,13 +1134,13 @@ private:
         if (!ReadCacheSlot::is_entry(e) || !select(*e)) continue;
         if (slot->ptr_.compare_exchange_strong(e, ReadCacheSlot::obsolete(),
                                                std::memory_order_acq_rel)) {
-          taken.push_back(e);
+          e->next_taken = std::exchange(taken, e);
         } else {
           claimed = true;
         }
       }
     }
-    for (auto *e : taken) delete e;
+    while (taken != nullptr) delete std::exchange(taken, taken->next_taken);
     return claimed;
   }
 
@@ -1372,8 +1384,8 @@ public:
   //
   // Thread-safe: vacuum_mu_ serialises concurrent vacuum() calls independently
   // from write_mu_, so normal put/del/apply_batch calls are not blocked while
-  // vacuum scans and rewrites data — only the brief commit step acquires
-  // write_mu_. vacuum() is safe to call from a dedicated background thread
+  // vacuum scans and rewrites data — only the short steps that move its keys
+  // to the new file acquire write_mu_. vacuum() is safe to call from a dedicated background thread
   // without any external synchronization.
   //
   // Typical background thread pattern:
@@ -1558,12 +1570,24 @@ private:
       const DataFile &source_file, WritableDataFile &dest_file,
       std::uint32_t source_file_id, const NeededTombstones &needed,
       const VacuumOptions &opts) -> VacuumScanResult;
-  // Remaps key_dir entries, updates file registry, publishes new state.
-  // First makes every write through decided_at durable: the state vacuum
-  // judged the file's records dead by. Caller must hold write_mu_.
-  void vacuum_commit(std::uint32_t old_file_id, const VacuumScanResult &scan,
-                     std::shared_ptr<DataFile> new_sealed_file,
-                     std::uint64_t decided_at);
+  // Makes every write in snap, the state vacuum judged the file's records
+  // dead by, durable, and publishes that. Caller holds the write barrier.
+  void vacuum_make_durable(const EngineState &snap);
+  // Publishes t, which dropped file_id; throws if it was not published, so
+  // that the file is not unlinked. Caller holds the write barrier.
+  void vacuum_publish_drop(const std::shared_ptr<const EngineState> &current,
+                           TransientEngineState t, std::uint32_t file_id);
+  // Moves the keys of vacuum_remap_ to its copy a step at a time, then drops
+  // and unlinks its source. Throws with vacuum_remap_ kept, for the next
+  // vacuum to run this again. What is left to do is read from the state:
+  // keys that moved decline, and a source already dropped is only unlinked.
+  void vacuum_run_remap();
+  // One step: moves `keys` on the prepared head, holding write_mu_ alone.
+  // Returns how many moved.
+  auto vacuum_move_step(std::span<const VacuumMapping> keys) -> std::size_t;
+  // Drops the source and publishes, under the write barrier. False if keys
+  // are left in it.
+  [[nodiscard]] auto vacuum_drop_source() -> bool;
   // fdatasyncs the active file and advances t's durable_seq to its last
   // sequence. On failure degrades, publishes the degraded state over
   // current, and rethrows. Caller holds the write barrier.
@@ -1571,8 +1595,7 @@ private:
                         const std::shared_ptr<const EngineState> &current,
                         std::string_view caller);
   // Unlinks the old data and hint files. Open fds survive (POSIX).
-  void vacuum_unlink_old_file(const std::shared_ptr<const EngineState> &snap,
-                              std::uint32_t file_id);
+  void vacuum_unlink_old_file(const DataFile &old_file);
   // Rewrites a sealed file into a new sealed file containing only live entries.
   [[nodiscard]] auto vacuum_compact_file(std::uint32_t file_id,
                                          const VacuumOptions &opts) -> bool;
@@ -1593,7 +1616,7 @@ private:
   // Publishes reclaim: bumps the scrape epoch and frees the entries of
   // slots idle for kReadCacheIdleEpochs epochs. Rate-limited to one in
   // kReadCacheScrapePeriod; called from store_state.
-  void scrape_read_caches() const;
+  void scrape_read_caches() const noexcept;
   static constexpr auto kReadCacheScrapePeriod = std::chrono::milliseconds{100};
   static constexpr std::uint64_t kReadCacheIdleEpochs = 10;  // ~1 s idle
   mutable std::atomic<std::int64_t> last_scrape_ns_{0};
@@ -2030,6 +2053,17 @@ private:
   // Serialises vacuum() calls. Separate from write_mu_ so vacuum I/O does
   // not block normal writes.
   std::unique_ptr<std::mutex> vacuum_mu_{std::make_unique<std::mutex>()};
+  // The compaction whose keys are moving. Set only while vacuum runs, and
+  // after one that failed before its source was unlinked. Guarded by
+  // vacuum_mu_.
+  std::optional<VacuumRemap> vacuum_remap_;
+  // Keys moved per hold of write_mu_: about 0.1 ms.
+  static constexpr std::size_t kVacuumStepKeys = 256;
+#ifdef BYTECASK_TESTING
+  std::size_t vacuum_step_keys_{kVacuumStepKeys};
+#else
+  static constexpr std::size_t vacuum_step_keys_{kVacuumStepKeys};
+#endif
   // Tombstones compaction must keep. Set by recovery during open, read-only
   // afterwards.
   NeededTombstones needed_tombstones_;
@@ -2069,9 +2103,12 @@ public:
   // Called on the background worker at the start of every hint task queued
   // by dispatch_hint. Lets a test hold the worker to build a backlog.
   std::function<void()> test_before_hint_;
-  // Called by vacuum once its copy is in place, before it takes the write
-  // barrier to commit. Lets a test write to the keys the copy holds.
+  // Called by vacuum once its copy is in place, before any key moves to it. Lets a test write to the keys the copy holds.
   std::function<void()> test_before_vacuum_commit_;
+  // Called by vacuum after each step that moves keys to its copy, holding
+  // vacuum_mu_ alone. A test throws from it to stop the move there.
+  std::function<void()> test_after_vacuum_step_;
+  void test_set_vacuum_step_keys(std::size_t n) { vacuum_step_keys_ = n; }
   // Called for each entry vacuum's scan reads, before it is copied.
   std::function<void()> test_vacuum_scan_entry_;
   // Called under durable_mu_ each time a thread blocked in wait_published or

@@ -120,6 +120,10 @@ export struct Counters {
   std::atomic<std::int64_t> vacuum_bytes_reclaimed{0};
   std::atomic<std::int64_t> vacuum_files_unlinked{0};
   std::atomic<std::int64_t> vacuum_tombstones_dropped{0};
+  // The longest vacuum held write_mu_ at a time: how long it can make a
+  // write wait. Written only under vacuum_mu_. Nanoseconds; stats() reports
+  // microseconds.
+  std::atomic<std::int64_t> vacuum_longest_hold_ns{0};
 
   // -- Recovery (set once at open, then read-only) --
   std::int64_t recovery_files{0};

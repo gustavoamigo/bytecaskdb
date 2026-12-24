@@ -1,0 +1,22 @@
+Vacuum compacts a file although its scan found fewer live bytes than the
+engine counts for it, and unlinks the records the key directory lost.
+Guarded-by: "vacuum keeps a file when its scan misses live bytes the engine counts"
+
+diff --git a/bytecaskdb/db_vacuum.cpp b/bytecaskdb/db_vacuum.cpp
+index dfc72fc8..13752b2c 100644
+--- a/bytecaskdb/db_vacuum.cpp
++++ b/bytecaskdb/db_vacuum.cpp
+@@ -309,13 +309,6 @@ auto DB::vacuum_compact_file(std::uint32_t file_id, const VacuumOptions &opts)
+     // unless the key directory cannot find a key the file holds. Going on
+     // would drop that key's record for good (#952). Nothing is changed yet,
+     // and a reopen builds the key directory afresh.
+-    if (const auto counted = snap->file_stats.get(file_id)->live_bytes;
+-        scan.live_bytes != counted) {
+-      throw std::runtime_error{std::format(
+-          "vacuum: found {} live bytes in '{}' where the engine counts {}; "
+-          "the file is kept. Reopen the database to rebuild its key directory.",
+-          scan.live_bytes, old_file.path().string(), counted)};
+-    }
+     tmp_file->sync();
+ #ifdef BYTECASK_TESTING
+     FAULT_INJECTION(io_vacuum_compact_shrink);

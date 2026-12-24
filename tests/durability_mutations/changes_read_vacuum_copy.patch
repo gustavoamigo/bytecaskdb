@@ -1,0 +1,16 @@
+changes_since reads a vacuum's copy beside its source while keys move from
+one to the other, and yields what both hold twice (#337).
+Guarded-by: "changes_since and create_manifest between the steps of a vacuum see each entry once"
+
+diff --git a/bytecaskdb/change_iterator.cppm b/bytecaskdb/change_iterator.cppm
+index 6e4b64fd..eba1f173 100644
+--- a/bytecaskdb/change_iterator.cppm
++++ b/bytecaskdb/change_iterator.cppm
+@@ -117,7 +117,6 @@ public:
+ 
+     // Build sorted file list — O(num_files), typically tiny.
+     for (const auto [file_id, stats] : state_->file_stats.all()) {
+-      if (state_->is_vacuum_copy(file_id)) continue;
+       if (stats.max_sequence > from_sequence && stats.min_sequence <= durable_sequence) {
+         file_queue_.emplace_back(stats.min_sequence, file_id);
+       }

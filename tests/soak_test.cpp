@@ -1225,6 +1225,25 @@ private:
     const bytecask::VacuumOptions vo{
         .fragmentation_threshold =
             rng_.pick<double>(std::array{0.0, 0.1, 0.5})};
+#ifdef BYTECASK_TESTING
+    // Small steps, so that writes and reads land while keys move, and now
+    // and then what else this thread does lands between two of them.
+    sh_.db.test_set_vacuum_step_keys(rng_.pick<std::size_t>(
+        std::array<std::size_t, 3>{2, 16, 256}));
+    sh_.db.test_after_vacuum_step_ = [this] {
+      if (!rng_.chance(0.02)) return;
+      const auto op = rng_.range(0, 99);
+      if (op < 40 && enabled("snapshot")) do_snapshot_churn();
+      else if (op < 60 && enabled("mode")) do_mode_round_trip();
+      else if (op < 80 && enabled("manifest")) do_manifest();
+      else if (op < 90 && enabled("degrade")) do_degrade_resume();
+      else if (enabled("write")) do_own_write();
+    };
+    struct Unhook {
+      bytecask::DB &db;
+      ~Unhook() { db.test_after_vacuum_step_ = nullptr; }
+    } unhook{sh_.db};
+#endif
     for (auto n = rng_.range(1, 8); n > 0 && !sh_.stopping(); --n) {
       if (!sh_.db.vacuum(vo)) break;
     }

@@ -232,6 +232,7 @@ auto DB::create_manifest() -> FileManifest {
   std::vector<std::pair<std::uint64_t, FileInfo>> ordered;
   for (const auto [file_id, file_ptr] : manifest_state->files) {
     if (file_id == manifest_state->active_file_id) continue;
+    if (manifest_state->is_vacuum_copy(file_id)) continue;
     const auto stats = manifest_state->file_stats.get(file_id);
     if (!stats)
       throw std::logic_error{std::format(

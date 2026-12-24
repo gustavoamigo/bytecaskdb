@@ -426,6 +426,37 @@ inline auto vacuum_operation() -> Operation {
           .transition = [](KeyValues kv) { return kv; }};
 }
 
+// A vacuum that moves its keys in several steps, in a tree with inner nodes,
+// so that each step copies a path. A step that fails leaves the source and
+// the copy, and calling vacuum again finishes the move.
+inline auto vacuum_steps_operation() -> Operation {
+  const auto key = [](int i) { return std::format("k{:03d}", i); };
+  return {.name = "vacuum in steps",
+          .opts = {.max_file_bytes = 64 * 1024},
+          .setup =
+              [key](DB &db) {
+                seal_open_marker(db);
+                for (int i = 0; i < 400; ++i)
+                  db.put({.sync = false}, to_bytes(key(i)), to_bytes("v"));
+                (void)db.create_manifest();
+                for (const auto *v : {"old", "new"}) {
+                  for (int i = 0; i < 400; i += 80)
+                    db.put({.sync = false}, to_bytes(key(i)), to_bytes(v));
+                }
+                (void)db.create_manifest();
+                db.test_set_vacuum_step_keys(2);
+              },
+          .run = [](DB &db) {
+            // The first file's dead share is 5 keys in 400.
+            return db.vacuum({.fragmentation_threshold = 0.2});
+          },
+          .transition = [](KeyValues kv) { return kv; },
+          .retry = [](DB &db) {
+            (void)db.vacuum({.fragmentation_threshold = 0.2});
+            CHECK_FALSE(db.engine_state()->vacuum_copy);
+          }};
+}
+
 // The leader's stream in two slices: the follower's baseline, then the slice
 // ingested under fault, a put and a batch. A slice is published in one step,
 // and a failed ingest publishes none of it; but on disk only each unit is

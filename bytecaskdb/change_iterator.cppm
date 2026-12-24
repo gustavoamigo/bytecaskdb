@@ -117,6 +117,7 @@ public:
 
     // Build sorted file list — O(num_files), typically tiny.
     for (const auto [file_id, stats] : state_->file_stats.all()) {
+      if (state_->is_vacuum_copy(file_id)) continue;
       if (stats.max_sequence > from_sequence && stats.min_sequence <= durable_sequence) {
         file_queue_.emplace_back(stats.min_sequence, file_id);
       }

@@ -348,7 +348,7 @@ Three more instrument the hint write, mirroring the data file's:
 And one for the window a completed rename opens:
 
 12. `io_vacuum_compact_post_rename` — after `renameDataFileExclusive()` and
-    the directory sync, before `vacuum_commit()` in `vacuum_compact_file()`.
+    the directory sync, before any key moves, in `vacuum_compact_file()`.
     See *Orphaned `.data` files* for what it reproduces.
 
 And one between the staging copy's sync and the rename (#258):
@@ -893,7 +893,7 @@ State shapes create a DB with exactly one sealed file having fragmentation > 0:
 - **unsynced_overwrite_whole_file** — both keys overwritten the same way.
   No live entry and no tombstone, so vacuum drops the file whole through
   `vacuum_remove_file`, with no staging copy: the other path through
-  `vacuum_commit`, and the one #245 was found on.
+  `vacuum_make_durable`, and the one #245 was found on.
 
 The last two exist for an invariant no key-and-value assertion can see:
 batch markers and range tombstones are not key data, so a compaction
@@ -915,17 +915,17 @@ Failure classes: SUCCESS, VC1 (`io_vacuum_compact_tmp_create`),
 VC2 (`io_data_file_append`), VC3 (`io_data_file_sync`),
 VC4 (`io_vacuum_compact_rename`), VC5 (`io_vacuum_compact_unlink`),
 VC6 (`io_vacuum_compact_post_rename`), VC7 (`io_data_file_sync` again,
-at the `fdatasync` `vacuum_commit` issues before dropping records that only
+at the `fdatasync` `vacuum_make_durable` issues before dropping records that only
 `sync = false` writes supersede, #261 — the second checkpoint of that name
 on the compaction path, after the staging copy's, and the first on the
 whole-file path, which writes no copy), VC8 (`io_vacuum_compact_shrink`),
 and VC9 and VC10, which fail calls below the engine (#258, below).
 
 VC7 applies only to the two `unsynced_overwrite` shapes: with the deletes
-made durable by `make_durable`, `vacuum_commit` has nothing to sync in the
+made durable by `make_durable`, `vacuum_make_durable` has nothing to sync in the
 others. The whole-file shape reaches only SUCCESS, VC5 and VC7: it makes
 none of the calls VC1–VC4, VC6 and VC8–VC10 fault. Under VC7 the engine degrades and
-vacuum throws before committing, so the old file stays
+vacuum throws before a key moves, so the old file stays
 (`assert_vacuum_no_change`, `is_degraded() == true`).
 
 Every cell then cuts the power (*Power-loss axis*). The durable baseline is
@@ -937,7 +937,7 @@ from the copy: the old value dropped, the new one lost, a state no prefix
 of the history produces.
 
 VC4 fails at the last step before the rename: the tmp file is fully
-synced and shrunk but `vacuum_commit` has not run — the old file is still
+synced and shrunk but no key has moved — the old file is still
 in the published state. The rename-completed case is VC6.
 
 Every cell also checks that no `.data.tmp` outlives `vacuum()` (#235):
@@ -946,7 +946,7 @@ the way out rather than leave a copy per retry until the next open. Every
 cell but VC5 checks the same of the renamed copy (#304): no `.data` or
 `.hint` file is on disk that the published state does not reference.
 
-VC5 is the other side of the commit: `vacuum_commit` has run, so in memory
+VC5 is the other side of the commit: the source has been dropped, so in memory
 the outcome is success (`assert_vacuum_success`), but the source was never
 unlinked. On disk that is a compacted file and its source holding the same
 entries under the same sequences — what a kill anywhere between the rename
@@ -1702,7 +1702,6 @@ simplification (the condition could not decide anything), or an exemption.
 | `store_state`: `degraded && old && !old->degraded` | Simplified: `state_` is never null. |
 | `apply_writes`: `at && kd_put_at(...)`, `at && kd_erase_at(...)` | Covered all along; Clang recorded no vectors (see above). Named the `bool`. |
 | `apply_writes`, `apply_ingest`, `apply_resume`, vacuum scan: `min == 0 \|\| seq < min` | Simplified: sequences ascend within a file, so the first is the minimum. |
-| `apply_vacuum`: `cur && cur->sequence() == m.sequence` | Test: a key overwritten and one deleted while vacuum copies (`test_before_vacuum_commit_`). |
 | vacuum scan: `existing && file && offset && sequence` | Simplified: a location names one record, so the sequence compare (a record read on the blind tree) goes. |
 | `set_mode`: `Follower && current Leader && !degraded && durable < last` | `current Leader` removed: a follower has nothing unsynced (`ingest` syncs). Test: a degraded leader steps down without a sync. |
 | `wait_published`: `published \|\| degraded \|\| closed` | Test: a conflict waiter released by a degrade (`test_in_sequence_wait_`). Exempt (C3): `close()` drains the flush first. |
@@ -3004,15 +3003,21 @@ A site whose break nothing has to catch says why instead.
 
 | Site | Guarded by | Mutation | Origin |
 |---|---|---|---|
-| `vacuum_commit`: what superseded a dropped record is synced first | `vacuum does not drop a durable record that only an unsynced write supersedes` | `vacuum_drops_before_durable` (chaos) | #261 (#245) |
-| `vacuum_commit`: that sync failing degrades and keeps the source | `vacuum whose fdatasync fails degrades, keeps the source file, …` | `vacuum_sync_failure_ignored` | #261 |
+| `vacuum_make_durable`: what superseded a dropped record is synced first | `vacuum does not drop a durable record that only an unsynced write supersedes` | `vacuum_drops_before_durable` (chaos) | #261 (#245) |
+| `vacuum_make_durable`: that sync failing degrades and keeps the source | `vacuum whose fdatasync fails degrades, keeps the source file, …` | `vacuum_sync_failure_ignored` | #261 |
 | `vacuum_compact_file`: the staging file's `fdatasync` | not needed: `shrink_to_fit()` syncs it again right after | — | — |
 | `vacuum_compact_file`: the directory sync after the rename, before the source is unlinked | `directory sync: a failed sync in vacuum keeps the source` | `vacuum_unlinks_before_dir_sync` | #199 |
 | `vacuum_compact_file`: the staging file is removed on every failure | `prove_vacuum_compact__*` | `vacuum_leaks_staging_file` | #247 (#235) |
-| `vacuum_compact_file`: the renamed copy and its hint are removed on every failure before the commit | `vacuum that fails between its rename and its commit removes its copy`, `prove_vacuum_compact__*` | `vacuum_leaks_renamed_copy` (chaos) | #304 |
+| `vacuum_compact_file`: the renamed copy and its hint are removed on every failure before a key moves | `vacuum that fails between its rename and its commit removes its copy`, `prove_vacuum_compact__*` | `vacuum_leaks_renamed_copy` (chaos) | #304 |
+| `flush_pending`: a head that only moved keys is published, so a barrier does not drop the steps | `a barrier between the steps of a vacuum loses none of them` | `flush_drops_vacuum_steps` | #337 |
+| `apply_vacuum_finish`: the source goes only once nothing in it is live | `a vacuum makes again the steps a failed flush dropped` | `vacuum_trusts_its_cursor` | #337 |
+| `ChangeIterator`: the copy is not read as log while keys move to it | `changes_since and create_manifest between the steps of a vacuum see …` | `changes_read_vacuum_copy` | #337 |
+| `create_manifest`: the same | `changes_since and create_manifest between the steps of a vacuum see …` | `manifest_lists_vacuum_copy` | #337 |
+| `vacuum_run_remap`: a source the unlink failed on is unlinked by the next vacuum | `a vacuum that fails to unlink its source is finished by the next one, …` | `vacuum_forgets_unlink` | #337 |
 | `renameDataFileExclusive`: the fallback takes its `link()` back when the staged name's `unlink()` fails | `renameDataFileExclusive takes the placement back …`, `*__fallback_unlink_fails` (`prove_vacuum_compact`) | `rename_fallback_keeps_placed_copy` | #258 |
 | `vacuum`: a file of tombstones only is not dropped whole | `vacuum keeps a tombstone-only file that shadows an older put` | `vacuum_drops_tombstone_only_file` | #171 (#166) |
-| `vacuum_scan_and_copy`: a damaged entry fails the compaction | `DB vacuum: a damaged sealed file is not compacted away` | `vacuum_compacts_damaged_file` | #136 |
+| `vacuum_compact_file`: a scan that misses live bytes the engine counts keeps the source | `vacuum keeps a file when its scan misses live bytes the engine counts` | `vacuum_trusts_short_scan` | #337 (#952) |
+| `vacuum_scan_and_copy`: a damaged entry fails the compaction | `DB vacuum: a damaged sealed file is not compacted away`, `DB vacuum: a file damaged before a tombstone is not compacted away` | `vacuum_compacts_damaged_file` | #136 |
 | `vacuum_scan_and_copy`: batch markers are copied | `vacuum preserves BulkBegin/BulkEnd markers` | `vacuum_drops_batch_markers` | BC-197 |
 
 ### `resume()`

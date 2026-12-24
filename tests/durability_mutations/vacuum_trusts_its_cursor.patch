@@ -1,0 +1,20 @@
+Vacuum drops its source once it has been through its list of keys, without
+asking whether the source still has live bytes. The steps a failed flush
+dropped are then never made again, and their keys point at no file (#337).
+Guarded-by: "a vacuum makes again the steps a failed flush dropped"
+
+diff --git a/bytecaskdb/engine_state.cpp b/bytecaskdb/engine_state.cpp
+index ca871237..c30b12c8 100644
+--- a/bytecaskdb/engine_state.cpp
++++ b/bytecaskdb/engine_state.cpp
+@@ -940,8 +940,8 @@ auto TransientEngineState::apply_vacuum_finish(const VacuumRemap &remap)
+   // Registers the copy if no step has: it may hold nothing live.
+   (void)apply_vacuum_move(remap, {});
+   const auto source_id = remap.source->id();
+-  if (file_stats_.get(source_id)->live_bytes != 0) return false;
+-  apply_remove_file(source_id);
++  files_.erase(source_id);
++  file_stats_.erase(source_id);
+   vacuum_copy_.reset();
+   return true;
+ }

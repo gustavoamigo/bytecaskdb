@@ -1742,6 +1742,36 @@ TEST_CASE("DB vacuum: a damaged sealed file is not compacted away",
   CHECK(get_str(db, to_bytes("a7")) == "v7");
 }
 
+// No live entry is behind the damage, so the live bytes vacuum's scan finds
+// add up. What it would lose is a tombstone.
+TEST_CASE("DB vacuum: a file damaged before a tombstone is not compacted away",
+          "[bytecask][vacuum][corruption]") {
+  TempDir td;
+  const auto db_path = td.path / "db";
+  std::filesystem::path victim;
+  {
+    auto db = bytecask::DB::open(db_path);
+    db.put({}, to_bytes("bulk"), to_bytes(std::string(500, 'b')));
+    db.put({}, to_bytes("gone"), to_bytes("old"));
+    (void)db.create_manifest();
+    db.put({}, to_bytes("live"), to_bytes("v"));
+    db.put({}, to_bytes("dead"), to_bytes(std::string(200, 'd')));
+    (void)db.del({}, to_bytes("gone"));
+    victim = db.create_manifest().files.back().data_path;
+    db.put({}, to_bytes("dead"), to_bytes("new"));
+  }
+  {
+    auto db = bytecask::DB::open(db_path);
+    flip_byte(victim, 24 + 15);  // the overwritten entry's key
+    CHECK_THROWS_AS(db.vacuum({.fragmentation_threshold = 0.5}),
+                    std::runtime_error);
+    CHECK(std::filesystem::exists(victim));
+  }
+  auto db = bytecask::DB::open(db_path);
+  CHECK(get_str(db, to_bytes("live")) == "v");
+  CHECK_FALSE(db.contains_key({}, to_bytes("gone")));
+}
+
 // ---------------------------------------------------------------------------
 // Model-based recovery: random workload with oracle comparison.
 //
@@ -4109,6 +4139,42 @@ TEST_CASE("vacuum cancelled at any entry of its scan publishes nothing and leave
     CHECK(collect_kv(reopened) == before);
   }
   CHECK(cancelled_runs >= 12);
+}
+
+// The key directory losing a key shows as a file whose live bytes the scan
+// cannot all find (#952). Simulated by counting bytes no key accounts for.
+TEST_CASE("vacuum keeps a file when its scan misses live bytes the engine counts",
+          "[vacuum]") {
+  TempDir td;
+  const auto dir = td.path / "db";
+  auto db = bytecask::DB::open(dir);
+  seed_vacuum_cancel(db);
+  const auto expected = collect_kv(db);
+  const auto names = directory_names(dir);
+  {
+    auto s = std::make_shared<bytecask::EngineState>(*db.engine_state());
+    auto stats = s->file_stats.transient();
+    for (const auto [fid, fs] : s->file_stats.all()) {
+      if (fs.live_bytes > 0) stats.patch(fid, {.live_added = 1});
+    }
+    s->file_stats = std::move(stats).persistent();
+    db.test_publish(std::move(s));
+  }
+
+  for (int attempt = 0; attempt < 2; ++attempt) {
+    CHECK_THROWS_WITH(db.vacuum({.fragmentation_threshold = 0.0}),
+                      Catch::Matchers::ContainsSubstring("the file is kept"));
+    CHECK(directory_names(dir) == names);
+    CHECK(collect_kv(db) == expected);
+    CHECK_FALSE(db.is_degraded());
+  }
+
+  // The reopen counts afresh, and the file is vacuumed.
+  db.close();
+  auto reopened = bytecask::DB::open(dir);
+  CHECK(collect_kv(reopened) == expected);
+  CHECK(reopened.vacuum({.fragmentation_threshold = 0.0}));
+  CHECK(collect_kv(reopened) == expected);
 }
 
 TEST_CASE("vacuum cancelled before its call or after its copy is placed publishes nothing and leaves no copy",
@@ -13413,6 +13479,7 @@ TEST_CASE("stats: all expected keys are present in dump",
       "bytecask.pool_direct_io_fallbacks",
       "bytecask.vacuum_bytes_reclaimed",
       "bytecask.vacuum_files_unlinked",
+      "bytecask.vacuum_longest_hold_us",
       "bytecask.vacuum_tombstones_dropped",
       "bytecask.tombstones_needed",
       "bytecask.recovery_files",

@@ -263,7 +263,7 @@ leader cannot advance it past the degraded state concurrently.
 
 ### Barrier operations: `drain()`
 
-Rotation, `create_manifest`, `resume`, `vacuum_commit`, `set_mode`, `ingest`,
+Rotation, `create_manifest`, `resume`, vacuum's syncs and removals, `set_mode`, `ingest`,
 and `~DB` all assume the state they load is the latest and fully durable. They
 get one primitive:
 

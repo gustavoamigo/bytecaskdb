@@ -24,7 +24,7 @@ out-of-tree users: `include/bytecask.hpp`, implemented by `bytecask_hpp.cpp`.
 | File rotation, hint generation, hint backlog cap | `db_rotation.cpp` |
 | Creating the active file on the first write, and its history marker | `db_replication.cpp` (`open_active_file`) |
 | Degraded state, `resume()` | `db_degraded.cpp` |
-| Vacuum | `db_vacuum.cpp` |
+| Vacuum | `db_vacuum.cpp`; moving the keys to the copy: `apply_vacuum_move` in `engine_state.cpp`, `docs/vacuum_remap_design.md` |
 | Replication: modes, manifests, `changes_since`, `ingest` | `db_replication.cpp`, `change_iterator.cppm`, `change_index.cppm` |
 | Data file I/O, `fdatasync`, directory sync | `data_file.cppm` |
 | Entry layout and CRC | `data_entry.cppm`, `serialization.cppm`; format in `docs/file_format.md` |
@@ -46,6 +46,7 @@ command, or it builds the main checkout.
 | Behavior | File (Catch2 tag) |
 |---|---|
 | Engine behavior, recovery, vacuum, replication, model-based recovery | `tests/bytecask_test.cpp` (`[bytecask]`, `[model]`) |
+| Vacuum moving keys in steps beside writers, barriers and failures | `tests/vacuum_remap_test.cpp` (`[remap]`) |
 | Group commit, commit delay | `tests/concurrency_test.cpp` (`[concurrency]`) |
 | Data file and hint file formats | `tests/data_file_test.cpp`, `tests/hint_file_test.cpp`, `tests/data_entry_test.cpp` |
 | Key directory tree | `tests/blind_btree_test.cpp` (`[blind]`) |

@@ -806,7 +806,7 @@ The engine reads a key's sequence from its record (§6.2). This is the design th
 | Range guards and a range delete's conflict check | Walk the snapshot's and the head's leaves over `[from, to)` together. Identical leaf pointers are skipped whole, since the versions share them. A run whose locations match is unchanged. A mismatch reads headers, as above. |
 | `lost_to` on a conflict | Read the head entry's header. Conflicts are the slow path. |
 | Vacuum liveness (`vacuum_scan_and_copy`) | The record is live when the key resolves to `(source_file, entry_off)`. Vacuum holds the key, so the blind search lands on it if present, and location equality confirms it with no read. |
-| Vacuum remap (`apply_vacuum`) | Remap when the key still resolves to its old location. The mapping gains the old offset. No read. |
+| Vacuum remap (`apply_vacuum_move`) | Remap when the key still resolves to its old location. The mapping gains the old offset. No read. |
 | `apply_resume`, sequence-wins replay | Read the existing entry's header. `resume()` is rare and already reads the file. |
 | Recovery resolution | From the hint streams, which carry sequences. |
 | Debug invariant "next_seq > max key_dir sequence" | Dropped. The debug walk in `DB::store_state` checks only what locations show — every entry starts inside its file's committed extent — and reads nothing. |

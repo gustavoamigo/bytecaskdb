@@ -1,6 +1,8 @@
 Compaction stops at the first damaged entry instead of failing, publishes a
-copy of what came before it, and unlinks the original. Reverts #136.
-Guarded-by: "DB vacuum: a damaged sealed file is not compacted away"
+copy of what came before it, and unlinks the original. Reverts #136. Live
+entries behind the damage are missed by the count of live bytes (#337); a
+tombstone is not.
+Guarded-by: "DB vacuum: a file damaged before a tombstone is not compacted away"
 diff --git a/bytecaskdb/db_vacuum.cpp b/bytecaskdb/db_vacuum.cpp
 index aedd2ef6..900f5e03 100644
 --- a/bytecaskdb/db_vacuum.cpp
