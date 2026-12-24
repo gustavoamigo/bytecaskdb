@@ -979,6 +979,7 @@ function writes it:
 | `TIME` | microseconds since midnight, 8 bytes |
 | `TIME WITH TIME ZONE` | microseconds, 8 bytes, then the zone in seconds west of UTC, 4 bytes |
 | `jsonb` | the version byte 1, then `jsonb_out`'s text |
+| an enum | the label's UTF-8 bytes (`enum_send`) |
 
 Each is computed from the value's text output, or from the integer the layer
 already holds, so a binary result can never disagree with the text one.
@@ -993,10 +994,11 @@ decodes the bytes:
   `int8`, `float4`, `float8`, `bool`, `numeric`, `date`, `time`, `timetz`,
   `timestamp`, `timestamptz`): that type's, because the client wrote the
   bytes as that type.
-- **Parse gave none (OID 0), a string type, `bytea`, `json` or `jsonb`**:
-  the inferred type's. A string type's bytes are its text, as `textrecv`
-  reads them; `bytea`'s and `jsonb`'s are as stage 1b reads them
-  (`jsonb_design.md`, *Wire format*).
+- **Parse gave none (OID 0), a string type, `bytea`, `json` or `jsonb`**,
+  or an enum's own OID for an enum: the inferred type's. A string type's
+  bytes are its text, as `textrecv` reads them, and an enum's its label,
+  as `enum_recv` reads it; `bytea`'s and `jsonb`'s are as stage 1b reads
+  them (`jsonb_design.md`, *Wire format*).
 - **Any other OID**: 0A000, and so is a jsonb path's `text[]`.
 
 The client's type and the layer's are then reconciled as PostgreSQL 17

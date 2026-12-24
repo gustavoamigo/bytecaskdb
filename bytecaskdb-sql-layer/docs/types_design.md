@@ -209,7 +209,8 @@ is its input and output function.
 **On the wire** an enum's OID is PostgreSQL's `FirstNormalObjectId`
 (16384) plus its type's id (`enum_oid`), length 4: never a built-in
 type's OID, which a client would decode the label as. A parameter in
-binary format is its label's bytes, as `enum_recv` reads it.
+binary format is its label's bytes, as `enum_recv` reads it, and so is
+a result asked for in binary, as `enum_send` writes it.
 
 **Not built.** `ALTER TYPE … ADD VALUE` and `RENAME VALUE` (positions
 would have to move; PostgreSQL's float sort orders avoid that), a

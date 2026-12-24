@@ -603,6 +603,26 @@ def test_binary_results_and_parameters_of_every_type(server):
     assert raw_columns(c.until_ready()) == [[None]]
 
 
+def test_binary_results_and_parameters_of_an_enum(server):
+    """An enum in binary is its label's bytes, as enum_send writes it and
+    enum_recv reads it, untyped or typed by the enum's own OID."""
+    c = connect(server)
+    q(c, "CREATE TYPE mood AS ENUM ('sad', 'happy')")
+    q(c, "CREATE TABLE moods (k INTEGER PRIMARY KEY, v mood)")
+    q(c, "INSERT INTO moods VALUES (1, 'happy')")
+    c.send(parse("SELECT v FROM moods"), bind([], results=[1]), describe("P"), execute(), SYNC)
+    out = c.until_ready()
+    assert raw_columns(out) == [[b"happy"]]
+    (oid,) = struct.unpack("!i", next(b for k, b in out if k == b"T")[-12:-8])
+    c.send(parse("INSERT INTO moods VALUES (2, $1)"), bind([b"sad"], formats=[1]), execute(), SYNC)
+    assert states(c.until_ready()) == []
+    c.send(parse("INSERT INTO moods VALUES (3, $1)", types=[oid]), bind([b"happy"], formats=[1]), execute(), SYNC)
+    assert states(c.until_ready()) == []
+    c.send(parse("INSERT INTO moods VALUES (4, $1)"), bind([b"glad"], formats=[1]), execute(), SYNC)
+    assert states(c.until_ready()) == ["22P02"]
+    assert data(q(c, "SELECT v FROM moods ORDER BY k")) == [["happy"], ["sad"], ["happy"]]
+
+
 def test_binary_parameters_are_read_by_the_client_s_type(server):
     """A binary parameter's bytes mean what the client typed them as: an
     int8 for an INTEGER column is read as int8recv reads it, then checked as
