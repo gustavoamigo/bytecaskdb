@@ -3,8 +3,8 @@ it is acknowledged, so a power cut can drop the file's name and the durable
 writes in it (#199).
 Expected: caught.
 Guarded-by: "directory sync: a failed sync at rotation degrades before the new file takes a write"
-Guarded-by: "directory sync: a failed sync in resume() stays degraded"
-Guarded-by: "directory sync: open fails when the active file's entry cannot be synced"
+Guarded-by: "directory sync: a failed sync at the first write after resume() degrades before the new file takes it"
+Guarded-by: "directory sync: a failed sync at the first write degrades before the new file takes it"
 
 diff --git a/bytecaskdb/db_rotation.cpp b/bytecaskdb/db_rotation.cpp
 index 79e54d3..5b85b14 100644

@@ -161,16 +161,18 @@ auto change_marker_bytes(bytecask::DB &db) -> std::uint64_t {
 
 }  // namespace
 
-TEST_CASE("a promotion or a leader's open writes a change marker, and nothing else does",
+TEST_CASE("a promotion and a leader's first write write a change marker, and "
+          "nothing else does",
           "[replication][change_marker]") {
   TempDir td;
   auto leader = bytecask::DB::open(td.path / "leader");
-  // The open in Leader mode wrote the first marker, at the first sequence.
+  CHECK(markers(leader).empty());  // the open writes nothing
+  // The first write is preceded by a marker, at the first sequence.
+  CHECK(leader.put({}, to_bytes("a"), to_bytes("1")).sequence == 2);
   const auto opened = markers(leader);
   REQUIRE(opened.size() == 1);
   CHECK(opened[0].since_sequence == 1);
   CHECK(opened[0].id != 0);
-  CHECK(leader.put({}, to_bytes("a"), to_bytes("1")).sequence == 2);
   leader.set_mode(Mode::Leader);  // leader to leader: nothing written
   CHECK(leader.durable_sequence() == 2);
   CHECK(markers(leader) == opened);
@@ -178,8 +180,8 @@ TEST_CASE("a promotion or a leader's open writes a change marker, and nothing el
   CHECK(marker_at(leader, 2) == opened[0]);
 
   auto follower = bytecask::DB::open(td.path / "follower", follower_opts());
-  CHECK(markers(follower).empty());  // a follower's open writes none
   (void)replicate(leader, follower);
+  CHECK(markers(follower) == opened);  // received, none of its own
   leader.set_mode(Mode::Follower);
   follower.set_mode(Mode::Leader);
   CHECK(follower.mode() == Mode::Leader);
@@ -213,63 +215,40 @@ TEST_CASE("a promotion or a leader's open writes a change marker, and nothing el
   CHECK(kv(leader) == kv(follower));
   CHECK(change_marker_bytes(leader) == 2 * kMarkerBytes);
 
-  // Reopening in Leader mode writes a marker of its own: a history starts
-  // at every leader open.
+  // Reopened in Leader mode, its first write starts a history of its own.
   follower.close();
   auto reopened = bytecask::DB::open(td.path / "follower");
+  CHECK(markers(reopened) == ms);
+  CHECK(reopened.durable_sequence() == 4);
+  CHECK(reopened.put({}, to_bytes("c"), to_bytes("3")).sequence == 6);
   const auto again = markers(reopened);
   REQUIRE(again.size() == 3);
   CHECK(std::vector<ChangeMarker>(again.begin(), again.begin() + 2) == ms);
   CHECK(again[2].since_sequence == 5);
-  CHECK(reopened.durable_sequence() == 5);
-  CHECK(reopened.put({}, to_bytes("c"), to_bytes("3")).sequence == 6);
-  CHECK(markers(reopened) == again);
   CHECK(change_marker_bytes(reopened) == 3 * kMarkerBytes);
 }
 
-// CONTRACT.md, "Every open as a leader starts a new history": the marker is
-// durable before the open returns, in an empty database and in one with a
-// history.
-TEST_CASE("a leader's open makes its change marker durable before it returns",
-          "[replication][change_marker][fsyncgate]") {
-  TempDir td;
-  const auto dir = td.path / "db";
-  for (const auto *cut : {"cut_of_first_open", "cut_of_reopen"}) {
-    INFO(cut);
-    bytecask::testing::ScopedPageCacheModel cache;
-    std::vector<ChangeMarker> opened;
-    {
-      auto db = bytecask::DB::open(dir);
-      opened = markers(db);
-      cache.model.copy_device(dir, td.path / cut);  // power cut
-      db.put({.sync = true}, to_bytes("k"), to_bytes("v"));
-    }
-    auto recovered = bytecask::DB::open(td.path / cut, follower_opts());
-    CHECK(markers(recovered) == opened);
-  }
-  // A marker that cannot be synced fails the open.
-  bytecask::testing::ScopedFaultInjector fi{"io_data_file_sync"};
-  CHECK_THROWS_AS(bytecask::DB::open(td.path / "other"), std::system_error);
-}
-
-// CONTRACT.md, "Every open as a leader starts a new history": a node opened
-// as a leader holds a history of its own from its first sequence, so it
-// cannot follow another leader, even if it never wrote and stepped down at
-// once. A follower is opened as a follower.
-TEST_CASE("a node opened as a leader cannot follow another leader's history",
+// CONTRACT.md, "A leader's first write starts a new history": a node opened
+// as a leader that wrote has a history of its own from there, so it cannot
+// follow another leader. One that wrote nothing still can.
+TEST_CASE("a node opened as a leader can follow another leader only until it "
+          "writes",
           "[replication][change_marker]") {
   TempDir td;
   auto leader = bytecask::DB::open(td.path / "leader");
   leader.put({}, to_bytes("k"), to_bytes("v"));
-
-  auto stepped_down = bytecask::DB::open(td.path / "stepped_down");
-  stepped_down.set_mode(Mode::Follower);
   const auto s = slice(leader, 0);
-  CHECK_THROWS_AS(stepped_down.ingest(s.header, s.views()),
-                  bytecask::DbChangeMarkerMismatch);
-  CHECK_FALSE(stepped_down.contains_key({}, to_bytes("k")));
 
-  auto follower = bytecask::DB::open(td.path / "follower", follower_opts());
+  auto wrote = bytecask::DB::open(td.path / "wrote");
+  // Nothing to delete, but still a leader's first call to a write method.
+  CHECK_FALSE(wrote.del({}, to_bytes("nothing")));
+  wrote.set_mode(Mode::Follower);
+  CHECK_THROWS_AS(wrote.ingest(s.header, s.views()),
+                  bytecask::DbChangeMarkerMismatch);
+  CHECK_FALSE(wrote.contains_key({}, to_bytes("k")));
+
+  auto follower = bytecask::DB::open(td.path / "stepped_down");
+  follower.set_mode(Mode::Follower);
   follower.ingest(s.header, s.views());
   CHECK(follower.contains_key({}, to_bytes("k")));
   CHECK(follower.durable_sequence() == leader.durable_sequence());
@@ -306,10 +285,10 @@ TEST_CASE("promoting the less advanced follower forks the one ahead",
   // (L's open marker is sequence 1, then twenty writes).
   TempDir td;
   auto L = bytecask::DB::open(td.path / "L");
-  const auto opened = markers(L);
-  REQUIRE(opened.size() == 1);
   for (int i = 0; i < 10; ++i)
     L.put({}, to_bytes(std::format("k{:02}", i)), to_bytes("L"));
+  const auto opened = markers(L);
+  REQUIRE(opened.size() == 1);
   auto N = bootstrap(L, td.path / "N");
   auto G = bootstrap(L, td.path / "G");
   for (int i = 10; i < 20; ++i)
@@ -396,10 +375,10 @@ TEST_CASE("a slice cut before the follower's marker is accepted; a forked "
           "[replication][change_marker]") {
   TempDir td;
   auto A = bytecask::DB::open(td.path / "A");  // A's open marker is 1
-  const auto opened = markers(A);
-  REQUIRE(opened.size() == 1);
   for (char c = 'a'; c <= 'e'; ++c)
     A.put({}, to_bytes(std::string(1, c)), to_bytes("1"));  // 2..6
+  const auto opened = markers(A);
+  REQUIRE(opened.size() == 1);
   auto G = bootstrap(A, td.path / "G");
   auto B = bootstrap(A, td.path / "B");
   A.set_mode(Mode::Follower);
@@ -525,7 +504,7 @@ TEST_CASE("ingest refuses a malformed slice with nothing written",
 TEST_CASE("changes_since hands out whole units and cuts at unit boundaries",
           "[replication][change_marker]") {
   TempDir td;
-  auto db = bytecask::DB::open(td.path / "db");  // the open's marker: 1
+  auto db = bytecask::DB::open(td.path / "db");  // the marker: 1
   db.put({}, to_bytes("a"), to_bytes("1"));  // 2
   bytecask::WritePlan plan;
   plan.put(to_bytes("b"), to_bytes("1"));
@@ -761,9 +740,9 @@ TEST_CASE("Recovery model-based: change markers survive serial and parallel "
       }
     }
     REQUIRE(promotions >= 20);
-    CHECK(markers(db).size() == promotions + 1);  // and the open's
+    CHECK(markers(db).size() == promotions + 1);  // and the first write's
   }
-  // Every marker the writer made: its open's and one per promotion. The
+  // Every marker the writer made: its first write's and one per promotion. The
   // copies below open as followers, which recover the same state and write
   // no marker of their own.
   const auto made = promotions + 1;
@@ -772,8 +751,8 @@ TEST_CASE("Recovery model-based: change markers survive serial and parallel "
                                        std::uint64_t, std::uint64_t,
                                        std::uint64_t, std::uint64_t,
                                        std::uint64_t>>;
-  // Files with bytes in them: an empty active file is sealed at close and
-  // another opened at the next open, which says nothing about recovery.
+  // Files with bytes in them: an empty active file says nothing about
+  // recovery.
   auto collect_stats = [](bytecask::DB &db) {
     Stats vals;
     for (const auto &[fid, fs] : db.file_stats())
@@ -863,6 +842,7 @@ TEST_CASE("resume replays a marker an ingest appended but never published",
   // The first slice carries the leader's open marker too.
   TempDir td;
   auto leader = bytecask::DB::open(td.path / "leader");
+  leader.put({}, to_bytes("first"), to_bytes("v"));
   auto follower =
       bytecask::DB::open(td.path / "follower", follower_opts(256));
   const std::string big(300, 'x');
@@ -982,12 +962,12 @@ TEST_CASE("a change marker inside a batch, with a key or with a short id on "
     TempDir td;
     const auto dir = td.path / "db";
     std::filesystem::path sealed;
-    std::vector<ChangeMarker> opened;  // the open's own marker
+    std::vector<ChangeMarker> opened;  // the marker
     {
       auto db = bytecask::DB::open(dir);
+      db.put({}, to_bytes("a"), to_bytes("1"));
       opened = markers(db);
       REQUIRE(opened.size() == 1);
-      db.put({}, to_bytes("a"), to_bytes("1"));
       sealed = db.create_manifest().files.at(0).data_path;
       db.put({}, to_bytes("b"), to_bytes("2"));
     }

@@ -24,6 +24,9 @@
 # stale. It stages what it applies and unstages it on revert; run it on a
 # tree whose files the patch touches are clean, since a restore discards
 # their changes.
+# apply and revert take a second: xmake compares times in whole seconds, so a
+# file changed in the second its last build finished is not rebuilt, and a
+# reverted mutation would stay in the binary and be blamed on the next one.
 # `git apply --check --3way` cannot stand in for `check`: it exits 0 on a
 # conflict.
 
@@ -40,6 +43,14 @@ fi
 
 restore() {
   git checkout -q HEAD -- "${files[@]}"
+}
+
+# Dates the files after any build that has already finished (see above).
+restamp() {
+  sleep 1
+  touch -c -- "${files[@]}"
+  # git apply refuses a file whose time the index does not know.
+  git update-index -q --refresh || true
 }
 
 # The pre-image blobs of the patch's `index` lines this clone lacks. In a
@@ -76,8 +87,13 @@ revert() {
 }
 
 case $action in
-  apply) apply ;;
-  revert) revert ;;
+  apply) apply && restamp ;;
+  revert)
+    revert
+    status=$?
+    restamp
+    exit $status
+    ;;
   check) apply && revert ;;
   *)
     echo "usage: $0 apply|revert|check <patch>" >&2

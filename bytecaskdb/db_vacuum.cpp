@@ -55,7 +55,7 @@ auto DB::vacuum(VacuumOptions opts) -> bool {
 
   // Snapshot file_stats and active-file info.
   FileStatsMap stats_snap;
-  std::uint32_t active_id{};
+  std::optional<std::uint32_t> active_id;
   {
     auto s = load_state_for_write();
     stats_snap = s->file_stats;

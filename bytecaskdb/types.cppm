@@ -24,7 +24,9 @@ export enum class EntryType : std::uint8_t {
   BulkBegin = 0x03, // Start of atomic batch — key and value empty
   BulkEnd = 0x04,   // End of atomic batch   — key and value empty
   RangeDel = 0x05,  // Range tombstone — key = start_key, value = end_key
-  ChangeMarker = 0x06, // A promotion — key empty, value = the marker's 8-byte id
+  // A promotion, or a leader's first write after an open or a resume(): key
+  // empty, value = the marker's 8-byte id.
+  ChangeMarker = 0x06,
 };
 
 // Whether a type byte read from storage names an entry type. Anything else
@@ -42,9 +44,9 @@ export constexpr auto is_known_entry_type(EntryType t) noexcept -> bool {
   return false;
 }
 
-// The identity of a history from a promotion on. A ChangeMarker entry is
-// appended when a follower is promoted; since_sequence is that entry's own
-// sequence and id a random 64-bit value. A node's marker at a sequence is
+// The identity of a history from a promotion, or from a leader's first write
+// after an open or a resume(), on. A ChangeMarker entry is appended at each;
+// since_sequence is that entry's own sequence and id a random 64-bit value. A node's marker at a sequence is
 // its last marker at or below it, kOriginMarker if it holds none. Two nodes
 // with the same marker at a sequence hold the same history up to it (#397).
 export struct ChangeMarker {

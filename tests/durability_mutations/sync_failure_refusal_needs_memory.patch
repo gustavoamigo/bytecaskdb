@@ -5,24 +5,23 @@ create_manifest's failed fdatasync catches it too.
 Guarded-by: "alloc sweep: set_mode(Follower) whose fdatasync fails"
 
 diff --git a/bytecaskdb/db_degraded.cpp b/bytecaskdb/db_degraded.cpp
-index 4f27deb..ad938b0 100644
+index 8151341d..60b338b4 100644
 --- a/bytecaskdb/db_degraded.cpp
 +++ b/bytecaskdb/db_degraded.cpp
-@@ -34,12 +34,11 @@ void DB::sync_active_file(TransientEngineState &t,
-     counters_.fsyncs.fetch_add(1, std::memory_order_relaxed);
-   } catch (...) {
-     counters_.io_errors.fetch_add(1, std::memory_order_relaxed);
--    degrade_transient(t, current, [&] {
+@@ -39,12 +39,10 @@ void DB::sync_active_file(TransientEngineState &t,
+     // Not t: what it holds past current, a promotion's marker, no caller was
+     // promised, and a published sequence that is not durable reads as an
+     // acknowledged write lost.
+-    degrade_from(current, [&] {
 -      return std::format(
 -          "{} fdatasync failed on '{}': writes acknowledged without sync are "
 -          "not confirmed durable. Call resume() to recover.",
 -          caller, t.active_file().path().string());
 -    });
-+    t.apply_degrade(std::format(
++    store_state(current->degraded_copy(std::format(
 +        "{} fdatasync failed on '{}': writes acknowledged without sync are "
 +        "not confirmed durable. Call resume() to recover.",
-+        caller, t.active_file().path().string()));
-+    store_state(current, std::move(t).persistent());
++        caller, t.active_file().path().string())));
      throw;
    }
    t.apply_sync(t.next_seq() > 0 ? t.next_seq() - 1 : 0);

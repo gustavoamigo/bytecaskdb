@@ -27,7 +27,7 @@ TransientEngineState::TransientEngineState(
     KeyDirTransient key_dir,
     TransientU32Table<std::shared_ptr<DataFile>> files,
     FileStatsTransient file_stats,
-    std::uint32_t active_file_id, std::uint64_t next_seq, std::uint64_t durable_seq,
+    std::optional<std::uint32_t> active_file_id, std::uint64_t next_seq, std::uint64_t durable_seq,
     std::uint64_t sync_requested_seq,
     Mode mode, bool degraded, std::string degraded_reason,
     std::shared_ptr<const std::vector<ChangeMarker>> change_markers,
@@ -72,7 +72,7 @@ void TransientEngineState::append_marker(ChangeMarker m) {
 void TransientEngineState::apply_change_marker(std::uint64_t sequence,
                                                std::uint64_t id) {
   const auto sz = change_marker_size(EntryType::ChangeMarker);
-  file_stats_.patch(active_file_id_,
+  file_stats_.patch(active_file_id(),
                     {.total_added = sz, .change_marker_added = sz,
                      .min_sequence = sequence, .max_sequence = sequence});
   if (sequence >= next_seq_) next_seq_ = sequence + 1;
@@ -604,7 +604,7 @@ void TransientEngineState::apply_writes(
 
   // Account for BulkBegin marker.
   if (multi) {
-    file_stats_.patch(active_file_id_,
+    file_stats_.patch(active_file_id(),
                       {.total_added = kMarker, .marker_added = kMarker});
     ++next_seq_;
     ++io_idx;
@@ -619,7 +619,7 @@ void TransientEngineState::apply_writes(
             const auto val_size = narrow<std::uint32_t>(op.value.size());
             note_pending(offsets[io_idx], next_seq_, key_span, val_size);
             const auto entry = KeyDirEntry::make(next_seq_, offsets[io_idx],
-                                                 active_file_id_, val_size);
+                                                 active_file_id(), val_size);
             // An update of a key still at the snapshot's record goes by that
             // location and reads nothing; anything else is placed by key.
             const auto &at = plan.resolved_entry(w_idx);
@@ -636,7 +636,7 @@ void TransientEngineState::apply_writes(
               file_stats_.patch(existing->file_id(), {.live_removed = dec});
             }
             const auto sz = entry_size(key_span.size(), val_size);
-            file_stats_.patch(active_file_id_, {.live_added = sz, .total_added = sz});
+            file_stats_.patch(active_file_id(), {.live_added = sz, .total_added = sz});
             ++next_seq_;
             ++io_idx;
           } else if constexpr (std::is_same_v<T, WritePlan::PointDel>) {
@@ -654,7 +654,7 @@ void TransientEngineState::apply_writes(
             }
             removed_.add_key(key_span, next_seq_);
             const auto del_sz = entry_size(key_span.size(), 0);
-            file_stats_.patch(active_file_id_, {.total_added = del_sz, .tombstone_added = del_sz});
+            file_stats_.patch(active_file_id(), {.total_added = del_sz, .tombstone_added = del_sz});
             ++next_seq_;
             ++io_idx;
           } else {
@@ -683,7 +683,7 @@ void TransientEngineState::apply_writes(
             removed_.add_range(from_span, to_span, next_seq_);
 
             const auto rd_sz = entry_size(op.from.size(), op.to.size());
-            file_stats_.patch(active_file_id_, {.total_added = rd_sz, .tombstone_added = rd_sz});
+            file_stats_.patch(active_file_id(), {.total_added = rd_sz, .tombstone_added = rd_sz});
             ++next_seq_;
             ++io_idx;
           }
@@ -693,13 +693,13 @@ void TransientEngineState::apply_writes(
 
   // Account for BulkEnd marker.
   if (multi) {
-    file_stats_.patch(active_file_id_,
+    file_stats_.patch(active_file_id(),
                       {.total_added = kMarker, .marker_added = kMarker});
     ++next_seq_;
     ++io_idx;
   }
 
-  file_stats_.patch(active_file_id_, {.min_sequence = batch_start_seq, .max_sequence = next_seq_ - 1});
+  file_stats_.patch(active_file_id(), {.min_sequence = batch_start_seq, .max_sequence = next_seq_ - 1});
   record_writes(plan);
   // A range delete changes keys RecentWrites cannot name.
   if (plan.has_range_delete()) raise_recent_floor();
@@ -747,7 +747,7 @@ auto TransientEngineState::apply_puts_checked(
     }
     // io_idx is the put that failed: its pending record was just noted.
     for (auto i = first_io; i <= io_idx; ++i)
-      pending_.erase(pending_slot(active_file_id_, offsets[i]));
+      pending_.erase(pending_slot(active_file_id(), offsets[i]));
     next_seq_ = first_seq;
     return false;
   };
@@ -758,7 +758,7 @@ auto TransientEngineState::apply_puts_checked(
     const auto val_size = narrow<std::uint32_t>(op.value.size());
     note_pending(offsets[io_idx], next_seq_, key_span, val_size);
     const auto entry = KeyDirEntry::make(next_seq_, offsets[io_idx],
-                                         active_file_id_, val_size);
+                                         active_file_id(), val_size);
     const auto *path = plan.path(w_idx);
     if (const auto &at = plan.resolved_entry(w_idx)) {
       if (!kd_put_at(key_dir_, key_span, *at, entry, path, follow))
@@ -783,7 +783,7 @@ auto TransientEngineState::apply_puts_checked(
   // abandon() must leave none behind.
   const auto markers =
       multi ? 2 * marker_size(EntryType::BulkBegin) : std::uint64_t{0};
-  file_stats_.patch(active_file_id_, {.live_added = put_bytes,
+  file_stats_.patch(active_file_id(), {.live_added = put_bytes,
                                       .total_added = put_bytes + markers,
                                       .marker_added = markers,
                                       .min_sequence = first_seq,
@@ -816,7 +816,7 @@ void TransientEngineState::apply_ingest(
     case EntryType::BulkBegin:
     case EntryType::BulkEnd: {
       const auto m = marker_size(e.entry_type);
-      file_stats_.patch(active_file_id_, {.total_added = m, .marker_added = m});
+      file_stats_.patch(active_file_id(), {.total_added = m, .marker_added = m});
       break;
     }
 
@@ -824,7 +824,7 @@ void TransientEngineState::apply_ingest(
       // The source's promotion, stored as this node's: from here on the two
       // histories carry the same identity (#397).
       const auto m = change_marker_size(e.entry_type);
-      file_stats_.patch(active_file_id_,
+      file_stats_.patch(active_file_id(),
                         {.total_added = m, .change_marker_added = m});
       append_marker({e.sequence, decode_marker_id(e.value)});
       break;
@@ -835,7 +835,7 @@ void TransientEngineState::apply_ingest(
       note_pending(offset, e.sequence, e.key, val_size);
       const auto existing = kd_put(
           key_dir_, e.key,
-          KeyDirEntry::make(e.sequence, offset, active_file_id_, val_size),
+          KeyDirEntry::make(e.sequence, offset, active_file_id(), val_size),
           kd_ctx());
       if (existing) {
         const auto dec =
@@ -843,7 +843,7 @@ void TransientEngineState::apply_ingest(
         file_stats_.patch(existing->file_id(), {.live_removed = dec});
       }
       const auto sz = entry_size(e.key.size(), val_size);
-      file_stats_.patch(active_file_id_, {.live_added = sz, .total_added = sz});
+      file_stats_.patch(active_file_id(), {.live_added = sz, .total_added = sz});
       break;
     }
 
@@ -855,7 +855,7 @@ void TransientEngineState::apply_ingest(
         file_stats_.patch(existing->file_id(), {.live_removed = dec});
       }
       const auto del_sz = entry_size(e.key.size(), 0);
-      file_stats_.patch(active_file_id_, {.total_added = del_sz, .tombstone_added = del_sz});
+      file_stats_.patch(active_file_id(), {.total_added = del_sz, .tombstone_added = del_sz});
       break;
     }
 
@@ -875,7 +875,7 @@ void TransientEngineState::apply_ingest(
         (void)kd_erase(key_dir_, std::span<const std::byte>{k}, kd_ctx());
       }
       const auto rd_sz = entry_size(e.key.size(), e.value.size());
-      file_stats_.patch(active_file_id_, {.total_added = rd_sz, .tombstone_added = rd_sz});
+      file_stats_.patch(active_file_id(), {.total_added = rd_sz, .tombstone_added = rd_sz});
       break;
     }
     }
@@ -884,21 +884,27 @@ void TransientEngineState::apply_ingest(
   // Advance next_seq past the highest ingested sequence.
   if (max_seq >= next_seq_) next_seq_ = max_seq + 1;
 
-  file_stats_.patch(active_file_id_, {.min_sequence = batch_start_seq, .max_sequence = max_seq});
+  file_stats_.patch(active_file_id(), {.min_sequence = batch_start_seq, .max_sequence = max_seq});
 }
 
-void TransientEngineState::apply_rotate_file(
-    std::shared_ptr<DataFile> sealed_old, std::shared_ptr<DataFile> new_file) {
-  const auto new_file_id = new_file->id();
-  // Every record placed in the sealed file was written before the rotation
+void TransientEngineState::apply_seal_active_file(
+    std::shared_ptr<DataFile> sealed_old) {
+  // Every record placed in the sealed file was written before it was sealed
   // (a rotation follows a successful append), so the key directory reads it
   // from the file. Dropping them keeps the list in one file, where offsets
   // rise: the next file's id may be lower (PendingRecords).
   pending_.clear();
-  files_.set(active_file_id_, std::move(sealed_old));
-  active_file_id_ = new_file_id;
-  files_.set(active_file_id_, std::move(new_file));
-  file_stats_.set(active_file_id_, FileStats{});
+  files_.set(active_file_id(), std::move(sealed_old));
+  active_file_id_.reset();
+}
+
+void TransientEngineState::apply_open_active_file(
+    std::shared_ptr<DataFile> new_file) {
+  assert(!has_active_file());
+  const auto id = new_file->id();
+  files_.set(id, std::move(new_file));
+  file_stats_.set(id, FileStats{});
+  active_file_id_ = id;
 }
 
 void TransientEngineState::apply_vacuum(
@@ -1051,20 +1057,16 @@ void TransientEngineState::apply_resume(
 }
 
 auto TransientEngineState::active_file() -> WritableDataFile & {
-  return static_cast<WritableDataFile &>(**files_.get(active_file_id_));
+  return static_cast<WritableDataFile &>(**files_.get(active_file_id()));
 }
 
 auto TransientEngineState::active_file_ptr() const -> std::shared_ptr<DataFile> {
-  return *files_.get(active_file_id_);
-}
-
-auto TransientEngineState::active_file_id() const noexcept -> std::uint32_t {
-  return active_file_id_;
+  return *files_.get(active_file_id());
 }
 
 auto TransientEngineState::is_rotation_needed(std::uint64_t threshold) const
     -> bool {
-  return (*files_.get(active_file_id_))->size() >= threshold;
+  return (*files_.get(active_file_id()))->size() >= threshold;
 }
 
 auto TransientEngineState::next_seq() const noexcept -> std::uint64_t {

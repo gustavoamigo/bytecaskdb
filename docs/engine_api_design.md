@@ -285,7 +285,7 @@ for (auto& key : db.keys_from(opts, prefix))              { ... }
 class DB {
 public:
     // Opens or creates a database rooted at dir.
-    // Always creates a new active data file on open.
+    // Creates no data file: the first write, ingest or promotion does.
     // Throws std::system_error if the directory cannot be prepared.
     [[nodiscard]] static auto open(std::filesystem::path dir,
                                    Options opts = {}) -> DB;

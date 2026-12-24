@@ -29,6 +29,7 @@ using bytecask::testing::assert_resumable;
 using bytecask::testing::capture_baseline;
 using bytecask::testing::ExpectedDelta;
 using bytecask::testing::to_bytes;
+using bytecask::testing::write_open_marker;
 
 // Temporary directory RAII helper (same pattern as bytecask_test.cpp).
 struct TempDir {
@@ -145,6 +146,7 @@ TEST_CASE("assert_delta on successful single delete", "[invariants]") {
 TEST_CASE("assert_delta on successful batch", "[invariants]") {
   TempDir td;
   auto db = bytecask::DB::open(td.path / "db");
+  write_open_marker(db);
 
   auto before = capture_baseline(db);
   bytecask::WritePlan plan;
@@ -285,7 +287,7 @@ TEST_CASE("validate_state_consistency throws on regressed next_seq",
   auto state = db.engine_state();
 
   // next_seq moved back onto the last key's sequence. It stays above the
-  // open's change marker, so the key directory check is the one that fires.
+  // change marker, so the key directory check is the one that fires.
   auto bad = *state;
   bad.next_seq = state->next_seq - 1;
   try {
@@ -323,9 +325,9 @@ TEST_CASE("validate_state_consistency throws on live_bytes mismatch",
   // Corrupt live_bytes in file_stats.
   auto bad = *state;
   auto fstats_t = bad.file_stats.transient();
-  auto fs = *fstats_t.get(bad.active_file_id);
+  auto fs = *fstats_t.get(*bad.active_file_id);
   fs.live_bytes = 999999;
-  fstats_t.set(bad.active_file_id, fs);
+  fstats_t.set(*bad.active_file_id, fs);
   bad.file_stats = std::move(fstats_t).persistent();
   REQUIRE_THROWS_AS(db.test_validate_state_consistency(bad),
                     std::runtime_error);
@@ -341,14 +343,19 @@ struct BreakRecoveredState {
   ~BreakRecoveredState() { bytecask::DB::test_before_validate_ = nullptr; }
 };
 
-// Rewrites the active file's sequence bounds.
-void set_active_bounds(bytecask::EngineState &s, std::uint64_t min_seq,
+// A file of a recovered state, which has no active one.
+auto recovered_file(const bytecask::EngineState &s) -> std::uint32_t {
+  return (*s.files.begin()).first;
+}
+
+// Rewrites a recovered file's sequence bounds.
+void set_file_bounds(bytecask::EngineState &s, std::uint64_t min_seq,
                        std::uint64_t max_seq) {
   auto stats = s.file_stats.transient();
-  auto fs = *stats.get(s.active_file_id);
+  auto fs = *stats.get(recovered_file(s));
   fs.min_sequence = min_seq;
   fs.max_sequence = max_seq;
-  stats.set(s.active_file_id, fs);
+  stats.set(recovered_file(s), fs);
   s.file_stats = std::move(stats).persistent();
 }
 
@@ -374,17 +381,17 @@ TEST_CASE("open and resume() refuse a recovered state that fails the "
   SECTION("a file without stats") {
     breaker = [](bytecask::EngineState &s) {
       auto stats = s.file_stats.transient();
-      stats.erase(s.active_file_id);
+      stats.erase(recovered_file(s));
       s.file_stats = std::move(stats).persistent();
     };
     reason = "missing from file_stats";
   }
   SECTION("sequence bounds with one of them zero") {
-    breaker = [](bytecask::EngineState &s) { set_active_bounds(s, 0, 5); };
+    breaker = [](bytecask::EngineState &s) { set_file_bounds(s, 0, 5); };
     reason = "one is zero";
   }
   SECTION("min_sequence above max_sequence") {
-    breaker = [](bytecask::EngineState &s) { set_active_bounds(s, 7, 5); };
+    breaker = [](bytecask::EngineState &s) { set_file_bounds(s, 7, 5); };
     reason = "min_sequence 7 > max_sequence 5";
   }
 

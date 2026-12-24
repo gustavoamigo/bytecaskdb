@@ -2,13 +2,13 @@ ingest ignores a failed final fdatasync and publishes the slice as durable.
 Guarded-by: "prove_repl__*"
 
 diff --git a/bytecaskdb/db_replication.cpp b/bytecaskdb/db_replication.cpp
-index 8b83e51..4bdac82 100644
+index 3b6205fb..aa045295 100644
 --- a/bytecaskdb/db_replication.cpp
 +++ b/bytecaskdb/db_replication.cpp
-@@ -444,8 +444,7 @@ void DB::ingest(const ChangeHeader &header,
-       t.active_file().sync();
+@@ -531,8 +531,7 @@ void DB::ingest(const ChangeHeader &header,
        t.apply_sync(t.next_seq() - 1);
      } catch (...) {
+       counters_.io_errors.fetch_add(1, std::memory_order_relaxed);
 -      degrade_from(current, "ingest fdatasync failed: call resume() to recover.");
 -      throw;
 +      t.apply_sync(t.next_seq() - 1);

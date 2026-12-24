@@ -445,6 +445,18 @@ TEST_CASE("fault sweep: ingest", "[fault_sweep]") {
   sweep(ingest_operation());
 }
 
+TEST_CASE("fault sweep: first write", "[fault_sweep]") {
+  sweep(first_write_operation());
+}
+
+TEST_CASE("fault sweep: first ingest", "[fault_sweep]") {
+  sweep(first_ingest_operation());
+}
+
+TEST_CASE("fault sweep: first promotion", "[fault_sweep]") {
+  sweep(first_promotion_operation());
+}
+
 TEST_CASE("fault sweep: resume after a failed sync", "[fault_sweep]") {
   sweep(resume_unsynced_operation());
 }

@@ -29,7 +29,8 @@ The interface is the engine's (README, API Reference; CONTRACT.md)::
         db.apply_batch(plan)
 
 leaves one data file holding, as ``dump("my_db")`` prints it, the change
-marker the open appended (its id is random) and then the writes::
+marker the first write put ahead of itself (its id is random) and then the
+writes::
 
     data_..._V01.data
            0  seq 1  CHANGE_MARKER id 9f2c...
@@ -49,8 +50,8 @@ a database written here, and this opens one the engine wrote.
 
 Replication is the engine's too: ``changes_since`` streams a leader's durable
 entries, ``ingest`` applies them on a follower under their own sequences, and
-a promotion (``set_mode(Mode.Leader)`` on a follower), and every open in Leader
-mode, appends a change marker
+a promotion (``set_mode(Mode.Leader)`` on a follower), and a leader's first
+write after an open, appends a change marker
 that names the history from there on, so ``ingest`` refuses a stream from a
 history that diverged at a promotion, or one that starts past the follower
 (#397). ``create_manifest`` seals the files a new follower is copied from.
@@ -108,7 +109,7 @@ class EntryType(enum.IntEnum):
     BULK_BEGIN = 3
     BULK_END = 4
     RANGE_DELETE = 5  # key = range start, value = range end (exclusive)
-    CHANGE_MARKER = 6  # a promotion: key empty, value = the marker's 8-byte id
+    CHANGE_MARKER = 6  # a promotion or a leader's first write: key empty, value = the marker's 8-byte id
 
 
 _HEADER = struct.Struct("<QBHI")
@@ -413,7 +414,7 @@ class Options:
     max_file_bytes: int = 64 * 1024 * 1024
     max_key_bytes: int = 4096
     max_value_bytes: int = 4 * 1024 * 1024
-    initial_mode: Mode = Mode.Leader  # an open in Leader mode appends a change marker
+    initial_mode: Mode = Mode.Leader  # a leader's first write appends a change marker
 
     def _check(self) -> None:
         for name, ceiling in (("max_file_bytes", MAX_FILE_BYTES),
@@ -594,7 +595,7 @@ class DB:
         self._next_sequence = 1
         self._durable_sequence = 0  # the highest sequence fdatasync confirmed
         self._mode = opts.initial_mode
-        self._active_id = 0
+        self._active_id: int | None = None  # none until the first write
         self._active_size = 0
         self._closed = False
         self._failure: str | None = None  # why writes stopped, after an I/O error
@@ -602,21 +603,13 @@ class DB:
     @classmethod
     def open(cls, path: str | os.PathLike[str], opts: Options | None = None) -> DB:
         """Opens or creates the database at path: replays every data file in
-        sequence order, then starts a new active file. An open in Leader mode
-        then appends a change marker, as a promotion does: a crash loses the
-        writes above the durable sequence and the reopened leader hands
-        their sequences out again, so writes from this open on must sit under
-        a marker no earlier reader holds. An open in Follower mode writes
-        none."""
+        sequence order. It writes nothing: the first write starts the active
+        file (_open_active_file)."""
         opts = opts or Options()
         opts._check()
         db = cls(Path(path), opts)
         db._dir.mkdir(parents=True, exist_ok=True)
         db._recover()
-        db._start_active_file()
-        if opts.initial_mode is Mode.Leader:
-            with db._lock, db._stop_writes_on_io_error():
-                db._append_marker()
         return db
 
     def __enter__(self) -> DB:
@@ -703,6 +696,11 @@ class DB:
             self._check_writable()
             if self._mode is not Mode.Leader:
                 raise DbFollowerMode("a follower takes writes through ingest only")
+            if not (plan._writes or plan._guards or plan._range_guards):
+                if sync:
+                    self._sync_active()
+                return CommitResult(0, True)
+            self._open_active_file()
 
             # 1. Check the guards against the head.
             if not plan._holds(self._head):
@@ -771,7 +769,11 @@ class DB:
             raise DbDegraded(f"writes stopped after an I/O error: {self._failure}")
 
     def _sync_active(self) -> None:
-        """fdatasync of the active file: every sequence given out is durable after it."""
+        """fdatasync of the active file: every sequence given out is durable
+        after it. Without one nothing was written since the open, and what the
+        open recovered is durable."""
+        if self._active_id is None:
+            return
         _datasync(self._fds[self._active_id])
         self._durable_sequence = self._next_sequence - 1
 
@@ -856,22 +858,41 @@ class DB:
                     self._sync_active()
             else:
                 self._check_writable()
+                self._open_active_file()
                 self._append_marker()
             self._mode = mode
 
-    def _append_marker(self) -> None:
+    def _open_active_file(self) -> None:
+        """Starts the active file if this is the first write since the open.
+
+        A leader then appends a change marker, as a promotion does: a crash
+        loses the writes above the durable sequence and the reopened leader
+        hands their sequences out again, so its writes must sit under a marker
+        no earlier reader holds. The marker is not synced here: the sync of
+        the write that follows it in the file covers both, and if both are
+        lost, no sequence was handed out twice. A follower writes none: its
+        history is its source's. Caller holds the write lock."""
+        if self._active_id is not None:
+            return
+        self._start_active_file()
+        if self._mode is Mode.Leader:
+            self._append_marker(sync=False)
+
+    def _append_marker(self, sync: bool = True) -> None:
         """Appends and publishes a change marker with a fresh id at the next
         sequence. Caller holds the write lock."""
         marker = Entry(self._next_sequence, EntryType.CHANGE_MARKER,
                        value=_MARKER_ID.pack(secrets.randbits(64)))
-        self._publish(self._append([marker]))
+        self._publish(self._append([marker]), sync)
 
     def create_manifest(self) -> FileManifest:
-        """Seals the active file, synced whole, and lists the sealed ones."""
+        """Seals the active file, if there is one, synced whole, and lists the
+        sealed ones."""
         with self._lock, self._stop_writes_on_io_error():
             self._check_open()
             self._check_writable()
-            self._rotate()
+            if self._active_id is not None:
+                self._rotate()
             files = [self._paths[file_id] for file_id in sorted(self._fds) if file_id != self._active_id]
             return FileManifest(self.snapshot(), files, self._durable_sequence)
 
@@ -976,7 +997,8 @@ class DB:
                 raise DbChangeMarkerMismatch(f"ingest: at sequence {at} the source's history is "
                                              f"{source} and this node's is {mine}: they diverged")
             new = [entry for entry in entries if entry.sequence > durable]
-            if new:
+            if new:  # a slice this node holds already creates no file
+                self._open_active_file()
                 self._publish(self._append(new))
 
     def _check_slice(self, header: ChangeHeader, entries: list[Entry]) -> None:

@@ -3,12 +3,12 @@ its unsynced writes unconfirmed. Reverts #190's failure path.
 Guarded-by: "set_mode(Follower): a failed fdatasync degrades and keeps the mode"
 
 diff --git a/bytecaskdb/db_replication.cpp b/bytecaskdb/db_replication.cpp
-index dcda96c..e0407e5 100644
+index 3b6205fb..8c3160d2 100644
 --- a/bytecaskdb/db_replication.cpp
 +++ b/bytecaskdb/db_replication.cpp
-@@ -51,7 +51,10 @@ void DB::set_mode(Mode mode) {
-   const auto last_seq = t.next_seq() > 0 ? t.next_seq() - 1 : 0;
-   if (mode == Mode::Follower) {
+@@ -132,7 +132,10 @@ void DB::set_mode(Mode mode) {
+     auto t = current->transient();
+     const auto last_seq = t.next_seq() > 0 ? t.next_seq() - 1 : 0;
      if (!refused(*current) && t.durable_seq() < last_seq) {
 -      sync_active_file(t, current, "set_mode(Follower)");
 +      try {
@@ -16,5 +16,5 @@ index dcda96c..e0407e5 100644
 +      } catch (...) {
 +      }
      }
-   } else {
-     // A promotion. The marker names the history from here on, so it has to
+     t.apply_set_mode(mode);
+     store_state(current, std::move(t).persistent());
