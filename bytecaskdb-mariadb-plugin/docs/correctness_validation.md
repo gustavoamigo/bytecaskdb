@@ -312,6 +312,9 @@ created):
 - `P-DEGRADE-1` (`tests/proof/prove_degraded.cpp`) opens the DB with
   `max_file_bytes = 0`, so every commit rotates, fails the rotation with
   `io_rotate_file_creation`, and checks the commit aborts.
+- `P-DEGRADE-2` covers a write a healthy engine refuses: DROP and TRUNCATE
+  against a DB in follower mode return an error and log the cause, and the
+  server stays up.
 
 ### P-INV-7 — Catalog atomicity (plugin side)
 
@@ -362,6 +365,10 @@ that the commit after it writes nothing:
 | P-READ-7 | the row fetch behind a secondary-index read |
 | P-READ-8 | a duplicate check with `bytecaskdb_verify_checksums` off, on a damaged key |
 | P-READ-9 | CHECK TABLE's probe of an index entry (reported as corruption) |
+| P-READ-10 | the row count at startup (logged; startup goes on with the rows counted so far) |
+
+P-READ-7 also checks that the log names the cause, since the client only
+sees a generic error.
 
 The deferred-INSERT path's commit-time report of which key was duplicated
 (`report_deferred_dup_key`) names no key, and returns `HA_ERR_GENERIC`,

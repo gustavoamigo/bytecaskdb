@@ -7,6 +7,7 @@
 #include "key_encoding.h"
 #include "row_encoding.h"
 
+#include <algorithm>
 #include <csignal>
 #include <cstdlib>
 #include <cstring>
@@ -15,6 +16,14 @@
 #include <unistd.h>
 
 namespace bytecaskdb::testing {
+
+bool logged(const std::vector<std::string> &parts) {
+  return std::ranges::any_of(g_stub_error_log, [&](const std::string &line) {
+    return std::ranges::all_of(parts, [&](const std::string &part) {
+      return line.find(part) != std::string::npos;
+    });
+  });
+}
 
 PluginTestHarness::PluginTestHarness(TableSpec spec, bytecask::Options opts) {
   static std::atomic<int> counter{0};

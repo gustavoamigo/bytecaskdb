@@ -236,7 +236,8 @@ public:
   // -------------------------------------------------------------------
 
   // Checks lookup_ first (tombstone = not found), then snapshot.
-  // Returns 1 if found (writes to out), 0 if not found, -1 on error.
+  // Returns 1 if found (writes to out), 0 if not found, -1 on error. A failed
+  // read is logged once, here: MariaDB's error for the statement names no cause.
   int get(const uint8_t *key, size_t klen, bytecask::Bytes &out);
 
   // Duplicate probes. Each reads with checksum verification on, whatever

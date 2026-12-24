@@ -229,8 +229,9 @@ and handles all of this:
   taken as absent, which would let the INSERT, UPDATE or bulk copy write
   over the row it could not read: the statement fails with
   `HA_ERR_GENERIC`, as a failed point read in `index_read` and `rnd_pos`
-  does, and the probe logs
-  the engine's message with `sql_print_error`. Probes verify checksums
+  does. The probe and the point read log
+  the engine's message with `sql_print_error`, since the client only sees a
+  generic error. Probes verify checksums
   whatever `bytecaskdb_verify_checksums` says, since with it off a record
   whose key bytes are damaged compares unequal and reads as absent. A row
   that a secondary index names but that cannot be read is `HA_ERR_GENERIC`

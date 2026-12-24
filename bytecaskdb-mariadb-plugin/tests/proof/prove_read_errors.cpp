@@ -24,6 +24,7 @@
 
 namespace bytecaskdb {
 extern std::atomic<bool> g_verify_checksums;
+bool catalog_init(bytecask::DB *db);
 }
 
 using namespace bytecaskdb;
@@ -200,8 +201,11 @@ TEST_CASE("P-READ-7: a row an index names but that cannot be read is an error",
   d.damage_row({7, 70, 0});
   std::vector<uchar> buf(64, 0);
   REQUIRE(d.h.handler().index_init(1, true) == 0);
+  g_stub_error_log.clear();
   // Not HA_ERR_KEY_NOT_FOUND: an UPDATE or DELETE would skip the row.
   CHECK(d.h.handler().index_first(buf.data()) == HA_ERR_GENERIC);
+  // The client sees a generic error, so the log has to name the cause.
+  CHECK(logged({"row read failed", "CRC"}));
   (void)d.h.handler().index_end();
 }
 
@@ -228,4 +232,15 @@ TEST_CASE("P-READ-9: CHECK TABLE reports an index entry it cannot read as corrup
   Damaged d(indexed_spec(/*unique=*/false), {{7, 70, 0}, {8, 80, 0}});
   d.damage_index_entry(1);
   CHECK(d.h.handler().check(nullptr, nullptr) == HA_ADMIN_CORRUPT);
+}
+
+TEST_CASE("P-READ-10: a row count that startup cannot finish is logged",
+          "[proof][read_errors][catalog]") {
+  Damaged d(plain_spec(), {{7, 70}, {8, 80}, {9, 90}});
+  d.damage_row({8, 80});
+  g_stub_error_log.clear();
+  // The count only feeds the optimizer: startup goes on without it.
+  CHECK(catalog_init(&d.h.db()));
+  CHECK(logged({"counting the rows of table test/proof_t", "CRC"}));
+  CHECK(d.h.row_counter() < 3);
 }
