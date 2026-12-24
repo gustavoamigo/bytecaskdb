@@ -14,6 +14,7 @@
 #include "my_global.h"
 #include "handler.h"
 #include "mysql/plugin.h"
+#include "mysqld_error.h"
 #include "log.h"
 
 #include "ha_bytecaskdb.h"
@@ -428,8 +429,12 @@ std::atomic<int64_t> *catalog_row_count_ptr(uint32_t table_id) {
   return &row_count_for(table_id);
 }
 
+// Does nothing for a table that has no counter: it was dropped.
 void catalog_row_count_add(uint32_t table_id, int64_t delta) {
-  row_count_for(table_id).fetch_add(delta);
+  std::lock_guard<std::mutex> lk{s_row_count_mu};
+  if (const auto it = s_row_counts.find(table_id); it != s_row_counts.end()) {
+    it->second->fetch_add(delta);
+  }
 }
 
 void catalog_row_count_reset(uint32_t table_id) {
@@ -449,9 +454,13 @@ static std::string printable_table_name(std::string name) {
 }
 
 // Rebuilds the in-memory caches by scanning the catalog key range. Called
-// once during plugin init.
+// once during plugin init, which fails when this returns false: the scan
+// failed, or an entry cannot be decoded. A table left out of the caches would
+// read as absent, so DROP would report success and leave its rows, and CREATE
+// would write over its entry.
 bool catalog_init(bytecask::DB *db) {
   auto [lower, upper] = table_meta_scan_bounds();
+  bool all_decoded = true;
   try {
     for (auto &entry : db->iter_from({}, as_view(lower.data(), lower.size()))) {
       // Stop if past the upper bound.
@@ -465,12 +474,21 @@ bool catalog_init(bytecask::DB *db) {
       if (deserialize_table_meta(u8_data(entry.value), entry.value.size(), meta)) {
         s_name_to_id.emplace(meta.full_name, meta.table_id);
         s_id_to_meta.emplace(meta.table_id, std::move(meta));
+      } else {
+        // The key holds the name whatever the value does. The scan goes on,
+        // so one start names every such table.
+        const std::string name(kp + lower.size(), kp + entry.key.size());
+        sql_print_error("ByteCaskDB: the catalog entry of table %s cannot be "
+                        "decoded; a newer version may have written it",
+                        printable_table_name(name).c_str());
+        all_decoded = false;
       }
     }
   } catch (const std::exception &e) {
     sql_print_error("ByteCaskDB: catalog scan failed: %s", e.what());
     return false;
   }
+  if (!all_decoded) { return false; }
 
   sql_print_information("ByteCaskDB: catalog loaded: %zu tables",
           s_name_to_id.size());
@@ -514,6 +532,11 @@ uint32_t catalog_alloc_table_id(bytecask::DB *db) {
     uint64_t current_id = 0;
     try {
       if (snap.get({}, as_view(ckey.data(), ckey.size()), val)) {
+        if (val.size() != 8) {
+          sql_print_error("ByteCaskDB: the table id counter holds %zu bytes, "
+                          "not 8", val.size());
+          return 0;
+        }
         current_id = decode_counter_value(u8_data(val), val.size());
       }
     } catch (const std::exception &e) {
@@ -553,6 +576,12 @@ bool catalog_put_table_meta(bytecask::DB *db, const TableMeta &meta,
   auto normalized = normalize_table_name(name);
   auto key = table_meta_key(name);
   auto val = serialize_table_meta(meta);
+  // An entry the next start cannot decode would keep the plugin from loading.
+  if (val.empty()) {
+    sql_print_error("ByteCaskDB: the metadata of table %s cannot be encoded",
+                    name);
+    return false;
+  }
 
   try {
     db->put(bytecask::WriteOptions{.sync = true},
@@ -624,6 +653,8 @@ bool catalog_rename_table_meta(bytecask::DB *db,
   bytecask::Bytes val;
   try {
     if (!db->get({}, as_view(old_key.data(), old_key.size()), val)) {
+      sql_print_error("ByteCaskDB: rename of table %s failed: it is not in "
+                      "the catalog", from);
       return false;
     }
   } catch (const std::exception &e) {
@@ -634,6 +665,8 @@ bool catalog_rename_table_meta(bytecask::DB *db,
 
   TableMeta meta;
   if (!deserialize_table_meta(u8_data(val), val.size(), meta)) {
+    sql_print_error("ByteCaskDB: rename of table %s failed: its catalog entry "
+                    "cannot be decoded", from);
     return false;
   }
 
@@ -657,6 +690,8 @@ bool catalog_rename_table_meta(bytecask::DB *db,
     return false;
   }
   if (!committed) {
+    sql_print_error("ByteCaskDB: rename of table %s failed: the engine "
+                    "reported a conflict on a plan that cannot have one", from);
     return false;
   }
 
@@ -756,8 +791,7 @@ static int bytecaskdb_savepoint_set(handlerton *hton, THD *thd, void *sv) {
 static int bytecaskdb_savepoint_rollback(handlerton *hton, THD *thd, void *sv) {
   auto *txn = static_cast<MariaDBTxn *>(thd_get_ha_data(thd, hton));
   if (!txn) { return 0; }
-  txn->savepoint_rollback(sv);
-  return 0;
+  return txn->savepoint_rollback(sv) ? 0 : HA_ERR_GENERIC;
 }
 
 static int bytecaskdb_savepoint_release(handlerton *hton, THD *thd, void *sv) {
@@ -922,6 +956,8 @@ static void sync_loop() {
 
 static constexpr const char *kBackupManifestName = "backup_manifest.txt";
 
+// Throws unless every line reached the file: a backup that follows a short
+// list is missing data.
 static void write_backup_manifest(const std::string &db_path,
                                   const bytecask::FileManifest &manifest) {
   auto path = std::filesystem::path{db_path} / kBackupManifestName;
@@ -932,52 +968,86 @@ static void write_backup_manifest(const std::string &db_path,
     out << f.data_path.filename().string() << "\n";
     out << f.hint_path.filename().string() << "\n";
   }
-  out.flush();
+  out.close();
+  if (!out) {
+    throw std::runtime_error("could not write " + path.string());
+  }
 }
 
+// A manifest left behind makes the next start stop (apply_backup_manifest),
+// so a failure is logged.
 static void remove_backup_manifest(const std::string &db_path) {
-  std::filesystem::remove(std::filesystem::path{db_path} / kBackupManifestName);
+  const auto path = std::filesystem::path{db_path} / kBackupManifestName;
+  std::error_code ec;
+  std::filesystem::remove(path, ec);
+  if (ec) {
+    sql_print_error("ByteCaskDB: could not remove '%s': %s. Remove it before "
+                    "the next restart.", path.c_str(), ec.message().c_str());
+  }
 }
 
-// Called during bytecaskdb_init before DB::open(). If backup_manifest.txt
-// exists, this is a restore from backup: move any .data/.hint files not
-// listed in the manifest to a discarded/ subfolder, then delete the manifest.
-static void apply_backup_manifest(const std::string &db_path) {
-  auto manifest_path = std::filesystem::path{db_path} / kBackupManifestName;
-  if (!std::filesystem::exists(manifest_path))
-    return;
+// Called during bytecaskdb_init before DB::open(). A backup_manifest.txt means
+// this directory was restored from a backup, or the server died during one.
+// Deletes the manifest and returns true if the directory holds exactly the
+// data files it lists. Returns false, changing nothing, if not:
+//   - a file it does not list may hold writes committed after the backup
+//     started, or be surplus that a restore copied. Nothing here tells which.
+//   - a listed data file that is missing is lost data. A hint may be missing:
+//     the engine rebuilds it.
+static bool apply_backup_manifest(const std::string &db_path) {
+  const auto manifest_path =
+      std::filesystem::path{db_path} / kBackupManifestName;
+  if (!std::filesystem::exists(manifest_path)) { return true; }
 
-  std::set<std::string> allowed;
+  std::set<std::string> listed;
   {
     std::ifstream in{manifest_path};
     std::string line;
     while (std::getline(in, line)) {
-      if (line.empty() || line[0] == '#') continue;
-      allowed.insert(line);
+      if (line.empty() || line[0] == '#') { continue; }
+      listed.insert(line);
+    }
+    if (!in.eof()) {
+      sql_print_error("ByteCaskDB: could not read '%s'", manifest_path.c_str());
+      return false;
     }
   }
 
-  auto discard_dir = std::filesystem::path{db_path} / "discarded";
-  bool discarded_any = false;
+  bool matches = true;
   for (const auto &entry : std::filesystem::directory_iterator{db_path}) {
-    if (!entry.is_regular_file()) continue;
-    auto name = entry.path().filename().string();
-    auto ext = entry.path().extension().string();
-    if (ext != ".data" && ext != ".hint") continue;
-    if (allowed.contains(name)) continue;
-
-    if (!discarded_any) {
-      std::filesystem::create_directories(discard_dir);
-      discarded_any = true;
+    const auto ext = entry.path().extension();
+    if (!entry.is_regular_file() || (ext != ".data" && ext != ".hint")) {
+      continue;
     }
-    std::filesystem::rename(entry.path(), discard_dir / name);
-    sql_print_information("ByteCaskDB: restore — moved unlisted file '%s' "
-                          "to discarded/", name.c_str());
+    const auto name = entry.path().filename().string();
+    if (listed.contains(name)) { continue; }
+    sql_print_error("ByteCaskDB: '%s' is not listed in %s", name.c_str(),
+                    kBackupManifestName);
+    matches = false;
   }
+  if (!matches) {
+    sql_print_error(
+        "ByteCaskDB: refusing to open '%s'. If the server stopped during a "
+        "backup, delete %s: every file belongs to the database. If this is a "
+        "restored backup, move the files named above out of the directory.",
+        db_path.c_str(), kBackupManifestName);
+  }
+  for (const auto &name : listed) {
+    if (!name.ends_with(".data") ||
+        std::filesystem::exists(std::filesystem::path{db_path} / name)) {
+      continue;
+    }
+    sql_print_error("ByteCaskDB: refusing to open '%s': '%s' is listed in %s "
+                    "and missing", db_path.c_str(), name.c_str(),
+                    kBackupManifestName);
+    matches = false;
+  }
+  if (!matches) { return false; }
 
   std::filesystem::remove(manifest_path);
-  sql_print_information("ByteCaskDB: restore — backup manifest applied, "
-                        "%zu files retained", allowed.size());
+  sql_print_information("ByteCaskDB: backup manifest applied, %zu files listed",
+                        listed.size());
+  return true;
 }
 
 // ---------------------------------------------------------------------------
@@ -992,19 +1062,29 @@ static void bytecaskdb_prepare_for_backup() {
   s_vacuum_idle_cv.wait(lk, [] { return !s_vacuum_in_progress; });
 
   lk.unlock();
-  // create_manifest rotates the active file, a write like any other.
-  auto manifest = [] {
-    try {
-      return g_db->create_manifest();
-    } catch (const std::exception &) {
-      abort_if_degraded(*g_db, "backup");
-      throw;
-    }
-  }();
-  std::string db_path = std::string(mysql_real_data_home) + "bytecaskdb";
-  write_backup_manifest(db_path, manifest);
+  const std::string db_path = std::string(mysql_real_data_home) + "bytecaskdb";
+  std::optional<bytecask::FileManifest> manifest;
+  try {
+    // create_manifest rotates the active file, a write like any other.
+    manifest.emplace(g_db->create_manifest());
+    write_backup_manifest(db_path, *manifest);
+  } catch (const std::exception &e) {
+    abort_if_degraded(*g_db, "backup");
+    // This callback returns nothing: the error set here is what the client
+    // sees. The server keeps the session in the backup stage all the same.
+    sql_print_error("ByteCaskDB: backup failed: %s", e.what());
+    my_printf_error(ER_UNKNOWN_ERROR,
+                    "ByteCaskDB: backup failed: %s. Run BACKUP STAGE END",
+                    MYF(0), e.what());
+    remove_backup_manifest(db_path);
+    // Nothing is being copied, and a full disk needs vacuum.
+    lk.lock();
+    --s_vacuum_pause_count;
+    s_vacuum_cv.notify_one();
+    return;
+  }
   lk.lock();
-  s_backup_manifest.emplace(std::move(manifest));
+  s_backup_manifest = std::move(manifest);
 
   sql_print_information("ByteCaskDB: backup started — vacuum paused, "
                         "%zu files sealed, through_sequence=%" PRIu64,
@@ -1053,9 +1133,13 @@ static int bytecaskdb_init(void *p) {
   // Open the global database inside MariaDB's data directory.
   std::string db_path = std::string(mysql_real_data_home) + "bytecaskdb";
 
-  // If backup_manifest.txt exists, this is a restore from backup: move
-  // unlisted files to discarded/ before opening.
-  apply_backup_manifest(db_path);
+  try {
+    if (!apply_backup_manifest(db_path)) { return 1; }
+  } catch (const std::exception &e) {
+    sql_print_error("ByteCaskDB: could not apply %s: %s", kBackupManifestName,
+                    e.what());
+    return 1;
+  }
 
   bytecask::Options opts;
   opts.recovery_threads = 4;

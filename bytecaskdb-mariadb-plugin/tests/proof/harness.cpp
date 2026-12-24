@@ -44,7 +44,9 @@ PluginTestHarness::PluginTestHarness(TableSpec spec, bytecask::Options opts) {
   handler_->table = &table_;
 
   // Open the handler (initializes table_id_, ref_length, etc.).
-  handler_->open("./test/proof_t", 0, 0);
+  if (const int rc = handler_->open("./test/proof_t", 0, 0)) {
+    throw std::runtime_error("harness: open failed: " + std::to_string(rc));
+  }
   handler_->info(0);
 
   // Begin a transaction via external_lock.

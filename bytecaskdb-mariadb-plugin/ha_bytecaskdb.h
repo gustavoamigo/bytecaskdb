@@ -13,6 +13,7 @@
 #include <atomic>
 #include <memory>
 #include <optional>
+#include <span>
 #include <string>
 #include <vector>
 
@@ -104,7 +105,10 @@ public:
   int close() override;
   int delete_table(const char *name) override;
   int rename_table(const char *from, const char *to) override;
-  int delete_all_rows() override;
+  // TRUNCATE only. delete_all_rows() is left unsupported on purpose: the
+  // server calls it for a DELETE without WHERE, which has to stay in the
+  // transaction, and deletes row by row when it is refused.
+  int truncate() override;
 
   // -------------------------------------------------------------------
   // Write path
@@ -254,12 +258,30 @@ private:
   // bulk buffer. Entered from write_row once bulk-copy mode is active.
   int bulk_copy_write_row(const uchar *buf);
 
+  // How much of row's entry in index no other row may share: 0 if index is
+  // not unique, or row holds a NULL in it.
+  std::size_t unique_prefix_len(const IndexMeta &index, const uchar *row) const;
+
+  // The same, and also for the hash index of a UNIQUE on a BLOB or on a key
+  // too long to index. The server checks that one itself, against this
+  // transaction's snapshot, so only the commit can see a concurrent
+  // duplicate. Two values with one hash conflict as well, and can be retried.
+  std::size_t guarded_prefix_len(const IndexMeta &index, const uchar *row) const;
+
+  // Looks for another row under the first prefix_len bytes of sec_key.
+  // Returns 0 if there is none, HA_ERR_FOUND_DUPP_KEY with errkey set, or
+  // HA_ERR_GENERIC. own_pk, without its table prefix, is a row not to count.
+  int check_unique(const IndexMeta &index, const std::vector<uint8_t> &sec_key,
+                   std::size_t prefix_len, std::span<const uint8_t> own_pk = {});
+
   // Lazily seeds the per-table synthetic rowid counter on first open of
   // a PK-less table by scanning for the largest existing key.
   void seed_rowid_counter_if_needed() const;
   // Seeds autoinc counter on first open of a table with AUTO_INCREMENT.
   void seed_autoinc_counter_if_needed() const;
   void seed_cached_autoinc(uint64_t high_water) const;
+  // Raises the counter past the AUTO_INCREMENT value of the row just written.
+  void note_explicit_autoinc() const;
 
   uint32_t table_id_{0};
   uint16_t schema_version_{1};
@@ -294,7 +316,6 @@ private:
   std::vector<uint8_t> encode_new_pk_buf_;          // update_row only
   std::vector<uint8_t> encode_row_buf_;
   std::vector<uint8_t> encode_sec_key_buf_;         // write_row
-  std::vector<uint8_t> encode_unique_sec_key_buf_;  // write_row + update_row
   std::vector<uint8_t> unique_hit_key_;  // first key a unique-index probe finds
   std::vector<uint8_t> encode_old_sec_key_buf_;     // update_row
   std::vector<uint8_t> encode_new_sec_key_buf_;     // update_row

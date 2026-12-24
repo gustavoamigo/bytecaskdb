@@ -389,32 +389,6 @@ TEST_CASE("row encoding round-trip", "[row_encoding]") {
     decode_row(make_row_plan(&tbl), encoded.data(), encoded.size(), decoded);
     REQUIRE(std::memcmp(original, decoded, 8) == 0);
   }
-
-  SECTION("decode zeros buf when payload too short for null bitmap") {
-    // Envelope (3 bytes) + 4 bytes = 7 total, but null_bytes = 8.
-    uint8_t short_value[] = {0x02, 0x01, 0x00, 0xAA, 0xBB, 0xCC, 0xDD};
-
-    uchar decoded[8];
-    std::memset(decoded, 0xFF, 8);
-    decode_row(make_row_plan(&tbl), short_value, sizeof(short_value), decoded);
-
-    // buf zeroed by initial memset in decode.
-    for (int i = 0; i < 8; ++i) {
-      REQUIRE(decoded[i] == 0);
-    }
-  }
-
-  SECTION("decode with empty/too-short value zeros everything") {
-    uchar decoded[8];
-    std::memset(decoded, 0xFF, 8);
-    // Only 2 bytes — less than the 3-byte envelope.
-    uint8_t tiny[] = {0x02, 0x00};
-    decode_row(make_row_plan(&tbl), tiny, sizeof(tiny), decoded);
-
-    for (int i = 0; i < 8; ++i) {
-      REQUIRE(decoded[i] == 0);
-    }
-  }
 }
 
 // =========================================================================
@@ -537,6 +511,18 @@ TEST_CASE("V2 row encoding with compactable CHAR fields", "[row_encoding]") {
     decode_row(make_row_plan(&tbl), encoded.data(), encoded.size(), decoded);
     for (uint i = 0; i < 480; ++i) {
       REQUIRE(decoded[5 + i] == 0x20);
+    }
+  }
+
+  SECTION("a value cut anywhere is refused, not read as zeros") {
+    std::memset(record, 0, 5);
+    std::memset(record + 5, 'x', 480);
+    const auto encoded = encode_row(make_row_plan(&tbl), record, 1);
+    uchar decoded[reclength];
+    for (std::size_t n = 0; n < encoded.size(); ++n) {
+      CAPTURE(n);
+      REQUIRE_THROWS(
+          decode_row(make_row_plan(&tbl), encoded.data(), n, decoded));
     }
   }
 
@@ -1848,14 +1834,11 @@ TEST_CASE("Stored keys put weights parts at their stored widths",
       sec.data(), sec.size(), codec.keys[1].stored_length, &pk_len);
   REQUIRE(pk_len == 8);
   REQUIRE(std::vector<uint8_t>(suffix, suffix + pk_len) == pk_weights);
-  const auto unique = encode_unique_sec_key(&t.tbl, codec, t.record, 42, 1, 1);
-  REQUIRE(unique == cat({0x03, 0, 0, 0, 42, 0, 1}, sec_weights));
 
   // Equal under the collation: the same keys, every one of them.
   t.set("PK  ", "AB  ");
   REQUIRE(encode_pk(&t.tbl, codec, t.record, 42) == pk);
   REQUIRE(encode_sec_key(&t.tbl, codec, t.record, 42, 1, 1) == sec);
-  REQUIRE(encode_unique_sec_key(&t.tbl, codec, t.record, 42, 1, 1) == unique);
 
   // The _into forms reuse a longer buffer and still end at the key.
   std::vector<uint8_t> into(64, 0xEE);

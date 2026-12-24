@@ -17,6 +17,7 @@
 #include "key_encoding.h"
 #include "row_encoding.h"
 #include "bytecaskdb_txn.h"
+#include "log.h"
 
 #ifndef PLUGIN_TESTING
 #undef WITH_WSREP
@@ -31,6 +32,8 @@
 #include <cassert>
 #include <cstring>
 #include <exception>
+#include <limits>
+#include <span>
 #include <utility>
 #include <vector>
 
@@ -103,40 +106,11 @@ int ha_bytecaskdb::external_lock(THD *thd, int lock_type) {
   return 0;
 }
 
-// ---------------------------------------------------------------------------
-// create() — called for CREATE TABLE
-// ---------------------------------------------------------------------------
-
-int ha_bytecaskdb::create(const char *name, TABLE *table_arg,
-                           HA_CREATE_INFO *create_info) {
-  if (!g_db) { return HA_ERR_GENERIC; }
-
-  // Check if table already exists in catalog.
-  if (catalog_lookup_table_id(name).has_value()) {
-    return HA_ERR_TABLE_EXIST;
-  }
-
-  // Collation weights can make a stored key longer than the key_copy()
-  // bytes the server limited it by.
-  if (const auto longest =
-          max_stored_key_bytes(table_arg, make_table_codec(table_arg, kKeyFormatCurrent));
-      longest > kMaxStoredKeyBytes) {
-    my_error(ER_TOO_LONG_KEY, MYF(0), static_cast<int>(kMaxStoredKeyBytes));
-    return HA_WRONG_CREATE_OPTION;
-  }
-
-  // Allocate a new table_id.
-  uint32_t tid = catalog_alloc_table_id(g_db);
-  if (tid == 0) {
-    return HA_ERR_GENERIC;
-  }
-
-  // Build TableMeta from the TABLE structure.
+// The part of TableMeta that MariaDB's definition of the table fixes: what
+// create() stores, and open() checks the definition against.
+static TableMeta describe_table(const TABLE *table_arg) {
   TableMeta meta;
-  meta.table_id       = tid;
   meta.schema_version = 2;  // may be upgraded to 3 if FKs present
-  meta.full_name      = normalize_table_name(name);
-  meta.key_format     = kKeyFormatCurrent;
   meta.reclength      = static_cast<uint16_t>(table_arg->s->reclength);
   meta.null_bytes     = static_cast<uint16_t>(table_arg->s->null_bytes);
   meta.pk_parts       = (table_arg->s->primary_key != MAX_KEY)
@@ -175,6 +149,61 @@ int ha_bytecaskdb::create(const char *name, TABLE *table_arg,
 
     meta.indexes.push_back(std::move(idx_meta));
   }
+  return meta;
+}
+
+static bool same_definition(const TableMeta &a, const TableMeta &b) {
+  return a.reclength == b.reclength && a.null_bytes == b.null_bytes &&
+         a.pk_parts == b.pk_parts && a.columns == b.columns &&
+         a.indexes == b.indexes;
+}
+
+// The catch-all of every read the server calls into: an exception that left
+// the plugin would end the server. Logs the one in flight, since the error
+// MariaDB reports names no cause.
+static int read_failed(const char *what) noexcept {
+  try {
+    throw;
+  } catch (const std::exception &e) {
+    sql_print_error("ByteCaskDB: %s failed: %s", what, e.what());
+  } catch (...) {
+    sql_print_error("ByteCaskDB: %s failed", what);
+  }
+  return HA_ERR_GENERIC;
+}
+
+// ---------------------------------------------------------------------------
+// create() — called for CREATE TABLE
+// ---------------------------------------------------------------------------
+
+int ha_bytecaskdb::create(const char *name, TABLE *table_arg,
+                           HA_CREATE_INFO *create_info) {
+  if (!g_db) { return HA_ERR_GENERIC; }
+
+  // Check if table already exists in catalog.
+  if (catalog_lookup_table_id(name).has_value()) {
+    return HA_ERR_TABLE_EXIST;
+  }
+
+  // Collation weights can make a stored key longer than the key_copy()
+  // bytes the server limited it by.
+  if (const auto longest =
+          max_stored_key_bytes(table_arg, make_table_codec(table_arg, kKeyFormatCurrent));
+      longest > kMaxStoredKeyBytes) {
+    my_error(ER_TOO_LONG_KEY, MYF(0), static_cast<int>(kMaxStoredKeyBytes));
+    return HA_WRONG_CREATE_OPTION;
+  }
+
+  // Allocate a new table_id.
+  uint32_t tid = catalog_alloc_table_id(g_db);
+  if (tid == 0) {
+    return HA_ERR_GENERIC;
+  }
+
+  TableMeta meta = describe_table(table_arg);
+  meta.table_id   = tid;
+  meta.full_name  = normalize_table_name(name);
+  meta.key_format = kKeyFormatCurrent;
 
   // Extract FK constraints from create_info->alter_info->key_list (covers
   // both CREATE TABLE ... FOREIGN KEY and copy-ALTER ADD FOREIGN KEY).
@@ -226,7 +255,7 @@ int ha_bytecaskdb::create(const char *name, TABLE *table_arg,
 // ---------------------------------------------------------------------------
 
 int ha_bytecaskdb::open(const char *name, int /*mode*/,
-                         uint /*test_if_locked*/) {
+                         uint /*test_if_locked*/) try {
   if (!g_db) { return HA_ERR_GENERIC; }
 
   auto tid = catalog_lookup_table_id(name);
@@ -250,9 +279,19 @@ int ha_bytecaskdb::open(const char *name, int /*mode*/,
                       static_cast<unsigned>(kKeyFormatCurrent));
       return HA_ERR_INCOMPATIBLE_DEFINITION;
     }
+    // Rows and index entries are laid out by the definition they were written
+    // under. Read by another, they give wrong values with no error.
+    if (!same_definition(meta, describe_table(table))) {
+      sql_print_error("ByteCaskDB: table %s is refused: its columns or indexes "
+                      "are not the ones its rows were written with. See "
+                      "'Tables refused at open' in mariadb_plugin_guide.md",
+                      name);
+      return HA_ERR_INCOMPATIBLE_DEFINITION;
+    }
     indexes_ = std::move(meta.indexes);
   } else {
-    indexes_.clear();
+    sql_print_error("ByteCaskDB: table %s has no metadata", name);
+    return HA_ERR_GENERIC;
   }
   // Before anything below encodes or decodes a key.
   codec_ = make_table_codec(table, key_format);
@@ -271,6 +310,8 @@ int ha_bytecaskdb::open(const char *name, int /*mode*/,
   autoinc_atomic_ = catalog_autoinc_ptr(table_id_);
 
   return 0;
+} catch (...) {
+  return read_failed("opening a table");
 }
 
 // Seeds the per-table synthetic rowid counter from disk on first open,
@@ -398,6 +439,15 @@ void ha_bytecaskdb::update_create_info(HA_CREATE_INFO *create_info) {
   }
 }
 
+void ha_bytecaskdb::note_explicit_autoinc() const {
+  Field *f = table->next_number_field;
+  const auto v = f->val_int();
+  // A negative signed value never raises the counter.
+  if (f->is_unsigned() || v > 0) {
+    seed_cached_autoinc(static_cast<uint64_t>(v));
+  }
+}
+
 void ha_bytecaskdb::seed_cached_autoinc(uint64_t high_water) const {
   if (!autoinc_atomic_) {
     catalog_seed_autoinc(table_id_, high_water);
@@ -429,7 +479,10 @@ int ha_bytecaskdb::delete_table(const char *name) {
 
   auto tid = catalog_lookup_table_id(name);
   if (!tid.has_value()) {
-    return 0;  // Nothing to delete.
+    // Not 0: with no .frm the server asks each engine in turn to drop the
+    // table and stops at the first success. One drop then reports success for
+    // a table that never existed, or leaves another engine's behind.
+    return HA_ERR_NO_SUCH_TABLE;
   }
 
   // Table metadata, for the secondary index ranges to clean up.
@@ -471,10 +524,10 @@ int ha_bytecaskdb::delete_table(const char *name) {
 }
 
 // ---------------------------------------------------------------------------
-// delete_all_rows() — TRUNCATE TABLE / DELETE without WHERE
+// truncate() — TRUNCATE TABLE, which the server commits by itself
 // ---------------------------------------------------------------------------
 
-int ha_bytecaskdb::delete_all_rows() {
+int ha_bytecaskdb::truncate() {
   if (!g_db) { return HA_ERR_GENERIC; }
 
   auto lower = table_id_prefix(table_id_);
@@ -564,6 +617,41 @@ bool ha_bytecaskdb::stmt_allows_deferred_dupcheck() const {
 #endif
 }
 
+std::size_t ha_bytecaskdb::unique_prefix_len(const IndexMeta &index,
+                                             const uchar *row) const {
+  return index.is_unique ? guarded_prefix_len(index, row) : 0;
+}
+
+std::size_t ha_bytecaskdb::guarded_prefix_len(const IndexMeta &index,
+                                              const uchar *row) const {
+  if (!index.is_unique && table->key_info[index.index_id].algorithm !=
+                              HA_KEY_ALG_LONG_HASH) {
+    return 0;
+  }
+  const KEY &ki = table->key_info[index.index_id];
+  for (uint p = 0; p < ki.user_defined_key_parts; ++p) {
+    const Field *f = table->field[ki.key_part[p].fieldnr - 1];
+    if (f->is_null_in_record(row)) { return 0; }  // SQL: NULL != NULL
+  }
+  return kIndexPrefixSize + codec_.keys[index.index_id].stored_length;
+}
+
+int ha_bytecaskdb::check_unique(const IndexMeta &index,
+                                const std::vector<uint8_t> &sec_key,
+                                std::size_t prefix_len,
+                                std::span<const uint8_t> own_pk) {
+  const auto upper = index_id_upper_bound(table_id_, index.index_id);
+  const Probe dup = txn_cached_->index_prefix_exists(
+      sec_key.data(), prefix_len, upper.data(), upper.size(), table_id_,
+      index.index_id, unique_hit_key_);
+  if (dup == Probe::Failed) { return HA_ERR_GENERIC; }  // never "absent" (#524)
+  if (dup == Probe::Absent) { return 0; }
+  const auto hit_pk = std::span<const uint8_t>{unique_hit_key_}.subspan(prefix_len);
+  if (!own_pk.empty() && std::ranges::equal(hit_pk, own_pk)) { return 0; }
+  errkey = saved_errkey_ = static_cast<uint>(index.index_id);
+  return HA_ERR_FOUND_DUPP_KEY;
+}
+
 int ha_bytecaskdb::write_row(const uchar *buf) {
   if (!g_db) { return HA_ERR_GENERIC; }
 
@@ -637,34 +725,15 @@ int ha_bytecaskdb::write_row(const uchar *buf) {
         });
   }
 
-  // Check unique secondary index constraints.
-  if (!indexes_.empty()) {
-    for (const auto &index : indexes_) {
-      if (index.is_unique) {
-        // SQL standard: NULL != NULL — skip dup check if any key part is NULL.
-        const KEY &ki = table->key_info[index.index_id];
-        bool has_null = false;
-        for (uint p = 0; p < ki.user_defined_key_parts; ++p) {
-          Field *f = table->field[ki.key_part[p].fieldnr - 1];
-          if (f->is_null_in_record(buf)) { has_null = true; break; }
-        }
-        if (has_null) continue;
-
-        auto &unique_prefix = encode_unique_sec_key_buf_;
-        encode_unique_sec_key_into(unique_prefix, table, codec_, buf, table_id_,
-                                    index.index_id, index.index_id);
-
-        auto upper = index_id_upper_bound(table_id_, index.index_id);
-        const Probe dup = txn->index_prefix_exists(
-            unique_prefix.data(), unique_prefix.size(), upper.data(), upper.size(),
-            table_id_, index.index_id, unique_hit_key_);
-        if (dup == Probe::Failed) { return HA_ERR_GENERIC; }  // never "absent" (#524)
-        if (dup == Probe::Present) {
-          errkey = saved_errkey_ = static_cast<uint>(index.index_id);
-          return HA_ERR_FOUND_DUPP_KEY;
-        }
-      }
-    }
+  // Every duplicate check comes before the first buffered write: INSERT
+  // IGNORE goes on after a refused row and commits what was buffered.
+  for (const auto &index : indexes_) {
+    const auto prefix_len = unique_prefix_len(index, buf);
+    if (prefix_len == 0) { continue; }
+    auto &sec_key = encode_sec_key_buf_;
+    encode_sec_key_into(sec_key, table, codec_, buf, table_id_, index.index_id,
+                        index.index_id, rowid);
+    if (const int rc = check_unique(index, sec_key, prefix_len)) { return rc; }
   }
 
   // Buffer primary key operation. In deferred mode the PK carries an
@@ -675,13 +744,12 @@ int ha_bytecaskdb::write_row(const uchar *buf) {
   FAULT_INJECTION(plugin_after_pk_buffer);
 
   // Buffer secondary index operations.
-  if (!indexes_.empty()) {
-    for (const auto &index : indexes_) {
-      auto &sec_key = encode_sec_key_buf_;
-      encode_sec_key_into(sec_key, table, codec_, buf, table_id_,
-                           index.index_id, index.index_id, rowid);
-      txn->buffer_put(sec_key.data(), sec_key.size(), nullptr, 0);
-    }
+  for (const auto &index : indexes_) {
+    auto &sec_key = encode_sec_key_buf_;
+    encode_sec_key_into(sec_key, table, codec_, buf, table_id_, index.index_id,
+                        index.index_id, rowid);
+    txn->buffer_put(sec_key.data(), sec_key.size(), nullptr, 0,
+                    /*guard_absent=*/false, guarded_prefix_len(index, buf));
   }
 
   // Remember the full key for any immediately-following update_row /
@@ -691,10 +759,7 @@ int ha_bytecaskdb::write_row(const uchar *buf) {
   // Seed the autoinc counter from the actual field value so explicit INSERTs
   // (e.g. INSERT VALUES (5, ...)) bump the counter for subsequent auto values.
   if (table->next_number_field && buf == table->record[0]) {
-    uint64_t val = static_cast<uint64_t>(table->next_number_field->val_int());
-    if (val > 0) {
-      seed_cached_autoinc(val);
-    }
+    note_explicit_autoinc();
   }
 
   txn->track_row_count_delta(table_id_, row_count_atomic_, 1);
@@ -737,28 +802,19 @@ int ha_bytecaskdb::bulk_copy_write_row(const uchar *buf) {
     }
   }
 
-  if (!indexes_.empty()) {
-    for (const auto &index : indexes_) {
-      if (!index.is_unique) { continue; }
-      const KEY &ki = table->key_info[index.index_id];
-      bool has_null = false;
-      for (uint p = 0; p < ki.user_defined_key_parts; ++p) {
-        Field *f = table->field[ki.key_part[p].fieldnr - 1];
-        if (f->is_null_in_record(buf)) { has_null = true; break; }
-      }
-      if (has_null) { continue; }
-
-      auto &unique_prefix = encode_unique_sec_key_buf_;
-      encode_unique_sec_key_into(unique_prefix, table, codec_, buf, table_id_,
-                                 index.index_id, index.index_id);
-      const Probe dup = txn->bulk_unique_prefix_exists(unique_prefix.data(),
-                                                       unique_prefix.size());
-      if (dup == Probe::Failed) { return HA_ERR_GENERIC; }  // never "absent" (#524)
-      if (dup == Probe::Present) {
-        errkey = saved_errkey_ = static_cast<uint>(index.index_id);
-        return HA_ERR_FOUND_DUPP_KEY;
-      }
-      txn->bulk_note_key(unique_prefix.data(), unique_prefix.size());
+  // As in write_row, every check comes first: a value noted for a row that
+  // ALTER IGNORE then skips would keep a later row out.
+  for (const auto &index : indexes_) {
+    const auto prefix_len = unique_prefix_len(index, buf);
+    if (prefix_len == 0) { continue; }
+    auto &sec_key = encode_sec_key_buf_;
+    encode_sec_key_into(sec_key, table, codec_, buf, table_id_, index.index_id,
+                        index.index_id, rowid);
+    const Probe dup = txn->bulk_unique_prefix_exists(sec_key.data(), prefix_len);
+    if (dup == Probe::Failed) { return HA_ERR_GENERIC; }  // never "absent" (#524)
+    if (dup == Probe::Present) {
+      errkey = saved_errkey_ = static_cast<uint>(index.index_id);
+      return HA_ERR_FOUND_DUPP_KEY;
     }
   }
 
@@ -767,18 +823,18 @@ int ha_bytecaskdb::bulk_copy_write_row(const uchar *buf) {
 
   FAULT_INJECTION(plugin_after_pk_buffer);
 
-  if (!indexes_.empty()) {
-    for (const auto &index : indexes_) {
-      auto &sec_key = encode_sec_key_buf_;
-      encode_sec_key_into(sec_key, table, codec_, buf, table_id_,
-                          index.index_id, index.index_id, rowid);
-      txn->bulk_buffer_put(sec_key.data(), sec_key.size(), nullptr, 0);
+  for (const auto &index : indexes_) {
+    auto &sec_key = encode_sec_key_buf_;
+    encode_sec_key_into(sec_key, table, codec_, buf, table_id_, index.index_id,
+                        index.index_id, rowid);
+    txn->bulk_buffer_put(sec_key.data(), sec_key.size(), nullptr, 0);
+    if (const auto prefix_len = unique_prefix_len(index, buf)) {
+      txn->bulk_note_key(sec_key.data(), prefix_len);
     }
   }
 
   if (table->next_number_field && buf == table->record[0]) {
-    uint64_t fv = static_cast<uint64_t>(table->next_number_field->val_int());
-    if (fv > 0) { seed_cached_autoinc(fv); }
+    note_explicit_autoinc();
   }
 
   txn->track_row_count_delta(table_id_, row_count_atomic_, 1);
@@ -862,91 +918,57 @@ int ha_bytecaskdb::update_row(const uchar *old_data, const uchar *new_data) {
   auto &new_val = encode_row_buf_;
   encode_row_into(new_val, codec_.row, new_data, schema_version_);
 
-  // Handle secondary indexes.
-  if (!indexes_.empty()) {
-    const uint8_t *pk_bytes     = old_pk.data() + 5;
-    const size_t   pk_bytes_len = old_pk.size() - 5;
+  const bool pk_changing = old_pk != new_pk;
 
-    // When the PK changes, every secondary index entry must be rewritten
-    // because the PK suffix in the secondary key differs even when the
-    // user-visible key parts didn't. PK-less tables never change PK.
-    const bool pk_changing = !no_pk && (old_pk != new_pk);
-
-    auto index_in_write_set = [&](const KEY &ki) {
-      for (uint p = 0; p < ki.user_defined_key_parts; ++p) {
-        if (bitmap_is_set(table->write_set,
-                          ki.key_part[p].field->field_index)) {
-          return true;
-        }
-      }
-      return false;
-    };
-
-    for (const auto &index : indexes_) {
-      const KEY &ki = table->key_info[index.index_id];
-      if (!pk_changing && !index_in_write_set(ki)) continue;
-
-      auto &old_sec_key = encode_old_sec_key_buf_;
-      auto &new_sec_key = encode_new_sec_key_buf_;
-      encode_sec_key_into(old_sec_key, table, codec_, old_data, table_id_,
-                           index.index_id, index.index_id, rowid);
-      encode_sec_key_into(new_sec_key, table, codec_, new_data, table_id_,
-                           index.index_id, index.index_id, rowid);
-      if (old_sec_key != new_sec_key) {
-        if (index.is_unique) {
-          const KEY &ki = table->key_info[index.index_id];
-          bool has_null = false;
-          for (uint p = 0; p < ki.user_defined_key_parts; ++p) {
-            Field *f = table->field[ki.key_part[p].fieldnr - 1];
-            if (f->is_null_in_record(new_data)) { has_null = true; break; }
-          }
-          if (!has_null) {
-            const uint sec_key_field_len = codec_.keys[index.index_id].stored_length;
-            auto &unique_prefix = encode_unique_sec_key_buf_;
-            encode_unique_sec_key_into(unique_prefix, table, codec_, new_data, table_id_,
-                                        index.index_id, index.index_id);
-            auto uhi = index_id_upper_bound(table_id_, index.index_id);
-            const Probe dup = txn->index_prefix_exists(
-                unique_prefix.data(), unique_prefix.size(), uhi.data(), uhi.size(),
-                table_id_, index.index_id, unique_hit_key_);
-            if (dup == Probe::Failed) { return HA_ERR_GENERIC; }  // never "absent" (#524)
-            if (dup == Probe::Present) {
-              const uint8_t *uk = unique_hit_key_.data();
-              size_t uklen = unique_hit_key_.size();
-              bool is_self = (uklen >= 7 + sec_key_field_len + pk_bytes_len &&
-                              std::memcmp(uk + 7 + sec_key_field_len,
-                                          pk_bytes, pk_bytes_len) == 0);
-              if (!is_self) {
-                errkey = saved_errkey_ = static_cast<uint>(index.index_id);
-                return HA_ERR_FOUND_DUPP_KEY;
-              }
-            }
-          }
-        }
-
-        txn->buffer_del(old_sec_key.data(), old_sec_key.size());
-        txn->buffer_put(new_sec_key.data(), new_sec_key.size(), nullptr, 0);
-      }
+  // Every duplicate check comes before the first buffered write: UPDATE
+  // IGNORE goes on after a refused row and commits what was buffered.
+  if (pk_changing) {
+    const Probe dup = txn->exists(new_pk.data(), new_pk.size());
+    if (dup == Probe::Failed) { return HA_ERR_GENERIC; }  // never "absent" (#524)
+    if (dup == Probe::Present) {
+      errkey = saved_errkey_ = table->s->primary_key;
+      return HA_ERR_FOUND_DUPP_KEY;
     }
+  }
+
+  auto &old_sec_key = encode_old_sec_key_buf_;
+  auto &new_sec_key = encode_new_sec_key_buf_;
+  // Encodes both versions of the row's entry in index; false if they are the
+  // same. An entry ends with the primary key, so a new one changes them all.
+  const auto entry_changes = [&](const IndexMeta &index) {
+    const KEY &ki = table->key_info[index.index_id];
+    bool written = pk_changing;
+    for (uint p = 0; !written && p < ki.user_defined_key_parts; ++p) {
+      written = bitmap_is_set(table->write_set, ki.key_part[p].field->field_index);
+    }
+    if (!written) { return false; }
+    encode_sec_key_into(old_sec_key, table, codec_, old_data, table_id_,
+                        index.index_id, index.index_id, rowid);
+    encode_sec_key_into(new_sec_key, table, codec_, new_data, table_id_,
+                        index.index_id, index.index_id, rowid);
+    return old_sec_key != new_sec_key;
+  };
+
+  const auto own_pk = std::span<const uint8_t>{old_pk}.subspan(5);
+  for (const auto &index : indexes_) {
+    const auto prefix_len = unique_prefix_len(index, new_data);
+    if (prefix_len == 0 || !entry_changes(index)) { continue; }
+    if (const int rc = check_unique(index, new_sec_key, prefix_len, own_pk)) {
+      return rc;
+    }
+  }
+
+  for (const auto &index : indexes_) {
+    if (!entry_changes(index)) { continue; }
+    txn->buffer_del(old_sec_key.data(), old_sec_key.size());
+    txn->buffer_put(new_sec_key.data(), new_sec_key.size(), nullptr, 0,
+                    /*guard_absent=*/false, guarded_prefix_len(index, new_data));
   }
 
   FAULT_INJECTION(plugin_after_pk_buffer);
 
-  if (old_pk == new_pk) {
-    // PK unchanged — simple overwrite. (Always the case for PK-less tables.)
-    txn->buffer_put(new_pk.data(), new_pk.size(),
-                    new_val.data(), new_val.size());
-  } else {
-    // PK changed — dup check new pk, delete old, insert new.
-    const Probe dup = txn->exists(new_pk.data(), new_pk.size());
-    if (dup == Probe::Failed) { return HA_ERR_GENERIC; }  // never "absent" (#524)
-    if (dup == Probe::Present) {
-      return HA_ERR_FOUND_DUPP_KEY;
-    }
-    txn->buffer_del(old_pk.data(), old_pk.size());
-    txn->buffer_put(new_pk.data(), new_pk.size(),
-                    new_val.data(), new_val.size());
-  }
+  if (pk_changing) { txn->buffer_del(old_pk.data(), old_pk.size()); }
+  txn->buffer_put(new_pk.data(), new_pk.size(), new_val.data(), new_val.size());
 
   // The post-update key is what subsequent calls (rare, but possible)
   // should reference. Copy to keep the encode buffer's capacity.
@@ -997,7 +1019,7 @@ int ha_bytecaskdb::delete_row(const uchar *buf) {
 }
 // ---------------------------------------------------------------------------
 
-int ha_bytecaskdb::rnd_init(bool /*scan*/) {
+int ha_bytecaskdb::rnd_init(bool /*scan*/) try {
   if (!g_db) { return HA_ERR_GENERIC; }
 
   auto *txn = txn_cached_;
@@ -1011,9 +1033,11 @@ int ha_bytecaskdb::rnd_init(bool /*scan*/) {
     return HA_ERR_GENERIC;
   }
   return 0;
+} catch (...) {
+  return read_failed("table scan");
 }
 
-int ha_bytecaskdb::rnd_next(uchar *buf) {
+int ha_bytecaskdb::rnd_next(uchar *buf) try {
   if (!merge_scan_ || !merge_scan_->valid()) {
     return HA_ERR_END_OF_FILE;
   }
@@ -1029,6 +1053,8 @@ int ha_bytecaskdb::rnd_next(uchar *buf) {
 
   merge_scan_->next();
   return 0;
+} catch (...) {
+  return read_failed("table scan");
 }
 
 int ha_bytecaskdb::rnd_end() {
@@ -1040,11 +1066,8 @@ int ha_bytecaskdb::rnd_end() {
 // check() — CHECK TABLE implementation
 // ---------------------------------------------------------------------------
 
-int ha_bytecaskdb::check(THD * /*thd*/, HA_CHECK_OPT * /*check_opt*/) {
+int ha_bytecaskdb::check(THD * /*thd*/, HA_CHECK_OPT * /*check_opt*/) try {
   if (!g_db) return HA_ADMIN_FAILED;
-
-  if (indexes_.empty())
-    return HA_ADMIN_OK;
 
   auto *txn = txn_cached_;
   if (!txn) return HA_ADMIN_FAILED;
@@ -1052,30 +1075,62 @@ int ha_bytecaskdb::check(THD * /*thd*/, HA_CHECK_OPT * /*check_opt*/) {
   int rc = rnd_init(true);
   if (rc) return HA_ADMIN_FAILED;
 
+  // Reads and decodes every row, and looks each one up in every index.
   uchar *buf = table->record[0];
+  std::size_t rows = 0;
   bool corrupt = false;
-
-  while ((rc = rnd_next(buf)) == 0) {
-    for (const auto &index : indexes_) {
-      // Build the full secondary key (including PK suffix) for this row.
-      // For PK-less tables, extract the synthetic rowid from current_row_key_.
-      uint64_t rowid = 0;
-      if (table->s->primary_key == MAX_KEY && current_row_key_.size() >= 13) {
-        rowid = read_be64(current_row_key_.data() + 5);
-      }
-      auto sec_key = encode_sec_key(table, codec_, buf, table_id_,
-                                     index.index_id, index.index_id, rowid);
-      // Missing or unreadable: either is damage CHECK TABLE reports.
-      if (txn->exists(sec_key.data(), sec_key.size()) != Probe::Present) {
+  while (!corrupt && (rc = rnd_next(buf)) == 0) {
+    ++rows;
+    // Rows stored under a key their columns do not give cannot be found by it.
+    if (table->s->primary_key != MAX_KEY) {
+      encode_pk_into(encode_pk_buf_, table, codec_, buf, table_id_);
+      if (encode_pk_buf_ != current_row_key_) {
+        sql_print_error("ByteCaskDB: CHECK TABLE: a row of table id %u is "
+                        "stored under another primary key", table_id_);
         corrupt = true;
         break;
       }
     }
-    if (corrupt) break;
+    // For PK-less tables, the synthetic rowid comes from current_row_key_.
+    uint64_t rowid = 0;
+    if (table->s->primary_key == MAX_KEY && current_row_key_.size() >= 13) {
+      rowid = read_be64(current_row_key_.data() + 5);
+    }
+    for (const auto &index : indexes_) {
+      // The full secondary key, PK suffix included.
+      auto sec_key = encode_sec_key(table, codec_, buf, table_id_,
+                                     index.index_id, index.index_id, rowid);
+      // Missing or unreadable: either is damage CHECK TABLE reports.
+      if (txn->exists(sec_key.data(), sec_key.size()) != Probe::Present) {
+        sql_print_error("ByteCaskDB: CHECK TABLE: index %u of table id %u "
+                        "lacks a row", index.index_id, table_id_);
+        corrupt = true;
+        break;
+      }
+    }
   }
-
   rnd_end();
-  return corrupt ? HA_ADMIN_CORRUPT : HA_ADMIN_OK;
+  if (corrupt || rc != HA_ERR_END_OF_FILE) { return HA_ADMIN_CORRUPT; }
+
+  // Every row is in every index, so an index with more entries names rows
+  // that do not exist.
+  for (const auto &index : indexes_) {
+    const auto lo = index_id_prefix(table_id_, index.index_id);
+    const auto hi = index_id_upper_bound(table_id_, index.index_id);
+    const auto entries =
+        txn->count_range(lo.data(), lo.size(), hi.data(), hi.size(),
+                         std::numeric_limits<std::size_t>::max());
+    if (entries != rows) {
+      sql_print_error("ByteCaskDB: CHECK TABLE: index %u of table id %u holds "
+                      "%zu entries for %zu rows",
+                      index.index_id, table_id_, entries, rows);
+      return HA_ADMIN_CORRUPT;
+    }
+  }
+  return HA_ADMIN_OK;
+} catch (...) {
+  (void)read_failed("CHECK TABLE");
+  return HA_ADMIN_CORRUPT;
 }
 
 // ---------------------------------------------------------------------------
@@ -1231,7 +1286,7 @@ std::size_t ha_bytecaskdb::build_search_key(uint idx, const uchar *key,
 
 int ha_bytecaskdb::index_read_map(uchar *buf, const uchar *key,
                                    key_part_map keypart_map,
-                                   enum ha_rkey_function find_flag) {
+                                   enum ha_rkey_function find_flag) try {
   if (!g_db) { return HA_ERR_GENERIC; }
 
   auto *txn = txn_cached_;
@@ -1306,16 +1361,20 @@ int ha_bytecaskdb::index_read_map(uchar *buf, const uchar *key,
   }
 
   return index_read_current(buf);
+} catch (...) {
+  return read_failed("index read");
 }
 
 // ---------------------------------------------------------------------------
 // index_next()
 // ---------------------------------------------------------------------------
 
-int ha_bytecaskdb::index_next(uchar *buf) {
+int ha_bytecaskdb::index_next(uchar *buf) try {
   if (!merge_index_ || !merge_index_->valid()) { return HA_ERR_END_OF_FILE; }
   merge_index_->next();
   return index_read_current(buf);
+} catch (...) {
+  return read_failed("index read");
 }
 
 // ---------------------------------------------------------------------------
@@ -1335,7 +1394,7 @@ int ha_bytecaskdb::index_next(uchar *buf) {
 // ---------------------------------------------------------------------------
 
 int ha_bytecaskdb::index_next_same(uchar *buf, const uchar * /*key*/,
-                                    uint /*keylen*/) {
+                                    uint /*keylen*/) try {
   if (!merge_index_ || !merge_index_->valid()) { return HA_ERR_END_OF_FILE; }
 
   merge_index_->next();
@@ -1346,13 +1405,15 @@ int ha_bytecaskdb::index_next_same(uchar *buf, const uchar * /*key*/,
   }
 
   return index_read_current(buf);
+} catch (...) {
+  return read_failed("index read");
 }
 
 // ---------------------------------------------------------------------------
 // index_first()
 // ---------------------------------------------------------------------------
 
-int ha_bytecaskdb::index_first(uchar *buf) {
+int ha_bytecaskdb::index_first(uchar *buf) try {
   if (!g_db) { return HA_ERR_GENERIC; }
 
   auto *txn = txn_cached_;
@@ -1375,23 +1436,27 @@ int ha_bytecaskdb::index_first(uchar *buf) {
   if (!merge_index_) { return HA_ERR_GENERIC; }
 
   return index_read_current(buf);
+} catch (...) {
+  return read_failed("index read");
 }
 
 // ---------------------------------------------------------------------------
 // index_prev()
 // ---------------------------------------------------------------------------
 
-int ha_bytecaskdb::index_prev(uchar *buf) {
+int ha_bytecaskdb::index_prev(uchar *buf) try {
   if (!merge_index_ || !merge_index_->valid()) { return HA_ERR_END_OF_FILE; }
   merge_index_->next(); // In reverse iterator, next() goes backwards
   return index_read_current(buf);
+} catch (...) {
+  return read_failed("index read");
 }
 
 // ---------------------------------------------------------------------------
 // index_last()
 // ---------------------------------------------------------------------------
 
-int ha_bytecaskdb::index_last(uchar *buf) {
+int ha_bytecaskdb::index_last(uchar *buf) try {
   if (!g_db) { return HA_ERR_GENERIC; }
 
   auto *txn = txn_cached_;
@@ -1414,6 +1479,8 @@ int ha_bytecaskdb::index_last(uchar *buf) {
   if (!merge_index_) { return HA_ERR_GENERIC; }
 
   return index_read_current(buf);
+} catch (...) {
+  return read_failed("index read");
 }
 
 // ---------------------------------------------------------------------------
@@ -1443,7 +1510,9 @@ int ha_bytecaskdb::index_read_current(uchar *buf) {
         merge_index_->key_data(), merge_index_->key_len(),
         sec_key_len, &pk_len);
     if (!pk_ptr) {
-      return HA_ERR_KEY_NOT_FOUND;
+      sql_print_error("ByteCaskDB: index %u of table id %u holds a malformed "
+                      "entry", active_index, table_id_);
+      return HA_ERR_GENERIC;
     }
 
     // KEYREAD short-circuit: when the optimizer only needs the indexed
@@ -1480,7 +1549,14 @@ int ha_bytecaskdb::index_read_current(uchar *buf) {
     // A row the index names but that cannot be read is an engine error: an
     // UPDATE or DELETE must not skip it as missing (#524).
     if (rc < 0) { return HA_ERR_GENERIC; }
-    if (rc == 0) { return HA_ERR_KEY_NOT_FOUND; }
+    // Index and row are written together, so a missing row is damage. The
+    // server takes HA_ERR_KEY_NOT_FOUND as the end of the scan, which would
+    // drop every row after this one from the result.
+    if (rc == 0) {
+      sql_print_error("ByteCaskDB: index %u of table id %u names a row that "
+                      "does not exist", active_index, table_id_);
+      return HA_ERR_GENERIC;
+    }
 
     decode_row(codec_.row,
                reinterpret_cast<const uint8_t *>(row_value_buf_.data()),
@@ -1507,7 +1583,7 @@ void ha_bytecaskdb::position(const uchar *record) {
   std::memcpy(ref, pk.data(), pk.size());
 }
 
-int ha_bytecaskdb::rnd_pos(uchar *buf, uchar *pos) {
+int ha_bytecaskdb::rnd_pos(uchar *buf, uchar *pos) try {
   if (!g_db) { return HA_ERR_GENERIC; }
 
   auto *txn = txn_cached_;
@@ -1525,6 +1601,8 @@ int ha_bytecaskdb::rnd_pos(uchar *buf, uchar *pos) {
   save_current_row_key(pos, ref_length);
 
   return 0;
+} catch (...) {
+  return read_failed("row read");
 }
 
 // ---------------------------------------------------------------------------
@@ -1613,7 +1691,9 @@ ha_rows ha_bytecaskdb::records_in_range(uint index, const key_range *min_key,
     n = static_cast<ha_rows>(txn->count_range(lo.data(), lo.size(), hi.data(),
                                               hi.size(), kRangeCountCap));
   } catch (const std::exception &) {
-    return fallback;  // an estimate: an I/O error must not fail the query
+    // An estimate: an I/O error is logged and does not fail the query.
+    (void)read_failed("range estimate");
+    return fallback;
   }
   if (n >= kRangeCountCap) { return std::max(kRangeCountCap, fallback); }
   return std::max(ha_rows(1), n);
@@ -1641,12 +1721,25 @@ void ha_bytecaskdb::write_table_id_prefix(uint8_t *buf4, uint32_t table_id) {
 #ifndef PLUGIN_TESTING
 enum_alter_inplace_result ha_bytecaskdb::check_if_supported_inplace_alter(
     TABLE * /*altered_table*/, Alter_inplace_info *ha_alter_info) {
-  const ulonglong dominated =
-      ALTER_DROP_FOREIGN_KEY | ALTER_COLUMN_NAME;
-  if (ha_alter_info->handler_flags & dominated) {
+  // An ALTER that does anything else as well needs its rows or indexes
+  // rebuilt, which inplace_alter_table does not do. The server sets
+  // ALTER_COLUMN_DEFAULT on every CHANGE; a default is not stored here.
+  const ulonglong supported = ALTER_DROP_FOREIGN_KEY | ALTER_COLUMN_NAME;
+  const ulonglong flags = ha_alter_info->handler_flags;
+  if ((flags & supported) != 0 &&
+      (flags & ~(supported | ALTER_COLUMN_DEFAULT)) == 0) {
     return HA_ALTER_INPLACE_NO_LOCK;
   }
   return HA_ALTER_INPLACE_NOT_SUPPORTED;
+}
+
+// The server reports no error of its own when an inplace ALTER fails, and an
+// ALTER that fails with none set tells the client it succeeded.
+static bool inplace_alter_failed(const char *table_name) {
+  my_printf_error(ER_UNKNOWN_ERROR,
+                  "ByteCaskDB: could not update the metadata of table %s",
+                  MYF(0), table_name);
+  return true;
 }
 
 // ---------------------------------------------------------------------------
@@ -1655,10 +1748,11 @@ enum_alter_inplace_result ha_bytecaskdb::check_if_supported_inplace_alter(
 
 bool ha_bytecaskdb::inplace_alter_table(TABLE * /*altered_table*/,
                                          Alter_inplace_info *ha_alter_info) {
-  if (!g_db) { return true; }
-
+  const char *table_name = table->s->normalized_path.str;
   TableMeta updated;
-  if (!catalog_copy_meta(table_id_, updated)) { return false; }
+  if (!g_db || !catalog_copy_meta(table_id_, updated)) {
+    return inplace_alter_failed(table_name);
+  }
 
   bool has_drop_fk = (ha_alter_info->handler_flags & ALTER_DROP_FOREIGN_KEY) != 0;
   bool has_rename  = (ha_alter_info->handler_flags & ALTER_COLUMN_NAME) != 0;
@@ -1713,9 +1807,8 @@ bool ha_bytecaskdb::inplace_alter_table(TABLE * /*altered_table*/,
 
   updated.schema_version = updated.fks.empty() ? 2 : 3;
 
-  const char *table_name = table->s->normalized_path.str;
   if (!catalog_put_table_meta(g_db, updated, table_name)) {
-    return true;
+    return inplace_alter_failed(table_name);
   }
   return false;
 }
@@ -1733,14 +1826,16 @@ bool ha_bytecaskdb::commit_inplace_alter_table(TABLE * /*altered_table*/,
   }
 
   // Rollback: restore the original FK list.
+  const char *table_name = table->s->normalized_path.str;
   TableMeta restored;
-  if (!catalog_copy_meta(table_id_, restored)) { return true; }
+  if (!catalog_copy_meta(table_id_, restored)) {
+    return inplace_alter_failed(table_name);
+  }
   restored.fks = std::move(pre_alter_fks_);
   restored.schema_version = restored.fks.empty() ? 2 : 3;
 
-  const char *table_name = table->s->normalized_path.str;
   if (!catalog_put_table_meta(g_db, restored, table_name)) {
-    return true;
+    return inplace_alter_failed(table_name);
   }
   return false;
 }

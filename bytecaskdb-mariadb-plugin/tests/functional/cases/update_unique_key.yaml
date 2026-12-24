@@ -29,3 +29,19 @@
     - ['2', '20']
   teardown:
     - DROP DATABASE IF EXISTS uuk2
+
+- name: UPDATE IGNORE leaves a refused row and its indexes as they were
+  setup:
+    - DROP DATABASE IF EXISTS upd_ignore
+    - CREATE DATABASE upd_ignore
+    - CREATE TABLE upd_ignore.t (id INT PRIMARY KEY, a INT, b INT, UNIQUE (a), UNIQUE (b)) ENGINE=bytecaskdb
+    - INSERT INTO upd_ignore.t VALUES (1, 1, 1), (2, 2, 2)
+  steps:
+    - sql: UPDATE IGNORE upd_ignore.t SET id = 2 WHERE id = 1
+    - sql: UPDATE IGNORE upd_ignore.t SET a = 5, b = 2 WHERE id = 1
+    - sql: SELECT * FROM upd_ignore.t FORCE INDEX (a) WHERE a > 0 ORDER BY a
+      expected: [[1, 1, 1], [2, 2, 2]]
+    - sql: CHECK TABLE upd_ignore.t
+      expected: [['upd_ignore.t', 'check', 'status', 'OK']]
+  teardown:
+    - DROP DATABASE IF EXISTS upd_ignore

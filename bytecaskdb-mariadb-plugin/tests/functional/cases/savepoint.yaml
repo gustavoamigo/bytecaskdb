@@ -97,3 +97,24 @@
       expected: [['2']]
   teardown:
     - DROP DATABASE IF EXISTS sp5
+
+- name: Setting a savepoint name again keeps later savepoints usable
+  setup:
+    - DROP DATABASE IF EXISTS sp_again
+    - CREATE DATABASE sp_again
+    - CREATE TABLE sp_again.t (id INT PRIMARY KEY) ENGINE=bytecaskdb
+  steps:
+    - sql: BEGIN
+    - sql: INSERT INTO sp_again.t VALUES (1)
+    - sql: SAVEPOINT a
+    - sql: INSERT INTO sp_again.t VALUES (2)
+    - sql: SAVEPOINT b
+    - sql: INSERT INTO sp_again.t VALUES (3)
+    - sql: SAVEPOINT a
+    - sql: INSERT INTO sp_again.t VALUES (4)
+    - sql: ROLLBACK TO SAVEPOINT b
+    - sql: COMMIT
+    - sql: SELECT * FROM sp_again.t ORDER BY id
+      expected: [[1], [2]]
+  teardown:
+    - DROP DATABASE IF EXISTS sp_again

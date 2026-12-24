@@ -48,7 +48,15 @@ def sm(make_connection):
             "CREATE TABLE sm.t (id INT PRIMARY KEY, v VARCHAR(16) NOT NULL) "
             "ENGINE=bytecaskdb"
         )
+    # Vacuum syncs the active file before it unlinks one, in every mode. A
+    # backup pauses it, so the fsyncs counted are the commits' and flusher's.
+    backup = make_connection()
+    with backup.cursor() as cur:
+        cur.execute("BACKUP STAGE START")
     yield conn
+    with backup.cursor() as cur:
+        cur.execute("BACKUP STAGE END")
+    backup.close()
     with conn.cursor() as cur:
         cur.execute("SET GLOBAL bytecaskdb_sync = DEFAULT")
         cur.execute("SET GLOBAL bytecaskdb_sync_interval_ms = DEFAULT")

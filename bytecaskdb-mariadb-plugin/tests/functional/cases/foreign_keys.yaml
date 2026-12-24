@@ -122,3 +122,19 @@
     - sql: ALTER TABLE fk5.child DROP FOREIGN KEY fk_to_b
   teardown:
     - DROP DATABASE IF EXISTS fk5
+
+- name: DROP FOREIGN KEY with ADD COLUMN rebuilds the rows
+  setup:
+    - DROP DATABASE IF EXISTS fk_mixed
+    - CREATE DATABASE fk_mixed
+    - CREATE TABLE fk_mixed.p (id INT PRIMARY KEY) ENGINE=bytecaskdb
+    - >
+      CREATE TABLE fk_mixed.t (id INT PRIMARY KEY, p INT,
+      CONSTRAINT fk1 FOREIGN KEY (p) REFERENCES fk_mixed.p(id)) ENGINE=bytecaskdb
+    - INSERT INTO fk_mixed.t VALUES (1, 1), (2, 2)
+  steps:
+    - sql: ALTER TABLE fk_mixed.t DROP FOREIGN KEY fk1, ADD COLUMN c INT NOT NULL DEFAULT 7
+    - sql: SELECT * FROM fk_mixed.t ORDER BY id
+      expected: [[1, 1, 7], [2, 2, 7]]
+  teardown:
+    - DROP DATABASE IF EXISTS fk_mixed

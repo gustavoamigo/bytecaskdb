@@ -150,3 +150,35 @@
       expected: [['1'],['2']]
   teardown:
     - DROP DATABASE IF EXISTS trg1
+
+- name: DELETE without WHERE is part of the transaction
+  setup:
+    - DROP DATABASE IF EXISTS tx_del_all
+    - CREATE DATABASE tx_del_all
+    - CREATE TABLE tx_del_all.t (id INT AUTO_INCREMENT PRIMARY KEY, v INT, KEY (v)) ENGINE=bytecaskdb
+    - INSERT INTO tx_del_all.t VALUES (1, 10), (2, 20)
+  steps:
+    - sql: BEGIN
+    - sql: DELETE FROM tx_del_all.t
+    - sql: SELECT COUNT(*) FROM tx_del_all.t
+      expected: [[0]]
+    - sql: ROLLBACK
+    - sql: SELECT * FROM tx_del_all.t ORDER BY id
+      expected: [[1, 10], [2, 20]]
+    - sql: BEGIN
+    - sql: INSERT INTO tx_del_all.t VALUES (3, 30)
+    - sql: DELETE FROM tx_del_all.t
+    - sql: COMMIT
+    - sql: SELECT COUNT(*) FROM tx_del_all.t
+      expected: [[0]]
+    - sql: INSERT INTO tx_del_all.t (v) VALUES (40)
+    - sql: SELECT id FROM tx_del_all.t
+      expected: [[4]]
+    - sql: TRUNCATE TABLE tx_del_all.t
+    - sql: INSERT INTO tx_del_all.t (v) VALUES (50)
+    - sql: SELECT id FROM tx_del_all.t
+      expected: [[1]]
+    - sql: CHECK TABLE tx_del_all.t
+      expected: [['tx_del_all.t', 'check', 'status', 'OK']]
+  teardown:
+    - DROP DATABASE IF EXISTS tx_del_all

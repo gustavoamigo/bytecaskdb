@@ -177,20 +177,6 @@ std::vector<uint8_t> index_id_upper_bound(uint32_t table_id, uint16_t index_id);
 bool key_belongs_to_index(const uint8_t *key, std::size_t len,
                            uint32_t table_id, uint16_t index_id);
 
-// Encodes a unique secondary index key for duplicate checking.
-// Format: [0x03 | table_id(BE,4) | index_id(BE,2) | sec_key] (no PK suffix)
-void encode_unique_sec_key_into(std::vector<uint8_t> &out,
-                                 TABLE *table, const TableCodec &codec,
-                                 const uchar *buf,
-                                 uint32_t table_id, uint16_t index_id,
-                                 uint active_index);
-
-std::vector<uint8_t> encode_unique_sec_key(TABLE *table,
-                                            const TableCodec &codec,
-                                            const uchar *buf,
-                                            uint32_t table_id, uint16_t index_id,
-                                            uint active_index);
-
 // Encodes key_copy() bytes `src` — the first `src_len` bytes of a key, whole
 // parts — into their stored form at `dst`, which must hold
 // plan.stored_length bytes, in one pass over the parts: the transform

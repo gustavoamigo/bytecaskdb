@@ -306,38 +306,6 @@ bool key_belongs_to_index(const uint8_t *key, std::size_t len,
   return std::memcmp(key + 1, expected_prefix, 6) == 0;
 }
 
-void encode_unique_sec_key_into(std::vector<uint8_t> &out,
-                                 TABLE *table, [[maybe_unused]] const TableCodec &codec,
-                                 const uchar *buf,
-                                 uint32_t table_id, uint16_t index_id,
-                                 uint active_index) {
-  const uint sec_key_len = codec.keys[active_index].stored_length;
-
-  // Format: [0x03 | table_id(BE,4) | index_id(BE,2) | sec_key] (no PK for uniqueness)
-  out.clear();
-  out.resize(7 + sec_key_len);
-
-  // Namespace + table_id + index_id prefix.
-  out[0] = kNsIndex;
-  write_be32(out.data() + 1, table_id);
-  write_be16(out.data() + 5, index_id);
-
-  copy_and_encode(out, 7, buf, table->key_info[active_index],
-                  codec.keys[active_index], /*pk=*/false);
-  out.resize(7 + sec_key_len);
-}
-
-std::vector<uint8_t> encode_unique_sec_key(TABLE *table,
-                                            const TableCodec &codec,
-                                            const uchar *buf,
-                                            uint32_t table_id, uint16_t index_id,
-                                            uint active_index) {
-  std::vector<uint8_t> key;
-  encode_unique_sec_key_into(key, table, codec, buf, table_id, index_id,
-                             active_index);
-  return key;
-}
-
 namespace {
 
 bool is_signed_integer_type(enum_field_types t) {

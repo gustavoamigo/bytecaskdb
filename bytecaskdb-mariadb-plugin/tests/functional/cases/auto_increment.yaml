@@ -69,3 +69,17 @@
     - ['4', '40']
   teardown:
     - DROP DATABASE IF EXISTS ai5
+
+- name: An explicit negative value leaves the counter alone
+  setup:
+    - DROP DATABASE IF EXISTS ai_neg
+    - CREATE DATABASE ai_neg
+    - CREATE TABLE ai_neg.t (id INT AUTO_INCREMENT PRIMARY KEY, v INT) ENGINE=bytecaskdb
+  steps:
+    - sql: INSERT INTO ai_neg.t (v) VALUES (1)
+    - sql: INSERT INTO ai_neg.t VALUES (-5, 2)
+    - sql: INSERT INTO ai_neg.t (v) VALUES (3)
+    - sql: SELECT * FROM ai_neg.t ORDER BY id
+      expected: [[-5, 2], [1, 1], [2, 3]]
+  teardown:
+    - DROP DATABASE IF EXISTS ai_neg
