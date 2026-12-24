@@ -4,13 +4,13 @@ std::bad_alloc in the I/O error's place. Reverts #618.
 Guarded-by: "alloc sweep: ingest whose append fails"
 
 diff --git a/bytecaskdb/db_replication.cpp b/bytecaskdb/db_replication.cpp
-index 8b83e51..f88079a 100644
+index b036ab94..3c962c04 100644
 --- a/bytecaskdb/db_replication.cpp
 +++ b/bytecaskdb/db_replication.cpp
-@@ -423,8 +423,8 @@ void DB::ingest(const ChangeHeader &header,
-       } catch (...) {
+@@ -496,8 +496,8 @@ void DB::ingest(const ChangeHeader &header,
+         // (#955, see execute_group).
          auto ex = std::current_exception();
-         try { file.sync(); } catch (...) {}
+         counters_.io_errors.fetch_add(1, std::memory_order_relaxed);
 -        degrade_from(current,
 -                     "ingest append IO error: call resume() to recover.");
 +        store_state(current->degraded_copy(
