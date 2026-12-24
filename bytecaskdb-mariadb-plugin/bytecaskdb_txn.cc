@@ -20,6 +20,7 @@
 #include <cstring>
 #include <exception>
 #include <iterator>
+#include <span>
 
 namespace bytecaskdb {
 
@@ -28,6 +29,16 @@ namespace {
 // Probes verify checksums whatever bytecaskdb_verify_checksums says (#524).
 bytecask::ReadOptions probe_read_options() {
   return bytecask::ReadOptions{.verify_checksums = true};
+}
+
+// The first key above every key that starts with prefix. A plugin key starts
+// with its namespace byte, which is below 0xFF, so there always is one.
+std::vector<uint8_t> key_after_prefix(std::span<const uint8_t> prefix) {
+  std::vector<uint8_t> out(prefix.begin(), prefix.end());
+  while (!out.empty() && out.back() == 0xFF) { out.pop_back(); }
+  assert(!out.empty());
+  ++out.back();
+  return out;
 }
 
 }  // namespace
@@ -86,7 +97,7 @@ void MariaDBTxn::ensure_snapshot() {
 
 void MariaDBTxn::buffer_put(const uint8_t *key, size_t klen,
                             const uint8_t *val, size_t vlen,
-                            bool guard_absent) {
+                            bool guard_absent, size_t unique_prefix_len) {
   ensure_snapshot();
 
   std::vector<uint8_t> k(key, key + klen);
@@ -99,7 +110,8 @@ void MariaDBTxn::buffer_put(const uint8_t *key, size_t klen,
   lookup_[k] = v;
 
   // Append to ordered log.
-  ops_.push_back(Op{Op::Put, std::move(k), std::move(v), guard_absent});
+  ops_.push_back(
+      Op{Op::Put, std::move(k), std::move(v), guard_absent, unique_prefix_len});
 }
 
 void MariaDBTxn::buffer_del(const uint8_t *key, size_t klen) {
@@ -111,7 +123,7 @@ void MariaDBTxn::buffer_del(const uint8_t *key, size_t klen) {
   lookup_[k] = std::nullopt;
 
   // Append to ordered log.
-  ops_.push_back(Op{Op::Del, std::move(k), {}, false});
+  ops_.push_back(Op{Op::Del, std::move(k), {}, false, 0});
 }
 
 bool MariaDBTxn::buffered_key_present(const uint8_t *key, size_t klen) {
@@ -367,6 +379,13 @@ int MariaDBTxn::commit(THD * /*thd*/, bool all) {
         if (op.guard_absent) {
           plan.ensure_absent(as_view(op.key));
         }
+        if (op.unique_prefix_len > 0) {
+          const std::span<const uint8_t> prefix{op.key.data(),
+                                                op.unique_prefix_len};
+          const auto end = key_after_prefix(prefix);
+          plan.ensure_range_unchanged(as_view(prefix.data(), prefix.size()),
+                                      as_view(end));
+        }
         plan.put(as_view(op.key), as_view(op.val));
         break;
       case Op::Del:
@@ -437,18 +456,10 @@ void MariaDBTxn::truncate_ops(std::size_t mark) {
 }
 
 void MariaDBTxn::restore_row_count_deltas(const RowCountDeltas &saved) {
-  for (auto &[table_id, entry] : row_count_deltas_) {
-    int64_t saved_delta = 0;
-    if (auto it = saved.find(table_id); it != saved.end()) {
-      saved_delta = it->second.delta;
-    }
-    const int64_t undo = entry.delta - saved_delta;
-    if (undo == 0) { continue; }
-    if (entry.counter) {
-      entry.counter->fetch_add(-undo);
-    } else {
-      catalog_row_count_add(table_id, -undo);
-    }
+  for (const auto &[table_id, delta] : row_count_deltas_) {
+    const auto it = saved.find(table_id);
+    const int64_t undo = delta - (it != saved.end() ? it->second : 0);
+    if (undo != 0) { catalog_row_count_add(table_id, -undo); }
   }
   row_count_deltas_ = saved;
 }
@@ -508,11 +519,7 @@ void MariaDBTxn::track_row_count_delta(uint32_t table_id,
     catalog_row_count_add(table_id, delta);
   }
 
-  auto &entry = row_count_deltas_[table_id];
-  entry.delta += delta;
-  if (!entry.counter) {
-    entry.counter = row_count;
-  }
+  row_count_deltas_[table_id] += delta;
 }
 
 void MariaDBTxn::revert_row_count_deltas() {

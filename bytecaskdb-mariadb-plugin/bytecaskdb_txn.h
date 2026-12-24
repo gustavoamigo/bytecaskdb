@@ -28,6 +28,7 @@
 #include <memory>
 #include <optional>
 #include <set>
+#include <span>
 #include <vector>
 
 // Forward declarations for MariaDB types.
@@ -55,6 +56,7 @@ public:
     // Put only: emit ensure_absent(key) into the WritePlan before the put.
     // Used by the deferred INSERT path to carry the PK dup check to commit.
     bool guard_absent{false};
+    std::size_t unique_prefix_len{0};  // Put only; see buffer_put
   };
 
   // RYOW lookup type: nullopt = tombstone (deleted within this txn).
@@ -190,9 +192,14 @@ public:
   // Write buffering
   // -------------------------------------------------------------------
 
+  // unique_prefix_len > 0 says that key is an entry of a unique index and
+  // that no other key may start with its first unique_prefix_len bytes. The
+  // entry ends with the row's primary key, so two transactions that write one
+  // unique value write different keys: the commit checks the prefix's range
+  // against the snapshot, and the second to commit is refused.
   void buffer_put(const uint8_t *key, size_t klen,
                   const uint8_t *val, size_t vlen,
-                  bool guard_absent = false);
+                  bool guard_absent = false, size_t unique_prefix_len = 0);
   void buffer_del(const uint8_t *key, size_t klen);
 
   // Enter deferred-dup-check mode for a plain autocommit INSERT: no snapshot
@@ -212,7 +219,8 @@ public:
   bool in_deferred_insert() const { return deferred_insert_; }
   // True once this statement/transaction holds a snapshot or buffered
   // writes. Deferred-INSERT mode may only begin before either exists.
-  bool has_state() const { return snap_.has_value() || !ops_.empty(); }
+  bool has_state() const { return snap_.has_value() || has_buffered_writes(); }
+  bool has_buffered_writes() const { return !ops_.empty(); }
   void begin_deferred_insert(const ha_bytecaskdb *handler,
                              DupKeyReporter reporter) {
     deferred_insert_ = true;
@@ -356,11 +364,9 @@ private:
   void revert_row_count_deltas();
   void bulk_reset();
 
-  struct RowCountDelta {
-    int64_t delta{0};
-    std::atomic<int64_t> *counter{nullptr};
-  };
-  using RowCountDeltas = std::map<uint32_t, RowCountDelta>;
+  // By table id, never by counter address: a failed CREATE TABLE ... SELECT
+  // drops the table, and frees its counter, before it rolls back.
+  using RowCountDeltas = std::map<uint32_t, int64_t>;
 
   // Rewinds the write buffer to its first `mark` ops and rebuilds the RYOW
   // overlay from what remains. Shared by statement rollback and savepoints.

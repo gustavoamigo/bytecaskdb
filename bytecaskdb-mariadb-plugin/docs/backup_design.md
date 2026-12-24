@@ -207,7 +207,7 @@ The plugin registers two handlerton callbacks — `prepare_for_backup` (called a
 2. Removes `backup_manifest.txt` from the data directory.
 3. Decrements the vacuum pause counter. Resumes vacuum when counter reaches zero.
 
-If the manifest cannot be written in full, `BACKUP STAGE START` fails, and no backup goes on with a short list.
+If the manifest cannot be written in full, `BACKUP STAGE START` returns an error, the manifest is removed and vacuum resumes. The server ignores the engine's failure and keeps the session in the backup stage, so a script has to stop at the error and run `BACKUP STAGE END`.
 
 **Manifest check at startup:**
 

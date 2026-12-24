@@ -17,6 +17,7 @@
 #include "bytecaskdb_txn.h"
 #include "catalog.h"
 #include "key_encoding.h"
+#include "ha_bytecaskdb.h"
 
 #include <catch2/catch_test_macros.hpp>
 
@@ -597,7 +598,8 @@ TEST_CASE_METHOD(MariaDBTxnFixture,
   auto v = make_value("x");
   THD thd{};
   handlerton hton{};
-  std::atomic<int64_t> rows{0};
+  auto &rows = *catalog_row_count_ptr(7);
+  rows.store(0);
 
   g_stub_thd_options = OPTION_BEGIN;
   auto txn = create_txn();
@@ -745,7 +747,8 @@ TEST_CASE_METHOD(MariaDBTxnFixture,
   auto k3 = make_key("r:3");
   auto v = make_value("x");
   THD thd{};
-  std::atomic<int64_t> rows{0};
+  auto &rows = *catalog_row_count_ptr(1);
+  rows.store(0);
   uint32_t sp1 = 0, sp2 = 0;
 
   auto txn = create_txn();
@@ -832,4 +835,17 @@ TEST_CASE_METHOD(MariaDBTxnFixture,
   const auto k2 = k(2);
   CHECK(txn->exists(k2.data(), k2.size()) == Probe::Present);
   REQUIRE(txn->commit(&thd, true) == 0);
+}
+
+TEST_CASE_METHOD(MariaDBTxnFixture,
+                 "MariaDBTxn rollback after its table was dropped",
+                 "[txn]") {
+  // CREATE TABLE ... SELECT that fails: the server drops the table, which
+  // frees its row counter, then rolls the transaction back.
+  THD thd{};
+  auto txn = create_txn();
+  txn->track_row_count_delta(9, catalog_row_count_ptr(9), 1);
+  catalog_drop_row_count(9);
+  txn->rollback(&thd, true);
+  REQUIRE(catalog_row_count(9) == 0);
 }

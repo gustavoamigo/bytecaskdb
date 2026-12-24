@@ -136,6 +136,41 @@ def test_ww_conflict(make_connection):
 
 
 # ---------------------------------------------------------------------------
+# Test 2b — One unique value from two transactions: the second is refused
+# ---------------------------------------------------------------------------
+
+@pytest.mark.parametrize("column", ["INT", "BLOB"])  # BLOB: a hash index
+@pytest.mark.parametrize("stmt", [
+    "INSERT INTO conc_uq.t VALUES ({id}, 5)",
+    "UPDATE conc_uq.t SET u = 5 WHERE id = {id}0",
+])
+def test_unique_value_conflict(make_connection, stmt, column):
+    _setup(
+        make_connection,
+        "DROP DATABASE IF EXISTS conc_uq",
+        "CREATE DATABASE conc_uq",
+        f"CREATE TABLE conc_uq.t (id INT PRIMARY KEY, u {column}, UNIQUE (u)) ENGINE=bytecaskdb",
+        "INSERT INTO conc_uq.t VALUES (10, 100), (20, 200)",
+    )
+    conns = [make_connection(), make_connection()]
+    try:
+        curs = [c.cursor() for c in conns]
+        for i, cur in enumerate(curs, start=1):
+            cur.execute("BEGIN")
+            cur.execute(stmt.format(id=i))
+        curs[0].execute("COMMIT")
+        with pytest.raises(pymysql.err.OperationalError) as e:
+            curs[1].execute("COMMIT")
+        assert e.value.args[0] in (1180, 1213)
+        curs[1].execute("SELECT COUNT(*) FROM conc_uq.t IGNORE INDEX (u) WHERE u = 5")
+        assert curs[1].fetchone()[0] == 1
+    finally:
+        for c in conns:
+            c.close()
+        _teardown(make_connection, "DROP DATABASE IF EXISTS conc_uq")
+
+
+# ---------------------------------------------------------------------------
 # Test 3 — Read-while-writing: batch inserts are atomic
 # ---------------------------------------------------------------------------
 

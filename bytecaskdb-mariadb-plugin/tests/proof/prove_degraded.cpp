@@ -45,7 +45,7 @@ TEST_CASE("P-DEGRADE-2: a DROP or TRUNCATE a healthy engine refuses is logged, "
   h.db().set_mode(bytecask::Mode::Follower);
   g_stub_error_log.clear();
 
-  CHECK(h.handler().delete_all_rows() == HA_ERR_GENERIC);
+  CHECK(h.handler().truncate() == HA_ERR_GENERIC);
   CHECK(logged({"truncate of table", "follower"}));
   CHECK(h.handler().delete_table("./test/proof_t") == HA_ERR_GENERIC);
   CHECK(logged({"drop of table ./test/proof_t", "follower"}));

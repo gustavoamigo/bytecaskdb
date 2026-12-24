@@ -8,10 +8,10 @@ A MariaDB storage engine plugin that exposes ByteCaskDB as a SQL-accessible tabl
 
 Read this before pointing an application written for InnoDB at the engine.
 
-- **Optimistic concurrency, not locking.** Nothing blocks. A transaction reads from a snapshot taken at its first read or write and buffers its writes in memory. At `COMMIT`, a write to a row that another transaction changed since that snapshot fails the whole transaction with error 1213 (`ER_LOCK_DEADLOCK`). The server does not retry it; the application must re-read and redo the transaction. Under contention on hot rows, expect 1213 as a normal outcome rather than waiting.
+- **Optimistic concurrency, not locking.** Nothing blocks. A transaction reads from a snapshot taken at its first read or write and buffers its writes in memory. At `COMMIT`, a write to a row that another transaction changed since that snapshot fails the whole transaction with error 1213 (`ER_LOCK_DEADLOCK`). So does writing a value into a `UNIQUE` index that another transaction wrote since then. The server does not retry it; the application must re-read and redo the transaction. Under contention on hot rows, expect 1213 as a normal outcome rather than waiting.
 - **`SELECT ... FOR UPDATE` and `LOCK IN SHARE MODE` are plain snapshot reads.** They take no locks and register no conflict guard, so a read-then-write pattern that relies on `FOR UPDATE` to serialise is only protected for rows the transaction actually writes. Write skew between two transactions that read overlapping rows and write disjoint ones is possible.
 - **Foreign keys are not enforced.** `FOREIGN KEY` clauses are accepted, stored, and listed in `information_schema`, so DDL round-trips through dump and restore, but no referential check runs on `INSERT`, `UPDATE` or `DELETE`, and there are no cascades.
-- **Transactions are buffered in RAM until commit.** A transaction that modifies millions of rows holds all of them in memory. `ALTER TABLE ... ALGORITHM=COPY` and `CREATE INDEX` are exempt: they flush in batches.
+- **Transactions are buffered in RAM until commit.** A transaction that modifies millions of rows holds all of them in memory, `DELETE FROM t` without a `WHERE` included. `TRUNCATE` is one range delete. `ALTER TABLE ... ALGORITHM=COPY` and `CREATE INDEX` are exempt: they flush in batches.
 - **Long-lived snapshots defer vacuum.** `mysqldump --single-transaction` and any long transaction pin the data files they can see; space from overwritten or deleted rows is reclaimed only after they finish.
 - **Every table's key directory lives in memory.** The engine's key directory holds no key bytes, so a row costs about 14–19 bytes per index (primary and secondary) whatever the key's length: 14 measured on structured keys, which index encodings are, 19 on random ones, both at 1M keys. Budget 20 bytes per row per index of resident memory, in addition to MariaDB's own and `bytecaskdb_buffer_pool_size` if the pool is on. The row data itself stays on disk.
 - **Not supported:** `FULLTEXT` and `SPATIAL` indexes, `LOCK TABLES` blocking semantics, `HANDLER`, `INSERT DELAYED`, table-level lock priorities, `CHECKSUM TABLE ... QUICK`.
@@ -93,7 +93,7 @@ BACKUP STAGE END;
 
 The plugin does not load if the directory holds a `.data` or `.hint` file the manifest does not list, or lacks a `.data` file it does. The error log names the files.
 
-**If the server stops during a backup**, the manifest is left in the live directory and the plugin does not load at the next start, because writes made since the backup began are in files the manifest does not list. Delete `backup_manifest.txt` and restart: nothing is lost. MariaDB itself starts without the plugin; load it with `--bytecaskdb=FORCE` to stop the server from starting instead.
+**If the server stops during a backup**, the manifest is left in the live directory and the plugin does not load at the next start, because writes made since the backup began are in files the manifest does not list. Delete `backup_manifest.txt` and restart: nothing is lost. MariaDB itself starts without the plugin; load it with `--bytecaskdb=FORCE` to stop the server from starting instead. Do not drop tables while the plugin is not loaded: MariaDB reports success and the rows stay.
 
 ### Method 2: mariabackup
 
@@ -103,15 +103,27 @@ mariabackup handles `.frm` files, InnoDB/Aria data, and binlog position. It does
 
 ```bash
 # 1. mariabackup captures .frm files, InnoDB, Aria, and binlog position.
-#    This runs BACKUP STAGE internally, which triggers the plugin to
-#    seal the active file and write backup_manifest.txt.
 mariabackup --backup --target-dir=/backup --user=root
+```
 
+Then copy the ByteCaskDB files. `mariabackup` has ended its own backup stage by now, which removed the manifest, so start another and keep the session open during the copy:
+
+```sql
+BACKUP STAGE START;
+```
+
+```bash
 # 2. Copy ByteCaskDB data files listed in the manifest.
 cd /var/lib/mysql/bytecaskdb/
 rsync --files-from=backup_manifest.txt . /backup/bytecaskdb/
 cp backup_manifest.txt /backup/bytecaskdb/
+```
 
+```sql
+BACKUP STAGE END;
+```
+
+```bash
 # 3. Prepare the backup (InnoDB redo log apply).
 mariabackup --prepare --target-dir=/backup
 ```

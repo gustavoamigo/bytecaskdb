@@ -152,3 +152,30 @@
     - sql: DROP TABLE IF EXISTS ddl_missing.t
   teardown:
     - DROP DATABASE IF EXISTS ddl_missing
+
+- name: ALTER IGNORE keeps a row whose value only a skipped row had
+  setup:
+    - DROP DATABASE IF EXISTS ddl_ignore
+    - CREATE DATABASE ddl_ignore
+    - CREATE TABLE ddl_ignore.t (id INT PRIMARY KEY, a INT, b INT) ENGINE=bytecaskdb
+    - INSERT INTO ddl_ignore.t VALUES (1, 1, 1), (2, 2, 1), (3, 2, 3)
+  steps:
+    - sql: ALTER IGNORE TABLE ddl_ignore.t ADD UNIQUE (a), ADD UNIQUE (b)
+    - sql: SELECT id FROM ddl_ignore.t ORDER BY id
+      expected: [[1], [3]]
+  teardown:
+    - DROP DATABASE IF EXISTS ddl_ignore
+
+- name: A failed CREATE TABLE ... SELECT leaves the server up
+  setup:
+    - DROP DATABASE IF EXISTS ddl_ctas
+    - CREATE DATABASE ddl_ctas
+  steps:
+    - sql: CREATE TABLE ddl_ctas.t (id INT PRIMARY KEY) ENGINE=bytecaskdb AS SELECT 1 id UNION ALL SELECT 1
+      error: 1062
+    - sql: CREATE TABLE ddl_ctas.t (id INT PRIMARY KEY) ENGINE=bytecaskdb
+    - sql: CREATE TABLE ddl_ctas.u (id INT PRIMARY KEY) ENGINE=bytecaskdb
+    - sql: SELECT COUNT(*) FROM ddl_ctas.t
+      expected: [[0]]
+  teardown:
+    - DROP DATABASE IF EXISTS ddl_ctas

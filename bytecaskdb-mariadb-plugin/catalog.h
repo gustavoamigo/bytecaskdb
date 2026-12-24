@@ -29,6 +29,8 @@ namespace bytecaskdb {
 inline constexpr uint8_t kNsCatalog  = 0x01;
 inline constexpr uint8_t kNsRow      = 0x02;
 inline constexpr uint8_t kNsIndex    = 0x03;
+// An index key starts [kNsIndex | table_id (4) | index_id (2)].
+inline constexpr std::size_t kIndexPrefixSize = 7;
 inline constexpr uint8_t kNsAdmin    = 0x04;
 
 // ---------------------------------------------------------------------------

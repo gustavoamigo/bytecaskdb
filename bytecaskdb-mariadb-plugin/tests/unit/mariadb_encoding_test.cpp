@@ -1834,14 +1834,11 @@ TEST_CASE("Stored keys put weights parts at their stored widths",
       sec.data(), sec.size(), codec.keys[1].stored_length, &pk_len);
   REQUIRE(pk_len == 8);
   REQUIRE(std::vector<uint8_t>(suffix, suffix + pk_len) == pk_weights);
-  const auto unique = encode_unique_sec_key(&t.tbl, codec, t.record, 42, 1, 1);
-  REQUIRE(unique == cat({0x03, 0, 0, 0, 42, 0, 1}, sec_weights));
 
   // Equal under the collation: the same keys, every one of them.
   t.set("PK  ", "AB  ");
   REQUIRE(encode_pk(&t.tbl, codec, t.record, 42) == pk);
   REQUIRE(encode_sec_key(&t.tbl, codec, t.record, 42, 1, 1) == sec);
-  REQUIRE(encode_unique_sec_key(&t.tbl, codec, t.record, 42, 1, 1) == unique);
 
   // The _into forms reuse a longer buffer and still end at the key.
   std::vector<uint8_t> into(64, 0xEE);

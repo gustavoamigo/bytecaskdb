@@ -381,6 +381,8 @@ The others cover data that reads but is wrong. It is refused as well:
 | P-READ-12 | table metadata that could not be decoded again (not written) |
 | P-READ-14 | a row value shorter than the table's row |
 | P-READ-15 | an index entry whose row does not exist (an error to a scan, corruption to CHECK TABLE) |
+| P-READ-16 | a table whose stored definition is not the one it is opened by |
+| P-READ-17 | a row stored under a key its columns do not give (corruption to CHECK TABLE) |
 
 P-READ-7 also checks that the log names the cause, since the client only
 sees a generic error.
@@ -389,6 +391,17 @@ The deferred-INSERT path's commit-time report of which key was duplicated
 (`report_deferred_dup_key`) names no key, and returns `HA_ERR_GENERIC`,
 when no guarded key reads as present and a probe failed. No proof covers it: under `PLUGIN_TESTING` an INSERT is
 never deferred (`stmt_allows_deferred_dupcheck`).
+
+### P-INV-9 — A unique index holds one row per value
+
+- Of two transactions that write one unique value, the second to commit gets
+  `HA_ERR_LOCK_DEADLOCK`, whether by INSERT or UPDATE.
+- A row refused as a duplicate leaves nothing in the write buffer, and in a
+  bulk copy keeps no later row out.
+
+`tests/proof/prove_unique.cpp` proves these as P-UNIQUE-1 to P-UNIQUE-3.
+`test_unique_value_conflict` in `tests/functional/test_concurrency.py` runs
+the first over two connections.
 
 ---
 

@@ -523,11 +523,14 @@ def test_backup_start_fails_when_the_manifest_cannot_be_written(server_with_row)
     server = server_with_row
     manifest = os.path.join(server.data_dir, "bytecaskdb", "backup_manifest.txt")
     os.makedirs(os.path.join(manifest, "x"))
-    with pytest.raises(pymysql.err.MySQLError, match="backup failed"):
-        _query(server, "BACKUP STAGE START")
-    shutil.rmtree(manifest)
     conn = server.connect()
     with conn.cursor() as cur:
+        with pytest.raises(pymysql.err.MySQLError, match="backup failed"):
+            cur.execute("BACKUP STAGE START")
+        # The session stays in the stage until END. Ending it here rather than
+        # by closing the connection waits for the plugin to be done.
+        cur.execute("BACKUP STAGE END")
+        shutil.rmtree(manifest)
         cur.execute("BACKUP STAGE START")
         assert os.path.getsize(manifest) > 0
         cur.execute("BACKUP STAGE END")

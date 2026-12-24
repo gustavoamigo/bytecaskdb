@@ -345,3 +345,33 @@ TEST_CASE("P-READ-15: an index entry whose row is gone is an error, not the end"
   (void)h.handler().index_end();
   CHECK(h.handler().check(nullptr, nullptr) == HA_ADMIN_CORRUPT);
 }
+
+TEST_CASE("P-READ-16: a table opened by another definition is refused",
+          "[proof][read_errors][catalog]") {
+  // As after an ALTER that changed the definition and left the rows.
+  PluginTestHarness h{indexed_spec(/*unique=*/false)};
+  TableMeta meta;
+  REQUIRE(catalog_copy_meta(h.table_id(), meta));
+  SECTION("a column") { meta.columns[1].field_length = 8; }
+  SECTION("an index") { meta.indexes.clear(); }
+  SECTION("the row length") { ++meta.reclength; }
+  REQUIRE(catalog_put_table_meta(&h.db(), meta, "./test/proof_t"));
+  g_stub_error_log.clear();
+  CHECK(h.handler().open("./test/proof_t", 0, 0) ==
+        HA_ERR_INCOMPATIBLE_DEFINITION);
+  CHECK(logged({"./test/proof_t is refused"}));
+}
+
+TEST_CASE("P-READ-17: CHECK TABLE finds a row stored under another key",
+          "[proof][read_errors][check]") {
+  PluginTestHarness h{plain_spec()};
+  REQUIRE(h.insert_row({7, 70}) == 0);
+  REQUIRE(h.commit() == 0);
+  bytecask::Bytes value;
+  REQUIRE(h.db().get({}, as_view(h.pk_key({7, 70})), value));
+  h.db().put({}, as_view(h.pk_key({8, 70})), value);
+  REQUIRE(h.commit() == 0);
+  g_stub_error_log.clear();
+  CHECK(h.handler().check(nullptr, nullptr) == HA_ADMIN_CORRUPT);
+  CHECK(logged({"stored under another primary key"}));
+}

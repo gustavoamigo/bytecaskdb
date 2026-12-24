@@ -178,10 +178,13 @@ struct KEY_PART_INFO {
   uint      offset{0};         // the part's position in a record, as key_copy reads it
 };
 
+enum ha_key_alg { HA_KEY_ALG_UNDEF = 0, HA_KEY_ALG_LONG_HASH = 5 };
+
 struct KEY {
   uint key_length{0};
   uint user_defined_key_parts{0};
   uint flags{0};               // HA_NOSAME for unique indexes
+  ha_key_alg algorithm{HA_KEY_ALG_UNDEF};
   KEY_PART_INFO *key_part{nullptr};
 };
 
@@ -457,7 +460,7 @@ public:
   virtual int close() { return 0; }
   virtual int delete_table(const char *) { return 0; }
   virtual int rename_table(const char *, const char *) { return 0; }
-  virtual int delete_all_rows() { return 0; }
+  virtual int truncate() { return 0; }
 
   virtual int write_row(const uchar *) { return 0; }
   virtual int update_row(const uchar *, const uchar *) { return 0; }

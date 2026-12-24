@@ -429,8 +429,12 @@ std::atomic<int64_t> *catalog_row_count_ptr(uint32_t table_id) {
   return &row_count_for(table_id);
 }
 
+// Does nothing for a table that has no counter: it was dropped.
 void catalog_row_count_add(uint32_t table_id, int64_t delta) {
-  row_count_for(table_id).fetch_add(delta);
+  std::lock_guard<std::mutex> lk{s_row_count_mu};
+  if (const auto it = s_row_counts.find(table_id); it != s_row_counts.end()) {
+    it->second->fetch_add(delta);
+  }
 }
 
 void catalog_row_count_reset(uint32_t table_id) {
@@ -1066,12 +1070,17 @@ static void bytecaskdb_prepare_for_backup() {
     write_backup_manifest(db_path, *manifest);
   } catch (const std::exception &e) {
     abort_if_degraded(*g_db, "backup");
-    // This callback returns nothing. The error set here is what makes BACKUP
-    // STAGE START fail, so the backup stops. Vacuum resumes when it ends.
+    // This callback returns nothing: the error set here is what the client
+    // sees. The server keeps the session in the backup stage all the same.
     sql_print_error("ByteCaskDB: backup failed: %s", e.what());
-    my_printf_error(ER_UNKNOWN_ERROR, "ByteCaskDB: backup failed: %s", MYF(0),
-                    e.what());
+    my_printf_error(ER_UNKNOWN_ERROR,
+                    "ByteCaskDB: backup failed: %s. Run BACKUP STAGE END",
+                    MYF(0), e.what());
     remove_backup_manifest(db_path);
+    // Nothing is being copied, and a full disk needs vacuum.
+    lk.lock();
+    --s_vacuum_pause_count;
+    s_vacuum_cv.notify_one();
     return;
   }
   lk.lock();

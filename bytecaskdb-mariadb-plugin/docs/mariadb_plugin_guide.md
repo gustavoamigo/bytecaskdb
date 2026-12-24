@@ -244,8 +244,8 @@ and handles all of this:
   index entry whose row does not exist is logged and is `HA_ERR_GENERIC`
   too: the server takes `HA_ERR_KEY_NOT_FOUND` from a scan as its end, and
   would return the rows before it as the whole result.
-- **CHECK TABLE** — reads and decodes every row, looks each up in every
-  secondary index, then compares each index's entry count with the row
+- **CHECK TABLE** — reads and decodes every row, compares its key with the
+  one its columns give, looks it up in every secondary index, then compares each index's entry count with the row
   count, which finds entries that name no row.
 - **Read-your-own-writes** — `get()` checks the buffer first, then the
   snapshot. `MergeIterator` merge-walks buffer + snapshot so scans also
@@ -254,6 +254,20 @@ and handles all of this:
   calls `db->apply_batch()`. If that returns `nullopt` (W-W conflict),
   commit returns `HA_ERR_LOCK_DEADLOCK`; the client sees error 1213 and
   must redo the transaction. The server does not retry.
+- **Unique indexes** — an index entry ends with the row's primary key, so
+  two transactions that write one unique value write different keys. Each
+  such entry carries `ensure_range_unchanged` over the value's prefix, so
+  the second to commit is a conflict, error 1213, in autocommit too. The
+  hash index behind a `UNIQUE` on a BLOB carries it as well: the server
+  checks that one against the snapshot only.
+- **Duplicate checks** come before the first buffered write of a row.
+  `INSERT IGNORE`, `UPDATE IGNORE` and `ALTER IGNORE` go on after a refused
+  row and commit what was buffered.
+- **DELETE without WHERE** deletes row by row in the write buffer, which
+  holds every deleted key until commit. `delete_all_rows()` is not
+  implemented, since the server would call it for this statement and a range
+  delete applied at once could not be rolled back. `TRUNCATE` is one range
+  delete (`truncate()`).
 - **Rollback** — a session rollback discards the buffer and releases the
   snapshot. A statement rollback inside a transaction (a failed statement
   after `BEGIN`) rewinds only that statement: the op log is truncated to
@@ -381,16 +395,36 @@ and leave its rows, and `CREATE` would write over its entry. A counting read
 that fails is only logged, since the row count feeds the optimizer alone.
 
 When the plugin does not load, MariaDB starts without it and every statement
-on its tables fails with error 1286. Load it with `--bytecaskdb=FORCE` to
-stop the server from starting instead.
-
-`open()` compares the columns and indexes in `TableMeta` with MariaDB's
-definition of the table and refuses with `HA_ERR_INCOMPATIBLE_DEFINITION` if
-they differ, since rows decoded by another definition give wrong values with
-no error.
+that reads or writes its tables fails with error 1286. `DROP TABLE` and
+`DROP DATABASE` do not fail: the server removes the `.frm` and reports
+success, the rows stay, and once the plugin loads again a `CREATE TABLE` of
+that name fails with handler error 156. Do not drop tables while the plugin is not
+loaded. Load it with `--bytecaskdb=FORCE` to stop the server from starting
+instead.
 
 Only `DROP FOREIGN KEY` and a column rename are inplace `ALTER`s, together
-or alone. An `ALTER` that does anything else as well copies the table.
+or alone. An `ALTER` that does anything else as well copies the table. The
+server refuses to copy a table when a foreign key's column is renamed, so
+such an `ALTER` fails with error 1845 or 1846: rename the column alone, then
+make the other change.
+
+### Tables refused at open
+
+`open()` compares the columns and indexes in `TableMeta` with MariaDB's
+definition of the table and refuses with `HA_ERR_INCOMPATIBLE_DEFINITION`
+(handler error 190) if they differ, since rows decoded by another definition give
+wrong values with no error.
+
+Earlier builds of the plugin ran an `ALTER` that renamed a column or dropped
+a foreign key inplace whatever else it did, and left the rows as they were.
+Such a table is refused if a column's type, length, nullability or charset,
+or an index, changed. To recover it, load the build that ran the `ALTER`. If
+the rows still read correctly there, as after `RENAME COLUMN ..., DROP
+INDEX`, run `ALTER TABLE t FORCE, ALGORITHM=COPY` and change builds again.
+
+The check cannot see a change that `TableMeta` does not record: `ENUM` or
+`SET` members put in another order, or columns of one type that swapped
+places. Those tables open and read wrong values.
 
 `delete_table()` returns `HA_ERR_NO_SUCH_TABLE` for a table the catalog does
 not hold. The server asks every engine in turn to drop a table that has no
