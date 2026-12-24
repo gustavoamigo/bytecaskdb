@@ -7553,6 +7553,65 @@ TEST_CASE("resume() makes durable what it publishes after a failed fdatasync",
   }
 }
 
+TEST_CASE("a sync write is not reported durable when another writer's failed "
+          "append consumed the fdatasync error covering it",
+          "[degraded][fsyncgate][concurrency]") {
+  // #955. A's sync write is appended and waits for its flush. B's append
+  // then fails, and an fdatasync on B's error path fails too: as on Linux,
+  // the pages it covered, A's among them, are marked clean without reaching
+  // the device, and the error is reported to that call alone. The flush
+  // that follows finds nothing dirty and succeeds, so A was told its write
+  // was durable and lost it at a power cut. B's error path no longer syncs:
+  // the flush that degrades the engine syncs A's pages, and A survives.
+  for (const auto backend : kFsyncgateBackends) {
+    DYNAMIC_SECTION("io_backend " << static_cast<int>(backend)) {
+      bytecask::testing::ScopedPageCacheModel cache;
+      TempDir td;
+      const auto dir = td.path / "db";
+      auto db = bytecask::DB::open(dir, fsyncgate_opts(backend));
+      db.put({.sync = true}, to_bytes("base"), to_bytes("0"));
+
+      std::exception_ptr eb;
+      std::atomic<bool> held{false};
+      // B's thread fails its append, then any fdatasync on its error path.
+      // The flush B runs to degrade, which syncs A's write, is let through.
+      std::atomic<bytecask::testing::FaultInjector *> b_inj{nullptr};
+      db.test_before_flush_sync_ = [&] {
+        if (auto *inj = b_inj.load()) inj->fail_at_name.clear();
+      };
+      db.test_before_commit_wait_ = [&] {
+        if (held.exchange(true)) return;  // B's own commit_wait passes
+        std::thread b{[&] {
+          bytecask::testing::ScopedFaultInjector fi{"io_data_file_append"};
+          fi.inj.on_fire = [&inj = fi.inj] {
+            if (inj.fail_at_name == "io_data_file_append")
+              inj.fail_at_name = "io_data_file_sync";
+          };
+          b_inj.store(&fi.inj);
+          try {
+            db.put({.sync = false}, to_bytes("b"), to_bytes("2"));
+          } catch (...) {
+            eb = std::current_exception();
+          }
+          b_inj.store(nullptr);
+        }};
+        b.join();
+      };
+      const auto ra = db.put({.sync = true}, to_bytes("a"), to_bytes("1"));
+      db.test_before_commit_wait_ = nullptr;
+      db.test_before_flush_sync_ = nullptr;
+      REQUIRE(eb);
+      CHECK(db.is_degraded());
+      CHECK(ra.durable);
+
+      const auto cut = td.path / "cut";
+      cache.model.copy_device(dir, cut);  // power cut now
+      auto reopened = bytecask::DB::open(cut, fsyncgate_opts(backend));
+      CHECK(get_str(reopened, to_bytes("a")) == "1");
+    }
+  }
+}
+
 TEST_CASE("resume() refuses when a failed fdatasync's pages were evicted, and "
           "a reopen recovers what the device holds",
           "[degraded][resume][fsyncgate]") {

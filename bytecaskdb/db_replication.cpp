@@ -97,13 +97,13 @@ void DB::set_mode(Mode mode) {
           "limit of {}",
           seq, KeyDirEntry::kMaxSequence)};
     }
-    auto &file = t.active_file();
     ChangeMarker marker;
     try {
       marker = append_change_marker(t);
     } catch (...) {
+      // No fdatasync: a failed one would hide its error from the next
+      // (#955, see execute_group).
       auto ex = std::current_exception();
-      try { file.sync(); } catch (...) {}
       degrade_from(current,
                    "set_mode(Leader) marker append IO error: call resume() to "
                    "recover.");
@@ -459,8 +459,9 @@ void DB::ingest(const ChangeHeader &header,
       try {
         file.append_entries(chunk, io_offsets, scratch_bytes_);
       } catch (...) {
+        // No fdatasync: a failed one would hide its error from the next
+        // (#955, see execute_group).
         auto ex = std::current_exception();
-        try { file.sync(); } catch (...) {}
         degrade_from(current,
                      "ingest append IO error: call resume() to recover.");
         std::rethrow_exception(ex);

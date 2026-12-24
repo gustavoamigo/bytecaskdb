@@ -1,0 +1,18 @@
+A failed append runs a best-effort fdatasync and ignores its error before it
+degrades. When that sync fails it leaves a waiting sync=true write's pages
+clean and off the device, and the flush the handler's quiesce() runs then
+succeeds over them and reports the write durable. Reverts #955.
+Guarded-by: "a sync write is not reported durable when another writer's failed append consumed the fdatasync error covering it"
+
+diff --git a/bytecaskdb/db_commit.cpp b/bytecaskdb/db_commit.cpp
+index 816cbaa..a6012b2 100644
+--- a/bytecaskdb/db_commit.cpp
++++ b/bytecaskdb/db_commit.cpp
+@@ -318,6 +318,7 @@ auto DB::execute_group(std::span<Slot *> batch) -> std::size_t {
+     file.append_entries(all_entries, io_offsets, scratch_bytes_);
+   } catch (...) {
+     auto ex = std::current_exception();
++    try { file.sync(); } catch (...) {}
+     // No fdatasync here. One that fails takes the error with it: Linux marks
+     // the pages it covered clean without writing them and reports that to
+     // this call alone, so the next flush, which syncs a waiting sync=true
