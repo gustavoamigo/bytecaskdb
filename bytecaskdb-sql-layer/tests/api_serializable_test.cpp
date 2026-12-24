@@ -925,7 +925,7 @@ void get_t(bc_ctx* cx) {
 void insert_t(bc_ctx* cx) {
   bc_row r = bc_row_begin(cx, kT);
   bc_row_set_param(cx, r, 0, 0);
-  bc_insert(cx, kT, bc_row_end(cx, r));
+  bc_insert(cx, kT, bc_row_end(cx, r), 0);
 }
 
 // UPDATE t SET qty = qty + 1 WHERE id = $1
@@ -935,7 +935,7 @@ void bump_t(bc_ctx* cx) {
   if (!found) return;
   bc_row r = bc_row_from(cx, kT, old);
   bc_row_set_i64(cx, r, 2, bc_col_null(cx, old, 2) ? 1 : bc_col_i64(cx, old, 2) + 1);
-  bc_update(cx, kT, old, bc_row_end(cx, r));
+  bc_update(cx, kT, old, bc_row_end(cx, r), 0, 0);
 }
 
 // Reads id $1 under a hand-written ensure_present, then inserts id $2.
@@ -946,7 +946,7 @@ void present_then_insert(bc_ctx* cx) {
   (void)bc_get(cx, key, &found);
   bc_row r = bc_row_begin(cx, kT);
   bc_row_set_param(cx, r, 0, 1);
-  bc_insert(cx, kT, bc_row_end(cx, r));
+  bc_insert(cx, kT, bc_row_end(cx, r), 0);
 }
 
 // Every id in [$1, $2), forward, or in reverse when $3 is 1, stopping after
@@ -974,7 +974,7 @@ void insert_two_on_conflict(bc_ctx* cx) {
   for (std::uint32_t p = 0; p < 2; ++p) {
     bc_row r = bc_row_begin(cx, kT);
     bc_row_set_param(cx, r, 0, p);
-    (void)bc_insert_on_conflict(cx, kT, bc_row_end(cx, r), BC_ARBITER_ANY);
+    (void)bc_insert_on_conflict(cx, kT, bc_row_end(cx, r), BC_ARBITER_ANY, 0);
   }
 }
 
@@ -1001,7 +1001,7 @@ void insert_qty_t(bc_ctx* cx) {
   bc_row r = bc_row_begin(cx, kT);
   bc_row_set_param(cx, r, 0, 0);
   bc_row_set_param(cx, r, 2, 1);
-  bc_insert(cx, kT, bc_row_end(cx, r));
+  bc_insert(cx, kT, bc_row_end(cx, r), 0);
 }
 
 // INSERT INTO t (id, qty) VALUES ($1, $2) ON CONFLICT DO NOTHING, under
@@ -1010,7 +1010,7 @@ void insert_qty_on_conflict_t(bc_ctx* cx) {
   bc_row r = bc_row_begin(cx, kT);
   bc_row_set_param(cx, r, 0, 0);
   bc_row_set_param(cx, r, 2, 1);
-  (void)bc_insert_on_conflict(cx, kT, bc_row_end(cx, r), static_cast<std::uint32_t>(bc_param_i64(cx, 2)));
+  (void)bc_insert_on_conflict(cx, kT, bc_row_end(cx, r), static_cast<std::uint32_t>(bc_param_i64(cx, 2)), 0);
 }
 
 // INSERT INTO t (id, qty) VALUES ($1, $2) ON CONFLICT DO UPDATE SET
@@ -1020,11 +1020,11 @@ void upsert_qty_t(bc_ctx* cx) {
   bc_row_set_param(cx, r, 0, 0);
   bc_row_set_param(cx, r, 2, 1);
   bc_view old = bc_empty(cx);
-  if (bc_insert_or_existing(cx, kT, bc_row_end(cx, r), static_cast<std::uint32_t>(bc_param_i64(cx, 2)), &old)) return;
+  if (bc_insert_or_existing(cx, kT, bc_row_end(cx, r), static_cast<std::uint32_t>(bc_param_i64(cx, 2)), 0, &old)) return;
   if (bc_error(cx) != BC_OK) return;
   bc_row u = bc_row_from(cx, kT, old);
   bc_row_set_null(cx, u, 1);
-  bc_update(cx, kT, old, bc_row_end(cx, u));
+  bc_update(cx, kT, old, bc_row_end(cx, u), 0, 0);
 }
 
 struct Txn {
@@ -1185,7 +1185,7 @@ TEST_CASE("serializable: an autocommit retry submits only its own attempt's read
       (void)bc_get(cx, bc_key_params(cx, kT, 0, 1), &found);
       bc_row r = bc_row_begin(cx, kT);
       bc_row_set_param(cx, r, 0, 1);
-      bc_insert(cx, kT, bc_row_end(cx, r));
+      bc_insert(cx, kT, bc_row_end(cx, r), 0);
     };
     auto ps = sql_test::params({std::int64_t{1}, std::int64_t{50}});
     auto sr = ref_of(f);

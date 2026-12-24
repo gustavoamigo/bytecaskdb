@@ -79,7 +79,7 @@ void insert_plan(bc_ctx* cx) {
   bc_row_set_param(cx, r, kNameCol, 1);
   bc_row_set_param(cx, r, kQtyCol, 2);
   bc_view row = bc_row_end(cx, r);
-  bc_insert(cx, kTbl, row);
+  bc_insert(cx, kTbl, row, 0);
   bc_row r2 = bc_row_begin(cx, kTbl);
   bc_row_set_param(cx, r2, kQtyCol, 99);
   bc_emit_count(cx, 1);
@@ -90,7 +90,7 @@ void insert_plan_ok(bc_ctx* cx) {
   bc_row_set_param(cx, r, kIdCol, 0);
   bc_row_set_param(cx, r, kNameCol, 1);
   bc_row_set_param(cx, r, kQtyCol, 2);
-  bc_insert(cx, kTbl, bc_row_end(cx, r));
+  bc_insert(cx, kTbl, bc_row_end(cx, r), 0);
   bc_emit_count(cx, 1);
 }
 
@@ -350,7 +350,7 @@ namespace {
 void insert_one(bc_ctx* cx) {
   bc_row r = bc_row_begin(cx, kTbl);
   bc_row_set_param(cx, r, kIdCol, 0);
-  bc_insert(cx, kTbl, bc_row_end(cx, r));
+  bc_insert(cx, kTbl, bc_row_end(cx, r), 0);
 }
 // Every row of t through t_by_name: an index cursor handing out table rows.
 void rows_through_index(bc_ctx* cx) {
@@ -492,7 +492,7 @@ void insert_wide(bc_ctx* cx) {
   bc_row r = bc_row_begin(cx, kWide);
   bc_row_set_param(cx, r, 0, 0);
   bc_row_set_param(cx, r, 1, 1);
-  bc_insert(cx, kWide, bc_row_end(cx, r));
+  bc_insert(cx, kWide, bc_row_end(cx, r), 0);
   bc_emit_count(cx, 1);
 }
 
@@ -877,7 +877,7 @@ void bump_all(bc_ctx* cx) {
     bc_view row = bc_scan_row(cx, c);
     bc_row r = bc_row_from(cx, kTbl, row);
     bc_row_set_i64(cx, r, kQtyCol, bc_add(cx, bc_col_i64(cx, row, kQtyCol), 1));
-    bc_update(cx, kTbl, row, bc_row_end(cx, r));
+    bc_update(cx, kTbl, row, bc_row_end(cx, r), 0, 0);
     n = bc_add(cx, n, 1);
   }
   bc_emit_count(cx, n);
@@ -904,7 +904,7 @@ void set_all(bc_ctx* cx) {
     bc_view row = bc_scan_row(cx, c);
     bc_row r = bc_row_from(cx, kTbl, row);
     bc_row_set_param(cx, r, kQtyCol, 0);
-    bc_update(cx, kTbl, row, bc_row_end(cx, r));
+    bc_update(cx, kTbl, row, bc_row_end(cx, r), 0, 0);
     n = bc_add(cx, n, 1);
   }
   bc_emit_count(cx, n);
@@ -927,7 +927,7 @@ void lock_all(bc_ctx* cx) {
     if (bc_col_i64(cx, row, kIdCol) == bc_param_i64(cx, 0)) {
       bc_row r = bc_row_from(cx, kTbl, row);
       bc_row_set_i64(cx, r, kQtyCol, 0);
-      bc_update(cx, kTbl, row, bc_row_end(cx, r));
+      bc_update(cx, kTbl, row, bc_row_end(cx, r), 0, 0);
     }
     n = bc_add(cx, n, 1);
   }
@@ -942,7 +942,7 @@ void probed_insert(bc_ctx* cx) {
   bc_row_set_param(cx, r, kQtyCol, 2);
   bc_view row = bc_row_end(cx, r);
   auto before = bc_ctx_held_for_testing(cx);
-  bc_insert(cx, kTbl, row);
+  bc_insert(cx, kTbl, row, 0);
   held_around.emplace_back(before, bc_ctx_held_for_testing(cx));
 }
 
@@ -970,7 +970,7 @@ void probed_set_qty(bc_ctx* cx) {
   bc_row_set_param(cx, r, kQtyCol, 1);
   bc_view next = bc_row_end(cx, r);
   auto before = bc_ctx_held_for_testing(cx);
-  bc_update(cx, kTbl, row, next);
+  bc_update(cx, kTbl, row, next, 0, 0);
   held_around.emplace_back(before, bc_ctx_held_for_testing(cx));
 }
 
@@ -1993,7 +1993,7 @@ void insert_then_hold(bc_ctx* cx) {
   bc_row_set_param(cx, r, kIdCol, 0);
   bc_row_set_bytes(cx, r, kNameCol, bc_param_bytes(cx, 2));
   bc_row_set_i64(cx, r, kQtyCol, 0);
-  bc_insert(cx, kTbl, bc_row_end(cx, r));
+  bc_insert(cx, kTbl, bc_row_end(cx, r), 0);
   int64_t which = bc_param_i64(cx, 1);
   bc_sorter s = bc_sorter_open(cx, 0);
   bc_hash h = bc_hash_open(cx);

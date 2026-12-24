@@ -1056,7 +1056,8 @@ TEST_CASE("parser: ON CONFLICT DO NOTHING keeps its target's columns; the other 
   CHECK(state("INSERT INTO t VALUES (1) ON CONFLICT (a) DO UPDATE SET b = 1 WHERE t.b > 0") == "0A000");
   CHECK(state("INSERT INTO t VALUES (1) ON CONFLICT DO UPDATE SET b = 1") == "42601");
   CHECK(state("INSERT INTO t VALUES (1) ON CONFLICT ON CONSTRAINT t_pkey DO NOTHING") == "0A000");
-  CHECK(state("INSERT INTO t VALUES (1) ON CONFLICT (a) WHERE a > 0 DO NOTHING") == "0A000");
+  // A WHERE on the target infers a partial unique index (the binder's).
+  CHECK(state("INSERT INTO t VALUES (1) ON CONFLICT (a) WHERE a > 0 DO NOTHING") == "accepted");
   CHECK(state("INSERT INTO t VALUES (1) ON CONFLICT ((a + 1)) DO NOTHING") == "0A000");
   CHECK(state("INSERT INTO t VALUES (1) ON CONFLICT (a COLLATE \"C\") DO NOTHING") == "0A000");
   // An ordering on a target column is PostgreSQL's 42P10.

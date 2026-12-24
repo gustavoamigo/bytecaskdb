@@ -367,7 +367,7 @@ void insert_m(bc_ctx* cx) {
   bc_row_set_param(cx, r, kMIdCol, 1);
   bc_row_set_param(cx, r, kMDoubleCol, 2);
   bc_row_set_param(cx, r, kMBoolCol, 3);
-  bc_insert(cx, table, bc_row_end(cx, r));
+  bc_insert(cx, table, bc_row_end(cx, r), 0);
 }
 
 // SELECT id FROM m ORDER BY <column $2> <$3> NULLS <$4>, id DESC.
@@ -397,7 +397,7 @@ void insert_t(bc_ctx* cx) {
   bc_row r = bc_row_begin(cx, kTbl);
   bc_row_set_param(cx, r, kIdCol, 0);
   bc_row_set_param(cx, r, kNameCol, 1);
-  bc_insert(cx, kTbl, bc_row_end(cx, r));
+  bc_insert(cx, kTbl, bc_row_end(cx, r), 0);
 }
 
 // SELECT id FROM t ORDER BY name $1 NULLS $2, id DESC: a sorter keyed by

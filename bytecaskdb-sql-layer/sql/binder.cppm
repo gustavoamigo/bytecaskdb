@@ -3154,7 +3154,7 @@ auto referenced_keys(const Table& t) -> ReferencedKeys {
     for (auto id : t.pk_col_ids) k.pk.push_back(t.column(id)->name);
   }
   for (const auto& ix : t.indexes) {
-    if (!ix.unique) continue;
+    if (!ix.unique || ix.partial()) continue;  // a partial index is no key a FOREIGN KEY may reference
     auto& cols = k.unique.emplace_back();
     for (const auto& p : ix.parts) cols.push_back(t.column(p.col_id)->name);
   }
@@ -3338,6 +3338,9 @@ public:
   }
   [[nodiscard]] auto take_clocks() -> std::vector<ClockSlot> { return std::move(clocks_); }
   [[nodiscard]] auto is_fixed(std::uint32_t n) const -> bool { return n >= own_params_; }
+  [[nodiscard]] auto is_clock(std::uint32_t n) const -> bool {
+    return is_fixed(n) && std::ranges::contains(clocks_, n - own_params_, &ClockSlot::slot);
+  }
   [[nodiscard]] auto fixed_value(std::uint32_t n) const -> const Datum& { return fixed_.at(n - own_params_); }
   [[nodiscard]] auto fixed_values() const -> const std::vector<Datum>& { return fixed_; }
   [[nodiscard]] auto fixed_types() const -> const std::vector<PhysType>& { return fixed_types_; }
@@ -4923,6 +4926,110 @@ public:
     std::vector<logical::Expr> out;
     for (const auto& c : t.checks) out.push_back(check(t, c.expr, -1));
     return out;
+  }
+
+  // A partial index's predicate over `t`, its text bound as a WHERE of `t`
+  // alone is: its conjuncts (docs/catalog_design.md, *Partial indexes*).
+  auto index_predicate(const Table& t, const std::string& text) -> std::vector<logical::Expr> {
+    auto stmt = ast::parse("SELECT 1 WHERE " + text);
+    const auto* q = std::get_if<ast::Select>(&stmt);
+    if (q == nullptr || !q->from.empty() || q->set || q->where.empty()) {
+      throw SqlError{"syntax error in the index predicate " + text, -1};
+    }
+    if (select_param_count(*q) != 0) throw SqlError{"there is no parameter $1", -1, kUndefinedParameter};
+    return where(t, q->where);
+  }
+
+  // Each partial index of `t`, in its index order, with its predicate as
+  // one BOOLEAN, which a write evaluates over the row as written for the
+  // runtime's membership mask (bc_insert's `partial_in`).
+  auto partial_predicates(const Table& t) -> std::vector<logical::PartialIndex> {
+    std::vector<logical::PartialIndex> out;
+    for (const auto& ix : t.indexes) {
+      if (!ix.partial()) continue;
+      auto conjuncts = index_predicate(t, ix.predicate);
+      out.push_back({ix.id, conjuncts.size() == 1 ? std::move(conjuncts[0])
+                                                  : logical::predicate_of(logical::Expr::Kind::And, std::move(conjuncts))});
+    }
+    return out;
+  }
+
+  // Whether `pred`, a conjunct `scratch` bound, is `mine`, one this binder
+  // bound: the same tree, its constants of equal values. A parameter of the
+  // statement's own, or a clock reading, equals nothing.
+  auto same_conjunct(const logical::Expr& mine, const logical::Expr& pred, const Binder& scratch) const -> bool {
+    using K = logical::Expr::Kind;
+    if (mine.kind == K::Param || pred.kind == K::Param) {
+      if (mine.kind != pred.kind || !(mine.type == pred.type)) return false;
+      if (!is_fixed(mine.param) || is_clock(mine.param) || !scratch.is_fixed(pred.param) || scratch.is_clock(pred.param)) {
+        return false;
+      }
+      return fixed_value(mine.param) == scratch.fixed_value(pred.param);
+    }
+    if (mine.args.size() != pred.args.size()) return false;
+    auto shallow = [](const logical::Expr& e) {
+      auto out = e;
+      out.args.clear();
+      return out;
+    };
+    if (!(shallow(mine) == shallow(pred))) return false;
+    for (std::size_t i = 0; i < mine.args.size(); ++i) {
+      if (!same_conjunct(mine.args[i], pred.args[i], scratch)) return false;
+    }
+    return true;
+  }
+
+  // The partial indexes of `t` a read of it may scan: each whose
+  // predicate's every conjunct is among `conjuncts`, those of the
+  // statement's that filter t's rows (docs/planner_design.md, *Partial
+  // indexes*). A row such an index lacks fails one of them.
+  auto usable_partial(const Table& t, const std::vector<logical::Expr>& conjuncts) -> std::vector<std::uint32_t> {
+    std::vector<std::uint32_t> out;
+    for (const auto& ix : t.indexes) {
+      if (!ix.partial()) continue;
+      Binder scratch{cat_, 0};
+      auto pred = scratch.index_predicate(t, ix.predicate);
+      auto among = [&](const logical::Expr& p) {
+        return std::ranges::any_of(conjuncts, [&](const logical::Expr& c) { return same_conjunct(c, p, scratch); });
+      };
+      if (std::ranges::all_of(pred, among)) out.push_back(ix.id);
+    }
+    return out;
+  }
+
+  // The rows an UPDATE or DELETE writes: its table's, by its WHERE.
+  auto rows(const Table& t, std::vector<logical::Expr> conjuncts) -> logical::NodePtr {
+    auto get = logical::node(logical::Get{&t, false, usable_partial(t, conjuncts)});
+    if (conjuncts.empty()) return get;
+    return logical::node(logical::Filter{std::move(get), std::move(conjuncts)});
+  }
+
+  // ON CONFLICT's arbiter: with no target any unique constraint, else one
+  // whose columns are the target's, as a set, as PostgreSQL infers it: the
+  // primary key (the table's id) or a unique index of every row; with the
+  // target's WHERE, a partial unique index whose predicate's conjuncts are
+  // all among the WHERE's, or one of every row. The runtime makes every
+  // unique key of every row over those columns an arbiter. A column the
+  // table lacks is 42703; no such constraint, 42P10.
+  auto arbiter(const Table& t, const ast::Insert::OnConflict& oc) -> std::uint32_t {
+    if (oc.columns.empty()) return logical::kAnyArbiter;
+    std::set<std::uint32_t> target;
+    for (const auto& name : oc.columns) target.insert(Binder::column(t, name, oc.pos)->id);
+    auto same = [&](const auto& ids) { return std::set<std::uint32_t>(ids.begin(), ids.end()) == target; };
+    if (t.row_id() == nullptr && same(t.pk_col_ids)) return t.id;
+    std::vector<std::uint32_t> usable;
+    if (oc.where) {
+      Binder scratch{cat_, 0};
+      usable = scratch.usable_partial(t, scratch.where(t, *oc.where));
+    }
+    for (const auto& ix : t.indexes) {
+      if (!ix.unique || (ix.partial() && !std::ranges::contains(usable, ix.id))) continue;
+      std::vector<std::uint32_t> cols;
+      for (const auto& p : ix.parts) cols.push_back(p.col_id);
+      if (same(cols)) return ix.id;
+    }
+    throw SqlError{"there is no unique or exclusion constraint matching the ON CONFLICT specification", oc.pos,
+                   kInvalidColumnReference};
   }
 
   // The table an UPDATE or DELETE writes; a view is refused (#678).
@@ -6675,7 +6782,10 @@ public:
     auto leaf = [&](const Table* t) {
       if (Table::derived(t->id)) return logical::node(logical::Derived{std::move(derived_.at(t->id - Table::kDerivedBase).plan), t});
       if (s.for_update && Table::system(t->id)) not_supported("FOR UPDATE of a view of information_schema", s.pos);
-      return logical::node(logical::Get{t, !joined && s.for_update});
+      // A relation an outer join NULL-extends reads no partial index: a row
+      // the index lacks could still pair as NULL-extended.
+      auto partial = std::ranges::contains(nulled, t->id) ? std::vector<std::uint32_t>{} : usable_partial(*t, where_conjuncts);
+      return logical::node(logical::Get{t, !joined && s.for_update, std::move(partial)});
     };
     auto rows = leaf(rels[joined ? steps[0].rels[0] : 0]);
     for (std::size_t i = 1; i < steps.size(); ++i) {
@@ -7520,12 +7630,6 @@ public:
     return as.sql;
   }
 
-  // The rows an UPDATE or DELETE writes: its table's, by its WHERE.
-  static auto rows(const Table& t, std::vector<logical::Expr> conjuncts) -> logical::NodePtr {
-    auto get = logical::node(logical::Get{&t, false});
-    if (conjuncts.empty()) return get;
-    return logical::node(logical::Filter{std::move(get), std::move(conjuncts)});
-  }
 
   // 42803, in PostgreSQL's words.
   [[noreturn]] static void ungrouped(const Table& t, const std::string& col, std::int32_t pos) {
@@ -9161,26 +9265,6 @@ auto listed_columns(const Table& t, const ast::Insert& s) -> std::vector<const C
   return out;
 }
 
-// ON CONFLICT DO NOTHING's arbiter: with no target any unique constraint,
-// else one whose columns are the target's, as a set, as PostgreSQL infers
-// it: the primary key (the table's id) or a unique index. The runtime makes
-// every unique key over those columns an arbiter. A column the table lacks
-// is 42703; no such constraint, 42P10.
-auto arbiter(const Table& t, const ast::Insert::OnConflict& oc) -> std::uint32_t {
-  if (oc.columns.empty()) return logical::kAnyArbiter;
-  std::set<std::uint32_t> target;
-  for (const auto& name : oc.columns) target.insert(Binder::column(t, name, oc.pos)->id);
-  auto same = [&](const auto& ids) { return std::set<std::uint32_t>(ids.begin(), ids.end()) == target; };
-  if (t.row_id() == nullptr && same(t.pk_col_ids)) return t.id;
-  for (const auto& ix : t.indexes) {
-    if (!ix.unique) continue;
-    std::vector<std::uint32_t> cols;
-    for (const auto& p : ix.parts) cols.push_back(p.col_id);
-    if (same(cols)) return ix.id;
-  }
-  throw SqlError{"there is no unique or exclusion constraint matching the ON CONFLICT specification", oc.pos,
-                 kInvalidColumnReference};
-}
 
 // SET col = e of an UPDATE or of ON CONFLICT DO UPDATE, e bound over the
 // row as read. A constant is checked against the column's type now, as
@@ -9285,6 +9369,24 @@ auto update_set(Binder& b, const Table& t, const ast::Update& u, FoldedErrors& f
   std::vector<std::pair<logical::ColumnRef, logical::Expr>> out;
   for (auto& [at, col, v] : items) out.emplace_back(col, std::move(v));
   return out;
+}
+
+// A partial index's predicate binds as a WHERE of its table and, as
+// PostgreSQL requires, reads only the row: no subquery (0A000), and no
+// clock or random() (42P17), whose value would differ between the write
+// that adds an entry and the one that removes it.
+void check_index_predicate(const Table& t, const std::string& text, const Catalog& cat, std::int32_t pos) {
+  Binder b{cat, 0};
+  auto conjuncts = b.index_predicate(t, text);
+  if (!b.take_subqueries().empty()) throw SqlError{"cannot use subquery in index predicate", pos, kFeatureNotSupported};
+  std::function<bool(const logical::Expr&)> volatile_ = [&](const logical::Expr& e) {
+    if (e.kind == logical::Expr::Kind::Random) return true;
+    if (e.kind == logical::Expr::Kind::Param && b.is_clock(e.param)) return true;
+    return std::ranges::any_of(e.args, volatile_);
+  };
+  if (std::ranges::any_of(conjuncts, volatile_)) {
+    throw SqlError{"functions in index predicate must be marked IMMUTABLE", pos, kInvalidObjectDefinition};
+  }
 }
 
 // ON CONFLICT DO UPDATE's SET, one list per row of VALUES (`rows`, the
@@ -9406,8 +9508,9 @@ auto insert_query(Binder& b, const Table& t, const ast::Insert& s) -> logical::N
     not_supported("INSERT … SELECT of an aggregated, grouped or DISTINCT query", s.query->pos);
   }
   if (s.on_conflict && s.on_conflict->update) not_yet("INSERT … SELECT … ON CONFLICT DO UPDATE", s.on_conflict->pos);
-  logical::InsertFrom out{std::move(rows), &t, {}, {}, b.checks(t), b.returning(t, s.returning), {}, b.view_checks(t, s.view_checks)};
-  if (s.on_conflict) out.arbiter = arbiter(t, *s.on_conflict);
+  logical::InsertFrom out{std::move(rows), &t, {}, {}, b.checks(t), b.returning(t, s.returning), {}, b.view_checks(t, s.view_checks),
+                          b.partial_predicates(t)};
+  if (s.on_conflict) out.arbiter = b.arbiter(t, *s.on_conflict);
   const auto filled = b.take_assigned();
   for (const auto* c : filled) out.columns.push_back(logical::column_of(t.id, *c).col);
   for (const auto& c : t.columns) {
@@ -9511,11 +9614,12 @@ auto bind_statement(const ast::Statement& stmt, const Catalog& cat, std::span<co
         } else if constexpr (std::is_same_v<T, ast::CreateIndex>) {
           if (!schema_id(s.table.schema, cat)) throw missing_schema(s.table.schema, s.pos);
           const auto* t = b.table(s.table, s.pos);
-          CreateIndexDdl out{s.index, lookup_name(s.table, cat), {}, s.unique};
+          CreateIndexDdl out{s.index, lookup_name(s.table, cat), {}, s.unique, s.predicate};
           for (const auto& c : s.columns) {
             (void)Binder::column(*t, c.name, s.pos);
             out.columns.push_back({c.name, c.desc});
           }
+          if (!s.predicate.empty()) check_index_predicate(*t, s.predicate, cat, s.pos);
           return {Ddl{std::move(out)}, s.pos};
         } else if constexpr (std::is_same_v<T, ast::DropTable>) {
           auto name = dropped_name(s.table, s.if_exists, cat, s.pos);
@@ -9667,9 +9771,10 @@ auto bind_statement(const ast::Statement& stmt, const Catalog& cat, std::span<co
           // default, a primary key column among them, is refused when the
           // row is built (BC_C_NOT_NULL), as a NULL given for it is.
           out.checks = b.checks(*t);
+          out.partial = b.partial_predicates(*t);
           out.view_checks = b.view_checks(*t, s.view_checks);
           out.returning = b.returning(*t, s.returning);
-          if (s.on_conflict) out.arbiter = arbiter(*t, *s.on_conflict);
+          if (s.on_conflict) out.arbiter = b.arbiter(*t, *s.on_conflict);
           if (s.on_conflict && s.on_conflict->update) out.update = conflict_update(b, *t, *s.on_conflict->update, out.rows);
           return {logical::node(std::move(out)), s.pos};
         } else if constexpr (std::is_same_v<T, ast::Select>) {
@@ -9679,17 +9784,22 @@ auto bind_statement(const ast::Statement& stmt, const Catalog& cat, std::span<co
           FoldedErrors folded;
           auto set = update_set(b, *t, s, folded);
           b.set_scope({t});
-          auto rows = Binder::rows(*t, s.current_of.empty() ? b.where(*t, s.where) : b.current_of(*t, own, s.pos));
+          auto rows = b.rows(*t, s.current_of.empty() ? b.where(*t, s.where) : b.current_of(*t, own, s.pos));
           auto checks = b.checks(*t);
           auto returning = b.returning(*t, s.returning);
           folded.raise();
-          return {logical::node(logical::Update{std::move(rows), t, std::move(set), std::move(checks), std::move(returning)}),
+          return {logical::node(logical::Update{std::move(rows), t, std::move(set), std::move(checks), std::move(returning),
+                                                b.partial_predicates(*t)}),
                   s.pos};
         } else {
           const auto* t = b.updated_table(s.table, s.pos, "delete from");
           b.set_scope({t});
-          auto rows = Binder::rows(*t, s.current_of.empty() ? b.where(*t, s.where) : b.current_of(*t, own, s.pos));
-          return {logical::node(logical::Delete{std::move(rows), t, b.returning(*t, s.returning)}), s.pos};
+          auto rows = b.rows(*t, s.current_of.empty() ? b.where(*t, s.where) : b.current_of(*t, own, s.pos));
+          std::vector<std::uint32_t> partial;
+          for (const auto& ix : t->indexes) {
+            if (ix.partial()) partial.push_back(ix.id);
+          }
+          return {logical::node(logical::Delete{std::move(rows), t, b.returning(*t, s.returning), std::move(partial)}), s.pos};
         }
       },
       target);

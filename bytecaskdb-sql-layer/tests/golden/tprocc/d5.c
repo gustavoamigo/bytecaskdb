@@ -20,7 +20,7 @@ void plan(bc_ctx *cx) {
     bc_view old = bc_scan_row(cx, c);
     bc_row r = bc_row_from(cx, TBL_18, old);
     bc_row_set_param(cx, r, COL_18_5, 0);
-    bc_update(cx, TBL_18, old, bc_row_end(cx, r));
+    bc_update(cx, TBL_18, old, bc_row_end(cx, r), 0, 0);
     ++n;
   }
   bc_emit_count(cx, n);
