@@ -2085,3 +2085,5 @@ pg:enum:
   description: enum types (CREATE TYPE … AS ENUM), their columns, labels in and out, and order by declared position (docs/types_design.md, *Enums*)
 pg:partial-index:
   description: partial indexes (CREATE [UNIQUE] INDEX … WHERE), their membership and uniqueness on insert, update and delete, and ON CONFLICT (cols) WHERE pred (docs/catalog_design.md, *Partial indexes*)
+pg:expression-index:
+  description: indexes on lower(column), with the operator classes text_pattern_ops and varchar_pattern_ops, kept and checked on insert, update and delete (docs/catalog_design.md, *Expression indexes*)

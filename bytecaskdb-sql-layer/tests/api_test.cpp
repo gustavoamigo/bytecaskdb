@@ -4391,6 +4391,44 @@ TEST_CASE("embedded API: an enum column keeps its labels, order and index across
   CHECK_THROWS(db->execute("DROP TYPE mood"));
 }
 
+TEST_CASE("embedded API: an index on lower(column) keeps lowered keys, checks them unique and survives a reopen",
+          "[sql][api][expression_index]") {
+  sql_test::TempDir dir{"api_lower_index"};
+  auto ids = [](Database& d, std::string_view sql) {
+    std::vector<std::int64_t> out;
+    for (const auto& row : d.execute(std::string{sql}).rows) out.push_back(std::get<std::int64_t>(row.at(0)));
+    return out;
+  };
+  auto state = [](Database& d, std::string_view sql) -> std::string {
+    try {
+      (void)d.execute(std::string{sql});
+    } catch (const std::exception& e) {
+      return std::string{sqlstate(e)};
+    }
+    return "ran";
+  };
+  {
+    auto db = Database::open(dir.path());
+    (void)db->execute("CREATE TABLE u (id INTEGER PRIMARY KEY, name VARCHAR(32), n INTEGER)");
+    (void)db->execute("INSERT INTO u VALUES (1, 'Ann', 1), (2, 'BOB', 2)");
+    (void)db->execute("CREATE UNIQUE INDEX u_name ON u (lower(name) text_pattern_ops)");
+    CHECK(state(*db, "INSERT INTO u VALUES (3, 'ann', 3)") == "23505");
+    CHECK(state(*db, "CREATE INDEX u_n ON u (lower(n))") == "0A000");
+    // No column target infers an expression index.
+    CHECK(state(*db, "INSERT INTO u VALUES (3, 'ann', 3) ON CONFLICT (name) DO NOTHING") == "42P10");
+    CHECK(db->execute("INSERT INTO u VALUES (3, 'ann', 3) ON CONFLICT DO NOTHING").affected == 0);
+  }
+  auto db = Database::open(dir.path());
+  CHECK(state(*db, "UPDATE u SET name = 'bob' WHERE id = 1") == "23505");
+  (void)db->execute("UPDATE u SET name = 'Bobby' WHERE id = 2");
+  (void)db->execute("INSERT INTO u VALUES (3, 'bob', 3)");
+  // The index's key is the lowered value, never the column's: the column
+  // reads as written.
+  CHECK(ids(*db, "SELECT id FROM u WHERE lower(name) = 'bob'") == std::vector<std::int64_t>{3});
+  auto r = db->execute("SELECT name FROM u WHERE id = 2");
+  CHECK(to_text(r.rows.at(0).at(0), r.types.at(0)) == "Bobby");
+}
+
 // docs/planner_design.md, *Partial indexes*.
 TEST_CASE("embedded API: a partial index is scanned only by a statement whose WHERE contains its predicate",
           "[sql][api][partial]") {
