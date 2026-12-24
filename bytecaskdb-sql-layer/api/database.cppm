@@ -2193,8 +2193,11 @@ auto Database::acquire_context() -> bc_ctx* {
     hook = before_commit_;
 #endif
   }
-  if (cx == nullptr) cx = bc_ctx_new(&bdb_, &bcat_);
-  if (cx == nullptr) throw std::bad_alloc();
+  if (cx == nullptr) {
+    cx = bc_ctx_new(&bdb_, &bcat_);
+    if (cx == nullptr) throw std::bad_alloc();
+    bc_ctx_set_database(cx, name_);
+  }
 #ifdef BYTECASK_SQL_TESTING
   if (hook) {
     bc_ctx_before_commit_for_testing(cx, [cx, hook] { (*hook)(cx); });
@@ -3436,6 +3439,7 @@ auto Database::begin(TransactionOptions opts) -> Transaction {
 Transaction::Transaction(Database& db, TransactionOptions opts)
     : life_{db.life_}, db_{&db}, h_{std::make_unique<TxnHandle>()} {
   h_->cx = bc_ctx_new(&db.bdb_, &db.bcat_);
+  if (h_->cx != nullptr) bc_ctx_set_database(h_->cx, db.name_);
   h_->txn = h_->cx == nullptr ? nullptr
                               : bc_txn_new(&db.bdb_, &db.bcat_, opts.max_bytes, runtime_isolation(opts.isolation),
                                            opts.read_only);
