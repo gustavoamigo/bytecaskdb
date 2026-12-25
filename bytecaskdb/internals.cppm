@@ -1145,6 +1145,10 @@ auto kd_lower_bound(const T &t, std::span<const std::byte> key,
 // without looking inside: it costs the nodes written since `then` around the
 // range, not the keys in it. A read per bound and version, and one per key
 // whose record moved.
+//
+// `same_open` says both are versions of one open DB. A snapshot held across a
+// reopen is not: open() gives out file ids afresh, so an equal location may
+// name another record, and every key in the range is compared by its record.
 export struct KeyDirChange {
   std::optional<std::uint64_t> sequence;
 };
@@ -1152,7 +1156,7 @@ export template <typename T>
 auto kd_first_change(const T &head, const KeyDirCtx &head_ctx,
                      const KeyDirTree &then, const KeyDirCtx &then_ctx,
                      std::span<const std::byte> from,
-                     std::span<const std::byte> to)
+                     std::span<const std::byte> to, bool same_open)
     -> std::optional<KeyDirChange> {
   auto now = kd_lower_bound(head, from, head_ctx);
   auto old = kd_lower_bound(then, from, then_ctx);
@@ -1164,8 +1168,8 @@ auto kd_first_change(const T &head, const KeyDirCtx &head_ctx,
     if (!in_now && !in_old) return std::nullopt;
     if (!in_now) return KeyDirChange{};
     if (!in_old) return KeyDirChange{(*now).second.sequence()};
-    if (now.skip_shared(old)) continue;
-    if (!now.same_record(old)) {
+    if (same_open && now.skip_shared(old)) continue;
+    if (!same_open || !now.same_record(old)) {
       const auto [now_key, now_entry] = *now;
       const auto [old_key, old_entry] = *old;
       const auto order = btree_detail::compare_bytes(now_key, old_key);
@@ -1274,7 +1278,8 @@ export struct EngineState {
   // Options::thread_scratch_bytes, for the key directory's reads.
   std::size_t scratch_bytes;
   // The database's RecentWrites, shared by every state and transient of it,
-  // so the transient's mutators record what they change themselves.
+  // so the transient's mutators record what they change themselves. It also
+  // tells states of one open DB from another's (same_open).
   std::shared_ptr<RecentWrites> recent_writes;
 
   explicit EngineState(std::size_t scratch_limit)
@@ -1286,6 +1291,13 @@ export struct EngineState {
   // Set while a vacuum moves keys. Everything the copy holds is in its
   // source too, so whoever reads the files as the log skips it.
   std::optional<VacuumCopy> vacuum_copy;
+
+  // Whether `recent` belongs to the open DB this is a state of. Only within
+  // one open DB does an equal location name the same record.
+  [[nodiscard]] auto same_open(const RecentWrites *recent) const noexcept
+      -> bool {
+    return recent_writes.get() == recent;
+  }
 
   [[nodiscard]] auto is_vacuum_copy(std::uint32_t file_id) const noexcept
       -> bool {

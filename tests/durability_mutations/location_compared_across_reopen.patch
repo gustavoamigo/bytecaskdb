@@ -1,0 +1,18 @@
+A snapshot from before a reopen is taken for a state of this open DB. File
+ids start afresh at open, so the location a key had in the snapshot can name
+a later record of it: the change goes unseen and the plan commits over it.
+Guarded-by: "a plan on a snapshot from before a reopen sees what changed since"
+
+diff --git a/bytecaskdb/internals.cppm b/bytecaskdb/internals.cppm
+index d496ad7..76f2fa8 100644
+--- a/bytecaskdb/internals.cppm
++++ b/bytecaskdb/internals.cppm
+@@ -1296,7 +1296,7 @@ export struct EngineState {
+   // one open DB does an equal location name the same record.
+   [[nodiscard]] auto same_open(const RecentWrites *recent) const noexcept
+       -> bool {
+-    return recent_writes.get() == recent;
++    return recent == recent;
+   }
+ 
+   [[nodiscard]] auto is_vacuum_copy(std::uint32_t file_id) const noexcept

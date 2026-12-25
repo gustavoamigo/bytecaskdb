@@ -38,6 +38,7 @@
 #include <filesystem>
 #include <format>
 #include <map>
+#include <memory>
 #include <mutex>
 #include <optional>
 #include <random>
@@ -512,4 +513,67 @@ TEST_CASE("a range guard over many keys reads a few of them",
   const auto [last, last_reads] = guard_all("c19999");
   CHECK_FALSE(last);
   CHECK(last_reads < 200);
+}
+
+// CONTRACT.md, "A clone is the same view": a snapshot survives a close and a
+// reopen, and a plan built from it is checked as before. open() gives out file
+// ids afresh, so the location a key had in the snapshot can name a later
+// record of it: a check by location alone takes the change for none.
+TEST_CASE("a plan on a snapshot from before a reopen sees what changed since",
+          "[range_conflict][guards][snapshot][close]") {
+  const auto location = [](const auto &state, std::string_view key) {
+    const auto e = bytecask::kd_get(state->key_dir, to_bytes(key), state->kd_ctx());
+    REQUIRE(e);
+    return std::pair{e->file_id(), e->file_offset()};
+  };
+  const std::string value(44, 'x');  // each record fills a file: k is at offset 0
+  const bytecask::Options opts{.max_file_bytes = 60};
+  // Ids follow the files' names, whose order within a millisecond is not the
+  // order they were written in, so set it up until the two locations meet.
+  std::optional<TempDir> td;
+  std::optional<bytecask::Snapshot> snap;
+  std::unique_ptr<bytecask::DB> db;
+  for (int attempt = 0;; ++attempt) {
+    REQUIRE(attempt < 200);
+    db.reset();
+    snap.reset();
+    td.emplace();
+    const auto dir = td->path / "db";
+    std::pair<std::uint32_t, std::uint64_t> before;
+    {
+      auto first = bytecask::DB::open(dir, opts);
+      (void)first.put({.sync = false}, to_bytes("a"), to_bytes(value));
+      (void)first.put({.sync = false}, to_bytes("k"), to_bytes("1" + value));
+      before = location(first.engine_state(), "k");
+      snap.emplace(first.snapshot());
+      (void)first.put({.sync = false}, to_bytes("k"), to_bytes("2" + value));
+      while (first.vacuum({.fragmentation_threshold = 0.0})) {}
+      first.close();
+    }
+    // DB does not move, so make_unique cannot take what open returns.
+    db.reset(new bytecask::DB(bytecask::DB::open(dir, opts)));
+    if (location(db->engine_state(), "k") == before) break;
+  }
+
+  bytecask::WritePlan plan{std::move(*snap)};
+  bool changed = true;
+  SECTION("a range guard") {
+    plan.ensure_range_unchanged(to_bytes("k"), to_bytes("l"));
+    plan.put(to_bytes("z"), to_bytes("v"));
+  }
+  SECTION("a range delete") { plan.del_range(to_bytes("k"), to_bytes("l")); }
+  SECTION("a point guard") {
+    plan.ensure_unchanged(to_bytes("k"));
+    plan.put(to_bytes("z"), to_bytes("v"));
+  }
+  SECTION("a put") { plan.put(to_bytes("k"), to_bytes("mine")); }
+  SECTION("a delete") { plan.del(to_bytes("k")); }
+  SECTION("a key nobody wrote is still unchanged") {
+    changed = false;
+    plan.ensure_range_unchanged(to_bytes("a"), to_bytes("b"));
+    plan.put(to_bytes("a"), to_bytes("mine"));
+  }
+  const auto result = db->apply_batch({.sync = false}, std::move(plan));
+  CHECK(result.has_value() == !changed);
+  CHECK(db_contents(*db).at("k") == "2" + value);
 }
