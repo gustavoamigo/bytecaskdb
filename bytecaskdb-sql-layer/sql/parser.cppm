@@ -316,6 +316,20 @@ auto operand(const PgQuery__Node* n) -> Expr {
   return e;
 }
 
+// An ORDER BY key's direction and NULLS FIRST or LAST, none where not written.
+struct SortOrder {
+  bool desc;
+  std::optional<bool> nulls_first;
+};
+
+auto sort_order(const PgQuery__SortBy* key, std::int32_t pos) -> SortOrder {
+  if (key->sortby_dir == PG_QUERY__SORT_BY_DIR__SORTBY_USING) reject("ORDER BY ... USING is not supported", pos);
+  std::optional<bool> nulls_first;
+  if (key->sortby_nulls == PG_QUERY__SORT_BY_NULLS__SORTBY_NULLS_FIRST) nulls_first = true;
+  if (key->sortby_nulls == PG_QUERY__SORT_BY_NULLS__SORTBY_NULLS_LAST) nulls_first = false;
+  return {key->sortby_dir == PG_QUERY__SORT_BY_DIR__SORTBY_DESC, nulls_first};
+}
+
 auto expr(const PgQuery__Node* n) -> Expr {
   if (n == nullptr) reject("expected an expression", -1);
   // if-chains, not switches: libpg_query's node enum has 268 values.
@@ -444,14 +458,17 @@ auto expr(const PgQuery__Node* n) -> Expr {
       e.constant = -1;
       return e;
     }
-    auto known = name == "count" || name == "sum" || name == "min" || name == "max" || name == "avg";
+    auto known = name == "count" || name == "sum" || name == "min" || name == "max" || name == "avg" ||
+                 name == "array_agg";
     if (!known || (f->n_funcname == 2 && str(f->funcname[0]) != "pg_catalog") || f->n_funcname > 2) {
       reject("function " + name + " is not supported", f->location);
     }
     auto refuse = [&] [[noreturn]] {
-      reject("only COUNT(*), and COUNT, SUM, MIN, MAX and AVG of one argument, ALL or DISTINCT, are supported", f->location);
+      reject("only COUNT(*), COUNT, SUM, MIN, MAX and AVG of one argument, ALL or DISTINCT, and ARRAY_AGG of one, with an "
+             "ORDER BY or not, are supported",
+             f->location);
     };
-    if (f->n_agg_order != 0 || f->agg_filter != nullptr ||
+    if ((f->n_agg_order != 0 && name != "array_agg") || f->agg_filter != nullptr ||
         f->over != nullptr || f->agg_within_group || f->func_variadic) {
       refuse();
     }
@@ -460,7 +477,8 @@ auto expr(const PgQuery__Node* n) -> Expr {
            : name == "sum" ? Expr::Fn::Sum
            : name == "min" ? Expr::Fn::Min
            : name == "max" ? Expr::Fn::Max
-                           : Expr::Fn::Avg;
+           : name == "avg" ? Expr::Fn::Avg
+                           : Expr::Fn::ArrayAgg;
     e.distinct = f->agg_distinct;
     if (f->agg_star && e.fn == Expr::Fn::Count) {
       e.star = true;
@@ -468,6 +486,13 @@ auto expr(const PgQuery__Node* n) -> Expr {
     }
     if (f->agg_star || f->n_args != 1) refuse();
     e.args.push_back(operand(f->args[0]));
+    // An integer here is a constant, never a select-list position.
+    for (std::size_t i = 0; i < f->n_agg_order; ++i) {
+      const auto* key = f->agg_order[i]->sort_by;
+      e.args.push_back(operand(key->node));
+      const auto o = sort_order(key, e.args.back().pos);
+      e.order.push_back({o.desc, o.nulls_first.value_or(o.desc)});
+    }
     return e;
   }
   // a[i], as a Func "subscript".
@@ -2035,12 +2060,9 @@ auto order_items(const PgQuery__SelectStmt* s, std::int32_t pos) -> std::vector<
       // PostgreSQL orders by the whole row; the layer has no row values.
       if (key.kind == Expr::Kind::Star) reject("ORDER BY a whole row (table.*) is not supported yet", key.pos);
     }
-    if (sb->sortby_dir == PG_QUERY__SORT_BY_DIR__SORTBY_USING) reject("ORDER BY ... USING is not supported", key.pos);
-    std::optional<bool> nulls_first;
-    if (sb->sortby_nulls == PG_QUERY__SORT_BY_NULLS__SORTBY_NULLS_FIRST) nulls_first = true;
-    if (sb->sortby_nulls == PG_QUERY__SORT_BY_NULLS__SORTBY_NULLS_LAST) nulls_first = false;
     auto at = key.pos;
-    out.push_back({std::move(key), position, sb->sortby_dir == PG_QUERY__SORT_BY_DIR__SORTBY_DESC, at, nulls_first});
+    const auto order = sort_order(sb, at);
+    out.push_back({std::move(key), position, order.desc, at, order.nulls_first});
   }
   return out;
 }

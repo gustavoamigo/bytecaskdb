@@ -246,8 +246,7 @@ elements' n, 0 for `TEXT`, `kVarcharElements` for a `VARCHAR` without one.
   rows by `unnest` (`arrays_design.md`, *Semantics matched*). An array where a jsonb path goes is read as one.
 - **Not yet** (`arrays_design.md`, *Stages*). More than one dimension,
   dimension decoration (`'[1:2]={a,b}'`) and arrays of other types are
-  0A000, and so are an array key part, `MIN` and `MAX` of an array, slices
-  and `unnest` of an array read from a column.
+  0A000, and so are slices and `unnest` of an array read from a column.
 
 ## CHAR(n)
 
@@ -551,8 +550,8 @@ Excluded: `UPPER`, `LOWER`, `TRIM`, `POSITION`, `LIKE` beyond a
 prefix, regular expressions (all need character semantics or a collation);
 `ROUND`, `TRUNC`, `FLOOR`, `CEIL` on doubles (arithmetic on doubles stays
 plain); `RANDOM`, sequences and `gen_random_uuid` (a plan is pure); text
-formatting and parsing functions; window functions; `ARRAY_AGG` and
-`STRING_AGG`. Each is an addition to the library, none changes a type.
+formatting and parsing functions; window functions; `ARRAY_AGG` of other
+than text (`arrays_design.md`) and `STRING_AGG`. Each is an addition to the library, none changes a type.
 
 ## Key encoding
 
@@ -568,6 +567,7 @@ namespaces are `0x01` catalog, `0x02` table rows, `0x03` index entries.
 | `f64` | The IEEE 754 bits, big-endian; a positive value (sign clear) has its sign bit flipped, a negative value every bit flipped. Before encoding `−0.0` becomes `0.0` and every NaN becomes the one quiet NaN `0x7FF8000000000000`, so equal values make equal bytes and NaN sorts above `+∞`, as *Comparison* orders it. Decoding returns those canonical values. A `REAL` part is its `float` rounding's 32 bits by the same transform, its NaN `0x7FC00000`. |
 | `bool` | One byte, `0x00` false, `0x01` true. |
 | `bytes` | Every `0x00` byte becomes `0x00 0xFF`; the part ends with `0x00 0x00`. Self-delimiting: a decoder reads to the first `0x00` not followed by `0xFF`. A string sorts before every string it is a prefix of, and the two-byte terminator keeps that true whatever the next part's first byte is: `0x00 0x00` is below `0x00 0xFF`, which is the smallest thing a longer string can continue with. |
+| `array` | Each element is `0x01`, its bytes and `0x00`, a NULL one `0x02`; the part ends with `0x00`. An element holds no NUL byte, so the part delimits itself (`arrays_design.md`, *The array sort key*). |
 | `DESC` part | The part's bytes as above, marker included, with every bit inverted. Decoding inverts byte by byte before interpreting, so the part stays self-delimiting. Nulls sort last. |
 
 Integer SQL types of every width, decimals, timestamps, dates and times

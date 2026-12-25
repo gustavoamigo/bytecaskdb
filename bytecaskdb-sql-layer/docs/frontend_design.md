@@ -714,7 +714,7 @@ evaluated on each row a plan reads, never a key's bound.
   carries the value as that text. NULL over no rows.
 - `MIN` and `MAX` are of the column's type, but as below for strings,
   and NULL over no rows. They
-  take a numeric, temporal or string value.
+  take a numeric, temporal or string value, or an array.
   - Of `TEXT`, `VARCHAR` and `NAME` they are `text`, PostgreSQL's
     `max(text)`; of a `CHAR(n)` column `character` of no length, printed
     padded to `n` (*MIN and MAX of text*, #904). Values compare bytewise,
@@ -725,6 +725,10 @@ evaluated on each row a plan reads, never a key's bound.
   - `SUM`, `AVG`, `MIN` and `MAX` of a `REAL` column are refused (42601):
     PostgreSQL's `SUM` and `MIN` of one are `real`, summed in single
     precision.
+
+- `ARRAY_AGG` of a text or varchar value is a `text[]` or `varchar[]` of
+  the group's values, NULLs too, and NULL over no rows. It alone takes an
+  `ORDER BY` inside its call (`arrays_design.md`, *Semantics matched*).
 
 **`SELECT DISTINCT`** is a `GROUP BY` of the selected items, columns or
 expressions (*SELECT DISTINCT and aggregates of DISTINCT values of an
@@ -3939,10 +3943,11 @@ implemented (`functional_testing_design.md`).
 - **Arrays are partial.** A column of `text[]` or `varchar(n)[]` is
   written and returned as PostgreSQL's array text (`types_design.md`,
   *Arrays*). Refused (0A000): arrays of other types or of more than one
-  dimension, dimension decoration, a key part, `MIN` and `MAX` of one,
-  slices, and `unnest` of an array read from a column, of several arrays, in
-  a view or in a procedure. `ARRAY_AGG` and the functions of an array's
-  bounds are not built (`arrays_design.md`, *Semantics matched*).
+  dimension, dimension decoration, slices, and `unnest` of an array read from a column, of several arrays, in
+  a view or in a procedure. `ARRAY_AGG` of other than a text value, its
+  `FILTER`, `STRING_AGG`, an `ORDER BY` inside another aggregate and the
+  functions of an array's bounds are not built (`arrays_design.md`,
+  *Semantics matched*).
 - **`TIME WITH TIME ZONE` is partial.** The type, its order, keys,
   `CURRENT_TIME` and the casts of constants are built (`types_design.md`,
   *TIME WITH TIME ZONE*). Refused: a precision under 6

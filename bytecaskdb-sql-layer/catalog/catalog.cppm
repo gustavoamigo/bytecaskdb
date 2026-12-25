@@ -1419,7 +1419,8 @@ auto put_part_from_row(const Table& t, std::uint32_t col_id, KeyPart part, Bytes
     case PhysType::Bytes: key_put_bytes(out, v.bytes, part); return true;
     case PhysType::Num: throw std::logic_error("a key part that is a NUMERIC");
     case PhysType::Jsonb: throw std::logic_error("a key part that is a jsonb");
-    case PhysType::TextArray: throw std::logic_error("a key part that is an array");
+    case PhysType::TextArray:
+      return key_put_text_array(out, std::string_view{reinterpret_cast<const char*>(v.bytes.data()), v.bytes.size()}, part);
   }
   return false;
 }
@@ -2045,11 +2046,6 @@ void refuse_key_type(const Column& c) {
   // phase's (docs/jsonb_design.md, *jsonb as a key, unique or index column*).
   if (c.sql.kind == SqlKind::Jsonb) {
     throw DdlRefused("jsonb column \"" + c.name + "\" as a primary key, unique or index column is not supported yet",
-                     kFeatureNotSupported);
-  }
-  // An array is held as its text, whose byte order is not PostgreSQL's array order.
-  if (c.sql.kind == SqlKind::TextArray) {
-    throw DdlRefused("array column \"" + c.name + "\" as a primary key, unique or index column is not supported yet",
                      kFeatureNotSupported);
   }
 }

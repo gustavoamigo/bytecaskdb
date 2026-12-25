@@ -114,14 +114,6 @@ private:
 // element past n characters, else nullopt.
 [[nodiscard]] auto text_array_too_long(std::string_view text, std::uint32_t element_length) -> std::optional<std::string>;
 
-// The array sort key (docs/arrays_design.md) of an array_out text, written to
-// `out`: each element 0x01, its bytes, 0x00, a NULL one 0x02, then 0x00. Its
-// memcmp order is array_cmp's and its byte equality array_eq's. The bytes
-// written, at most text_array_sort_key_bound's; nullopt for text array_out
-// does not write, or an element holding a NUL. It allocates nothing.
-[[nodiscard]] auto text_array_sort_key(std::string_view text, std::span<std::byte> out) -> std::optional<std::size_t>;
-[[nodiscard]] constexpr auto text_array_sort_key_bound(std::size_t text_length) -> std::size_t { return 2 * text_length; }
-
 // Text as PostgreSQL 17's jsonb_in reads it, written back as jsonb_out
 // writes it: the canonical text a jsonb constant or parameter is folded to
 // (docs/jsonb_design.md, *One form for a jsonb value at each boundary*).
@@ -1551,48 +1543,6 @@ auto text_array_cut(std::string_view text, std::uint32_t element_length) -> std:
     }
   }
   return text_array_out(elements);
-}
-
-auto text_array_sort_key(std::string_view text, std::span<std::byte> out) -> std::optional<std::size_t> {
-  std::size_t n = 0;
-  // False once `out` is full: a text shorter than its key's bound is no
-  // array_out text, and fails here rather than write past the end.
-  auto put = [&](char c) {
-    if (n == out.size()) return false;
-    out[n++] = static_cast<std::byte>(c);
-    return true;
-  };
-  auto element_byte = [&](char c) { return c != '\0' && put(c); };
-  if (text.size() < 2 || text.front() != '{' || text.back() != '}') return std::nullopt;
-  auto rest = text.substr(1, text.size() - 2);
-  for (auto more = !rest.empty(); more;) {
-    if (rest.starts_with('"')) {
-      if (!put('\x01')) return std::nullopt;
-      std::size_t i = 1;
-      for (; i < rest.size() && rest[i] != '"'; ++i) {
-        if (rest[i] == '\\' && ++i == rest.size()) return std::nullopt;
-        if (!element_byte(rest[i])) return std::nullopt;
-      }
-      if (i >= rest.size() || !put('\0')) return std::nullopt;
-      rest.remove_prefix(i + 1);
-    } else {
-      const auto word = rest.substr(0, rest.find(','));
-      if (word.empty() || word.find_first_of("{}\"\\") != std::string_view::npos) return std::nullopt;
-      if (word == "NULL") {
-        if (!put('\x02')) return std::nullopt;
-      } else {
-        if (!put('\x01') || !std::ranges::all_of(word, element_byte) || !put('\0')) return std::nullopt;
-      }
-      rest.remove_prefix(word.size());
-    }
-    more = !rest.empty();
-    if (!more) break;
-    if (rest.front() != ',') return std::nullopt;
-    rest.remove_prefix(1);
-    if (rest.empty()) return std::nullopt;
-  }
-  if (!put('\0')) return std::nullopt;
-  return n;
 }
 
 auto numeric_in(std::string_view text) -> std::string {

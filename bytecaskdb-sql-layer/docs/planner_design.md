@@ -1811,6 +1811,14 @@ by `bc_i64_to_f64`. A DOUBLE is never read from a key (`bc_key_part_f64`
 is `BC_E_HANDLE`), so these read the row, and are never answered from the
 keys.
 
+**`ARRAY_AGG`** (`Fn::ArrayAgg`) folds with `bc_agg_collect` into a
+structure's slot, one per group, also where the rest of the query streams,
+as `MIN` and `MAX` of text do. Its arguments after the first are its own
+`ORDER BY` keys, written per row as a sort key; its `DISTINCT` is settled
+when the group is read, so it needs none of the keyed values that
+`COUNT(DISTINCT)` holds (`logical::keyed_distinct`). `arrays_design.md`,
+*How each form is planned*.
+
 **AVG** of an integer or DECIMAL is PostgreSQL's `numeric`: `numeric_div` of the sum by the count
 at the scale `select_div_scale` chooses, 16 significant digits or more,
 rounded half away from zero, which can pass 64 bits. So the plan divides

@@ -2378,7 +2378,8 @@ def test_text_array_comparison_order_and_groups_agree_with_postgresql_on_both_ta
     array order in a C database (by element, NULL last, a prefix first); and,
     stage 2, ANY and ALL of a parameter's array and of a row's; and, stage 3,
     unnest of a parameter, alone and joined with a table; and, stage 4, the
-    array operators and functions of columns and parameters. Each
+    array operators and functions of columns and parameters; and, stage 5,
+    arrays as a primary key and in indexes, MIN, MAX and array_agg. Each
     result and each SQLSTATE is PostgreSQL 17's, embedded and over the wire."""
     import random
 
@@ -2443,7 +2444,35 @@ def test_text_array_comparison_order_and_groups_agree_with_postgresql_on_both_ta
                     "SELECT k FROM a1 WHERE v = c", "SELECT k FROM a1 WHERE v = c::text[] ORDER BY k",
                     "INSERT INTO a1 (k, c) VALUES (99, '{abcd}')", "SELECT ARRAY[]"]:
             m.both(sql)
-        assert o.run_pg(m.pg.conn, "DROP TABLE a1").error is None
+        # The same arrays as keys: equality, ranges and orders read by them.
+        assert m.both("CREATE TABLE a2 (v text[], c varchar(3)[], k BIGINT, PRIMARY KEY (v, k))").error is None
+        assert m.both("CREATE INDEX a2_c ON a2 (c DESC, k)").error is None
+        for k in range(60):
+            c = None if k % 9 == 0 else "{" + ",".join(rng.choice(["a", "b", "ab", "NULL", '""']) for _ in range(k % 4)) + "}"
+            m.both("INSERT INTO a2 VALUES ($1, $2, $3)", [array(), c, k % 40])
+        m.both("CREATE INDEX a2_vc ON a2 (v, c)")
+        for _ in range(30):
+            a, b = array(2), array(2)
+            for sql, ps in [
+                ("SELECT v, k FROM a2 WHERE v = $1 ORDER BY k", [a]),
+                ("SELECT v, k FROM a2 WHERE v >= $1 AND v < $2 ORDER BY v DESC, k DESC", [a, b]),
+                ("SELECT c, k FROM a2 WHERE c = $1 ORDER BY k", [a]),
+                ("SELECT c, k FROM a2 WHERE c <= $1 ORDER BY c DESC, k", [a]),
+                ("SELECT min(v), max(v), min(c), max(c), count(*) FROM a2 WHERE v > $1", [a]),
+                ("UPDATE a2 SET v = v || $1::text[] WHERE v = $2", ["{b}", a]),
+                ("DELETE FROM a2 WHERE v = $1", [b]),
+            ]:
+                m.both(sql, ps)
+        for sql in ["SELECT v, c, k FROM a2 ORDER BY v, k", "SELECT c, k FROM a2 ORDER BY c DESC, k", "SELECT c, k FROM a2 ORDER BY c, k",
+                    "SELECT v, count(*) FROM a2 GROUP BY v ORDER BY v", "SELECT a1.k, a2.k FROM a1 JOIN a2 ON a1.w = a2.v ORDER BY 1, 2",
+                    "SELECT c, min(v), max(v) FROM a2 GROUP BY c ORDER BY c",
+                    "SELECT array_agg(s ORDER BY k), array_agg(DISTINCT s), array_agg(DISTINCT s ORDER BY s DESC) FROM a1",
+                    "SELECT array_agg(s ORDER BY v DESC, w NULLS FIRST, k) FROM a1",
+                    "SELECT s, array_agg(k::text ORDER BY v, k DESC) FROM a1 GROUP BY s ORDER BY s",
+                    "SELECT v, array_agg(DISTINCT s ORDER BY s NULLS FIRST), count(DISTINCT s) FROM a1 GROUP BY v ORDER BY v",
+                    "SELECT array_agg(s) FROM a1 WHERE k < 0"]:
+            assert m.both(sql).error is None, sql
+        assert o.run_pg(m.pg.conn, "DROP TABLE a1, a2").error is None
     finally:
         m.teardown()
 

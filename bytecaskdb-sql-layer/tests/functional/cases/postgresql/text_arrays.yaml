@@ -926,3 +926,170 @@
   teardown:
     - DROP VIEW v21
     - DROP TABLE r21
+
+- name: an array as a primary key
+  features: [pg:text-array]
+  ordered: true
+  setup:
+    - CREATE TABLE r22 (a TEXT[] PRIMARY KEY, n INTEGER)
+    - INSERT INTO r22 VALUES ('{b}', 1), ('{a,b}', 2), ('{a}', 3), ('{}', 4), ('{NULL}', 5), ('{a,NULL}', 6), ('{"","x y"}', 7), ('{"a\"b\\c",é}', 8)
+  steps:
+    - sql: SELECT a, n FROM r22 ORDER BY a
+      expected:
+        - ["{}", 4]
+        - ["{\"\",\"x y\"}", 7]
+        - ["{a}", 3]
+        - ["{a,b}", 2]
+        - ["{a,NULL}", 6]
+        - ["{\"a\\\"b\\\\c\",é}", 8]
+        - ["{b}", 1]
+        - ["{NULL}", 5]
+    - sql: SELECT n FROM r22 ORDER BY a DESC LIMIT 3
+      expected: [[5], [1], [8]]
+    - sql: SELECT n FROM r22 WHERE a >= '{a}' AND a < $1 ORDER BY a DESC
+      params: ['{b}']
+      expected: [[8], [6], [2], [3]]
+    - sql: SELECT n FROM r22 WHERE a = ARRAY['a', NULL]
+      expected: [[6]]
+    - sql: SELECT n FROM r22 WHERE a IN ('{a}', '{ b }', '{c}') ORDER BY n
+      expected: [[1], [3]]
+    - sql: INSERT INTO r22 VALUES ('{"a",b}', 9)
+      error: "23505"
+    - sql: INSERT INTO r22 VALUES (NULL, 9)
+      error: "23502"
+    - sql: UPDATE r22 SET a = '{b}' WHERE n = 3
+      error: "23505"
+    - sql: UPDATE r22 SET a = a || 'q'::text WHERE a = '{a}'
+      rowcount: 1
+    - sql: INSERT INTO r22 VALUES ('{b}', 100) ON CONFLICT (a) DO UPDATE SET n = excluded.n
+      rowcount: 1
+    - sql: INSERT INTO r22 VALUES ('{b}', 101) ON CONFLICT DO NOTHING
+      rowcount: 0
+    - sql: DELETE FROM r22 WHERE a = '{NULL}'
+      rowcount: 1
+    - sql: SELECT a, n FROM r22 WHERE a > '{a,b}' ORDER BY a
+      expected: [["{a,q}", 3], ["{a,NULL}", 6], ["{\"a\\\"b\\\\c\",é}", 8], ["{b}", 100]]
+  teardown:
+    - DROP TABLE r22
+
+- name: an array in a unique constraint and in indexes
+  features: [pg:text-array]
+  ordered: true
+  setup:
+    - CREATE TABLE r23 (k INTEGER PRIMARY KEY, g VARCHAR(3)[], h TEXT[] UNIQUE, x INTEGER)
+    - INSERT INTO r23 VALUES (1, '{a,b}', '{x}', 1), (2, NULL, NULL, 2), (3, '{a}', NULL, 3), (4, '{}', '{y}', 4), (5, '{a,b}', '{NULL}', 0), (6, '{"b,c"}', '{}', 6)
+    - CREATE INDEX r23_g ON r23 (g)
+    - CREATE INDEX r23_gx ON r23 (g DESC, x)
+  steps:
+    - sql: INSERT INTO r23 VALUES (7, '{c}', '{ x }', 1)
+      error: "23505"
+    - sql: INSERT INTO r23 VALUES (7, '{c}', '{NULL}', 1)
+      error: "23505"
+    - sql: INSERT INTO r23 VALUES (7, '{abcd}', '{z}', 1)
+      error: "22001"
+    - sql: SELECT k FROM r23 WHERE g = '{a,b}' ORDER BY k
+      expected: [[1], [5]]
+    - sql: SELECT k FROM r23 WHERE g = '{abcd}'
+      expected: []
+    - sql: SELECT k FROM r23 WHERE g IS NULL
+      expected: [[2]]
+    - sql: SELECT g FROM r23 ORDER BY g
+      expected: [["{}"], ["{a}"], ["{a,b}"], ["{a,b}"], ["{\"b,c\"}"], [null]]
+    - sql: SELECT g, x FROM r23 ORDER BY g DESC, x
+      expected: [[null, 2], ["{\"b,c\"}", 6], ["{a,b}", 0], ["{a,b}", 1], ["{a}", 3], ["{}", 4]]
+    - sql: SELECT g FROM r23 ORDER BY g NULLS FIRST
+      expected: [[null], ["{}"], ["{a}"], ["{a,b}"], ["{a,b}"], ["{\"b,c\"}"]]
+    - sql: SELECT g, count(*) FROM r23 GROUP BY g ORDER BY g
+      expected: [["{}", 1], ["{a}", 1], ["{a,b}", 2], ["{\"b,c\"}", 1], [null, 1]]
+    - sql: SELECT t.k, u.k FROM r23 t JOIN r23 u ON t.g = u.g ORDER BY 1, 2
+      expected: [[1, 1], [1, 5], [3, 3], [4, 4], [5, 1], [5, 5], [6, 6]]
+    - sql: UPDATE r23 SET g = '{zz}' WHERE g = '{a}'
+      rowcount: 1
+    - sql: SELECT k FROM r23 WHERE g = $1
+      params: ['{zz}']
+      expected: [[3]]
+    - sql: CREATE UNIQUE INDEX r23_u ON r23 (g)
+      error: "23505"
+  teardown:
+    - DROP TABLE r23
+
+- name: MIN and MAX of an array
+  features: [pg:text-array]
+  ordered: true
+  setup:
+    - CREATE TABLE r24 (k INTEGER PRIMARY KEY, g INTEGER, a TEXT[], b VARCHAR(4)[])
+    - INSERT INTO r24 VALUES (1, 1, '{x}', '{q}'), (2, 1, '{x,y}', '{p}'), (3, 2, NULL, NULL), (4, 2, '{}', '{q,NULL}'), (5, 3, NULL, NULL)
+  steps:
+    - sql: SELECT min(a), max(a), min(b), max(b) FROM r24
+      expected: [["{}", "{x,y}", "{p}", "{q,NULL}"]]
+    - sql: SELECT min(a), max(a) FROM r24 WHERE k > 99
+      expected: [[null, null]]
+    - sql: SELECT g, min(a), max(b) FROM r24 GROUP BY g ORDER BY g
+      expected: [[1, "{x}", "{q}"], [2, "{}", "{q,NULL}"], [3, null, null]]
+    - sql: SELECT g FROM r24 GROUP BY g HAVING max(a) >= $1 ORDER BY g
+      params: ['{x}']
+      expected: [[1]]
+    - sql: SELECT g FROM r24 GROUP BY g ORDER BY max(b) DESC, g
+      expected: [[3], [2], [1]]
+    - sql: SELECT k FROM r24 WHERE a = (SELECT max(a) FROM r24)
+      expected: [[2]]
+    - sql: SELECT sum(a) FROM r24
+      error: "42883"
+  teardown:
+    - DROP TABLE r24
+
+- name: array_agg of text, its NULLs, DISTINCT and its own ORDER BY
+  features: [pg:text-array]
+  ordered: true
+  setup:
+    - CREATE TABLE r25 (k INTEGER PRIMARY KEY, g INTEGER, t TEXT, v VARCHAR(5), d DOUBLE PRECISION, a TEXT[])
+    - INSERT INTO r25 VALUES (1, 1, 'b', 'v1', 1.5, '{x}'), (2, 1, NULL, 'v2', -1, '{x,y}'), (3, 1, 'a', NULL, NULL, NULL), (4, 2, 'b', 'v1', 'NaN', '{}'), (5, 2, 'q"\', '', 0, '{b}')
+  steps:
+    - sql: SELECT array_agg(t ORDER BY k), array_agg(v ORDER BY k DESC), array_agg(ALL k::text ORDER BY k) FROM r25
+      expected: [["{b,NULL,a,b,\"q\\\"\\\\\"}", "{\"\",v1,NULL,v2,v1}", "{1,2,3,4,5}"]]
+    - sql: SELECT array_agg(DISTINCT t), array_agg(DISTINCT t ORDER BY t DESC), array_agg(DISTINCT t ORDER BY t NULLS FIRST), array_agg(DISTINCT upper(v)) FROM r25
+      expected:
+        - ["{a,b,\"q\\\"\\\\\",NULL}", "{NULL,\"q\\\"\\\\\",b,a}", "{NULL,a,b,\"q\\\"\\\\\"}", "{\"\",V1,V2,NULL}"]
+    - sql: SELECT array_agg(t ORDER BY t DESC NULLS LAST, k DESC), array_agg(t ORDER BY d DESC), array_agg(k::text ORDER BY a, k) FROM r25
+      expected: [["{\"q\\\"\\\\\",b,b,a,NULL}", "{a,b,b,\"q\\\"\\\\\",NULL}", "{4,5,1,2,3}"]]
+    - sql: SELECT g, array_agg(t ORDER BY k), array_agg(DISTINCT t), count(DISTINCT t), count(*) FROM r25 GROUP BY g ORDER BY g
+      expected: [[1, "{b,NULL,a}", "{a,b,NULL}", 2, 3], [2, "{b,\"q\\\"\\\\\"}", "{b,\"q\\\"\\\\\"}", 2, 2]]
+    - sql: SELECT upper(v), array_agg(t ORDER BY k) FROM r25 GROUP BY upper(v) ORDER BY 1
+      expected: [["", "{\"q\\\"\\\\\"}"], [V1, "{b,b}"], [V2, "{NULL}"], [null, "{a}"]]
+    - sql: SELECT array_agg(t) FROM r25 WHERE k > 99
+      expected: [[null]]
+    - sql: SELECT g FROM r25 GROUP BY g HAVING array_agg(t ORDER BY k) = $1
+      params: ['{b,NULL,a}']
+      expected: [[1]]
+    - sql: SELECT g FROM r25 GROUP BY g ORDER BY array_agg(t ORDER BY k) DESC
+      expected: [[1], [2]]
+    - sql: SELECT array_agg(DISTINCT t ORDER BY k) FROM r25
+      error: "42P10"
+    - sql: SELECT array_agg(count(*)) FROM r25
+      error: "42803"
+    - sql: SELECT array_agg(t ORDER BY count(*)) FROM r25
+      error: "42803"
+    - sql: SELECT array_agg('a') FROM r25
+      error: "42725"
+    - sql: SELECT k FROM r25 WHERE array_agg(t) = '{a}'
+      error: "42803"
+  teardown:
+    - DROP TABLE r25
+
+- name: array_agg in a view
+  features: [pg:text-array]
+  ordered: true
+  setup:
+    - CREATE TABLE r26 (g INTEGER, s TEXT, PRIMARY KEY (g, s))
+    - INSERT INTO r26 VALUES (1, 'b'), (1, 'a'), (2, 'z'), (3, 'null'), (3, '')
+    - CREATE VIEW v26 AS SELECT g, array_agg(s ORDER BY s DESC) AS ss, max(s) AS m FROM r26 GROUP BY g
+  steps:
+    - sql: SELECT * FROM v26 ORDER BY g
+      expected: [[1, "{b,a}", b], [2, "{z}", z], [3, "{\"null\",\"\"}", "null"]]
+    - sql: SELECT ss FROM v26 WHERE g = 1
+      expected: [["{b,a}"]]
+    - sql: SELECT max(ss), min(ss), count(*) FROM v26
+      expected: [["{z}", "{b,a}", 3]]
+  teardown:
+    - DROP VIEW v26
+    - DROP TABLE r26
