@@ -445,6 +445,8 @@ template <typename T>
 // a BOOLEAN. Bounds: its largest and smallest non-NULL values, then two
 // BOOLEANs, NULL if a row was NULL else FALSE, and whether it gave a row.
 // Set: its non-NULL values, which InSet tests, then those two BOOLEANs.
+// Unnest: its one row's array gives the rows of the unnest relation whose id
+// is `param` (Table::unnest), and it sets no parameter.
 // Uncorrelated (no `args`), it runs once, before the statement's own plan,
 // on its snapshot. Correlated, it reads columns of the outer query's one
 // table, each a hidden parameter of its own (an Arg): it runs again for
@@ -454,7 +456,7 @@ template <typename T>
 // NULL array as one NULL, `type` the elements': x op ANY (array) of an
 // array the same for every row (docs/arrays_design.md).
 struct Subquery {
-  enum class Kind { Value, Exists, Bounds, Set };
+  enum class Kind { Value, Exists, Bounds, Set, Unnest };
   struct Arg {
     ColumnRef col;  // the outer row's column
     std::uint32_t param{0};
@@ -467,7 +469,16 @@ struct Subquery {
   bool elements{false};
   [[nodiscard]] auto correlated() const -> bool { return !args.empty(); }
   // How many hidden parameters it sets from `param` on.
-  [[nodiscard]] static auto params(Kind k) -> std::uint32_t { return k == Kind::Bounds ? 4u : k == Kind::Set ? 2u : 1u; }
+  [[nodiscard]] static auto params(Kind k) -> std::uint32_t {
+    switch (k) {
+      case Kind::Value:
+      case Kind::Exists: return 1;
+      case Kind::Bounds: return 4;
+      case Kind::Set: return 2;
+      case Kind::Unnest: return 0;
+    }
+    return 0;
+  }
 };
 
 // The operator below n, or null for a leaf (Get, Empty, OneRow, Insert,

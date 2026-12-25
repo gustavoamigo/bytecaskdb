@@ -4518,6 +4518,53 @@ TEST_CASE("embedded API: a procedure's statements and conditions test ANY of an 
   CHECK(ids(db->execute("SELECT id FROM r WHERE s = 'z'")) == std::vector<std::int64_t>{1});
 }
 
+// docs/arrays_design.md, stage 3.
+TEST_CASE("embedded API: unnest reads the array each execution is given, and is refused where it is not built", "[sql][api][array]") {
+  sql_test::TempDir dir{"api_unnest"};
+  auto db = Database::open(dir.path());
+  (void)db->execute("CREATE TABLE r (id TEXT PRIMARY KEY, n INTEGER, a TEXT[])");
+  const auto& insert = db->prepare("INSERT INTO r (id, n) SELECT unnest($1::text[]), $2");
+  CHECK(db->execute(insert, {bytes("{a,b,c}"), i(1)}).affected == 3);
+  CHECK(db->execute(insert, {bytes("{d}"), i(2)}).affected == 1);
+  CHECK(db->execute(insert, {Value{}, i(3)}).affected == 0);
+  const auto& read = db->prepare("SELECT r.n, u.n FROM unnest($1::text[]) WITH ORDINALITY u (id, n) JOIN r ON r.id = u.id ORDER BY u.n");
+  CHECK(db->execute(read, {bytes("{d,x,a}")}).rows == Grid{{i(2), i(1)}, {i(1), i(3)}});
+  CHECK(db->execute(read, {bytes("{b}")}).rows == Grid{{i(1), i(1)}});
+  // A name of no relation: a table of the name is another item.
+  CHECK(db->execute("SELECT count(*) FROM unnest('{a,a}'::text[]) r").rows == Grid{{i(2)}});
+  auto described = db->execute("SELECT * FROM unnest('{a}'::varchar(3)[]) WITH ORDINALITY");
+  CHECK(described.columns == std::vector<std::string>{"unnest", "ordinality"});
+  CHECK(described.types == std::vector<SqlType>{{SqlKind::Text}, {SqlKind::BigInt}});
+  CHECK(db->execute("SELECT unnest('{1}'::text[])::integer").columns == std::vector<std::string>{"unnest"});
+  // A procedure's body is bound when it runs.
+  (void)db->execute("CREATE PROCEDURE p() LANGUAGE plpgsql AS $$ DECLARE n INTEGER; BEGIN SELECT count(*) INTO n FROM unnest('{a}'::text[]); END $$");
+  auto refusal = [&](const std::string& sql) -> std::string {
+    try {
+      (void)db->execute(sql);
+    } catch (const std::exception& e) {
+      return std::string{sqlstate(e)} + " " + e.what();
+    }
+    return "ran";
+  };
+  for (const auto* sql : {"SELECT x FROM r, unnest(r.a) x", "SELECT id FROM r WHERE EXISTS (SELECT 1 FROM unnest(r.a) x)", "SELECT id, unnest(a) FROM r",
+                          "SELECT * FROM unnest('{a}'::text[], '{b}'::text[])", "SELECT unnest('{a}'::text[]), unnest('{b}'::text[])",
+                          "SELECT count(*), unnest('{a}'::text[])", "SELECT upper(unnest('{a}'::text[]))",
+                          "SELECT * FROM ROWS FROM (unnest('{a}'::text[]))", "SELECT * FROM unnest('{a}'::text[]) FOR UPDATE",
+                          "CREATE VIEW v AS SELECT * FROM unnest('{a}'::text[])", "SELECT * FROM unnest('{1}'::integer[])", "CALL p()"}) {
+    INFO(sql);
+    CHECK(refusal(sql).starts_with("0A000 "));
+  }
+  CHECK(refusal("SELECT * FROM unnest('{a}')").starts_with("42725 function unnest(unknown) is not unique"));
+  CHECK(refusal("SELECT * FROM unnest(1)").starts_with("42883 function unnest(integer) does not exist"));
+  CHECK(refusal("SELECT * FROM unnest('{a}'::text[]) u (a, b)").starts_with("42P10 table \"u\" has 1 columns available but 2 columns specified"));
+  std::string many = "SELECT 1";
+  for (int k = 0; k <= 64; ++k) many += " UNION SELECT 1 FROM unnest('{a}'::text[])";
+  CHECK(refusal(many).starts_with("0A000 "));
+  // The keys of a system relation answer its COUNT too.
+  CHECK(db->execute("SELECT count(*) FROM information_schema.tables WHERE table_name = 'r'").rows == Grid{{i(1)}});
+  CHECK(db->execute("SELECT count(*) FROM information_schema.tables").rows == Grid{{i(3)}});
+}
+
 // docs/planner_design.md, *Partial indexes*.
 TEST_CASE("embedded API: a partial index is scanned only by a statement whose WHERE contains its predicate",
           "[sql][api][partial]") {

@@ -826,7 +826,11 @@ private:
     for (const auto& s : p_.subs) {
       if (!s.plan || !s.plan->subs.empty()) broken("a subquery with no plan, or one of its own");
       auto n = logical::Subquery::params(s.kind);
-      if (std::uint64_t{s.param} + n > p_.param_types.size()) broken("a subquery's parameters past the statement's");
+      if (s.kind == logical::Subquery::Kind::Unnest) {
+        if (!Table::unnest(s.param) || phys_type(s.type) != PhysType::TextArray || !s.args.empty()) {
+          broken("an unnest of other than a row-independent array, or of no unnest relation");
+        }
+      } else if (std::uint64_t{s.param} + n > p_.param_types.size()) broken("a subquery's parameters past the statement's");
       // An argument is a parameter of its own, of its column's type: a
       // conjunct's run sets it from the row in hand.
       for (const auto& a : s.args) {

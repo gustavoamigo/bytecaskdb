@@ -2376,7 +2376,8 @@ def test_text_array_comparison_order_and_groups_agree_with_postgresql_on_both_ta
     UNION, INTERSECT, EXCEPT and subqueries, of columns, casts, ARRAY[...],
     parameters and literals drawn from a seeded generator, in PostgreSQL 17's
     array order in a C database (by element, NULL last, a prefix first); and,
-    stage 2, ANY and ALL of a parameter's array and of a row's. Each
+    stage 2, ANY and ALL of a parameter's array and of a row's; and, stage 3,
+    unnest of a parameter, alone and joined with a table. Each
     result and each SQLSTATE is PostgreSQL 17's, embedded and over the wire."""
     import random
 
@@ -2407,6 +2408,12 @@ def test_text_array_comparison_order_and_groups_agree_with_postgresql_on_both_ta
                 ("SELECT $1::text[] = $2::text[], $1::text[] < $2::text[], $1::text[]::varchar(1)[]", [a, b]),
                 ("SELECT k FROM a1 WHERE v > ARRAY[$1, s] ORDER BY k", ["a"]),
                 *((f"SELECT k FROM a1 WHERE s {op} {all_or_any} ($1) ORDER BY k", [a]) for op in ops for all_or_any in ("ANY", "ALL")),
+                ("SELECT unnest($1::text[])", [a]),
+                ("SELECT e, n FROM unnest($1::text[]) WITH ORDINALITY u (e, n) ORDER BY e DESC, n", [a]),
+                ("SELECT k, n FROM unnest($1::text[]) WITH ORDINALITY u (e, n) JOIN a1 ON s = e ORDER BY k, n", [a]),
+                ("SELECT n, k FROM unnest($1::text[]) WITH ORDINALITY u (e, n) LEFT JOIN a1 ON s = e ORDER BY n, k", [a]),
+                ("SELECT k FROM a1 WHERE s NOT IN (SELECT unnest($1::text[])) ORDER BY k", [a]),
+                ("SELECT x, count(*) FROM unnest($1::text[]) x JOIN unnest($2::text[]) y ON x < y GROUP BY x ORDER BY x", [a, b]),
                 *((f"SELECT k, s {op} ANY (v), $1 {op} ALL (c), s {op} ALL ($2) FROM a1 ORDER BY k", ["b", b]) for op in ops),
             ]:
                 m.both(sql, ps)

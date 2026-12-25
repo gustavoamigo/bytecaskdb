@@ -1145,6 +1145,9 @@ struct bc_ctx {
   // execution and charged to the statement's budget; nullptr with the
   // error set.
   auto system_rows(std::uint32_t id) -> const std::vector<std::pair<Bytes, Bytes>>*;
+  // Keeps a system relation's rows for the execution, charged.
+  auto hold_system(std::uint32_t id, std::vector<std::pair<Bytes, Bytes>> rows)
+      -> const std::vector<std::pair<Bytes, Bytes>>*;
   // Copies a step owns (bc_get's records, keys, decoded parts), and the
   // copies bc_pin makes, which live until reset.
   Arena arena;
@@ -2297,11 +2300,19 @@ auto bc_ctx::record_scan(Cursor& c, BytesView lo, BytesView hi) -> std::optional
 
 auto bc_ctx::system_rows(std::uint32_t id) -> const std::vector<std::pair<Bytes, Bytes>>* {
   if (auto it = system.find(id); it != system.end()) return &it->second;
-  auto built = bytecask::sql::system_rows(*cat, id, database);
+  if (bytecask::sql::Table::unnest(id)) {
+    fail(BC_E_HANDLE, "an unnest relation read before its BC_SUB_UNNEST has run");
+    return nullptr;
+  }
+  return hold_system(id, bytecask::sql::system_rows(*cat, id, database));
+}
+
+auto bc_ctx::hold_system(std::uint32_t id, std::vector<std::pair<Bytes, Bytes>> rows)
+    -> const std::vector<std::pair<Bytes, Bytes>>* {
   std::uint64_t bytes = 0;
-  for (const auto& [k, v] : built) bytes += k.size() + v.size() + sizeof(std::pair<Bytes, Bytes>);
+  for (const auto& [k, v] : rows) bytes += k.size() + v.size() + sizeof(std::pair<Bytes, Bytes>);
   if (!take(bytes)) return nullptr;
-  return &system.emplace(id, std::move(built)).first->second;
+  return &system.emplace(id, std::move(rows)).first->second;
 }
 
 
@@ -5329,6 +5340,7 @@ void fold_sub_value(bc_ctx* cx, Datum v) {
   auto null = std::holds_alternative<std::monostate>(v);
   switch (s.kind) {
     case BC_SUB_VALUE:
+    case BC_SUB_UNNEST:
       if (s.rows > 1) {
         cx->fail(BC_E_CARDINALITY, "more than one row returned by a subquery used as an expression");
         return;
@@ -5448,9 +5460,20 @@ void end_sub_row(bc_ctx* cx) {
   fold_sub_value(cx, std::move(v));
 }
 
+// BC_SUB_UNNEST: the rows of relation `id`, the elements of `array`'s text.
+void fill_unnest(bc_ctx* cx, std::uint32_t id, const Datum& array) {
+  std::vector<std::pair<Bytes, Bytes>> rows;
+  if (const auto* text = std::get_if<Bytes>(&array)) {
+    with_tarr_elements(cx, *text, [&](std::span<const std::optional<std::string>> elements) {
+      rows = bytecask::sql::unnest_rows(*cx->cat->table(id), elements);
+    });
+  }
+  if (cx->ok()) (void)cx->hold_system(id, std::move(rows));
+}
+
 // How many parameters a kind sets.
 auto sub_params_of(std::int32_t kind) -> std::uint32_t {
-  return kind == BC_SUB_BOUNDS ? 4 : kind == BC_SUB_SET ? 2 : 1;
+  return kind == BC_SUB_BOUNDS ? 4 : kind == BC_SUB_SET ? 2 : kind == BC_SUB_UNNEST ? 0 : 1;
 }
 
 auto sub_has(bc_ctx* cx, std::uint32_t sub, const Datum& v) -> bool {
@@ -5522,10 +5545,16 @@ void bc_sub_begin(bc_ctx* cx, uint32_t sub, int32_t kind, int32_t type, uint32_t
   BC_GUARD_BEGIN
   if (!cx->ok()) return;
   auto t = type > 0 && type < 256 ? phys_type(static_cast<std::uint8_t>(type)) : std::nullopt;
-  if (cx->sub || cx->emit || !t || kind < BC_SUB_VALUE || kind > BC_SUB_SET ||
-      !caller_null(cx, param, sub_params_of(kind))) {
+  if (cx->sub || cx->emit || !t || kind < BC_SUB_VALUE || kind > BC_SUB_UNNEST ||
+      (kind != BC_SUB_UNNEST && !caller_null(cx, param, sub_params_of(kind)))) {
     cx->fail(BC_E_HANDLE, "bc_sub_begin: a subquery running, a row begun, an unknown kind or type, or its "
                           "parameters past the given ones or ones the caller gave");
+    return;
+  }
+  if (kind == BC_SUB_UNNEST &&
+      (*t != PhysType::TextArray || !bytecask::sql::Table::unnest(param) || cx->system.contains(param))) {
+    cx->fail(BC_E_HANDLE, "bc_sub_begin: a BC_SUB_UNNEST of another type than BC_T_TEXT_ARRAY, of a relation that is "
+                          "no unnest's, or of one already filled");
     return;
   }
   std::array<PhysType, 1> types{*t};
@@ -5600,6 +5629,7 @@ void bc_sub_end(bc_ctx* cx) {
              set(2, flag()) && set(3, s.rows > 0));
       break;
     case BC_SUB_SET: (void)(set(0, flag()) && set(1, s.rows > 0)); break;
+    case BC_SUB_UNNEST: fill_unnest(cx, s.param, s.value); break;
     default: break;
   }
   BC_GUARD_END(cx)
@@ -7967,6 +7997,14 @@ int64_t bc_count_range(bc_ctx* cx, uint32_t table_or_index, bc_view lo, bc_view 
   }
   if (!cx->charge(2)) return 0;  // the engine's bound: at most two record reads
   if (std::is_gteq(bytes_cmp(range->lo, range->hi))) return 0;
+  if (bytecask::sql::Table::system(table_or_index)) {
+    const auto* rows = cx->system_rows(table_or_index);
+    if (rows == nullptr) return 0;
+    auto n = std::ranges::count_if(*rows, [&](const auto& r) {
+      return std::is_gteq(bytes_cmp(r.first, range->lo)) && std::is_lt(bytes_cmp(r.first, range->hi));
+    });
+    return std::min<std::int64_t>(n, limit);
+  }
   // The whole range, even when the count stops at its limit: a superset,
   // since the engine's count does not name the key it stopped at.
   auto rec = cx->record_range(range->lo, range->hi);

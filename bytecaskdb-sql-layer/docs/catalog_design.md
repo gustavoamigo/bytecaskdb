@@ -588,6 +588,12 @@ still reads the version it runs on. The range a scan reads is recorded for
 conflicts. `table_catalog` is the database's name, which the API gives each
 context (`bc_ctx_set_database`).
 
+**`unnest`'s relations.** The ids from `Table::kUnnestBase` up are the
+relations a statement reads `unnest(array)` through (`arrays_design.md`,
+*How each form is planned*). They have no name to find them by, so nothing
+lists them, and their rows come from the statement's array instead of the
+catalog.
+
 **What they list.** `tables`: every table (`BASE TABLE`) and view (`VIEW`)
 of the catalog, and the two system relations (`VIEW`, schema
 `information_schema`), ordered by schema and name: `table_catalog`,
