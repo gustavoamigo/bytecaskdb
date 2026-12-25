@@ -112,6 +112,67 @@
     - DROP TABLE vw3_o
     - DROP TABLE vw3
 
+- name: an outer join gives NULL for every column of a view it has no row of
+  features: [F031-02, F041-03, F041-04]
+  ordered: true
+  setup:
+    - CREATE TABLE vo_t (id INTEGER PRIMARY KEY, v TEXT, n INTEGER)
+    - CREATE TABLE vo_u (uid INTEGER PRIMARY KEY, ref INTEGER)
+    # No primary key, and no column that is never NULL.
+    - CREATE TABLE vo_k (id INTEGER, v TEXT)
+    - CREATE VIEW vo_g AS SELECT id, COALESCE(v, 'none') AS a, 1 AS b, n + 1 AS c, v IS NULL AS d, CASE WHEN n > 1 THEN 'hi' ELSE 'lo' END AS e FROM vo_t
+    - CREATE VIEW vo_h AS SELECT id AS i, COALESCE(v, 'none') AS a FROM vo_k
+    - INSERT INTO vo_t VALUES (1, 'a', 1), (2, NULL, NULL), (3, 'c', 3)
+    - INSERT INTO vo_u VALUES (10, 1), (11, 2), (12, 99), (13, NULL)
+    - INSERT INTO vo_k VALUES (1, 'a'), (2, NULL), (NULL, NULL)
+  steps:
+    - sql: SELECT vo_u.uid, a, b, c, d, e FROM vo_u LEFT JOIN vo_g ON vo_g.id = vo_u.ref ORDER BY vo_u.uid
+      expected:
+        - [10, a, 1, 2, f, lo]
+        - [11, none, 1, null, t, lo]
+        - [12, null, null, null, null, null]
+        - [13, null, null, null, null, null]
+    - sql: SELECT * FROM vo_g RIGHT JOIN vo_u ON vo_g.id = vo_u.ref ORDER BY vo_u.uid
+      expected:
+        - [1, a, 1, 2, f, lo, 10, 1]
+        - [2, none, 1, null, t, lo, 11, 2]
+        - [null, null, null, null, null, null, 12, 99]
+        - [null, null, null, null, null, null, 13, null]
+    - sql: SELECT vo_u.uid, vo_g.id, a, b FROM vo_u FULL JOIN vo_g ON vo_g.id = vo_u.ref ORDER BY vo_u.uid, vo_g.id
+      expected:
+        - [10, 1, a, 1]
+        - [11, 2, none, 1]
+        - [12, null, null, null]
+        - [13, null, null, null]
+        - [null, 3, c, 1]
+    - sql: SELECT vo_u.uid, a FROM vo_u LEFT JOIN vo_h ON vo_h.i = vo_u.ref ORDER BY vo_u.uid
+      expected: [[10, a], [11, none], [12, null], [13, null]]
+    # In a WHERE, a GROUP BY, an aggregate and an ORDER BY too.
+    - sql: SELECT vo_u.uid FROM vo_u LEFT JOIN vo_g ON vo_g.id = vo_u.ref WHERE vo_g.a IS NULL ORDER BY vo_u.uid
+      expected: [[12], [13]]
+    - sql: SELECT vo_u.uid FROM vo_u LEFT JOIN vo_g ON vo_g.id = vo_u.ref WHERE vo_g.b = 1 ORDER BY vo_u.uid
+      expected: [[10], [11]]
+    - sql: SELECT vo_g.b, count(*), count(vo_g.a) FROM vo_u LEFT JOIN vo_g ON vo_g.id = vo_u.ref GROUP BY vo_g.b ORDER BY vo_g.b
+      expected: [[1, 2, 2], [null, 2, 0]]
+    - sql: SELECT vo_u.uid FROM vo_u LEFT JOIN vo_g ON vo_g.id = vo_u.ref ORDER BY vo_g.e DESC NULLS LAST, vo_u.uid
+      expected: [[10], [11], [12], [13]]
+    # The ON reads the view's rows, before any is NULL-extended.
+    - sql: SELECT vo_u.uid, vo_g.id, a FROM vo_u LEFT JOIN vo_g ON vo_g.id = vo_u.ref AND vo_g.a = 'none' ORDER BY vo_u.uid
+      expected: [[10, null, null], [11, 2, none], [12, null, null], [13, null, null]]
+    # Two views, and a view read through another.
+    - sql: SELECT vo_g.id, vo_h.i, vo_g.a, vo_h.a FROM vo_g LEFT JOIN vo_h ON vo_h.i = vo_g.id ORDER BY vo_g.id
+      expected: [[1, 1, a, a], [2, 2, none, none], [3, null, c, null]]
+    - sql: CREATE VIEW vo_w AS SELECT vo_u.uid, vo_g.a, vo_g.b FROM vo_u LEFT JOIN vo_g ON vo_g.id = vo_u.ref
+    - sql: SELECT uid, a, b FROM vo_w WHERE b IS NULL ORDER BY uid
+      expected: [[12, null, null], [13, null, null]]
+  teardown:
+    - DROP VIEW vo_w
+    - DROP VIEW vo_g
+    - DROP VIEW vo_h
+    - DROP TABLE vo_t
+    - DROP TABLE vo_u
+    - DROP TABLE vo_k
+
 - name: INSERT through a simple view reaches its table
   features: [F031-02]
   setup:

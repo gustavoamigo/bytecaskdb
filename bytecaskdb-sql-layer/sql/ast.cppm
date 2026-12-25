@@ -142,7 +142,9 @@ struct Expr {
     friend auto operator==(const KeyOrder&, const KeyOrder&) -> bool = default;
   };
   Kind kind;
-  std::string column;       // Column
+  // Column: its name; "", which no statement can write, for the first column
+  // of the primary key of `table`, a hidden row id included.
+  std::string column;
   std::uint32_t param{0};   // Param: zero-based ($1 is 0)
   std::unique_ptr<Expr> lhs, rhs;  // Add, Sub, Mul, Div, Compare; Plus, Neg, IsNull and Cast: rhs
   std::int32_t pos{-1};

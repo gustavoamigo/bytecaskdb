@@ -1402,7 +1402,8 @@ private:
       row_name_ = outer_row;
       cursor_ = outer_cursor;
       w_.open("if (!" + m + ")");
-      for (const auto& [t, nr] : nulls) rows_.push_back({t, nr});
+      // In place of the loop's row: what is bound inside it is no more in hand.
+      for (const auto& [t, nr] : nulls) rows_.push_back({t, nr, false, 0, false, "c", true});
       k();
       rows_.resize(rows_.size() - nulls.size());
       w_.close();

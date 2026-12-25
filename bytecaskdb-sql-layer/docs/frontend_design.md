@@ -882,6 +882,17 @@ EXISTS] name`:
   `USING` or `NATURAL` on a merged view, an outer join of a merged view
   with a `WHERE`, two views of one table (a table joined with itself), and
   a grouped view joined with another view.
+- **On the side an outer join NULL-extends**, a merged view's column is NULL
+  in a row the join has no row of the view for, whatever its item would give
+  over a row of NULLs. An item that is not NULL there for certain
+  (`null_with_its_row`: a column is, and a cast or arithmetic of one) becomes
+  `CASE WHEN key IS NOT NULL THEN item END` (`ViewExpander::null_extended`),
+  `key` the first column of the table's primary key, its hidden row id where
+  it declares none: a row the join gives has one. PostgreSQL's
+  `PlaceHolderVar` does the same. Every clause reads it so but the `ON`,
+  which reads the view's rows before any is NULL-extended. Like any `CASE`
+  without `ELSE`, the column's type has no modifier in the result's
+  description, where PostgreSQL keeps `NUMERIC(8, 3)`'s.
 - **Over a grouped view** (`GROUP BY`, `HAVING` or an aggregate) a query
   selects its columns, orders by its group columns, and its `WHERE` keeps
   groups: it becomes the view's `HAVING`. It may group again by exactly the

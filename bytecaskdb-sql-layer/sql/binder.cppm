@@ -5755,7 +5755,7 @@ public:
     std::optional<std::pair<std::uint32_t, const Column*>> found;
     for (std::uint32_t side = 0; side < rels.size(); ++side) {
       if (!e.table.empty() && e.table != rels[side]->name) continue;
-      const auto* c = rels[side]->column(e.column);
+      const auto* c = e.column.empty() ? rels[side]->column(rels[side]->pk_col_ids.at(0)) : rels[side]->column(e.column);
       if (c == nullptr) continue;
       if (found) throw SqlError{"column reference \"" + e.column + "\" is ambiguous", e.pos, kAmbiguousColumn};
       found = {side, c};
@@ -9610,24 +9610,76 @@ private:
     }
   }
 
-  // The query's clauses, each view column replaced by its item. A select-list
-  // column keeps its view name; a grouping column may become an expression,
-  // a key like any other (#904 stage G1).
-  void apply(ast::Select& s, const ColumnSwap& swap) {
+  // The query's clauses, each view column replaced by its item, an ON's by
+  // `swap_on`. A select-list column keeps its view name; a grouping column may
+  // become an expression, a key like any other (#904 stage G1).
+  void apply(ast::Select& s, const ColumnSwap& swap) { apply(s, swap, swap); }
+  void apply(ast::Select& s, const ColumnSwap& swap, const ColumnSwap& swap_on) {
     for (auto& e : s.targets) {
       auto name = kept_name(e);
       swap_columns(e, swap);
       e.alias = std::move(name);
     }
-    for (auto& c : s.where) swap_columns(c, swap);
+    for (auto& c : s.where) swap_columns(c, c.on != 0 ? swap_on : swap);
     for (auto& c : s.having) swap_columns(c, swap);
     for (auto& g : s.group_by) swap_columns(g, swap);
     for (auto& o : s.order_by) swap_columns(o.expr, swap);
   }
 
+  // Whether `e`, a view's column over one table, is NULL for certain in a row
+  // of NULLs of that table: a column of it, or a strict operator's value of one.
+  static auto null_with_its_row(const ast::Expr& e) -> bool {
+    using K = ast::Expr::Kind;
+    switch (e.kind) {
+      case K::Column: return true;
+      case K::Cast:
+      case K::Plus:
+      case K::Neg: return null_with_its_row(*e.rhs);
+      case K::Add:
+      case K::Sub:
+      case K::Mul:
+      case K::Div: return null_with_its_row(*e.lhs) || null_with_its_row(*e.rhs);
+      case K::Param:
+      case K::Const:
+      case K::Literal:
+      case K::Star:
+      case K::Compare:
+      case K::IsNull:
+      case K::Not:
+      case K::And:
+      case K::Or:
+      case K::Aggregate:
+      case K::Subquery:
+      case K::Case:
+      case K::Coalesce:
+      case K::NullIf:
+      case K::Func:
+      case K::Clock:
+      case K::Default: return false;
+    }
+    return false;
+  }
+
+  // CASE WHEN <the key of `table`> IS NOT NULL THEN e END: `e` in a row an
+  // outer join gives from `table`, NULL in one it NULL-extends.
+  static auto null_extended(ast::Expr e, const std::string& table) -> ast::Expr {
+    auto pos = e.pos;
+    ast::Expr matched{ast::Expr::Kind::IsNull, "", 0, nullptr, nullptr, pos};
+    matched.negated = true;
+    matched.rhs = std::make_unique<ast::Expr>(ast::Expr{ast::Expr::Kind::Column, "", 0, nullptr, nullptr, pos});
+    matched.rhs->table = table;
+    ast::Expr out{ast::Expr::Kind::Case, "", 0, nullptr, nullptr, pos};
+    out.args.push_back(std::move(matched));
+    out.args.push_back(std::move(e));
+    return out;
+  }
+
   // FROM view JOIN table, a table JOIN view, or two views, inner or outer:
   // each view a single table's plain SELECT, replaced by its table, its
   // columns by its items qualified with it, its WHERE added to the query's.
+  // Above an outer join, a column of a side it NULL-extends is NULL in such a
+  // row, whatever its item would give (COALESCE, a constant); an ON reads the
+  // rows before that.
   // A grouped view joined with a table is kept as a derived relation
   // (ast::FromItem::derived), its query whole, its columns named by it: the
   // binder reads its groups as a table's rows, USING and NATURAL included.
@@ -9636,6 +9688,7 @@ private:
     const ViewBody* view{nullptr};
     const Table* table{nullptr};
     bool derived{false};
+    bool null_extended{false};  // by the join, where it matches nothing
   };
   void merge_two(ast::Select& s, const View* left, const View* right) {
     const auto& join = s.from[1];
@@ -9647,6 +9700,8 @@ private:
       }
     }
     auto outer = join.kind != ast::JoinKind::Inner;
+    sides[0].null_extended = join.kind == ast::JoinKind::Right || join.kind == ast::JoinKind::Full;
+    sides[1].null_extended = join.kind == ast::JoinKind::Left || join.kind == ast::JoinKind::Full;
     for (auto& side : sides) {
       if (side.view == nullptr) continue;
       const auto& v = side.view->select;
@@ -9689,7 +9744,8 @@ private:
       }
       return hit;
     };
-    auto swap = [&](ast::Expr& ref) -> std::optional<ast::Expr> {
+    // The item in place of a view's column: `above` the join, or in its ON.
+    auto item_of = [&](ast::Expr& ref, bool above) -> std::optional<ast::Expr> {
       auto i = side_of(ref);
       if (i < 0) return std::nullopt;
       const auto& side = sides[i];
@@ -9702,9 +9758,13 @@ private:
         throw SqlError{"column \"" + ref.column + "\" does not exist", ref.pos, kUndefinedColumn};
       }
       auto item = ast::clone(side.view->select.targets[static_cast<std::size_t>(at - side.view->names.begin())]);
-      qualify(item, side.view->select.from[0].table.name);
+      const auto& table = side.view->select.from[0].table.name;
+      qualify(item, table);
+      if (above && side.null_extended && !null_with_its_row(item)) item = null_extended(std::move(item), table);
       return item;
     };
+    auto swap = [&](ast::Expr& ref) { return item_of(ref, true); };
+    auto swap_on = [&](ast::Expr& ref) { return item_of(ref, false); };
     std::vector<ast::Expr> targets;
     for (auto& e : s.targets) {
       if (e.kind != ast::Expr::Kind::Star) {
@@ -9727,7 +9787,7 @@ private:
       }
     }
     s.targets = std::move(targets);
-    apply(s, swap);
+    apply(s, swap, swap_on);
     for (const auto& side : sides) {
       if (!merged_view(side)) continue;
       for (const auto& c : side.view->select.where) {

@@ -251,7 +251,9 @@ TEST_CASE("physical: a nested loop reads its inner scan once, under one outer ro
   // A join conjunct reads a column of the outer side: of its point lookup,
   // or of a table it looks up by key.
   CHECK(refusal(plan(loop(get({p(0)}), joined(kId)))).empty());
-  refused(plan(loop(get({p(0)}), joined(other))), "reads a column outside its outer side");
+  refused(plan(loop(get({p(0)}), joined(other))), "reads a column of neither side");
+  // Or another column of the inner scan's own row (ON f.pid = p.id AND f.a > f.b).
+  CHECK(refusal(plan(loop(get({p(0)}), joined({2, 2, PhysType::I64, false})))).empty());
   CHECK(refusal(plan(loop(node(physical::IndexJoin{get({p(0)}), 3, {p(0)}}), joined(other)))).empty());
   // Its first column is the inner table's, read from the inner scan's row:
   // never another table's, and never over a scan that covers.

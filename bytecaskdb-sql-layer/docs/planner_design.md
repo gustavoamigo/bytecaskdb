@@ -667,7 +667,9 @@ over `bc_sorter_*`, and compared with the plans in the order.
 - Rows of tables read once before the first loop stay in hand. Tables
   looked up by key after the first loop are looked up again above the sort,
   from the row held: the same key on the same snapshot, so the same row,
-  its filters held already.
+  its filters held already. The null row a left join puts in place of its
+  loop's row counts as that loop's: a table looked up after it is not one
+  read before the first loop.
 
 ```c
 /* SELECT t.id, p.a … ORDER BY p.v: both loops' rows read above the sort */
