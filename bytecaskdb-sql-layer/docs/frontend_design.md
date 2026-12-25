@@ -48,14 +48,17 @@ kind the transformer doesn't take is refused with its position.
   operator class `text_pattern_ops` or `varchar_pattern_ops`, which changes
   nothing; any other expression or operator class, and a collation, is
   refused (`catalog_design.md`, *Expression indexes*). `REFERENCES` on a column and `FOREIGN KEY … REFERENCES`
-  on the table, named or not, `ON DELETE` and `ON UPDATE` `NO ACTION` or
-  `RESTRICT`, are checked as PostgreSQL checks them when it creates them:
-  the referenced table and columns exist, and are its primary key (the
-  default) or a unique index's columns in any order, of types it compares
-  (an INTEGER references a DECIMAL or a REAL key, not the reverse), with
-  its SQLSTATE where they are not. Then nothing is kept: the constraint is
-  not enforced (*Known differences*). `CASCADE`, `SET NULL`, `SET DEFAULT`,
-  `MATCH FULL` and `PARTIAL`, `DEFERRABLE` and `NOT VALID` are refused.
+  on the table, named or not, `ON DELETE` `NO ACTION`, `RESTRICT` or
+  `CASCADE` and `ON UPDATE` `NO ACTION` or `RESTRICT`, are checked as
+  PostgreSQL checks them when it creates them: the referenced table and
+  columns exist, and are its primary key (the default) or a unique index's
+  columns in any order, of types it compares (an INTEGER references a
+  DECIMAL or a REAL key, not the reverse), with its SQLSTATE where they are
+  not. Of those, a pair of types whose encodings differ (an INTEGER to a
+  REAL key) is 0A000. Then the key is kept and enforced at the end of each
+  statement (`foreign_keys_design.md`). `ON UPDATE CASCADE`, `SET NULL`,
+  `SET DEFAULT`, `MATCH FULL` and `PARTIAL`, `DEFERRABLE` and `NOT VALID`
+  are refused.
   A column's `DEFAULT` is a constant, the clock, a session function, or a
   constant cast to a type, as `pg_dump` writes every string default
   (`''::character varying`, `NULL::character varying`, `'0'::bigint`,
@@ -3864,12 +3867,13 @@ fail on them.
   it, and the constraint with it. PostgreSQL refuses (2BP01: the constraint
   requires the index) and drops it only with its table or `ALTER TABLE …
   DROP CONSTRAINT`.
-- **A FOREIGN KEY is not enforced.** It is checked when its table is
-  created, then dropped: a row whose key no parent row holds is written,
-  a parent row with children can be deleted or have its key changed, and
-  the parent table or the index it references can be dropped. PostgreSQL
-  refuses each (23503, 2BP01). The owner postponed enforcement, as several
-  databases have shipped without it; its design is in #657.
+- **A foreign key race is 40001.** Commit-time guards decide a child
+  insert racing its parent's delete, where PostgreSQL makes the second
+  writer wait on a row lock. A key with no child index guards the whole
+  child table, so a parent delete also conflicts with any concurrent write
+  to it. A key between types PostgreSQL compares but whose encodings
+  differ is 0A000, and `DROP SCHEMA … CASCADE` that would drop a key of a
+  table outside the schema is 0A000 (`foreign_keys_design.md`).
 - **Strings compare bytewise, as `COLLATE "C"`**, constants as columns
   do, and `MIN` and `MAX` of text order so: `'B' < 'a'` is true. PostgreSQL orders them by the database's
   collation, under which `'a' < 'B'` may be true instead. The layer has one
@@ -3982,8 +3986,9 @@ implemented (`functional_testing_design.md`).
   and `RESET` are read by PostgreSQL's grammar (`ast::parse_variable`, a
   syntax error PostgreSQL's 42601), and the server keeps
   `transaction_isolation`, `transaction_read_only`,
-  `transaction_deferrable`, their three `default_transaction_…` defaults
-  and `client_encoding` (`server_design.md`, *Run-time parameters*). Any
+  `transaction_deferrable`, their three `default_transaction_…` defaults,
+  `session_replication_role` and `client_encoding` (`server_design.md`,
+  *Run-time parameters*). Any
   other parameter (`search_path`, #871, `TIME ZONE`, …), `SHOW ALL` and
   `SET … FROM CURRENT` are refused (0A000); PostgreSQL sets them.
 - **Transactional DDL never waits.** A `Transaction`, and over the wire

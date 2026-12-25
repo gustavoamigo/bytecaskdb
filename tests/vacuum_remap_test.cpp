@@ -329,9 +329,25 @@ TEST_CASE("no reader sees half a batch while vacuum moves its keys",
   std::atomic<bool> stop{false};
   std::atomic<int> torn{0};
   std::atomic<int> read{0};
-  std::vector<std::jthread> readers;
+  // std::thread, not std::jthread: libc++ 21's jthread leaves
+  // __atomic_unique_lock::__set_locked_bit undefined and the MSan build fails
+  // to link (llvm/llvm-project#172241).
+  std::vector<std::thread> threads;
+  // Stops and joins on every exit, an exception from vacuum() included:
+  // destroying a joinable std::thread is std::terminate.
+  struct StopAndJoin {
+    std::atomic<bool> &stop;
+    std::vector<std::thread> &threads;
+    void operator()() {
+      stop.store(true);
+      for (auto &t : threads) {
+        if (t.joinable()) t.join();
+      }
+    }
+    ~StopAndJoin() { (*this)(); }
+  } stop_and_join{stop, threads};
   for (int t = 0; t < 2; ++t) {
-    readers.emplace_back([&, t] {
+    threads.emplace_back([&, t] {
       std::mt19937 gen(static_cast<unsigned>(t));
       Bytes a;
       Bytes z;
@@ -345,7 +361,7 @@ TEST_CASE("no reader sees half a batch while vacuum moves its keys",
       }
     });
   }
-  std::jthread writer{[&] {
+  threads.emplace_back([&] {
     std::mt19937 gen(7);
     for (int value = 1; !stop.load(); ++value) {
       const auto i = std::uniform_int_distribution<int>(0, kPairs - 1)(gen);
@@ -356,15 +372,13 @@ TEST_CASE("no reader sees half a batch while vacuum moves its keys",
       if (!db.apply_batch({.sync = false}, std::move(plan))) torn.fetch_add(1);
       std::this_thread::sleep_for(std::chrono::microseconds{100});
     }
-  }};
+  });
   int vacuums = 0;
   const auto until = std::chrono::steady_clock::now() + std::chrono::seconds{2};
   while (std::chrono::steady_clock::now() < until) {
     if (db.vacuum({.fragmentation_threshold = 0.1})) ++vacuums;
   }
-  stop.store(true);
-  readers.clear();
-  writer.join();
+  stop_and_join();
   CHECK(torn.load() == 0);
   CHECK(read.load() > 0);
   CHECK(vacuums > 0);

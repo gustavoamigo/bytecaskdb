@@ -1285,7 +1285,7 @@ Other paths that read data, outside a plan's read calls:
 - `bc_txn_rows`, the backfill's `RowSource` (plan_api.cpp:3716; database.cppm:3430), reads a table's rows for CREATE INDEX and CTAS in a transaction. It is covered by the backfill's `GuardRange` (plan_api.cpp:3745-3758), which every transaction keeps, and by the catalog-version guard of `commit_ddl`.
 - `Database::row_counts` (database.cppm:1991-1999) counts rows on its own snapshot for the planner. It changes only the plan chosen, never a result, so it records nothing.
 
-Foreign keys are not enforced (`CONTRACT.md`, :243), so there are no foreign-key reads. Procedures, subqueries, joins, aggregates, cursors and CTAS reach the data only through these calls, so they need nothing of their own.
+A foreign key's checks at the end of a statement (`foreign_keys_design.md`, *Who checks, and when*) are recorded as they are made: a parent looked up by its primary key as a point, by a unique index as its prefix's range; a parent's children as the child index's range, or the whole child table; and each child row read through an index as a point. At SERIALIZABLE they stand in for the guards the check pushes at the other levels. Procedures, subqueries, joins, aggregates, cursors and CTAS reach the data only through these calls, so they need nothing of their own.
 
 **What a read records for phantoms.** A range covers every key a scan's answer depends on, the absent ones included.
 - A cursor that ran to its end records its whole `[lo, hi)` (or its prefix range for `BC_SCAN_PREFIX`). A range that held no key is recorded all the same, and that is the empty-range phantom: PG 17 case 6, where each transaction counts an empty range and inserts into the other's, is 40001 at the second commit.

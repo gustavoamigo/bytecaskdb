@@ -2847,11 +2847,10 @@ def test_correlated_subqueries_agree_with_postgresql(dsn):
         m.teardown()
 
 
-def test_a_foreign_key_is_checked_when_created_and_not_enforced(dsn):
+def test_a_foreign_key_is_checked_when_created_and_enforced(dsn):
     """REFERENCES and FOREIGN KEY: created where PostgreSQL creates them,
-    refused with its SQLSTATE where it refuses them; then not enforced, a
-    row the parent does not hold written (frontend_design.md, *Known
-    differences*)."""
+    refused with its SQLSTATE where it refuses them, then enforced at the
+    end of each statement as PostgreSQL enforces them (foreign_keys_design.md)."""
     m = fixed(dsn)
     try:
         assert m.both("CREATE TABLE p (k INTEGER PRIMARY KEY, a INTEGER NOT NULL, b INTEGER NOT NULL, UNIQUE (a, b))").error is None
@@ -2859,6 +2858,7 @@ def test_a_foreign_key_is_checked_when_created_and_not_enforced(dsn):
         for sql in ("CREATE TABLE c (x BIGINT REFERENCES p (k))",
                     "CREATE TABLE c (x SMALLINT CONSTRAINT cx REFERENCES p ON DELETE NO ACTION ON UPDATE RESTRICT)",
                     "CREATE TABLE c (x INT, y INT, FOREIGN KEY (x, y) REFERENCES p (b, a) ON UPDATE NO ACTION)",
+                    "CREATE TABLE c (x INT REFERENCES p ON DELETE CASCADE)",
                     "CREATE TABLE c (id INT PRIMARY KEY, up INT REFERENCES c)"):
             assert m.both(sql).error is None
             assert m.both("DROP TABLE c").error is None
@@ -2870,9 +2870,17 @@ def test_a_foreign_key_is_checked_when_created_and_not_enforced(dsn):
                            ("CREATE TABLE c (x TEXT REFERENCES p)", "42804")):
             assert m.both(sql).error == state, sql
         assert m.both("CREATE TABLE c (x INT REFERENCES p)").error is None
-        assert m.layer("INSERT INTO c VALUES (9)").error is None  # no p row 9: not enforced
-        with pytest.raises(psycopg.errors.ForeignKeyViolation):  # 23503
-            m.pg.conn.execute("INSERT INTO c VALUES (9)")
+        assert m.both("INSERT INTO p VALUES (1, 1, 1), (2, 2, 2)").error is None
+        for sql, state in (("INSERT INTO c VALUES (9)", "23503"),
+                           ("INSERT INTO c VALUES (1), (NULL)", None),
+                           ("UPDATE c SET x = 9", "23503"),
+                           ("DELETE FROM p WHERE k = 1", "23503"),
+                           ("UPDATE p SET k = 3 WHERE k = 1", "23503"),
+                           ("UPDATE p SET k = 3 WHERE k = 2", None),
+                           ("DROP TABLE p", "2BP01"),
+                           ("DELETE FROM c", None),
+                           ("DELETE FROM p", None)):
+            assert m.both(sql).error == state, sql
         for t in ("c", "n", "p"):
             assert m.both(f"DROP TABLE {t}").error is None
     finally:

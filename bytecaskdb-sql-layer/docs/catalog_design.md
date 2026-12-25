@@ -111,9 +111,14 @@ build, whose row and key formats this build does not read"), so a database
 from before #780 does not open and none of its rows or keys is decoded as
 format 7's. There is no migration: such a database is reloaded.
 
+**A table's foreign keys** trail its record, after the schema of format 8,
+only where it has some (`foreign_keys_design.md`, *The catalog record*); a
+build from before them refuses such a record (trailing bytes).
+
 **A record that does not parse is refused at load**, with the table's id:
 a truncated field, a type kind or tag outside its set, a physical type that
-disagrees with the SQL type, a key or index column that is not a column of
+disagrees with the SQL type, a foreign key whose parent key does not exist,
+a key or index column that is not a column of
 the table or appears twice, a layout that fails the row format's invariants, trailing bytes
 after the last field, a hidden column that is not the whole primary key, a
 BIGINT, nameless and without a default, or that an index names, or a second
@@ -1435,10 +1440,10 @@ minimally: `INSERT` is the only write through a view the layer has
   PG 17 checks after the row and its index entries: a row that is both a
   duplicate and outside the view is 23505 (PG 17), and a `CHECK`
   constraint (23514) and `NOT NULL` (23502) come first too. The
-  statement's error undoes its writes, as any error does. Foreign keys are
-  not enforced yet; when #657 enforces them, 44000 must still come before
-  23503 (PG 17: a row both outside the view and violating a foreign key
-  gave 44000).
+  statement's error undoes its writes, as any error does. A foreign key is
+  checked at the end of the statement, so 44000 comes before 23503, as in
+  PG 17 (a row both outside the view and violating a foreign key gave
+  44000).
 - **Its cost** is one evaluation of each checked `WHERE` per row written
   through the view.
 - #678 must apply the same checks when it builds `UPDATE` of a view (PG 17
