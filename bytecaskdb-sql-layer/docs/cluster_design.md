@@ -29,7 +29,7 @@ The layer is close to this already:
 | 08007 needs a failing disk. | Also when the leader dies, or stays out of reach, with a commit in flight. |
 | A commit can skip its `fdatasync` (`SyncMode`). | Every commit is synced on the leader and on its own node. `open` refuses the other modes. |
 | A new snapshot sees every commit that returned. | It sees every commit of its own connection. Another connection, on this node or another, may be behind. |
-| There is no leader to lose. | With none to reach, reads go on. A commit that writes is refused, with nothing written. |
+| There is no leader to lose. | With none to reach, reads go on, except at SERIALIZABLE. A commit that writes is refused, with nothing written. |
 | After 08007 and a reopen, a read shows whether the commit happened. | A read on the same connection shows it, with no reopen. On another connection it may not yet. |
 
 ## Opening a database on a node
@@ -175,15 +175,20 @@ A stored counter was rejected again, for the reasons in `catalog_design.md`
 (*Tables without a primary key*), and one more: reserving ids would be a commit
 to the leader in the middle of a statement.
 
-## SERIALIZABLE on a node that does not lead
+## SERIALIZABLE on every node
 
-It is refused with 0A000 today (`transaction_design.md`, *Followers*; owner's
-decision of 2026-11-20), because a follower's snapshot may miss a commit that has
-already returned. The first version keeps the refusal, which leaves a cluster
-whose leader runs no SQL without SERIALIZABLE.
+It works on every node of a cluster (owner's decision, 2026-12-25).
 
-A `Node` removes the reason. If every execution at that level calls `catch_up()`
-just before its snapshot is pinned, and is refused when the call fails:
+It is this layer's level, not the engine's. The engine has no serializable mode,
+and neither does the package. This layer records what a transaction read and puts
+it in the plan as guards. The leader checks them as it checks any guard, without
+knowing the level. So nothing is added to the engine or the package for it.
+
+Today the layer refuses it on a follower with 0A000 (`transaction_design.md`,
+*Followers*), because a follower's snapshot may miss a commit that has already
+returned. A `Node` removes the reason. Every execution at that level calls
+`catch_up()` just before its snapshot is pinned, and is refused as one with no
+leader to reach when the call fails. Then:
 
 - a transaction that writes is checked at the leader on everything it read, as
   on one node;
@@ -196,8 +201,8 @@ statement, which over the wire can be a `Parse`: a call made at `Execute` would
 come after the snapshot is fixed.
 
 The cost is a round trip and an ingest at the start of each such transaction,
-and none can run without a leader.
-See *Open questions*.
+and none can run without a leader. A database opened on its own engine in
+follower mode, with no `Node`, keeps the 0A000: it has nothing to catch up with.
 
 ## Contract rows this changes
 
@@ -209,6 +214,8 @@ Each is named in the pull request that builds it:
   has not yet received the commit that took it.
 - **FOR UPDATE on a follower fails at commit.** Narrowed to a follower that cannot
   commit.
+- **SERIALIZABLE on a follower is 0A000.** Narrowed to a follower opened without a
+  node. On a node it is strict serializable, as on one database.
 - **`SyncMode`.** On a node, only `AtEveryCommit`.
 - **The 1 GiB batch limit** of a statement's writes, a backfill and
   `CREATE TABLE AS`. Narrowed on a node to the largest plan it takes. An
@@ -237,11 +244,7 @@ Two and three databases in one process, over the package's in-process transport:
 - two statements that load another node's catalog version at once, one of them in
   a transaction that then runs DDL;
 - `close()` during a commit that is waiting;
+- a SERIALIZABLE read on one node that starts after a commit on another returned:
+  it sees the commit, also when a `Parse` pins the snapshot;
 - the SQL isolation check (`scripts/sql_isolation_check.py`) with clients on
-  every node.
-
-## Open questions
-
-- **SERIALIZABLE.** Lift the refusal as described above, or keep it for the first
-  version? Lifting it is recommended: the check at the leader exists, and
-  without it a client has to know which node it is on.
+  every node, its serializable run included.
