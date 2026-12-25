@@ -353,8 +353,10 @@ public:
     // above. A WritePlan built from it is checked against this state.
     [[nodiscard]] auto sequence() const -> std::uint64_t;
     // The database's change marker at sequence(): with it, the read point of
-    // WritePlan(sequence, marker). Both throw std::logic_error on a
-    // moved-from snapshot.
+    // WritePlan(sequence, marker).
+    // Every method of a moved-from Snapshot or WritePlan throws
+    // std::logic_error, except WritePlan::read_sequence(), which returns
+    // nullopt; so do apply_batch and changes_since given one.
     [[nodiscard]] auto marker() const -> ChangeMarker;
     // A second independent handle on the same frozen state (a refcount
     // increment). Reads what this one reads; outlives it and the DB.

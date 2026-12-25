@@ -444,6 +444,14 @@ struct Snapshot::Impl {
   explicit Impl(bytecask::Snapshot s) : snap{std::move(s)} {}
 };
 
+// The Impl of a Snapshot or WritePlan, or std::logic_error if it was moved
+// from: a moved-from handle has no Impl, and every use of one is a bug.
+template <typename Impl>
+auto live(const std::unique_ptr<Impl> &impl, const char *what) -> Impl & {
+  if (!impl) throw std::logic_error{std::string{what} + ": moved from"};
+  return *impl;
+}
+
 Snapshot::~Snapshot() = default;
 Snapshot::Snapshot(Snapshot&&) noexcept = default;
 Snapshot& Snapshot::operator=(Snapshot&&) noexcept = default;
@@ -451,37 +459,35 @@ Snapshot::Snapshot(std::unique_ptr<Impl> impl) noexcept
     : impl_{std::move(impl)} {}
 
 auto Snapshot::sequence() const -> std::uint64_t {
-  if (!impl_) throw std::logic_error{"Snapshot: moved from"};
-  return impl_->snap.sequence();
+  return live(impl_, "Snapshot").snap.sequence();
 }
 
 auto Snapshot::marker() const -> ChangeMarker {
-  if (!impl_) throw std::logic_error{"Snapshot: moved from"};
-  const auto m = impl_->snap.marker();
+  const auto m = live(impl_, "Snapshot").snap.marker();
   return {m.since_sequence, m.id};
 }
 
 auto Snapshot::clone() const -> Snapshot {
   return translate_exceptions([&] {
-    return Snapshot{std::make_unique<Impl>(impl_->snap.clone())};
+    return Snapshot{std::make_unique<Impl>(live(impl_, "Snapshot").snap.clone())};
   });
 }
 
 auto Snapshot::get(const ReadOptions& opts,
                    BytesView key,
                    Bytes& out) const -> bool {
-  return impl_->snap.get(to_module(opts), key, out);
+  return live(impl_, "Snapshot").snap.get(to_module(opts), key, out);
 }
 
 auto Snapshot::contains_key(const ReadOptions& opts,
                              BytesView key) const -> bool {
-  return impl_->snap.contains_key(to_module(opts), key);
+  return live(impl_, "Snapshot").snap.contains_key(to_module(opts), key);
 }
 
 auto Snapshot::iter_from(const ReadOptions& opts,
                          BytesView from) const
     -> std::ranges::subrange<EntryIterator, std::default_sentinel_t> {
-  auto r = impl_->snap.iter_from(to_module(opts), from);
+  auto r = live(impl_, "Snapshot").snap.iter_from(to_module(opts), from);
   return {EntryIterator{std::make_unique<EntryIterator::Impl>(r.begin())},
           std::default_sentinel};
 }
@@ -489,20 +495,20 @@ auto Snapshot::iter_from(const ReadOptions& opts,
 auto Snapshot::keys_from(const ReadOptions& opts,
                          BytesView from) const
     -> std::ranges::subrange<KeyIterator, std::default_sentinel_t> {
-  auto r = impl_->snap.keys_from(to_module(opts), from);
+  auto r = live(impl_, "Snapshot").snap.keys_from(to_module(opts), from);
   return {KeyIterator{std::make_unique<KeyIterator::Impl>(r.begin())},
           std::default_sentinel};
 }
 
 auto Snapshot::count_keys(BytesView from, BytesView to,
                           std::size_t limit) const -> std::size_t {
-  return impl_->snap.count_keys(from, to, limit);
+  return live(impl_, "Snapshot").snap.count_keys(from, to, limit);
 }
 
 auto Snapshot::riter_from(const ReadOptions& opts,
                           BytesView from) const
     -> std::ranges::subrange<ReverseEntryIterator, std::default_sentinel_t> {
-  auto r = impl_->snap.riter_from(to_module(opts), from);
+  auto r = live(impl_, "Snapshot").snap.riter_from(to_module(opts), from);
   return {
     ReverseEntryIterator{std::make_unique<ReverseEntryIterator::Impl>(r.begin())},
     std::default_sentinel
@@ -512,7 +518,7 @@ auto Snapshot::riter_from(const ReadOptions& opts,
 auto Snapshot::rkeys_from(const ReadOptions& opts,
                           BytesView from) const
     -> std::ranges::subrange<ReverseKeyIterator, ReverseKeyIterator> {
-  auto r = impl_->snap.rkeys_from(to_module(opts), from);
+  auto r = live(impl_, "Snapshot").snap.rkeys_from(to_module(opts), from);
   return {
     ReverseKeyIterator{std::make_unique<ReverseKeyIterator::Impl>(r.begin())},
     ReverseKeyIterator{std::make_unique<ReverseKeyIterator::Impl>(r.end())}
@@ -556,32 +562,32 @@ WritePlan::WritePlan(WritePlan&&) noexcept = default;
 WritePlan& WritePlan::operator=(WritePlan&&) noexcept = default;
 
 void WritePlan::put(BytesView key, BytesView value) {
-  impl_->plan->put(key, value);
+  live(impl_, "WritePlan").plan->put(key, value);
 }
 
 void WritePlan::del(BytesView key) {
-  impl_->plan->del(key);
+  live(impl_, "WritePlan").plan->del(key);
 }
 
 void WritePlan::del_range(BytesView from, BytesView to) {
-  impl_->plan->del_range(from, to);
+  live(impl_, "WritePlan").plan->del_range(from, to);
 }
 
 void WritePlan::ensure_present(BytesView key) {
-  impl_->plan->ensure_present(key);
+  live(impl_, "WritePlan").plan->ensure_present(key);
 }
 
 void WritePlan::ensure_absent(BytesView key) {
-  impl_->plan->ensure_absent(key);
+  live(impl_, "WritePlan").plan->ensure_absent(key);
 }
 
 void WritePlan::ensure_unchanged(BytesView key) {
-  impl_->plan->ensure_unchanged(key);
+  live(impl_, "WritePlan").plan->ensure_unchanged(key);
 }
 
 void WritePlan::ensure_range_unchanged(BytesView from,
                                        BytesView to) {
-  impl_->plan->ensure_range_unchanged(from, to);
+  live(impl_, "WritePlan").plan->ensure_range_unchanged(from, to);
 }
 
 auto WritePlan::read_sequence() const noexcept -> std::optional<std::uint64_t> {
@@ -676,7 +682,7 @@ auto DB::snapshot() const -> Snapshot {
 
 auto DB::apply_batch(WriteOptions opts, WritePlan plan) -> ApplyResult {
   return translate_exceptions([&] {
-    return from_module(impl_->db.apply_batch(to_module(opts), std::move(*plan.impl_->plan)));
+    return from_module(impl_->db.apply_batch(to_module(opts), std::move(*live(plan.impl_, "WritePlan").plan)));
   });
 }
 
@@ -748,7 +754,7 @@ auto DB::create_manifest() -> FileManifest {
 auto DB::changes_since(const Snapshot& snap, std::uint64_t from_sequence,
                        std::size_t max_bytes) const -> ChangeBatch {
   auto r = translate_exceptions([&] {
-    return impl_->db.changes_since(snap.impl_->snap, from_sequence, max_bytes);
+    return impl_->db.changes_since(live(snap.impl_, "Snapshot").snap, from_sequence, max_bytes);
   });
   return ChangeBatch{
     from_module(r.header),
