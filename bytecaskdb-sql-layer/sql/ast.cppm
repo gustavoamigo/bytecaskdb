@@ -280,14 +280,17 @@ template <typename SameColumn>
 
 // A FOREIGN KEY constraint of CREATE TABLE, on a column (REFERENCES) or
 // on the table: its name, "" for none, its columns, and the table and
-// columns it references, none for that table's primary key. Checked
-// against the referenced table's keys, then not enforced.
+// columns it references, none for that table's primary key, and its ON
+// DELETE and ON UPDATE actions as the catalog's FkAction numbers them:
+// 0 NO ACTION, 1 RESTRICT, 2 CASCADE (ON DELETE only).
 struct ForeignKeyAst {
   std::string name;
   std::vector<std::string> columns;
   ObjectName table;
   std::vector<std::string> ref_columns;
   std::int32_t pos{-1};
+  std::uint8_t on_delete{0};
+  std::uint8_t on_update{0};
 };
 
 // A CHECK constraint of CREATE TABLE, on a column or on the table: its name,

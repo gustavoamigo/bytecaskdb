@@ -1,11 +1,10 @@
 # Foreign keys
 
-Status: **design, for the owner's review.** Phase 2e of the Mattermost plan
-(#889, `mattermost_schema_design.md`). It builds the enforcement #657
-designed and the owner postponed on 2026-10-26, and adds `ON DELETE
-CASCADE`, which Mattermost's schema declares on four keys. Nothing here is
-built. Today a `FOREIGN KEY` is checked when its table is created and then
-dropped (`frontend_design.md`, *Known differences*).
+Status: **built.** Phase 2e of the Mattermost plan (#889,
+`mattermost_schema_design.md`), also needed by Campfire (#946). It builds
+the enforcement #657 designed and the owner postponed on 2026-10-26, and
+adds `ON DELETE CASCADE`, which Mattermost's schema declares on four keys.
+Campfire's nine keys are single-column `NO ACTION` keys to a primary key.
 
 ## What PostgreSQL does
 
@@ -31,17 +30,23 @@ dropped (`frontend_design.md`, *Known differences*).
 Each table's record gains its foreign keys, after its checks (records
 without them stay readable):
 
-- name, the child columns in order, the parent table id, the parent key
-  it references (the primary key or a unique index of every row, by id),
-  and `on_delete`: `NoAction`, `Restrict` or `Cascade`. `ON UPDATE` stays
-  `NO ACTION` or `RESTRICT`; any other action, `SET NULL`, `SET DEFAULT`,
-  `MATCH FULL` or `PARTIAL` and `DEFERRABLE` stay refused (0A000).
+- name, the child columns paired with the parent columns they reference,
+  the parent table id, the parent key it references (the primary key or a
+  unique index of every row, by id), `on_delete`: `NoAction`, `Restrict` or
+  `Cascade`, and `on_update`: `NoAction` or `Restrict`. Any other action,
+  `SET NULL`, `SET DEFAULT`, `MATCH FULL` or `PARTIAL` and `DEFERRABLE`
+  stay refused (0A000). The section trails the record after its schema and
+  is written only when the table has keys, so a table without one keeps
+  the bytes it had; a key whose parent or parent key does not resolve when
+  the catalog loads is refused as damage.
+- an unnamed key is named as PostgreSQL names it, `<table>_<cols>_fkey`,
+  with a number appended while the name is taken in the schema.
 - no index of its own, as in PostgreSQL (owner decision, 2026-12-24): the
   catalog and `pg_dump` show only the indexes the user made. A parent's
   children are found through the **child index**, any index the child
-  table has that serves: a non-partial index of plain columns (no
-  `lower(…)` part) whose leading parts are the key's child columns, in any
-  order. The choice is made when a catalog version is published, so an
+  table has that serves: its primary key, or a non-partial index of plain
+  columns (no `lower(…)` part), whose leading parts are the key's child
+  columns, in any order. The choice is made when a catalog version is published, so an
   index created or dropped later is picked up or let go, and `DROP INDEX`
   of it succeeds as in PostgreSQL. Where none serves, the child table is
   **scanned**. Mattermost and Campfire declare such an index on most keys.
@@ -49,14 +54,27 @@ without them stay readable):
 The in-memory catalog keeps the reverse map, parent table to the keys that
 reference it, built when a version is published.
 
+**Types.** PostgreSQL takes a key between any two types an equality
+operator compares, `integer` to `real` or `numeric(8,0)` to `numeric(6,2)`
+among them. The runtime compares a child's key with its parent's by their
+encoded bytes, so it takes only pairs whose encodings agree: any two
+integer types, a string key (`text`, `varchar`, `name`) from a string or
+`char` column, `timestamp` with `timestamptz`, and otherwise the same
+type, a `numeric` of the same scale and an enum of the same type. Any
+other pair PostgreSQL takes is 0A000 `a foreign key from type X to type Y
+is not supported yet`; one it refuses keeps its 42804. Before keys were
+enforced those pairs were accepted and ignored, so this narrows what
+`CREATE TABLE` accepts. An integer child value too wide for the parent's
+column (a `bigint` past a `smallint` key) has no parent: 23503.
+
 ### Who checks, and when
 
 The runtime, against the pinned catalog: no plan API change, so every
 plan, old or new, enforces every key. As in PostgreSQL, the actions run
 **at the end of the statement**: a write only queues what it owes, and
-the queue is worked when the statement's plan returns (in `bc_ctx_run`,
-and after each statement of a procedure, which runs without it), before
-the statement's effects join the transaction or commit. One statement may
+the queue is worked when the statement's plan returns, before its effects
+commit (`bc_ctx_commit`) or join the transaction (`bc_txn_add`, which each
+statement of a procedure goes through too). One statement may
 so break a reference and repair it.
 
 - **Queued by a child write** (`bc_insert`, the upserts, `bc_update` when a
@@ -94,7 +112,18 @@ of many parents reads the child table once, not once per parent.
 read, so a concurrent commit that adds a child loses (40001). With a child
 index that is the old key's prefix of it. Without one it is the whole
 child table: a parent delete then also retries (40001) when a concurrent
-commit wrote any row of the child table, the price of the scan.
+commit wrote any row of the child table, the price of the scan. A parent
+key the statement checks twice is guarded once. The engine keeps one
+precondition per key, so a commit applies every `GuardPresent` before the
+range and unchanged guards: a row the transaction read and also found as a
+parent keeps the stricter unchanged guard.
+
+**Switching checks off.** `ExecutionOptions::check_foreign_keys` (default
+on) skips the queue for an execution; the server sets it from
+`session_replication_role`, off under `replica`, as PostgreSQL skips its
+key triggers there. Campfire loads fixtures and seeds under `SET LOCAL
+session_replication_role = replica`, and its default seed holds an
+orphaned message on purpose. Rows written so are never checked later.
 
 **Cost.** The queue holds one entry per key per row written that has
 work to do, charged to the execution's budget as its effects are; a
@@ -120,6 +149,9 @@ check makes, moved later, plus a lookup of the statement's own writes.
   self-reference excepted; dropping the child drops its keys.
 - `DROP INDEX` of a unique index a key references is 2BP01. `DROP INDEX` of
   a child index is taken: the key scans the child table from then on.
+- `DROP SCHEMA … CASCADE` of a schema holding a table another schema's
+  table references is 0A000: PostgreSQL drops the key and keeps the child,
+  and the layer has no `ALTER TABLE … DROP CONSTRAINT` to do that with.
 - `ALTER TABLE … ADD CONSTRAINT … FOREIGN KEY` stays refused: it would
   check every existing row.
 
@@ -143,8 +175,13 @@ check makes, moved later, plus a lookup of the statement's own writes.
   unrelated child row is 40001.
 - A reopen test: the keys survive, and an old record without keys reads.
 
+Built as: `tests/functional/cases/postgresql/foreign_keys.yaml` (the
+recorded cases), `tests/api_foreign_keys_test.cpp` (the races, the
+conflict with and without a child index, a reopen, `check_foreign_keys`),
+and the proof machine's `test_a_foreign_key_is_checked_when_created_and_enforced`.
+
 ## Guarantees
 
-`CONTRACT.md` gains a referential integrity row and a cascade row. The
-"FOREIGN KEY is not enforced" difference is removed. Each is named in its
-PR: added.
+`CONTRACT.md` has a referential integrity row and a cascade row, both
+added, and the row on `CREATE TABLE`'s keys is narrowed by the type rule
+above. The "FOREIGN KEY is not enforced" difference is removed.

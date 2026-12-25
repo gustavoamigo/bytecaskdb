@@ -108,6 +108,12 @@ void bc_ctx_begin_frame(bc_ctx* cx, const bc_params* params, bc_budget budget);
 // executions; "" until set.
 void bc_ctx_set_database(bc_ctx* cx, std::string_view database);
 
+// Whether the context's statements enforce foreign keys, from its next
+// statement until set again; on for a new context. Off is PostgreSQL's
+// session_replication_role = replica (docs/foreign_keys_design.md,
+// *session_replication_role*): writes queue nothing, and nothing is checked.
+void bc_ctx_set_foreign_keys(bc_ctx* cx, bool check);
+
 // The transaction's private plans (docs/transaction_design.md, *Mechanism:
 // plans compiled against the transaction's catalog). The API compiles them
 // against the catalog the transaction pinned, which bc_txn_pinned_catalog
@@ -225,6 +231,7 @@ export using ::bc_proc;
 export using ::bc_proc_fn;
 export using ::bc_ctx_begin_frame;
 export using ::bc_ctx_set_database;
+export using ::bc_ctx_set_foreign_keys;
 export using ::bc_ctx_affected;
 export using ::bc_txn_pinned_catalog;
 export using ::bc_txn_first_statement;

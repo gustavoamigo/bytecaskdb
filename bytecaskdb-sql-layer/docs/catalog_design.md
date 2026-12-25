@@ -1435,10 +1435,10 @@ minimally: `INSERT` is the only write through a view the layer has
   PG 17 checks after the row and its index entries: a row that is both a
   duplicate and outside the view is 23505 (PG 17), and a `CHECK`
   constraint (23514) and `NOT NULL` (23502) come first too. The
-  statement's error undoes its writes, as any error does. Foreign keys are
-  not enforced yet; when #657 enforces them, 44000 must still come before
-  23503 (PG 17: a row both outside the view and violating a foreign key
-  gave 44000).
+  statement's error undoes its writes, as any error does. A foreign key is
+  checked at the end of the statement, so 44000 comes before 23503, as in
+  PG 17 (a row both outside the view and violating a foreign key gave
+  44000).
 - **Its cost** is one evaluation of each checked `WHERE` per row written
   through the view.
 - #678 must apply the same checks when it builds `UPDATE` of a view (PG 17

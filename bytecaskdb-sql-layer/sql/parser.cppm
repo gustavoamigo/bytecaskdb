@@ -919,24 +919,27 @@ void plain_unique(const PgQuery__Constraint* c) {
 }
 
 // A FOREIGN KEY as it is accepted: MATCH SIMPLE, NO ACTION or RESTRICT on
-// DELETE and UPDATE, not deferred. Not enforced, so an action it would take
-// is refused rather than ignored.
+// DELETE and UPDATE, or CASCADE on DELETE, not deferred
+// (docs/foreign_keys_design.md). An action the runtime does not take is
+// refused rather than ignored.
 auto foreign_key(const PgQuery__Constraint* c) -> ForeignKeyAst {
-  auto action = [&](const char* a, std::string_view on) {
+  auto action = [&](const char* a, std::string_view on, bool cascade) -> std::uint8_t {
     auto v = std::string_view{a == nullptr ? "" : a};
-    if (v.empty() || v == "a" || v == "r") return;
+    if (v.empty() || v == "a") return 0;
+    if (v == "r") return 1;
+    if (v == "c" && cascade) return 2;
     auto what = v == "c" ? "CASCADE" : v == "n" ? "SET NULL" : v == "d" ? "SET DEFAULT" : "this action";
     reject("ON " + std::string{on} + " " + what + " is not supported", c->location);
   };
-  action(c->fk_del_action, "DELETE");
-  action(c->fk_upd_action, "UPDATE");
+  auto on_delete = action(c->fk_del_action, "DELETE", true);
+  auto on_update = action(c->fk_upd_action, "UPDATE", false);
   if (!empty(c->fk_matchtype) && std::string_view{c->fk_matchtype} != "s") {
     reject("MATCH FULL and MATCH PARTIAL are not supported", c->location);
   }
   if (c->deferrable || c->initdeferred || c->skip_validation || c->n_fk_del_set_cols != 0) {
     reject("a FOREIGN KEY that is DEFERRABLE, NOT VALID or sets columns is not supported", c->location);
   }
-  ForeignKeyAst f{c->conname, {}, relation(c->pktable), {}, c->location};
+  ForeignKeyAst f{c->conname, {}, relation(c->pktable), {}, c->location, on_delete, on_update};
   for (std::size_t k = 0; k < c->n_fk_attrs; ++k) f.columns.push_back(str(c->fk_attrs[k]));
   for (std::size_t k = 0; k < c->n_pk_attrs; ++k) f.ref_columns.push_back(str(c->pk_attrs[k]));
   return f;
