@@ -104,7 +104,12 @@ are for one row format, and its table's keys are in one key format, so a
 change to either is a new record format. Format 7 is the one of
 `types_design.md`, *Row format* and *Key encoding*: fixed columns and
 `SMALLINT`, `INTEGER` and `DATE` key parts at their declared widths, the
-8-byte row header (#780). Every table record is written as 7. Formats 1 to
+8-byte row header (#780). Format 8 is 7 with the table's schema, and
+format 9 is 8 for a table that has an array in its primary key or in an
+index (`arrays_design.md`): the build before array keys knew the column
+type but wrote its key part as text, so the format, not the type, keeps it
+out. A record of format 8 with such a key, or of 9 without one, is corrupt.
+A table record is written as 9 or 8, whichever its keys are. Formats 1 to
 6 laid every fixed column and integer key part out as 8 bytes under a
 12-byte row header; a build refuses them ("written by an earlier SQL-layer
 build, whose row and key formats this build does not read"), so a database

@@ -60,11 +60,11 @@ TEST_CASE("text array sort key: its bytes, and NULL apart from the string NULL",
     for (auto b : v) out.push_back(static_cast<std::byte>(b));
     return out;
   };
-  CHECK(key_of("{}") == bytes({0}));
-  CHECK(key_of("{a}") == bytes({1, 'a', 0, 0}));
-  CHECK(key_of("{NULL}") == bytes({2, 0}));
-  CHECK(key_of("{\"NULL\"}") == bytes({1, 'N', 'U', 'L', 'L', 0, 0}));
-  CHECK(key_of("{\"\",NULL,\"a,\\\"\\\\b\"}") == bytes({1, 0, 2, 1, 'a', ',', '"', '\\', 'b', 0, 0}));
+  CHECK(key_of("{}") == bytes({0x10}));
+  CHECK(key_of("{a}") == bytes({0x20, 'a', 0, 0x10}));
+  CHECK(key_of("{NULL}") == bytes({0x30, 0x10}));
+  CHECK(key_of("{\"NULL\"}") == bytes({0x20, 'N', 'U', 'L', 'L', 0, 0x10}));
+  CHECK(key_of("{\"\",NULL,\"a,\\\"\\\\b\"}") == bytes({0x20, 0, 0x30, 0x20, 'a', ',', '"', '\\', 'b', 0, 0x10}));
 }
 
 TEST_CASE("text array sort key: text that is no array_out text has none", "[sql][array]") {
@@ -79,7 +79,7 @@ TEST_CASE("text array sort key: memcmp of two is the order of their elements", "
   std::mt19937 rng{20261225};
   // Few characters, so that arrays share prefixes: the ones array_out quotes
   // or escapes, the smallest and the largest bytes text holds.
-  const std::vector<std::string> pieces{"a", "b", ",", "\"", "\\", "{", "}", " ", "NULL", "\x01", "\x02", "\xc3\xa9", "\xf4\x8f\xbf\xbf"};
+  const std::vector<std::string> pieces{"a", "b", ",", "\"", "\\", "{", "}", " ", "NULL", "\x01", "\x10", "0", "\xc3\xa9", "\xf4\x8f\xbf\xbf"};
   auto pick = [&](std::size_t n) { return std::uniform_int_distribution<std::size_t>{0, n - 1}(rng); };
   auto random = [&] {
     Elements out(pick(4));

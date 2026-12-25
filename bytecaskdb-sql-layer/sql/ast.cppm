@@ -126,13 +126,21 @@ enum class ValueCompare { Eq, Ne, Lt, Le, Gt, Ge };
 // difference, product or quotient of two, unary + or - of one, a comparison of two, IS [NOT]
 // NULL of one, AND, OR or NOT of boolean expressions, a cast of
 // one (DATE '…' and '…'::date alike), an aggregate: COUNT(*), or
-// COUNT, SUM, MIN, MAX or AVG of an expression, [DISTINCT]; or a scalar
+// COUNT, SUM, MIN, MAX, AVG or array_agg of an expression, [DISTINCT],
+// array_agg's with an ORDER BY; or a scalar
 // subquery, (SELECT …), the value of its one row; CASE (searched, or simple
 // on `lhs`), COALESCE and NULLIF; a string function or ||; or, in a select list only,
 // * or `table`.*, which the binder expands to columns.
 struct Expr {
   enum class Kind { Column, Param, Const, Literal, Add, Sub, Mul, Div, Star, Plus, Neg, Compare, IsNull, Not, And, Or, Cast, Aggregate, Subquery, Case, Coalesce, NullIf, Func, Clock, Default };
-  enum class Fn { Count, Sum, Min, Max, Avg };
+  enum class Fn { Count, Sum, Min, Max, Avg, ArrayAgg };
+  // A key of an aggregate's own ORDER BY.
+  struct KeyOrder {
+    bool desc{false};
+    bool nulls_first{false};
+
+    friend auto operator==(const KeyOrder&, const KeyOrder&) -> bool = default;
+  };
   Kind kind;
   std::string column;       // Column
   std::uint32_t param{0};   // Param: zero-based ($1 is 0)
@@ -145,6 +153,7 @@ struct Expr {
   std::int64_t constant{0};   // Const: an integer literal (Add and Sub's right operand only)
   Fn fn{Fn::Count};           // Aggregate
   bool distinct{false};       // Aggregate: of DISTINCT values
+  std::vector<KeyOrder> order;  // Aggregate, ArrayAgg: its ORDER BY keys, whose expressions follow its value in `args`
   bool star{false};           // Aggregate: COUNT(*), no argument; any other has its one in `args`
   bool negated{false};        // IsNull: IS NOT NULL
   Literal literal{};          // Literal
@@ -216,6 +225,7 @@ struct Compare {
   out.constant = e.constant;
   out.fn = e.fn;
   out.distinct = e.distinct;
+  out.order = e.order;
   out.star = e.star;
   out.negated = e.negated;
   out.literal = e.literal;
@@ -271,7 +281,7 @@ template <typename SameColumn>
     return x == nullptr ? y == nullptr : y != nullptr && alike(*x, *y);
   };
   return a.kind == b.kind && a.column == b.column && a.param == b.param && a.table == b.table && a.schema == b.schema &&
-         a.constant == b.constant && a.fn == b.fn && a.distinct == b.distinct && a.star == b.star && a.negated == b.negated &&
+         a.constant == b.constant && a.fn == b.fn && a.distinct == b.distinct && a.order == b.order && a.star == b.star && a.negated == b.negated &&
          a.literal.kind == b.literal.kind && a.literal.text == b.literal.text && a.literal.b == b.literal.b &&
          a.cmp == b.cmp && a.cast_type == b.cast_type && a.cast_schema == b.cast_schema && a.cast_typmods == b.cast_typmods && a.subquery == b.subquery &&
          a.func == b.func && both(a.lhs, b.lhs) && both(a.rhs, b.rhs) &&

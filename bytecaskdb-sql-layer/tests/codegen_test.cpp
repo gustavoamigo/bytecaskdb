@@ -507,6 +507,38 @@ TEST_CASE("codegen: an array function is a call of its operands, a split paramet
   CHECK(has(generate(f.cat(), "SELECT " + chain + ", " + nested + " FROM w"), "bc_tarr_concat(cx, "));
 }
 
+TEST_CASE("codegen: array_agg gives each row's element with its own sort key, and MIN of an array folds the array",
+          "[sql][codegen][array]") {
+  sql_test::Fixture f;
+  using bytecask::sql::SqlKind;
+  using bytecask::sql::SqlType;
+  f.ddl(CreateTableDdl{{kPublicSchema, "w"},
+                       {sql_test::Fixture::col("k", PhysType::I64, false), {"s", SqlType{SqlKind::Text}, true, {}, {}}, {"a", SqlType{SqlKind::TextArray}, true, {}, {}}},
+                       {"k"}});
+  auto has = [](const GeneratedPlan& p, std::string_view s) { return p.source.find(s) != std::string::npos; };
+  // One group, streamed: held in the stream's holder. With no order, no key.
+  auto plain = generate(f.cat(), "SELECT array_agg(s), min(a) FROM w");
+  CHECK(has(plain, "bc_agg_collect(cx, hg0_0, 0, "));
+  CHECK(has(plain, ", bc_empty(cx));"));
+  CHECK(has(plain, "bc_emit_tarr(cx, bc_agg_collected(cx, hg0_0, 0, 0));"));
+  CHECK(has(plain, "bc_agg_min_tarr(cx, hg0_0, 1, "));
+  CHECK(has(plain, "bc_emit_tarr(cx, bc_agg_tarr(cx, hg0_0, 1));"));
+  CHECK_FALSE(has(plain, "bc_sort_key_begin"));
+  // A NULL is not evaluated: a parameter's would fail.
+  CHECK(has(generate(f.cat(), "SELECT array_agg($1::text) FROM w"), " ? bc_empty(cx) : bc_param_bytes("));
+  // DISTINCT is its key's, the value, and no structure of values seen.
+  auto distinct = generate(f.cat(), "SELECT array_agg(DISTINCT s) FROM w");
+  CHECK(has(distinct, "BC_SORT_ASC, BC_SORT_NULLS_LAST"));
+  CHECK(has(distinct, "bc_agg_collected(cx, hg0_0, 0, 1)"));
+  CHECK_FALSE(has(distinct, "DISTINCT values seen"));
+  // In a structure: the group's own slot.
+  auto grouped = generate(f.cat(), "SELECT s, array_agg(s ORDER BY k DESC, a) FROM w GROUP BY s");
+  CHECK(has(grouped, "bc_agg_collect(cx, gg0, 1, "));
+  CHECK(has(grouped, "BC_SORT_DESC, BC_SORT_NULLS_FIRST"));
+  CHECK(has(grouped, "bc_sort_key_tarr(cx, "));
+  for (const auto* p : {&plain, &distinct, &grouped}) CHECK_NOTHROW(TccPlan::compile(p->source));
+}
+
 TEST_CASE("codegen: unnest fills its relation before the plan, and joins a table by its key", "[sql][codegen][array]") {
   sql_test::Fixture f;
   f.ddl(CreateTableDdl{{kPublicSchema, "w"}, {{"s", bytecask::sql::SqlType{bytecask::sql::SqlKind::Text}, false, {}, {}}, sql_test::Fixture::col("k", PhysType::I64, false)}, {"s"}});

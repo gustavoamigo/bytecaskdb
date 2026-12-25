@@ -20,6 +20,7 @@ module;
 #include <functional>
 #include <memory>
 #include <optional>
+#include <span>
 #include <stdexcept>
 #include <string>
 #include <utility>
@@ -461,12 +462,22 @@ struct GroupAggregate {
 // two arguments written alike (equal Exprs) are one.
 struct GroupLayout {
   std::uint32_t slots{1};
+  std::uint32_t beside{0};     // the aggregates held_beside
+  std::uint32_t collected{0};  // the array_aggs of them
   std::vector<std::optional<std::uint32_t>> key_slot;  // per column: its slot, or nullopt for one read from a held row
   std::vector<std::uint32_t> agg_slot;                 // per aggregate
   std::vector<std::uint32_t> held;                     // the tables whose first row each group holds
   std::vector<Expr> distinct;                          // each DISTINCT aggregate's argument, once
   std::vector<std::uint32_t> expr_slot;                // per expression key
 };
+
+// Whether the aggregate's value is held beside its slot, in a stream in its
+// holder: a MIN or MAX of text or of an array, or an array_agg.
+[[nodiscard]] auto held_beside(const Expr& a) -> bool {
+  if (a.fn == Expr::Fn::ArrayAgg) return true;
+  return (a.fn == Expr::Fn::Min || a.fn == Expr::Fn::Max) &&
+         (a.args[0].phys() == PhysType::Bytes || a.args[0].phys() == PhysType::TextArray);
+}
 
 [[nodiscard]] auto group_layout(const std::vector<ColumnRef>& columns, const std::vector<Expr>& aggs,
                                 const std::vector<Expr>& exprs = {}) -> GroupLayout {
@@ -488,8 +499,10 @@ struct GroupLayout {
       continue;
     }
     l.agg_slot.push_back(l.slots);
+    l.beside += held_beside(a) ? 1 : 0;
+    l.collected += a.fn == Expr::Fn::ArrayAgg ? 1 : 0;
     l.slots += a.fn == Expr::Fn::Avg ? 2 : 1;
-    if (a.distinct && std::ranges::find(l.distinct, a.args[0]) == l.distinct.end()) l.distinct.push_back(a.args[0]);
+    if (logical::keyed_distinct(a) && std::ranges::find(l.distinct, a.args[0]) == l.distinct.end()) l.distinct.push_back(a.args[0]);
   }
   return l;
 }
@@ -920,19 +933,46 @@ private:
   // keyed by its row's part, an expression by its evaluated value; neither
   // may be of a type no sort key holds.
   void argument(const Expr& a) const {
+    if (a.fn == Expr::Fn::ArrayAgg) {
+      collected(a);
+      return;
+    }
     if (a.args.size() > 1) broken("an aggregate call of more than one argument");
+    if (!a.order.empty()) broken("an ORDER BY in other than an array_agg");
     if (a.args.empty()) return;
     if (a.distinct && !sortable(a.args[0].phys())) broken("an aggregate of DISTINCT values no sort key holds");
     if (a.distinct && a.args[0].kind != Expr::Kind::Column && a.args[0].type.kind == SqlKind::Char) {
       broken("an aggregate of DISTINCT values of a CHAR expression");
     }
-    // MIN and MAX fold an int64_t, a double or bytes (bc_agg_min_bytes).
+    // MIN and MAX fold an int64_t, a double, bytes (bc_agg_min_bytes) or an array.
     const auto t = a.args[0].phys();
-    if ((a.fn == Expr::Fn::Min || a.fn == Expr::Fn::Max) && t != PhysType::I64 && t != PhysType::F64 && t != PhysType::Bytes) {
-      broken("MIN or MAX of other than an integer, a double or bytes");
+    if ((a.fn == Expr::Fn::Min || a.fn == Expr::Fn::Max) && t != PhysType::I64 && t != PhysType::F64 && t != PhysType::Bytes &&
+        t != PhysType::TextArray) {
+      broken("MIN or MAX of other than an integer, a double, bytes or an array");
     }
     value(a.args[0]);
     params(a.args[0]);
+  }
+
+  // An array_agg's value, a text, and its ORDER BY keys, each of a type a sort
+  // key holds. Its DISTINCT values are told apart by those keys, so each is
+  // the value.
+  void collected(const Expr& a) const {
+    if (a.args.empty() || a.order.size() != a.args.size() - 1) broken("an array_agg without a value, or a key without its order");
+    if (a.phys() != PhysType::TextArray || a.args[0].phys() != PhysType::Bytes) broken("an array_agg of other than text");
+    const auto keys = std::span{a.args}.subspan(1);
+    if (a.distinct && (keys.empty() || !std::ranges::all_of(keys, [&](const Expr& k) { return k == a.args[0]; }))) {
+      broken("an array_agg of DISTINCT values ordered by other than its value");
+    }
+    for (const auto& k : keys) {
+      if (!sortable(k.phys()) || (k.kind != Expr::Kind::Column && k.type.kind == SqlKind::Char)) {
+        broken("an array_agg ordered by a value no sort key holds");
+      }
+    }
+    for (const auto& x : a.args) {
+      value(x);
+      params(x);
+    }
   }
 
   // An UPDATE's SET list, or ON CONFLICT DO UPDATE's: each column of
@@ -1978,7 +2018,7 @@ private:
               if ((a.fn != Expr::Fn::Count || a.distinct) && a.args.empty()) broken("an aggregate call with no argument");
               argument(a);
               std::vector<ColumnRef> cols;
-              if (!a.args.empty()) logical::columns_of(a.args[0], cols);
+              logical::columns_of(a, cols);
               for (const auto& c : cols) {
                 if (!of_input(c)) broken("an aggregate's argument outside its input's tables");
                 held_above(*op.input, c);
