@@ -22,6 +22,7 @@ module;
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
+#include <functional>
 #include <iterator>
 #include <limits>
 #include <optional>
@@ -978,11 +979,8 @@ public:
       return !stack_.empty();
     // One version's frames start at one root, and part at the first index
     // that differs.
-    for (std::size_t i = 0; i < stack_.size() && i < o.stack_.size(); ++i) {
-      if (stack_[i].idx != o.stack_[i].idx)
-        return stack_[i].idx < o.stack_[i].idx;
-    }
-    return false;
+    return std::ranges::lexicographical_compare(
+        stack_, o.stack_, std::ranges::less{}, &Frame::idx, &Frame::idx);
   }
   // `o` is over another version. Where both stand at the same place in a
   // node the versions share, moves both past the rest of the largest such

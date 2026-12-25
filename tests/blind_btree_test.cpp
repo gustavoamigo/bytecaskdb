@@ -1413,6 +1413,23 @@ TEST_CASE("blind tree model: a walk that skips shared nodes meets every "
   CHECK(skipped > 0);
 }
 
+TEST_CASE("blind tree: two cursors at different entries of one shared leaf "
+          "skip nothing",
+          "[blind]") {
+  MemResolver res;
+  const auto before = build<Tree>({"a", "b", "c"}, res);
+  const auto after = before;
+  auto a = after.lower_bound(to_bytes("a"), res);
+  auto b = before.lower_bound(to_bytes("b"), res);
+  CHECK_FALSE(a.skip_shared(b));
+  CHECK(to_string(a.key(res)) == "a");
+  CHECK(to_string(b.key(res)) == "b");
+  ++a;
+  CHECK(a.skip_shared(b));
+  CHECK(a == after.end());
+  CHECK(b == before.end());
+}
+
 TEST_CASE("blind tree: a walk over two versions one write apart passes over "
           "what they share in a few steps",
           "[blind]") {
