@@ -1048,6 +1048,18 @@
   teardown:
     - DROP TABLE r50
 
+- name: array operators of a NULLIF of a literal and an array
+  features: [pg:text-array]
+  ordered: true
+  setup:
+    - CREATE TABLE r52 (k INTEGER PRIMARY KEY, a TEXT[])
+    - INSERT INTO r52 VALUES (1, '{a,b}'), (2, '{q}')
+  steps:
+    - sql: SELECT NULLIF('{q}', a) || a, a || NULLIF('{q}', a), cardinality(NULLIF('{q}', a)), '{q}' <@ NULLIF('{q}', a) FROM r52 ORDER BY k
+      expected: [["{q,a,b}", "{a,b,q}", 1, t], ["{q}", "{q}", null, null]]
+  teardown:
+    - DROP TABLE r52
+
 - name: ORDER BY the name of a subscripted or cast column
   features: [pg:text-array]
   ordered: true
@@ -1075,3 +1087,19 @@
   teardown:
     - DROP VIEW v51
     - DROP TABLE r51
+
+- name: NULLIF of a literal and an array is an array
+  features: [pg:text-array]
+  ordered: true
+  setup:
+    - CREATE TABLE r45 (k INTEGER PRIMARY KEY, a TEXT[], v VARCHAR(3)[])
+    - INSERT INTO r45 VALUES (1, '{a,b}', '{x}'), (2, '{q}', NULL)
+  steps:
+    - sql: SELECT NULLIF('{ q , "b" }', a), NULLIF('{ x }', v), NULLIF('{q}', a) = ARRAY['q'] FROM r45 ORDER BY k
+      expected: [["{q,b}", null, t], ["{q,b}", "{x}", null]]
+    - sql: SELECT NULLIF('{abcd}', v) FROM r45 ORDER BY k
+      expected: [["{abcd}"], ["{abcd}"]]
+    - sql: SELECT NULLIF('{q', a) FROM r45 ORDER BY k
+      error: "22P02"
+  teardown:
+    - DROP TABLE r45
