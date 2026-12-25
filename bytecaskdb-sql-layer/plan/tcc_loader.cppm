@@ -10,7 +10,9 @@
 // (the only plans supported), so no checker runs before it.
 
 module;
+#include <algorithm>
 #include <chrono>
+#include <cstddef>
 #include <memory>
 #include <stdexcept>
 #include <string>
@@ -25,14 +27,17 @@ module;
 
 export module bytecask.sql.tcc_loader;
 
+import bytecask.sql.ast;
 import bytecask.sql.runtime;
+import bytecask.sql.stack;
 
 export namespace bytecask::sql {
 
 class TccPlan {
 public:
   // Throws std::runtime_error with TinyCC's diagnostics if the file does not
-  // compile or link.
+  // compile or link, and 54001 if it nests deeper than TinyCC can follow on
+  // this thread's stack.
   [[nodiscard]] static auto compile(std::string_view source) -> std::unique_ptr<TccPlan>;
   // A procedure's file (docs/procedures_design.md), whose entry is proc().
   [[nodiscard]] static auto compile_procedure(std::string_view source) -> std::unique_ptr<TccPlan>;
@@ -41,9 +46,17 @@ public:
   TccPlan(const TccPlan&) = delete;
   TccPlan& operator=(const TccPlan&) = delete;
 
-  // Valid while this object lives: the code is in memory it owns.
-  [[nodiscard]] auto fn() const noexcept -> bc_plan_fn { return fn_; }
-  [[nodiscard]] auto proc_fn() const noexcept -> bc_proc_fn { return proc_; }
+  // To be called on this thread, now: throws 54001 if the stack it has left
+  // does not hold the frames. Valid while this object lives: the code is in
+  // memory it owns.
+  [[nodiscard]] auto fn() const -> bc_plan_fn {
+    check_frames();
+    return fn_;
+  }
+  [[nodiscard]] auto proc_fn() const -> bc_proc_fn {
+    check_frames();
+    return proc_;
+  }
   [[nodiscard]] auto compile_us() const noexcept -> double { return compile_us_; }
 
 private:
@@ -52,6 +65,10 @@ private:
   bc_plan_fn fn_{nullptr};
   bc_proc_fn proc_{nullptr};
   double compile_us_{0};
+  std::size_t frame_bytes_{0};  // the stack a call takes, at most
+  void check_frames() const {
+    if (frame_bytes_ > stack_left()) throw ast::too_complex();
+  }
   [[nodiscard]] static auto build(std::string_view source) -> std::unique_ptr<TccPlan>;
 };
 
@@ -71,6 +88,27 @@ void collect_error(void* opaque, const char* msg) {
 // the conversion, as for dlsym.
 auto as_plan_fn(void* p) -> bc_plan_fn { return reinterpret_cast<bc_plan_fn>(p); }
 auto as_proc_fn(void* p) -> bc_proc_fn { return reinterpret_cast<bc_proc_fn>(p); }
+
+// How deep the file's functions call each other: a procedure, its statement,
+// the statement's subquery.
+constexpr std::size_t kCallDepth = 3;
+
+// What TinyCC's parser takes of the stack for one more level of brackets.
+constexpr std::size_t kBracketStack = 2048;
+
+// Its deepest brackets, less those of its // comments, which hold the
+// statement's own text.
+auto brackets_nested(std::string_view source) -> std::size_t {
+  std::size_t depth = 0;
+  std::size_t deepest = 0;
+  for (std::size_t i = 0; i < source.size(); ++i) {
+    char c = source[i];
+    if (c == '/' && source.substr(i).starts_with("//")) i = std::min(source.find('\n', i), source.size());
+    if (c == '(' || c == '{' || c == '[') deepest = std::max(deepest, ++depth);
+    if ((c == ')' || c == '}' || c == ']') && depth > 0) --depth;
+  }
+  return deepest;
+}
 
 }  // namespace
 
@@ -99,6 +137,7 @@ auto TccPlan::compile_procedure(std::string_view source) -> std::unique_ptr<TccP
 }
 
 auto TccPlan::build(std::string_view source) -> std::unique_ptr<TccPlan> {
+  if (brackets_nested(source) > stack_left() / kBracketStack) throw ast::too_complex();
   std::unique_ptr<TccPlan> plan{new TccPlan};
   std::string errors;
   plan->state_ = tcc_new();
@@ -115,6 +154,9 @@ auto TccPlan::build(std::string_view source) -> std::unique_ptr<TccPlan> {
   std::string text{source};
   if (tcc_compile_string(s, text.c_str()) != 0) throw std::runtime_error("plan does not compile:\n" + errors);
   if (tcc_relocate(s) < 0) throw std::runtime_error("plan does not link:\n" + errors);
+  unsigned long largest = 0;
+  auto all = ::tcc_frame_bytes(s, &largest);
+  plan->frame_bytes_ = std::min<std::size_t>(all, kCallDepth * largest);
   return plan;
 }
 

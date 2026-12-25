@@ -1525,6 +1525,7 @@ TEST_CASE("embedded API: an allocation failure once a runtime error is raised ke
   sql_test::TempDir dir{"api_error_lines_alloc"};
   auto db = Database::open(dir.path());
   (void)db->execute("CREATE TABLE el (k BIGINT PRIMARY KEY)");
+  (void)db->prepare("INSERT INTO el VALUES (1)");  // cached, so that every run allocates alike
   // The allocations counted before the runtime raised the error, in the
   // armed run; -1 while it has not.
   long raised_at = -1;
@@ -2889,6 +2890,35 @@ TEST_CASE("embedded API: CASE, COALESCE and NULLIF over columns, parameters and 
   CHECK(rows("SELECT zz FROM ccv ORDER BY id") == Grid{{i(0)}, {i(0)}, {i(4)}});
 }
 
+TEST_CASE("embedded API: NULLIF and CASE x WHEN evaluate the value they test once", "[sql][api]") {
+  sql_test::TempDir dir{"api_once"};
+  auto db = Database::open(dir.path());
+  (void)db->execute("CREATE TABLE t (id BIGINT PRIMARY KEY, s TEXT, n NUMERIC(6, 2))");
+  (void)db->execute("INSERT INTO t VALUES (1, 'A', 1.50), (2, NULL, NULL), (3, 'B', 2.25)");
+  auto calls = [&](std::string_view sql, std::string_view call) {
+    auto source = db->prepare(sql).plan_source();
+    std::size_t n = 0;
+    for (auto at = source.find(call); at != std::string::npos; at = source.find(call, at + 1)) ++n;
+    return n;
+  };
+  constexpr auto kWhens = "SELECT CASE lower(s) WHEN 'x' THEN 1 WHEN 'b' THEN 2 WHEN 'a' THEN 3 ELSE 4 END FROM t ORDER BY id";
+  CHECK(calls("SELECT NULLIF(lower(s), 'a') FROM t", "bc_text_case(") == 1);
+  CHECK(calls(kWhens, "bc_text_case(") == 1);
+  CHECK(db->execute("SELECT NULLIF(lower(s), 'a') FROM t ORDER BY id").rows == Grid{{kNull}, {kNull}, {bytes("b")}});
+  CHECK(db->execute(kWhens).rows == Grid{{i(3)}, {i(4)}, {i(2)}});
+  // One inside the other, each reading its own.
+  CHECK(db->execute("SELECT NULLIF(NULLIF(lower(s), 'a') || 'x', upper(s)), CASE NULLIF(id + 1, 3) WHEN 2 THEN NULLIF(id + 5, 0) ELSE id END "
+                    "FROM t ORDER BY t.id")
+            .rows == Grid{{kNull, i(6)}, {kNull, i(2)}, {bytes("bx"), i(3)}});
+  // The scale of the value tested is the result's.
+  CHECK(db->execute("SELECT NULLIF(n + 1, 3.25) FROM t ORDER BY id").rows == Grid{{i(250)}, {kNull}, {kNull}});
+  CHECK(db->execute("SELECT NULLIF(n + 1, $1) FROM t WHERE id = 1", {i(250)}).rows == Grid{{kNull}});
+  // Nested past what evaluating each twice could reach.
+  std::string deep = "s";
+  for (auto n = 0; n < 40; ++n) deep = "NULLIF(" + deep + ", 'x')";
+  CHECK(db->execute("SELECT " + deep + " FROM t WHERE id = 1").rows == Grid{{bytes("A")}});
+}
+
 TEST_CASE("embedded API: CASE, COALESCE and NULLIF of constants fold as PostgreSQL's do", "[sql][api]") {
   sql_test::TempDir dir{"api_case"};
   auto db = Database::open(dir.path());
@@ -4118,6 +4148,42 @@ TEST_CASE("embedded API: ORDER BY an expression of the FROM columns sorts by its
   CHECK(run("SELECT id FROM ov ORDER BY na + 1 DESC NULLS LAST") == Grid{{i(2)}, {i(4)}, {i(1)}, {i(3)}});
   (void)run("CREATE VIEW ov2 AS SELECT id FROM oe ORDER BY a * -1");
   CHECK(run("SELECT id FROM ov2") == Grid{{i(1)}, {i(4)}, {i(2)}, {i(3)}});
+}
+
+TEST_CASE("embedded API: ORDER BY finds an item by the name PostgreSQL gives it", "[sql][api][orderby]") {
+  sql_test::TempDir dir{"api_order_name"};
+  auto db = Database::open(dir.path());
+  (void)db->execute("CREATE TABLE t (id BIGINT PRIMARY KEY, k BIGINT, s TEXT)");
+  (void)db->execute("INSERT INTO t VALUES (1, 1, 'b'), (2, 2, 'c'), (3, 3, 'a')");
+  (void)db->execute("CREATE TABLE one (k BIGINT PRIMARY KEY)");
+  (void)db->execute("INSERT INTO one VALUES (5)");
+  // PostgreSQL 17's FigureColname, an item alone and in each order.
+  auto name = [&](const std::string& item) { return db->execute("SELECT " + item + " FROM t").columns.at(0); };
+  CHECK(name("CASE WHEN k = 1 THEN 9 ELSE k END") == "k");
+  CHECK(name("CASE WHEN k = 1 THEN 'x' ELSE upper(s) END") == "upper");
+  CHECK(name("CASE WHEN k = 1 THEN 9 ELSE CASE WHEN k = 2 THEN 8 ELSE k END END") == "k");
+  CHECK(name("CASE WHEN k = 1 THEN 9 ELSE k + 1 END") == "case");
+  CHECK(name("CASE WHEN k = 1 THEN k END") == "case");
+  CHECK(name("CASE WHEN k = 1 THEN 'x' ELSE k::text END") == "k");
+  CHECK(name("(k + 1)::text") == "text");
+  CHECK(name("(SELECT k AS z FROM one)") == "z");
+  CHECK(name("(SELECT k FROM one)::text") == "k");
+  CHECK(name("CASE WHEN k = 1 THEN 9 ELSE (SELECT k FROM one) END") == "k");
+  CHECK(name("coalesce(NULLIF(k, 1), 0)") == "coalesce");
+  CHECK(name("s || 'x'") == "?column?");
+  auto rows = [&](std::string_view sql) { return db->execute(sql).rows; };
+  // The item, not the input column its name hides.
+  CHECK(rows("SELECT CASE WHEN k = 1 THEN 9 ELSE k END FROM t ORDER BY k") == Grid{{i(2)}, {i(3)}, {i(9)}});
+  CHECK(rows("SELECT CASE WHEN k = 1 THEN 9 ELSE k END FROM t ORDER BY k DESC LIMIT 1") == Grid{{i(9)}});
+  // No item's name: the input column.
+  CHECK(rows("SELECT CASE WHEN k = 1 THEN 9 ELSE k + 0 END FROM t ORDER BY k") == Grid{{i(9)}, {i(2)}, {i(3)}});
+  CHECK(rows("SELECT id FROM t GROUP BY id, s ORDER BY s") == Grid{{i(3)}, {i(1)}, {i(2)}});
+  CHECK(rows("SELECT k % 2, count(*) FROM t GROUP BY k % 2 ORDER BY count") == Grid{{i(0), i(1)}, {i(1), i(2)}});
+  // Only the catalog names (SELECT * …), so whether k is that item's is not
+  // told: refused, unless an AS names it.
+  CHECK(sql_refusal(*db, "SELECT id, (SELECT * FROM one) FROM t ORDER BY k", {}) ==
+        "ORDER BY a name beside a (SELECT * …) without AS in the select list is not supported yet");
+  CHECK(rows("SELECT id, (SELECT * FROM one) AS z FROM t ORDER BY k DESC").at(0).at(0) == i(3));
 }
 
 TEST_CASE("embedded API: ORDER BY of a set operation's rows is charged to the statement's budget, a LIMIT bounds it", "[sql][api][setop]") {

@@ -867,6 +867,7 @@ private:
   // true when all are and false when one is, OR the mirror. Each node is
   // printed once, in one of the two, and short-circuits.
   auto truth(const Expr& e, bool want) -> std::string {
+    ast::check_stack();
     switch (e.kind) {
       case Expr::Kind::Not: return truth(e.args[0], !want);
       case Expr::Kind::And:
@@ -924,6 +925,8 @@ private:
       case Expr::Kind::ArrayAny:
       case Expr::Kind::ArrayFn:
       case Expr::Kind::GroupKey:
+      case Expr::Kind::Let:
+      case Expr::Kind::Local:
       case Expr::Kind::Mod:
       case Expr::Kind::Neg:
       case Expr::Kind::Abs:
@@ -977,6 +980,8 @@ private:
       case Expr::Kind::ArrayAny:
       case Expr::Kind::ArrayFn:
       case Expr::Kind::GroupKey:
+      case Expr::Kind::Let:
+      case Expr::Kind::Local:
       case Expr::Kind::Mod:
       case Expr::Kind::Neg:
       case Expr::Kind::Abs:
@@ -1734,6 +1739,7 @@ private:
   // an int64_t at the scale of its type, operands brought to a common scale
   // by a power of ten the binder has kept within 18 digits.
   auto eval(const Expr& e) -> Val {
+    ast::check_stack();
     switch (e.kind) {
       case Expr::Kind::Column: return {e.col.nullable ? col_null(e.col) : "", read_col(e.col), e.col.type};
       case Expr::Kind::Param: return {param_null(e.param), param(e.phys(), e.param), e.phys()};
@@ -1800,6 +1806,14 @@ private:
                        "bc_sub_has_" + key_suffix(col.type) + "(cx, " + std::to_string(e.constant) + ", " + x.value + ")",
                        PhysType::Bool);
       }
+      case Expr::Kind::Let: {
+        auto x = eval(e.args[0]);
+        lets_.push_back(held(x));
+        auto body = eval(e.args[1]);
+        lets_.pop_back();
+        return body;
+      }
+      case Expr::Kind::Local: return lets_.back();
       case Expr::Kind::Aggregate:
       case Expr::Kind::GroupKey: break;  // the group in hand's (group_value)
     }
@@ -1877,6 +1891,8 @@ private:
       case Expr::Kind::ArrayAny:
       case Expr::Kind::ArrayFn:
       case Expr::Kind::GroupKey:
+      case Expr::Kind::Let:
+      case Expr::Kind::Local:
       case Expr::Kind::Random:
       case Expr::Kind::Mod:
       case Expr::Kind::Neg:
@@ -2518,6 +2534,9 @@ private:
     w_.close();
     return {"n" + id, "v" + id, type};
   }
+
+  // A value held in a local, to be read any number of times.
+  auto held(const Val& v) -> Val { return guarded(c_type(v.type), zero(v.type), v.null, v.value, v.type); }
 
   // A comparison as a value: NULL if an operand is. Numbers meet at the
   // finer scale, text and bytes compare as bytes (COLLATE "C").
@@ -3823,6 +3842,7 @@ private:
   std::string range_object_{"0"};  // the object a range error eval prints names: SET's table, else none
   std::string base_limit_;       // an arm's: the statement's LIMIT, which every loop of the arm also stops at
   int open_{0};                  // an arm's: the `if` blocks its misses opened
+  std::vector<Val> lets_;        // the values of the Lets whose bodies the expression being printed is in
   int exprs_{0};                 // the locals the expressions over columns printed: v<i>, n<i>, d<i>
   std::string* hit_{nullptr};    // a one-row aggregate: a miss joins this condition instead
   int choices_{0};               // the choice points printed: each counts into count<i>, over lo<i> and hi<i>

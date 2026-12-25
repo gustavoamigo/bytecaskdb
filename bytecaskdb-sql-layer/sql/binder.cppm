@@ -2275,9 +2275,6 @@ auto is_jsonb_function4(std::string_view name) -> bool {
          name == "jsonb_extract_path" || name == "jsonb_extract_path_text";
 }
 
-// An operator's name in an expression: its column is ?column?.
-auto is_operator_name(std::string_view f) -> bool { return f == "||" || f == "%" || f == "&&" || f == "any" || f == "all" || is_jsonb_accessor(f) || is_jsonb_operator4(f); }
-
 // What an argument is read as: a jsonb, a text, a path (text[]), a
 // BOOLEAN, an integer, or any type to_jsonb converts.
 enum class JKind : std::uint8_t { Jsonb, Text, Path, Bool, Int, Any };
@@ -2826,6 +2823,7 @@ auto fold_function(const ast::Expr& e) -> Constant {
 
 // The constant expression e, folded.
 auto fold(const ast::Expr& e) -> Constant {
+  ast::check_stack();
   using K = ast::Expr::Kind;
   switch (e.kind) {
     case K::Const: return integer_constant(e.constant, e.pos);
@@ -3129,8 +3127,7 @@ void params_used(const ast::Compare& c, std::set<std::uint32_t>& out) {
 }
 
 // s with its GROUP BY output names resolved (ast::group_output_names);
-// nullopt where it has none. Defined after Binder, whose figure_colname
-// names an unaliased item.
+// nullopt where it has none.
 auto group_names_resolved(const ast::Select& s, const Catalog& cat) -> std::optional<ast::Select>;
 
 auto select_param_count(const ast::Select& s) -> std::uint32_t {
@@ -3902,7 +3899,7 @@ public:
   // by its type's name (int4, date), anything else ?column?.
   auto constant_output(const ast::Expr& e) -> logical::Output {
     auto c = fold(e);
-    auto name = expression_name(e);
+    auto name = ast::figure_colname(e).first;
     return {fixed(std::move(c.value), c.type), name};
   }
 
@@ -3944,6 +3941,8 @@ public:
   };
 
   auto value(const ast::Expr& e, const Resolve& resolve, const std::optional<Peer>& peer = std::nullopt) -> logical::Expr {
+    ast::check_stack();
+    if (auto it = std::ranges::find(bound_once_, &e, &BoundOnce::ast); it != bound_once_.end()) return it->bound;
     return strict_null(bound_value(e, resolve, peer));
   }
 
@@ -3999,6 +3998,8 @@ public:
         case K::Case:
         case K::Coalesce:
         case K::GroupKey:
+        case K::Let:
+        case K::Local:
         case K::Random: return false;
       }
       return false;
@@ -4625,40 +4626,67 @@ public:
 
   auto conditional_value(const ast::Expr& e, const Resolve& resolve) -> logical::Expr {
     using K = ast::Expr::Kind;
+    // PostgreSQL evaluates the x of NULLIF(x, y) and of CASE x WHEN … once,
+    // so every comparison and NULLIF's result see one value, random()'s
+    // included. Here too: x is bound once, and what reads it is a Local of
+    // its value, unless x is a column or a parameter, which is itself.
+    const auto* tested = e.kind == K::Coalesce ? nullptr : e.lhs.get();
+    if (tested == nullptr || is_constant(*tested) || tested->kind == K::Param) return branches(e, resolve, false);
+    auto x = value(*tested, resolve);
+    using L = logical::Expr::Kind;
+    auto itself = x.kind == L::Column || x.kind == L::Param || x.kind == L::Const;
+    // Dropped however the branches' binding ends: a folding error it throws
+    // is recorded and the statement's binding goes on (FoldedErrors).
+    struct Once {
+      std::vector<BoundOnce>& seen;
+      ~Once() { seen.pop_back(); }
+    };
+    bound_once_.push_back({tested, itself ? x : logical::expr(L::Local, x.type)});
+    const Once once{bound_once_};
+    auto out = branches(e, resolve, true);
+    return itself ? std::move(out) : logical::let(std::move(x), std::move(out));
+  }
+
+  // The branches of a CASE, COALESCE or NULLIF. `once`: its tested x is
+  // bound_once_'s last.
+  auto branches(const ast::Expr& e, const Resolve& resolve, bool once) -> logical::Expr {
+    using K = ast::Expr::Kind;
     auto what = std::string{e.kind == K::Case ? "CASE" : e.kind == K::Coalesce ? "COALESCE" : "NULLIF"};
-    auto equals = [](const ast::Expr& a, const ast::Expr& b, std::int32_t pos) {
+    // The condition x = y, a BOOLEAN.
+    auto equals = [&](const ast::Expr& y, std::int32_t pos) {
+      if (once) return compare_values(*e.lhs, y, ast::Compare::Op::Eq, "=", pos, resolve);
       ast::Expr c{K::Compare, {}, 0, nullptr, nullptr, pos};
       c.cmp = ast::ValueCompare::Eq;
-      c.lhs = std::make_unique<ast::Expr>(ast::clone(a));
-      c.rhs = std::make_unique<ast::Expr>(ast::clone(b));
-      return c;
+      c.lhs = std::make_unique<ast::Expr>(ast::clone(*e.lhs));
+      c.rhs = std::make_unique<ast::Expr>(ast::clone(y));
+      return value(c, resolve);
     };
-    std::deque<ast::Expr> made;  // the conditions and the NULL this builds: stable addresses
-    std::vector<const ast::Expr*> conds, results;
+    std::vector<logical::Expr> bound_conds;
+    std::vector<const ast::Expr*> results;
+    const ast::Expr null{K::Literal, std::string{}, 0, nullptr, nullptr, e.pos};
     if (e.kind == K::Case) {
       for (std::size_t i = 0; i + 1 < e.args.size(); i += 2) {
-        conds.push_back(e.lhs ? &made.emplace_back(equals(*e.lhs, e.args[i], e.args[i].pos)) : &e.args[i]);
+        const auto& when = e.args[i];
+        if (e.lhs) {
+          bound_conds.push_back(equals(when, when.pos));
+        } else {
+          // A condition is a BOOLEAN (42804); NULL is not true.
+          auto v = value(when, resolve, Peer{SqlType{SqlKind::Boolean}, nullptr, nullptr, Use::Compared});
+          if (v.type.kind != SqlKind::Boolean) {
+            throw SqlError{"argument of CASE/WHEN must be type boolean, not type " + pg_type_name(v.type), when.pos, kDatatypeMismatch};
+          }
+          bound_conds.push_back(std::move(v));
+        }
         results.push_back(&e.args[i + 1]);
       }
       if (e.rhs) results.push_back(e.rhs.get());
     } else if (e.kind == K::Coalesce) {
       for (const auto& a : e.args) results.push_back(&a);
     } else {
-      conds.push_back(&made.emplace_back(equals(*e.lhs, *e.rhs, e.pos)));
-      auto& null = made.emplace_back(K::Literal, std::string{}, 0, nullptr, nullptr, e.pos);
+      bound_conds.push_back(equals(*e.rhs, e.pos));
       results = {&null, e.lhs.get()};
     }
-
     std::vector<logical::Expr> args;
-    // Each condition is a BOOLEAN (42804); NULL is not true.
-    std::vector<logical::Expr> bound_conds;
-    for (const auto* c : conds) {
-      auto v = value(*c, resolve, Peer{SqlType{SqlKind::Boolean}, nullptr, nullptr, Use::Compared});
-      if (v.type.kind != SqlKind::Boolean) {
-        throw SqlError{"argument of CASE/WHEN must be type boolean, not type " + pg_type_name(v.type), c->pos, kDatatypeMismatch};
-      }
-      bound_conds.push_back(std::move(v));
-    }
 
     // The results: constants folded (an error they raise is PostgreSQL's too,
     // which folds them as it plans), parameters waiting for a type, the rest bound.
@@ -5971,13 +5999,6 @@ public:
     std::unreachable();
   }
 
-  // Its name as PostgreSQL's functions and their result columns have it.
-  static auto aggregate_function(ast::Expr::Fn fn) -> std::string {
-    std::string name{aggregate_name(fn)};
-    std::ranges::transform(name, name.begin(), [](char ch) { return static_cast<char>(std::tolower(static_cast<unsigned char>(ch))); });
-    return name;
-  }
-
   // An aggregate call's argument, bound as a select item's expression is
   // (plain_output): a column, or an expression of the FROM columns evaluated
   // per row. none for COUNT(*). An aggregate inside it is 42803, as
@@ -6013,7 +6034,7 @@ public:
         throw SqlError{"could not determine data type of parameter $" + std::to_string(a.param + 1), a.pos, kIndeterminateDatatype};
       }
       if (e.fn == ast::Expr::Fn::Sum || e.fn == ast::Expr::Fn::Avg || e.fn == ast::Expr::Fn::ArrayAgg) {
-        throw SqlError{"function " + aggregate_function(e.fn) + "(unknown) is not unique", e.pos, kAmbiguousFunction};
+        throw SqlError{"function " + std::string{ast::function_name(e.fn)} + "(unknown) is not unique", e.pos, kAmbiguousFunction};
       }
     }
     if (e.fn == ast::Expr::Fn::ArrayAgg) return array_agg_args(e, resolve);
@@ -6142,7 +6163,7 @@ public:
     if (auto s = aggregate_support(e.fn, t); !s.supported) {
       if (s.sqlstate.view() == kUndefinedFunction.view()) {
         // PostgreSQL's own refusal: it has no such aggregate.
-        throw SqlError{"function " + aggregate_function(e.fn) + "(" + pg_type_name(t) + ") does not exist", e.pos, kUndefinedFunction}.with_notes(
+        throw SqlError{"function " + std::string{ast::function_name(e.fn)} + "(" + pg_type_name(t) + ") does not exist", e.pos, kUndefinedFunction}.with_notes(
             "", "No function matches the given name and argument types. You might need to add explicit type casts.");
       }
       auto of = column ? " column" : " value";
@@ -6492,6 +6513,7 @@ public:
   // the clause, not inside AND, OR or NOT, the only place a key's $n ± k
   // shape is made.
   auto predicate(const ast::Compare& w, const Resolve& resolve, bool top = true) -> logical::Expr {
+    ast::check_stack();
     using K = ast::Compare::Kind;
     if (top) filter_refusals(w);
     auto tree = [&](logical::Expr::Kind kind) {
@@ -7257,6 +7279,7 @@ public:
   }
 
   auto select(const ast::Select& s) -> logical::NodePtr {
+    ast::check_stack();
     // Only this query's select list is assigned, not a subquery's.
     auto assign = std::exchange(assign_, std::nullopt);
     // This query's arguments of DISTINCT values (aggregate_arg), not a
@@ -7476,7 +7499,7 @@ public:
       }
       if (e.kind != ast::Expr::Kind::Column) {
         if (auto k = key_of(e)) {
-          targets.push_back({std::move(*k), expression_name(e)});
+          targets.push_back({std::move(*k), ast::figure_colname(e).first});
           continue;
         }
       }
@@ -7975,69 +7998,14 @@ public:
   }
 
   // A select-list item of no aggregated query, named as PostgreSQL names
-  // it: a column by its name, a CASE, COALESCE or NULLIF by the word, a
-  // function by its own, $n::T by its type, any other expression ?column?.
-  // PostgreSQL 17's FigureColname: an expression's output name and how
-  // strongly it holds it (2: a column, a function, COALESCE, NULLIF, a
-  // clock; 1: the type of a cast or "case"; 0: none, an operator, a
-  // constant or a parameter). A cast whose operand's name is weaker than
-  // 2 takes its type's name; CASE its ELSE's when that is strong. A
-  // scalar subquery's is its column's, which plain_output binds.
-  static auto figure_colname(const ast::Expr& e) -> std::pair<std::string, int> {
-    using K = ast::Expr::Kind;
-    switch (e.kind) {
-      case K::Column: return {e.column, 2};
-      case K::Func:
-        if (is_operator_name(e.func)) return {"?column?", 0};
-        if (e.func == "subscript") return figure_colname(e.args[0]);
-        return {e.func, 2};
-      case K::Coalesce: return {"coalesce", 2};
-      case K::NullIf: return {"nullif", 2};
-      case K::Clock: return {e.column.empty() ? e.func : e.column, 2};
-      case K::Aggregate: return {aggregate_function(e.fn), 2};
-      case K::Case:
-        if (e.rhs) {
-          if (auto r = figure_colname(*e.rhs); r.second > 1) return r;
-        }
-        return {"case", 1};
-      case K::Cast: {
-        auto r = figure_colname(*e.rhs);
-        if (r.second <= 1) return {cast_name(e), 1};
-        return r;
-      }
-      case K::Param:
-      case K::Const:
-      case K::Literal:
-      case K::Add:
-      case K::Sub:
-      case K::Mul:
-      case K::Div:
-      case K::Star:
-      case K::Plus:
-      case K::Neg:
-      case K::Compare:
-      case K::IsNull:
-      case K::Not:
-      case K::And:
-      case K::Or:
-      case K::Subquery:
-      case K::Default: break;
-    }
-    return {"?column?", 0};
-  }
-
-  // A cast's type as PostgreSQL names its column: an array's, its element's.
-  static auto cast_name(const ast::Expr& e) -> std::string {
-    return e.cast_type.ends_with("[]") ? e.cast_type.substr(0, e.cast_type.size() - 2) : e.cast_type;
-  }
-
+  // it (ast::output_name).
   auto plain_output(const ast::Expr& e, const Resolve& resolve) -> logical::Output {
     if (e.kind == ast::Expr::Kind::Clock) return clock(e);
     if (e.kind == ast::Expr::Kind::Subquery) return subquery_output(e);
     if (is_constant(e)) return constant_output(e);
-    // A cast is named by PostgreSQL's FigureColname (figure_colname); of a
-    // scalar subquery, by the subquery's column, bound once here.
-    if (e.kind == ast::Expr::Kind::Cast && !param_cast(e)) {
+    // A cast of a scalar subquery is named by the subquery's column, bound
+    // once here.
+    if (e.kind == ast::Expr::Kind::Cast) {
       std::vector<const ast::Expr*> casts;
       const auto* inner = &e;
       while (inner->kind == ast::Expr::Kind::Cast) {
@@ -8049,17 +8017,8 @@ public:
         for (auto it = casts.rbegin(); it != casts.rend(); ++it) out.expr = cast_of(**it, std::move(out.expr));
         return out;
       }
-      return {value(e, resolve), figure_colname(e).first};
     }
-    if (e.kind != ast::Expr::Kind::Column) {
-      auto name = e.kind == ast::Expr::Kind::Case                       ? std::string{"case"}
-                  : e.kind == ast::Expr::Kind::Coalesce                 ? std::string{"coalesce"}
-                  : e.kind == ast::Expr::Kind::NullIf                   ? std::string{"nullif"}
-                  : e.kind == ast::Expr::Kind::Func                     ? figure_colname(e).first
-                  : param_cast(e)                                       ? cast_name(e)
-                                                                        : std::string{"?column?"};
-      return {value(e, resolve), name};
-    }
+    if (e.kind != ast::Expr::Kind::Column) return {value(e, resolve), ast::figure_colname(e).first};
     auto [t, c] = resolve(e);
     return {logical::column_of(t->id, *c), c->name};
   }
@@ -8153,40 +8112,6 @@ public:
     auto rows = logical::node(logical::Project{logical::node(logical::OneRow{}), std::move(targets)});
     rows = limited(std::move(rows), s);
     return rows;
-  }
-
-  // An item's output name where it is no column, aggregate, clock or
-  // subquery: PostgreSQL 17's FigureColname of a cast, else the function's
-  // name, or ?column? for an operator, a constant or a parameter.
-  static auto expression_name(const ast::Expr& e) -> std::string {
-    switch (e.kind) {
-      case ast::Expr::Kind::Cast: return figure_colname(e).first;
-      case ast::Expr::Kind::Case: return "case";
-      case ast::Expr::Kind::Coalesce: return "coalesce";
-      case ast::Expr::Kind::NullIf: return "nullif";
-      case ast::Expr::Kind::Func: return figure_colname(e).first;
-      case ast::Expr::Kind::Column:
-      case ast::Expr::Kind::Param:
-      case ast::Expr::Kind::Const:
-      case ast::Expr::Kind::Literal:
-      case ast::Expr::Kind::Add:
-      case ast::Expr::Kind::Sub:
-      case ast::Expr::Kind::Mul:
-      case ast::Expr::Kind::Div:
-      case ast::Expr::Kind::Star:
-      case ast::Expr::Kind::Plus:
-      case ast::Expr::Kind::Neg:
-      case ast::Expr::Kind::Compare:
-      case ast::Expr::Kind::IsNull:
-      case ast::Expr::Kind::Not:
-      case ast::Expr::Kind::And:
-      case ast::Expr::Kind::Or:
-      case ast::Expr::Kind::Aggregate:
-      case ast::Expr::Kind::Clock:
-      case ast::Expr::Kind::Default:
-      case ast::Expr::Kind::Subquery: break;
-    }
-    return "?column?";
   }
 
   // A GROUP BY key or SELECT DISTINCT item that is an expression of the
@@ -8512,6 +8437,13 @@ private:
   std::size_t fixed_params_{0};      // $1 .. $fixed_params_ were typed by fix_params
   std::deque<Column> typed_params_;  // what a $n typed by its place (function_value) is used as; never moves
   std::vector<Datum> fixed_;  // the constants' values, $own_params_ + 1 onwards
+  // The operand a CASE or NULLIF tests, while its branches are bound
+  // (conditional_value), and what each of its readers is bound to.
+  struct BoundOnce {
+    const ast::Expr* ast;
+    logical::Expr bound;
+  };
+  std::vector<BoundOnce> bound_once_;
   std::vector<std::uint32_t> null_consts_;  // the slots of NULL constants among them (strict_null)
   std::vector<std::uint32_t> path_params_;  // the $n a jsonb path takes, text[] to a client (ParamInfo::path)
   std::vector<PhysType> fixed_types_;
@@ -8614,6 +8546,7 @@ void qualify(ast::Compare& c, const std::string& table) {
 // argument's among them. A subquery is left: it reads no column of the
 // query around it.
 void swap_columns(ast::Expr& e, const ColumnSwap& swap) {
+  ast::check_stack();
   if (e.kind == ast::Expr::Kind::Column) {
     if (auto repl = swap(e)) {
       repl->pos = e.pos;
@@ -8799,21 +8732,9 @@ auto input_column(const ast::Select& s, const std::string& name, const Catalog& 
   });
 }
 
-// An unaliased select item's output name, PostgreSQL 17's FigureColname: a
-// scalar subquery's is its column's.
-auto implicit_name(const ast::Expr& e) -> std::string {
-  if (e.kind == ast::Expr::Kind::Subquery) {
-    if (e.exists) return "exists";
-    const auto& q = *e.subquery;
-    if (q.set || q.targets.size() != 1 || q.targets[0].kind == ast::Expr::Kind::Star) return "?column?";
-    return q.targets[0].alias.empty() ? implicit_name(q.targets[0]) : q.targets[0].alias;
-  }
-  return Binder::figure_colname(e).first;
-}
-
 auto group_names_resolved(const ast::Select& s, const Catalog& cat) -> std::optional<ast::Select> {
   if (s.set) return std::nullopt;
-  auto keys = ast::group_output_names(s, [&](const std::string& name) { return input_column(s, name, cat); }, implicit_name);
+  auto keys = ast::group_output_names(s, [&](const std::string& name) { return input_column(s, name, cat); });
   if (!keys) return std::nullopt;
   auto out = ast::clone(s);
   out.group_by = std::move(*keys);
@@ -9397,6 +9318,7 @@ private:
   }
 
   auto expand(const ast::Select& in) -> ast::Select {
+    ast::check_stack();
     auto s = ast::clone(in);
     if (s.set) {
       if (mentions(in)) {
@@ -9907,7 +9829,7 @@ private:
   auto returns(const ast::Select& q, const std::string& name, bool stars_only) const -> bool {
     if (q.set) return returns(q.set->left, name, stars_only);
     return std::ranges::any_of(q.targets, [&](const ast::Expr& e) {
-      if (e.kind != ast::Expr::Kind::Star) return !stars_only && (e.alias.empty() ? implicit_name(e) : e.alias) == name;
+      if (e.kind != ast::Expr::Kind::Star) return !stars_only && ast::output_name(e) == name;
       return std::ranges::any_of(q.from, [&](const ast::FromItem& item) {
         return (e.table.empty() || item.name() == e.table) && item_column(item, name, cat_);
       });

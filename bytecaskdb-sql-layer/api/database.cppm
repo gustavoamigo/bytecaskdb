@@ -2190,14 +2190,14 @@ auto Database::vacuum(VacuumOptions opts) -> bool {
 }
 
 auto Database::acquire_context() -> bc_ctx* {
-  bc_ctx* cx = nullptr;
+  std::unique_ptr<bc_ctx, decltype(&bc_ctx_free)> cx{nullptr, &bc_ctx_free};  // freed if readying it throws
 #ifdef BYTECASK_SQL_TESTING
   std::shared_ptr<const std::function<void(bc_ctx*)>> hook;
 #endif
   {
     std::lock_guard<std::mutex> lock{contexts_mu_};
     if (!idle_.empty()) {
-      cx = idle_.back();
+      cx.reset(idle_.back());
       idle_.pop_back();
     }
 #ifdef BYTECASK_SQL_TESTING
@@ -2205,17 +2205,17 @@ auto Database::acquire_context() -> bc_ctx* {
 #endif
   }
   if (cx == nullptr) {
-    cx = bc_ctx_new(&bdb_, &bcat_);
+    cx.reset(bc_ctx_new(&bdb_, &bcat_));
     if (cx == nullptr) throw std::bad_alloc();
-    bc_ctx_set_database(cx, name_);
+    bc_ctx_set_database(cx.get(), name_);
   }
 #ifdef BYTECASK_SQL_TESTING
   if (hook) {
-    bc_ctx_before_commit_for_testing(cx, [cx, hook] { (*hook)(cx); });
+    bc_ctx_before_commit_for_testing(cx.get(), [cx = cx.get(), hook] { (*hook)(cx); });
   } else if (!conflict_every_commit_.load()) {
-    bc_ctx_before_commit_for_testing(cx, {});
+    bc_ctx_before_commit_for_testing(cx.get(), {});
   } else {
-    bc_ctx_before_commit_for_testing(cx, [this] {
+    bc_ctx_before_commit_for_testing(cx.get(), [this] {
       auto cat = live_->current();  // held: the loop reads its tables
       for (const auto& [id, t] : cat->tables()) {
         auto key = table_record_key(id);
@@ -2225,7 +2225,7 @@ auto Database::acquire_context() -> bc_ctx* {
     });
   }
 #endif
-  return cx;
+  return cx.release();
 }
 
 void Database::release_context(bc_ctx* cx) noexcept {

@@ -10,6 +10,7 @@
 
 module;
 
+#include <algorithm>
 #include <cstddef>
 #include <cstdint>
 #include <memory>
@@ -31,6 +32,7 @@ export module bytecask.sql.plpgsql;
 
 export import bytecask.sql.ast;
 import bytecask.sql.json;
+import bytecask.sql.stack;
 
 export namespace bytecask::sql::pl {
 
@@ -218,6 +220,7 @@ private:
   }
 
   auto body(std::span<const Value> stmts) -> Body {
+    ast::check_stack();
     Body out;
     for (const auto& s : stmts) {
       auto [kind, st] = node(s);
@@ -319,9 +322,25 @@ private:
   std::uint32_t found_{0};
 };
 
+// What libpg_query's PL/pgSQL functions take of the stack for one more level
+// of blocks, and the most levels its grammar takes (42601 past them).
+constexpr std::size_t kBlockStack = 160;
+constexpr std::size_t kMostBlocks = 3334;
+
+// How many blocks a procedure's text can hold, so also how deep they can
+// nest: each needs an END. One in a name, a literal or a comment counts too.
+auto blocks_in(std::string_view text) -> std::size_t {
+  std::size_t n = 0;
+  for (std::size_t i = 0; i + 3 <= text.size(); ++i) {
+    if ((text[i] | 0x20) == 'e' && (text[i + 1] | 0x20) == 'n' && (text[i + 2] | 0x20) == 'd') ++n;
+  }
+  return std::min(n, kMostBlocks);
+}
+
 }  // namespace
 
 auto read_body(std::string_view create_procedure, std::size_t nargs, std::int32_t pos) -> Function {
+  if (blocks_in(create_procedure) > stack_left() / kBlockStack) throw ast::too_complex();
   std::string text{create_procedure};
   std::optional<std::string> error;
   std::string tree;

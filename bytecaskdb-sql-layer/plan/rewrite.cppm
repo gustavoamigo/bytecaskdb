@@ -127,6 +127,7 @@ auto comparable(const Expr& a, const Expr& b) -> std::optional<std::pair<std::in
 
 // Folds e bottom up. True if it changed.
 auto fold(Expr& e) -> bool {
+  ast::check_stack();
   auto changed = false;
   for (auto& a : e.args) changed = fold(a) || changed;
   if (e.kind == Kind::Not && (is_bool(e.args[0], true) || is_bool(e.args[0], false))) {
@@ -195,6 +196,8 @@ auto fold(Expr& e) -> bool {
     case Kind::ArrayAny:
     case Kind::ArrayFn:
     case Kind::GroupKey:
+    case Kind::Let:
+    case Kind::Local:
     case Kind::Mod:
     case Kind::Neg:
     case Kind::Abs:

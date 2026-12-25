@@ -75,6 +75,24 @@
     - sql: SELECT NULLIF(1, 'a')
       error: "22P02"
 
+- name: NULLIF and a simple CASE evaluate the value they test once
+  features: [F261-01, F261-03]
+  setup:
+    - CREATE TABLE cd (d INTEGER PRIMARY KEY)
+    - INSERT INTO cd VALUES (0), (1), (2), (3), (4), (5), (6), (7), (8), (9)
+    - CREATE TABLE ce (n INTEGER PRIMARY KEY, other INTEGER, found INTEGER, half INTEGER)
+    - INSERT INTO ce SELECT a.d * 100 + b.d * 10 + c.d, nullif(random(1, 3), 2), CASE random(1, 3) WHEN 1 THEN 1 WHEN 2 THEN 2 WHEN 3 THEN 3 END, coalesce(nullif(random(1, 2), 1), 2) FROM cd a, cd b, cd c
+  steps:
+    - sql: SELECT count(*) FROM ce WHERE other = 2
+      expected: [[0]]
+    - sql: SELECT count(*) FROM ce WHERE found IS NULL
+      expected: [[0]]
+    - sql: SELECT count(*) FROM ce WHERE half = 1
+      expected: [[0]]
+  teardown:
+    - DROP TABLE ce
+    - DROP TABLE cd
+
 - name: CASE over columns, searched and simple
   features: [F261-01, F261-02]
   ordered: true

@@ -76,7 +76,8 @@ bindings (#494) and a header bridge for the plugin, the counterpart of
 
 Its third-party dependencies are fetched at build time, not vendored:
 libpg_query (PostgreSQL licence, with its bundled protobuf-c, MIT/BSD),
-TinyCC (LGPL-2.1) and, for `sql_layer_server`, libuv (MIT). The layer is part
+TinyCC (LGPL-2.1, with the patch in `bytecaskdb-sql-layer/xmake.lua`) and, for
+`sql_layer_server`, libuv (MIT). The layer is part
 of the build only when configured with
 `xmake f --sql_layer=y`, so configuring the engine fetches neither. Its own
 workflow, `.github/workflows/sql-layer.yml`, configures it on and builds and

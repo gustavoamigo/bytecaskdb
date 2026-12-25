@@ -54,6 +54,11 @@ add_requires("libpg_query 6.2.5")
 -- maps the code through a file instead, which works in every mode. That is
 -- chosen here whenever SELinux is enabled on the build machine, as a package
 -- config so that xmake rebuilds the package when that changes.
+--
+-- It also gains tcc_frame_bytes(), which TinyCC lacks: how much stack the
+-- functions it compiled take, which nothing else can tell before one of them
+-- runs (docs/planner_design.md, *Statements too deep for the stack*). The
+-- `frame_bytes` config is there so that a TinyCC built without it is rebuilt.
 local function selinux_enabled()
     return os.exists("/sys/fs/selinux/enforce")
 end
@@ -65,7 +70,30 @@ package("tinycc")
     add_links("tcc")
     add_syslinks("dl", "pthread")
     add_configs("selinux", {description = "Map plan code through a file, for SELinux enforcing.", default = false, type = "boolean"})
+    add_configs("frame_bytes", {description = "Add tcc_frame_bytes().", default = false, type = "boolean"})
     on_install("linux", function (package)
+        -- After a function's epilogue `loc` is the frame's lowest offset from
+        -- its base; 256 covers what a target saves above it.
+        local additions = {
+            {"tcc.h", "    /* benchmark info */\n    int total_idents;",
+             "    unsigned long frame_bytes, largest_frame;\n\n    /* benchmark info */\n    int total_idents;"},
+            {"tccgen.c", "    gfunc_epilog();\n\n    /* end of function */",
+             "    gfunc_epilog();\n    tcc_note_frame(tcc_state, 256 - loc);\n\n    /* end of function */"},
+            {"tccgen.c", "static void gen_function(Sym *sym)\n{",
+             "static void tcc_note_frame(TCCState *s, unsigned long bytes)\n{\n    s->frame_bytes += bytes;\n" ..
+             "    if (bytes > s->largest_frame) s->largest_frame = bytes;\n}\n\nstatic void gen_function(Sym *sym)\n{"},
+            {"libtcc.h", "LIBTCCAPI int tcc_relocate(TCCState *s1);",
+             "LIBTCCAPI int tcc_relocate(TCCState *s1);\n\n" ..
+             "/* bytes of stack the compiled functions take, one call of each; the largest alone in `largest` */\n" ..
+             "LIBTCCAPI unsigned long tcc_frame_bytes(const TCCState *s, unsigned long *largest);"},
+            {"libtcc.c", "LIBTCCAPI int tcc_set_output_type(TCCState *s, int output_type)\n{",
+             "LIBTCCAPI unsigned long tcc_frame_bytes(const TCCState *s, unsigned long *largest)\n{\n    *largest = s->largest_frame;\n" ..
+             "    return s->frame_bytes;\n}\n\nLIBTCCAPI int tcc_set_output_type(TCCState *s, int output_type)\n{"},
+        }
+        for _, add in ipairs(additions) do
+            local _, n = io.replace(add[1], add[2], add[3], {plain = true})
+            assert(n == 1, "tinycc: tcc_frame_bytes no longer applies to " .. add[1])
+        end
         local cc = package:build_getenv("cc") or "cc"
         local args = {"--prefix=" .. package:installdir(), "--cc=" .. cc}
         if package:config("selinux") then table.insert(args, "--with-selinux") end
@@ -74,10 +102,10 @@ package("tinycc")
         os.vrunv("make", {"install"})
     end)
     on_test(function (package)
-        assert(package:has_cfuncs("tcc_new", {includes = "libtcc.h"}))
+        assert(package:has_cfuncs({"tcc_new", "tcc_frame_bytes"}, {includes = "libtcc.h"}))
     end)
 package_end()
-add_requires("tinycc 2026.09.26", {configs = {selinux = selinux_enabled()}})
+add_requires("tinycc 2026.09.26", {configs = {selinux = selinux_enabled(), frame_bytes = true}})
 
 -- libuv: non-blocking event loop for sql_layer_server (docs/session_design.md).
 -- MIT-licensed C; linked only into the server binary.

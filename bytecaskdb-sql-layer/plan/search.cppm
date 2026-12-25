@@ -303,6 +303,8 @@ auto use_of(const Expr& c, const Tables& here, const Tables& other) -> Use {
     case Expr::Kind::ArrayAny:
     case Expr::Kind::ArrayFn:
     case Expr::Kind::GroupKey:
+    case Expr::Kind::Let:
+    case Expr::Kind::Local:
     case Expr::Kind::Mod:
     case Expr::Kind::Neg:
     case Expr::Kind::Abs:
@@ -2413,6 +2415,8 @@ private:
         case Expr::Kind::ArrayAny:
         case Expr::Kind::ArrayFn:
         case Expr::Kind::GroupKey:
+        case Expr::Kind::Let:
+        case Expr::Kind::Local:
         case Expr::Kind::Mod:
         case Expr::Kind::Neg:
         case Expr::Kind::Abs:

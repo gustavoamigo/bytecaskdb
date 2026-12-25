@@ -270,6 +270,8 @@ struct Filter {
     case Expr::Kind::ArrayAny:
     case Expr::Kind::ArrayFn:
     case Expr::Kind::GroupKey:
+    case Expr::Kind::Let:
+    case Expr::Kind::Local:
     case Expr::Kind::Mod:
     case Expr::Kind::Neg:
     case Expr::Kind::Abs:
@@ -315,6 +317,8 @@ struct Filter {
     case Expr::Kind::ArrayAny:
     case Expr::Kind::ArrayFn:
     case Expr::Kind::GroupKey:
+    case Expr::Kind::Let:
+    case Expr::Kind::Local:
     case Expr::Kind::Mod:
     case Expr::Kind::Neg:
     case Expr::Kind::Abs:
@@ -643,6 +647,8 @@ template <typename T>
     case Expr::Kind::Array:
     case Expr::Kind::ArrayAny:
     case Expr::Kind::ArrayFn:
+    case Expr::Kind::Let:
+    case Expr::Kind::Local:
     case Expr::Kind::Mod:
     case Expr::Kind::Neg:
     case Expr::Kind::Abs:
@@ -1036,6 +1042,7 @@ private:
   // A result column's expression: what codegen's eval prints, each operator
   // with its operands.
   void value(const Expr& e) const {
+    ast::check_stack();
     auto operands = [&](std::size_t at_least, std::size_t at_most) {
       if (e.args.size() < at_least || e.args.size() > at_most) broken("an operator of the wrong number of operands");
     };
@@ -1147,6 +1154,18 @@ private:
       case Expr::Kind::InSet: in_set(e); break;
       case Expr::Kind::Aggregate: broken("a result column of an expression codegen does not print");
       case Expr::Kind::GroupKey: broken("a group key outside the rows of its groups");
+      case Expr::Kind::Let:
+        operands(2, 2);
+        if (e.args[1].type != e.type) broken("a Let of another type than its body's");
+        value(e.args[0]);
+        lets_.push_back(e.args[0].type);
+        value(e.args[1]);
+        lets_.pop_back();
+        return;
+      case Expr::Kind::Local:
+        operands(0, 0);
+        if (lets_.empty() || lets_.back() != e.type) broken("a Local outside a Let's body, or of another type than its value");
+        return;
     }
     // A branch is of the expression's type; a numeric may be of a finer scale
     // below it, which eval brings up, never a coarser one, which would lose digits.
@@ -1377,6 +1396,8 @@ private:
       case Expr::Kind::ArrayAny:
       case Expr::Kind::ArrayFn:
       case Expr::Kind::GroupKey:
+      case Expr::Kind::Let:
+      case Expr::Kind::Local:
       case Expr::Kind::Mod:
       case Expr::Kind::Neg:
       case Expr::Kind::Abs:
@@ -2126,6 +2147,7 @@ private:
   mutable std::vector<std::uint32_t> guarded_;
   // The tables of the loops outside the inner side being checked.
   mutable std::vector<std::uint32_t> outer_;
+  mutable std::vector<SqlType> lets_;  // the types of the Lets whose bodies the expression being checked is in
   mutable std::size_t hashes_{0};  // the hash joins of the combination being checked
 };
 

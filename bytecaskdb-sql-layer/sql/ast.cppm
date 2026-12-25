@@ -26,6 +26,7 @@ export module bytecask.sql.ast;
 
 export import bytecask.sql.sqlstate;
 export import bytecask.sql.names;
+import bytecask.sql.stack;
 
 export namespace bytecask::sql::ast {
 
@@ -93,6 +94,15 @@ private:
   bool at_analysis_{false};
   std::shared_ptr<const Notes> notes_;
 };
+
+// PostgreSQL's 54001, for a statement nested too deeply for the stack of the
+// thread it is given on, or too long for it.
+[[nodiscard]] auto too_complex() -> SqlError;
+
+// Throws too_complex when the thread's stack is all but used. Each function
+// that recurses once per level of a statement calls it first, or is called
+// under one that does and uses more of the stack than it.
+void check_stack();
 
 // A statement the layer does not support where it was given, the API's
 // FeatureNotSupported (api/database.cppm): SQLSTATE 0A000. Here, below the
@@ -217,6 +227,7 @@ struct Compare {
 
 // A copy of e, which owns its operands: what BETWEEN and IN repeat.
 [[nodiscard]] auto clone(const Expr& e) -> Expr {
+  check_stack();
   Expr out{e.kind, e.column, e.param, nullptr, nullptr, e.pos};
   if (e.lhs) out.lhs = std::make_unique<Expr>(clone(*e.lhs));
   if (e.rhs) out.rhs = std::make_unique<Expr>(clone(*e.rhs));
@@ -565,6 +576,7 @@ struct SetOperation {
 // A copy of c and of s, which own their operands. A subquery is shared:
 // it is never changed once parsed.
 [[nodiscard]] auto clone(const Compare& c) -> Compare {
+  check_stack();
   Compare out{c.op, clone(c.lhs), clone(c.rhs), c.pos};
   out.on = c.on;
   out.on_from = c.on_from;
@@ -602,6 +614,84 @@ struct SetOperation {
   out.row_key = s.row_key;
   out.set = s.set;  // never changed once parsed: shared
   return out;
+}
+
+// The name of PostgreSQL's function `fn`, as a message and a result column
+// have it.
+[[nodiscard]] constexpr auto function_name(Expr::Fn fn) -> std::string_view {
+  switch (fn) {
+    case Expr::Fn::Count: return "count";
+    case Expr::Fn::Sum: return "sum";
+    case Expr::Fn::Min: return "min";
+    case Expr::Fn::Max: return "max";
+    case Expr::Fn::Avg: return "avg";
+    case Expr::Fn::ArrayAgg: return "array_agg";
+  }
+  std::unreachable();
+}
+
+// The output name PostgreSQL 17 gives an expression (its FigureColname) and
+// how strongly: 2 for a column, a function, COALESCE, NULLIF, a clock or a
+// scalar subquery, named by its own column; 1 for the type of a cast and
+// "case"; 0 for ?column?, an operator's, a constant's or a parameter's. A
+// cast takes its operand's name, and a CASE its ELSE's, when that is a 2.
+// The name is "" where only the catalog has it: (SELECT * …)'s.
+[[nodiscard]] auto figure_colname(const Expr& e) -> std::pair<std::string, int>;
+
+// A select item's output name: its AS name, else figure_colname's.
+[[nodiscard]] auto output_name(const Expr& e) -> std::string {
+  return e.alias.empty() ? figure_colname(e).first : e.alias;
+}
+
+auto figure_colname(const Expr& e) -> std::pair<std::string, int> {
+  check_stack();
+  using K = Expr::Kind;
+  switch (e.kind) {
+    case K::Column: return {e.column, 2};
+    case K::Func:
+      if (e.func == "subscript") return figure_colname(e.args[0]);
+      // An operator's name is of symbols; x op ANY (array) is one too.
+      if (e.func == "any" || e.func == "all" || e.func.find_first_of("abcdefghijklmnopqrstuvwxyz") != 0) break;
+      return {e.func, 2};
+    case K::Coalesce: return {"coalesce", 2};
+    case K::NullIf: return {"nullif", 2};
+    case K::Clock: return {e.column.empty() ? e.func : e.column, 2};
+    case K::Aggregate: return {std::string{function_name(e.fn)}, 2};
+    case K::Case:
+      if (e.rhs) {
+        if (auto r = figure_colname(*e.rhs); r.second > 1) return r;
+      }
+      return {"case", 1};
+    case K::Cast: {
+      if (auto r = figure_colname(*e.rhs); r.second > 1) return r;
+      auto type = std::string_view{e.cast_type};
+      if (type.ends_with("[]")) type.remove_suffix(2);  // an array's is its element's
+      return {std::string{type}, 1};
+    }
+    case K::Subquery: {
+      if (e.exists) return {"exists", 2};
+      const auto* q = e.subquery.get();
+      while (q->set) q = &q->set->left;
+      return {q->targets.empty() || q->targets[0].kind == K::Star ? "" : output_name(q->targets[0]), 2};
+    }
+    case K::Param:
+    case K::Const:
+    case K::Literal:
+    case K::Add:
+    case K::Sub:
+    case K::Mul:
+    case K::Div:
+    case K::Star:
+    case K::Plus:
+    case K::Neg:
+    case K::Compare:
+    case K::IsNull:
+    case K::Not:
+    case K::And:
+    case K::Or:
+    case K::Default: break;
+  }
+  return {"?column?", 0};
 }
 
 // Calls `f` with each Expr and Compare `s` itself is written with, for a
@@ -890,6 +980,16 @@ struct Call {
 namespace bytecask::sql::ast {
 
 SqlError::~SqlError() = default;
+
+auto too_complex() -> SqlError {
+  return SqlError{"stack depth limit exceeded", -1, kStatementTooComplex}.with_notes(
+      "", "Simplify or split the statement: it is nested too deeply, or is too long, for the thread's stack.");
+}
+
+void check_stack() {
+  if (stack_left() == 0) throw too_complex();
+}
+
 FeatureNotSupported::~FeatureNotSupported() = default;
 QualifiedTypeName::~QualifiedTypeName() = default;
 

@@ -79,6 +79,62 @@
   teardown:
     - DROP TABLE oe
 
+- name: ORDER BY the name PostgreSQL gives an item without AS
+  features: [F850, F261-01, F261-02]
+  ordered: true
+  setup:
+    - CREATE TABLE ow (id INTEGER PRIMARY KEY, k INTEGER, s TEXT, count INTEGER)
+    - INSERT INTO ow VALUES (1, 1, 'b', 9)
+    - INSERT INTO ow VALUES (2, 2, 'B', 8)
+    - INSERT INTO ow VALUES (3, 3, 'a', 7)
+    - INSERT INTO ow VALUES (4, 3, 'C', 6)
+    - CREATE TABLE ow1 (k INTEGER PRIMARY KEY)
+    - INSERT INTO ow1 VALUES (5)
+    - CREATE VIEW owv AS SELECT CASE WHEN k = 1 THEN 100 ELSE k END, s FROM ow
+  steps:
+    - sql: SELECT CASE WHEN k = 1 THEN 100 ELSE k END, id FROM ow ORDER BY k, id
+      expected: [[2, 2], [3, 3], [3, 4], [100, 1]]
+    - sql: SELECT id, CASE k WHEN 1 THEN 'z' WHEN 2 THEN NULL ELSE s END FROM ow ORDER BY s
+      expected: [[4, C], [3, a], [1, z], [2, null]]
+    - sql: SELECT CASE WHEN k = 1 THEN 100 ELSE CASE WHEN k = 2 THEN 50 ELSE k END END, id FROM ow ORDER BY k DESC, id
+      expected: [[100, 1], [50, 2], [3, 3], [3, 4]]
+    - sql: SELECT CASE WHEN k = 1 THEN 100 ELSE -k END, id FROM ow ORDER BY k, id
+      expected: [[100, 1], [-2, 2], [-3, 3], [-3, 4]]
+    - sql: SELECT CASE WHEN k = 1 THEN 100 ELSE -k END, id FROM ow ORDER BY "case", id
+      expected: [[-3, 3], [-3, 4], [-2, 2], [100, 1]]
+    - sql: SELECT k, CASE WHEN k = 1 THEN 100 ELSE k END FROM ow ORDER BY k
+      error: "42702"
+    - sql: SELECT DISTINCT CASE WHEN k = 1 THEN 100 ELSE k END FROM ow ORDER BY k
+      expected: [[2], [3], [100]]
+    - sql: SELECT CASE WHEN k = 1 THEN 100 ELSE k END FROM ow UNION ALL SELECT k FROM ow1 ORDER BY k
+      expected: [[2], [3], [3], [5], [100]]
+    - sql: SELECT k FROM owv ORDER BY k
+      expected: [[2], [3], [3], [100]]
+    - sql: SELECT k, count(*) FROM ow GROUP BY k ORDER BY count DESC, k
+      expected: [[3, 2], [1, 1], [2, 1]]
+    - sql: SELECT s, max(k) FROM ow GROUP BY s ORDER BY max, s
+      expected: [[b, 1], [B, 2], [C, 3], [a, 3]]
+    - sql: SELECT upper(s), id FROM ow ORDER BY upper, id
+      expected: [[A, 3], [B, 1], [B, 2], [C, 4]]
+    - sql: SELECT coalesce(NULLIF(k, 3), 0), id FROM ow ORDER BY coalesce, id
+      expected: [[0, 3], [0, 4], [1, 1], [2, 2]]
+    - sql: SELECT nullif(k, 1), id FROM ow ORDER BY nullif, id
+      expected: [[2, 2], [3, 3], [3, 4], [null, 1]]
+    - sql: SELECT (k * 10)::text, id FROM ow ORDER BY text DESC, id
+      expected: [[30, 3], [30, 4], [20, 2], [10, 1]]
+    - sql: SELECT count::text, id FROM ow ORDER BY count
+      expected: [[6, 4], [7, 3], [8, 2], [9, 1]]
+    - sql: SELECT (SELECT k FROM ow1), id FROM ow ORDER BY k, id DESC
+      expected: [[5, 4], [5, 3], [5, 2], [5, 1]]
+    - sql: SELECT k + 1, id FROM ow ORDER BY "?column?" DESC, id
+      expected: [[4, 3], [4, 4], [3, 2], [2, 1]]
+    - sql: SELECT id FROM ow ORDER BY upper
+      error: "42703"
+  teardown:
+    - DROP VIEW owv
+    - DROP TABLE ow1
+    - DROP TABLE ow
+
 - name: ORDER BY an expression of the FROM columns
   features: [E121-03]
   ordered: true

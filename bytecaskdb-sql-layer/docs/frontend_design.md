@@ -301,15 +301,21 @@ kind the transformer doesn't take is refused with its position.
   PostgreSQL (`resolve_aliases`). A table's name that only its alias hides is
   free for one, and the aliases are then kept for the binder, so that the
   qualifier names the join, not the table. A select-list item takes `[AS] name`,
-  which names its output column, as an unaliased column item's name names
-  its own; an unqualified `ORDER BY name` that is such a name orders by that
-  item (PostgreSQL looks at output names first there, at input columns first
+  which names its output column; an item without one has the name
+  PostgreSQL's `FigureColname` gives it (`ast::output_name`): a column's,
+  cast or subscripted too, a function's, `count`, a scalar subquery's own
+  column's, a `CASE`'s from its `ELSE` where that has one of these. An
+  unqualified `ORDER BY name` that is an item's name orders by that item
+  (PostgreSQL looks at output names first there, at input columns first
   in `GROUP BY`: *GROUP BY and HAVING*, below). The parser resolves the
   name to a copy of the item's expression, a column or any other
   (`resolve_output_names`, before positions are resolved, so `ORDER BY 1`
   names item 1 whatever another item is called): the output name hides any
   input column of that name, so `SELECT -a AS a ... ORDER BY a` orders by
-  `-a`. Two items of the name are 42702 unless they are one, as in
+  `-a`, and `SELECT CASE WHEN k = 1 THEN 9 ELSE k END ... ORDER BY k` by the
+  `CASE`. The name of a `(SELECT * …)` item is in the catalog only, so
+  beside one a name that is no other item's is refused (0A000). Two items of
+  the name are 42702 unless they are one, as in
   PostgreSQL: one column named twice, qualified or not, or one expression
   written twice alike (`ast::same_expr`, PostgreSQL's `equal()`). A
   subquery resolves its own aliases; a qualifier in it that names the
@@ -1774,7 +1780,9 @@ until then.
   PostgreSQL's numeric is exact.
 - **`CASE`, `COALESCE` and `NULLIF`** over columns, parameters and
   subqueries. A simple `CASE x WHEN v` is a searched one over `x = v`
-  and `NULLIF(a, b)` is `CASE WHEN a = b THEN NULL ELSE a END`.
+  and `NULLIF(a, b)` is `CASE WHEN a = b THEN NULL ELSE a END`, with `x`
+  and `a` evaluated once a row (`planner_design.md`, *Statements too deep
+  for the stack*).
   - *Conditions.* A `WHEN` is any boolean expression the tree holds
     (`AND`, `OR`, `NOT`, `IS NULL`, a comparison, a subquery's value); one
     that is not `boolean` is 42804; NULL is not true.
@@ -2752,13 +2760,12 @@ keys stay columns, so nothing below the binder changed.
   (PG 17 groups by it and reports 42803 for `a`), never the item `a`. A
   view or derived relation has none.
 - An unaliased item's output name is PG 17's FigureColname
-  (`Binder::figure_colname`): `SELECT count(*) … GROUP BY count` is 42803,
+  (`ast::figure_colname`): `SELECT count(*) … GROUP BY count` is 42803,
   `SELECT upper(b) … GROUP BY upper` 42601 until G1, as PG names them; a
-  scalar subquery item is named by its column. `ORDER BY` matches an `AS`
-  name or the name of an unaliased column, cast or subscripted too
-  (`SELECT s::int … ORDER BY s` orders by the integer, `SELECT a[2] … ORDER
-  BY a` by the element, as PG); a function's or an aggregate's name is not
-  matched (42703, #917).
+  scalar subquery item is named by its column. `ORDER BY` matches the same
+  names (`SELECT s::int … ORDER BY s` orders by the integer, `SELECT a[2] …
+  ORDER BY a` by the element, `SELECT k, count(*) … ORDER BY count` by the
+  count, as PG).
 - Two items of a name, an unqualified column and a qualified one, are one
   item only where PG 17's two references are one column
   (`unqualified_is`, `sql/parser.cppm`): a `USING` column is the merged

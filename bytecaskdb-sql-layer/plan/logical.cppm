@@ -78,7 +78,7 @@ struct KeyOrder {
 // expressions) only.
 struct Expr {
   enum class Kind { Column, Param, Const, Add, Sub, Mul, Div, Compare, Aggregate, And, Or, Not, IsNull, Like, Truth, InSet, Case, Coalesce,
-                    Concat, Substr, Random, Mod, Neg, Abs, TextFn, Extract, Cast, Jsonb, Array, ArrayAny, ArrayFn, GroupKey };
+                    Concat, Substr, Random, Mod, Neg, Abs, TextFn, Extract, Cast, Jsonb, Array, ArrayAny, ArrayFn, GroupKey, Let, Local };
   enum class Fn { Count, Sum, Min, Max, Avg, ArrayAgg };
   // TextFn's function: PostgreSQL's of the same name, over UTF-8 text.
   enum class Text { Upper, Lower, CharLength, OctetLength, Btrim, Ltrim, Rtrim, Position };
@@ -144,7 +144,9 @@ struct Expr {
                                 // text[], `constant` the operator, an ast::ValueCompare, BOOLEAN; ArrayFn:
                                 // the function's arguments in PostgreSQL's order, Join's and Split's
                                 // null_string always given, a NULL one for none;
-                                // GroupKey: none
+                                // GroupKey: none; Let: a value and a body, the expression's own value,
+                                // each Local of which is the value, computed once; Local: none, the
+                                // value of the nearest Let whose body it is in
 
   [[nodiscard]] auto phys() const -> PhysType { return phys_type(type); }
 
@@ -190,6 +192,14 @@ struct Expr {
 [[nodiscard]] auto group_key(std::size_t i, SqlType type) -> Expr {
   auto e = expr(Expr::Kind::GroupKey, type);
   e.constant = static_cast<std::int64_t>(i);
+  return e;
+}
+
+// `body`, whose Locals are `x`, evaluated once however many there are.
+[[nodiscard]] auto let(Expr x, Expr body) -> Expr {
+  auto e = expr(Expr::Kind::Let, body.type);
+  e.args.push_back(std::move(x));
+  e.args.push_back(std::move(body));
   return e;
 }
 

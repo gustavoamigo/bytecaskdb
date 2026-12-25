@@ -1315,7 +1315,8 @@ subquery's value is one, hidden), `Add`, `Sub`, `Mul`, `Div`, `Compare`,
   the sink as any column does.
 - **`CASE` and `COALESCE`.** `Case` holds WHEN, THEN, … and an ELSE if
   there is one; `Coalesce` its arguments. A simple `CASE` and `NULLIF` are
-  built by the binder from `Compare` and `Case`, so `eval` has two cases.
+  built by the binder from `Compare` and `Case`, under a `Let` of the value
+  they test (*Statements too deep for the stack*).
   Each is a result local (`v<i>`, `n<i>`, NULL until a branch gives a value) and each
   branch is evaluated inside an `if`, as `AND` is: a WHEN only while no
   earlier one was true, its THEN only when its WHEN is (a NULL condition is
@@ -2389,6 +2390,63 @@ so past the budget it is 54000, as `CONTRACT.md:311` lists.
   and `->>`, per group and over no rows. `tests/proof/oracle.py` gains the
   cast pairs. The keyless machine draws casts in filters, where both
   sides scan.
+
+## Statements too deep for the stack
+
+The parser, the binder, the search, codegen, TinyCC and libpg_query each
+recurse once per level of a statement, and a plan keeps every value it
+computes in one C frame. So a statement deep or long enough uses up the
+stack of the thread it is given on, whose size is the caller's: 8 MiB for a
+Linux main thread, less where a client sets it.
+
+**It is refused, 54001 `stack depth limit exceeded`**, PostgreSQL's
+SQLSTATE and message, with a HINT of its own (PostgreSQL's names
+`max_stack_depth`, a setting the layer has none of). There is no fixed
+number of levels: the limit is the stack, so a thread with a larger one
+takes a deeper statement. Past some 10,000 levels libpg_query's grammar
+refuses the text first, with PostgreSQL's 42601 `memory exhausted`.
+
+`stack_left()` (`sql/stack.cppm`) says what a thread's stack has left, less
+a reserve for the calls below a check: 512 KiB, as PostgreSQL keeps, or an
+eighth of a stack smaller than 4 MiB. On a stack that is not the
+thread's own, a coroutine's, it cannot tell and says there is no limit.
+Four kinds of code use the stack, and each has its check:
+
+- **The layer's own walks.** `ast::check_stack()` throws when nothing is
+  left. A function that recurses once per level calls it first, or is only
+  reached from one that does and has the larger frame. A new walk does the
+  same.
+- **libpg_query and protobuf-c**, which write and read the parse tree by
+  recursion that checks no limit. The nesting is counted before each is
+  called: `nodes_nested` (`sql/parser.cppm`) gives the most the text's
+  tokens can make, `messages_nested` what the packed tree has, and
+  `blocks_in` (`sql/plpgsql.cppm`) the most blocks a procedure's body can
+  hold. Each count times the stack one level takes, measured and rounded
+  up, must fit.
+- **TinyCC's parser**, which recurses per bracket of the plan's text.
+  `TccPlan::build` counts the brackets first.
+- **The plan's frame**, which grows with the statement's length, not its
+  depth: 48 bytes for each row of `VALUES`, so an `INSERT` of 200,000 rows
+  takes 9.6 MB. TinyCC does not say what a function takes, so
+  its package is built with one function more, `tcc_frame_bytes()`
+  (`xmake.lua` has the patch, and the package's build fails if the patch no
+  longer applies). `TccPlan::fn()` compares that with the stack of the
+  thread about to call the plan: a cached plan may run on another thread
+  than the one that compiled it.
+
+The tests (`tests/stack_depth_test.cpp`) run each recursive shape of
+statement on small stacks at depths around the one where it stops running.
+A walk without its check kills the test binary.
+
+**A value tested several times is computed once.** `NULLIF(x, y)` reads `x`
+in its comparison and as its result, and `CASE x WHEN …` once per `WHEN`.
+PostgreSQL evaluates `x` once. The logical tree has `Let`, a value and a
+body, and `Local`, the value of the nearest `Let` around it: the binder
+binds `x` once and builds `Let(x, CASE WHEN Local = y THEN NULL ELSE Local
+END)`. Codegen holds the value in a C local. So `NULLIF(random(1, 3), 2)`
+is never 2, and nested `NULLIF`s take work in proportion to their depth,
+not 2 to its power. A tested column, parameter or constant needs no `Let`:
+reading it again gives the same value.
 
 ## Memory
 
