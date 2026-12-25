@@ -25,6 +25,7 @@ The layer is close to this already:
 
 | On one node | On a cluster |
 |---|---|
+| SERIALIZABLE is available. | It is refused, 0A000. The level is snapshot isolation (*Isolation on a cluster*). |
 | A conflict is a concurrent commit on the same key. | The same, more often: a node can be behind, and an insert may be refused because the leader no longer remembers old deletes (`TooOld`). Both are 40001. |
 | 08007 needs a failing disk. | Also when the leader dies, or stays out of reach, with a commit in flight. |
 | A commit can skip its `fdatasync` (`SyncMode`). | Every commit is synced on the leader and on its own node. `open` refuses the other modes. |
@@ -72,9 +73,9 @@ comes from the reply:
 
 - **A refusal is classified from the local copy.** `conflict_or_duplicate`, and
   `head_version` for a transaction with DDL, read the local engine to tell 23505
-  from 40001; `written_changed` reads it to choose SERIALIZABLE's message. The
-  node waits for the leader's position before it reports a refusal, so the local
-  engine holds the commit that won. If the wait ran out, the answer is 40001.
+  from 40001. The node waits for the leader's position before it reports a
+  refusal, so the local engine holds the commit that won. If the wait ran out,
+  the answer is 40001.
 - **A conflict of an autocommit DDL is 40001.** Today a DDL that conflicts on
   every attempt throws a `std::runtime_error`, XX000. On one node only a write
   that raced a backfill can cause it. On a cluster any other node's DDL can.
@@ -175,34 +176,23 @@ A stored counter was rejected again, for the reasons in `catalog_design.md`
 (*Tables without a primary key*), and one more: reserving ids would be a commit
 to the leader in the middle of a statement.
 
-## SERIALIZABLE on a node that does not lead
+## Isolation on a cluster
 
-Not decided: see *Open questions*. This section describes how it would work.
+**A cluster supports snapshot isolation**, the layer's default level, on every
+node. A transaction reads one snapshot of its node. Its commit is refused with
+40001 if another transaction, on any node, changed a row it writes since that
+snapshot. The snapshot may be older than the latest commit on another node. As
+on one database, write skew is possible, and `SELECT … FOR UPDATE` prevents it
+for the rows it reads.
 
-It is this layer's level, not the engine's. The engine has no serializable mode,
-and neither does the package. This layer records what a transaction read and puts
-it in the plan as guards. The leader checks them as it checks any guard, without
-knowing the level. So nothing is added to the engine or the package for it.
+**SERIALIZABLE is not supported.** It is refused on every node, the leader
+included, so that a client gets the same answer wherever it connects: 0A000,
+with the hint to use REPEATABLE READ. It needs a design of its own. That design
+must at least cover a transaction that only reads: its node can be behind, so it
+can miss a commit that has already returned, which SERIALIZABLE forbids and no
+check at the leader catches.
 
-Today the layer refuses it on a follower with 0A000 (`transaction_design.md`,
-*Followers*; owner's decision of 2026-11-20), because a follower's snapshot may
-miss a commit that has already returned. A `Node` could remove the reason. Every
-execution at that level would call `catch_up()` just before its snapshot is
-pinned, and be refused as one with no leader to reach when the call fails. Then:
-
-- a transaction that writes is checked at the leader on everything it read, as
-  on one node;
-- one that does not write holds a snapshot with every commit that returned before
-  it began, which is what the strict promise needs. Readers still never fail for
-  what they read.
-
-An autocommit statement pins at its first attempt. A transaction pins at its first
-statement, which over the wire can be a `Parse`: a call made at `Execute` would
-come after the snapshot is fixed.
-
-The cost is a round trip and an ingest at the start of each such transaction,
-and none can run without a leader. A database opened on its own engine in
-follower mode, with no `Node`, keeps the 0A000: it has nothing to catch up with.
+A database opened without a cluster keeps SERIALIZABLE as it is today.
 
 ## Contract rows this changes
 
@@ -214,8 +204,7 @@ Each is named in the pull request that builds it:
   has not yet received the commit that took it.
 - **FOR UPDATE on a follower fails at commit.** Narrowed to a follower that cannot
   commit.
-- **SERIALIZABLE on a follower is 0A000.** Unchanged, unless the open question is
-  answered with yes. Then narrowed to a follower opened without a node.
+- **SERIALIZABLE is 0A000 on a follower.** Widened to every node of a cluster.
 - **`SyncMode`.** On a node, only `AtEveryCommit`.
 - **The 1 GiB batch limit** of a statement's writes, a backfill and
   `CREATE TABLE AS`. Narrowed on a node to the largest plan it takes. An
@@ -244,13 +233,6 @@ Two and three databases in one process, over the package's in-process transport:
 - two statements that load another node's catalog version at once, one of them in
   a transaction that then runs DDL;
 - `close()` during a commit that is waiting;
+- SERIALIZABLE is refused on every node, at each place that can ask for it;
 - the SQL isolation check (`scripts/sql_isolation_check.py`) with clients on
-  every node.
-
-## Open questions
-
-- **SERIALIZABLE on a node that does not lead.** Keep today's 0A000, so that a
-  client that needs the level connects to a leader that runs SQL? Or allow it on
-  every node as described above, for one round trip to the leader at the start of
-  each such transaction? Allowing it is recommended. If it is allowed, a test
-  reads on one node after a commit on another returned, and must see it.
+  every node, for snapshot isolation.

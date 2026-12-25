@@ -43,6 +43,17 @@ What it does not hide:
   (*Replacing the leader by hand*). Automatic failover is a separate design
   (*What automatic failover must do*).
 
+## Isolation across nodes
+
+A plan built from a snapshot gives **snapshot isolation** across the cluster: its
+reads are one consistent state, and it is refused if a key it writes has changed
+since. Guards work as they do on one node: a plan can also be refused if
+something it only read has changed.
+
+**Serializable transactions are not part of this design.** They need one of
+their own. Guards alone do not give them, because a transaction that only reads
+sends nothing to the leader, and its node may be behind.
+
 ## What scales with nodes, and what does not
 
 Reads and the work of building plans scale: both run on the local copy.
@@ -81,9 +92,7 @@ Rules that keep the package generic:
 - **It calls nothing back.** An application that must react to changes waits on
   `durable_sequence()` and reads `changes_since`, or keeps a version key in its
   own data and reads it from the same snapshot, which cannot be out of step.
-- **It has no words for tables, rows, statements or isolation levels.** Like the
-  engine, it has no serializable mode: a plan is checked for the guards it
-  carries, and an application that wants more isolation adds more guards. The
+- **It has no words for tables, rows, statements or isolation levels.** The
   first program built on it is a plain key-value one.
 
 ## The public interface
@@ -512,11 +521,11 @@ The first tests need no network: several nodes in one process, over a
   only on the leader, and it is built on the engine's module, whose types a
   `Node` does not take. A program on `bytecask.hpp` writes the same history
   format, with clients that write on every node through `commit()`, and
-  `scripts/run_isolation_check.py` checks both. Transactions that wrote and
-  guarded all they read must be strict serializable together, and the whole
-  history serializable. The range workload, which refuses followers today, runs
-  with them, since deletes and range guards are what a read point checks
-  differently.
+  `scripts/run_isolation_check.py` checks both. The whole history must be
+  snapshot isolation. Plans that guard all they read are checked for write skew
+  too, which shows that guards survive the crossing. The range workload, which
+  refuses followers today, runs with them, since deletes and range guards are
+  what a read point checks differently.
 - **Outcomes.** Under lost replies, leader restarts and a small
   `max_delete_log_bytes`: a `NotApplied`, `Conflict` or `TooOld` plan never
   appears; a `Committed` one always does; after `Unknown`, what `catch_up()`
