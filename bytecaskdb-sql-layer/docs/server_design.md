@@ -487,7 +487,8 @@ exposes as calls, not as statements.
 
 ### Run-time parameters
 
-The session keeps six of PostgreSQL's parameters, as PostgreSQL 17 does
+The session keeps `session_replication_role` (below) and six more of
+PostgreSQL's parameters, as PostgreSQL 17 does
 (`transaction_design.md`, *Choosing the level*): `transaction_isolation`,
 `transaction_read_only` and `transaction_deferrable`, the open block's
 modes, and `default_transaction_isolation`, `default_transaction_read_only`
@@ -537,7 +538,7 @@ column by its lower-case name.
   off, so no foreign key is checked and no `CASCADE` runs, as PostgreSQL
   skips its key triggers (`foreign_keys_design.md`). PostgreSQL lets only
   a superuser set it; every session here is the superuser (#653).
-- **`SHOW`** of the six returns one text row named by the parameter, the
+- **`SHOW`** of the seven returns one text row named by the parameter, the
   tag `SHOW`; over the extended protocol `Describe` gives its
   `RowDescription`. In a block the three modes are the block's; outside one,
   the defaults. `SHOW client_encoding` returns the session's encoding.

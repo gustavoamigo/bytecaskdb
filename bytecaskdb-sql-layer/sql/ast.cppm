@@ -330,6 +330,7 @@ struct ColumnDefAst {
   std::string default_cast;
   std::vector<std::int32_t> default_cast_typmods;
   std::string default_cast_schema;
+  std::string pk_name{};  // its PRIMARY KEY's, "" if unnamed
 };
 
 // A type qualified by a user schema, raised where the type is read and
@@ -373,6 +374,7 @@ struct CreateTable {
   // IF NOT EXISTS only: why the definition is refused, raised when no
   // relation has the name (the definition is then not read).
   std::optional<SqlError> refusal;
+  std::string pk_name{};  // a table-level PRIMARY KEY's, "" if unnamed
 };
 
 struct IndexColumnAst {

@@ -3211,28 +3211,10 @@ auto references_type(SqlType fk, SqlType key) -> bool {
   return fk.kind == key.kind;
 }
 
-// Whether the runtime may compare a child value with a parent key value by
-// their key encodings, the parent key's part encoding both
-// (docs/foreign_keys_design.md, *Differences from PostgreSQL*): integers of
-// any width, a value past a narrower part's range matching nothing; TEXT,
-// VARCHAR and NAME, and a CHAR, kept without its trailing spaces, under one
-// of them; the two timestamps, both UTC microseconds here; else one type, a
-// DECIMAL of one scale, an enum of one type.
-auto encodings_compare(SqlType fk, SqlType key) -> bool {
-  if (is_integer(fk) && is_integer(key)) return true;
-  if (is_string(key)) return is_string(fk) || fk.kind == SqlKind::Char;
-  auto timestamp = [](SqlType t) { return t.kind == SqlKind::Timestamp || t.kind == SqlKind::TimestampTz; };
-  if (timestamp(fk) && timestamp(key)) return true;
-  if (fk.kind != key.kind) return false;
-  if (fk.kind == SqlKind::Decimal) return fk.scale == key.scale;
-  if (fk.kind == SqlKind::Enum) return fk.length == key.length;
-  return true;
-}
-
 // PostgreSQL's checks of a FOREIGN KEY when it is created: its columns,
 // those it references, and a primary key or unique index of exactly those
 // columns, in any order, of types an equality compares; then the layer's
-// own, types whose values it compares (encodings_compare).
+// own, types whose values it compares (fk_encodings_compare).
 void check_foreign_key(const CreateTableDdl& t, const ast::ForeignKeyAst& f, const ReferencedKeys& ref) {
   auto type_of = [&](const auto& cols, const std::string& name) -> std::optional<SqlType> {
     for (const auto& [n, ty] : cols) {
@@ -3291,7 +3273,7 @@ void check_foreign_key(const CreateTableDdl& t, const ast::ForeignKeyAst& f, con
   for (std::size_t i = 0; i < refs.size(); ++i) {
     auto fk = *type_of(own, f.columns[i]);
     auto key = *type_of(ref.columns, refs[i]);
-    if (!encodings_compare(fk, key)) {
+    if (!fk_encodings_compare(fk, key)) {
       throw SqlError{"a foreign key from type " + sql_type_name(fk) + " to type " + sql_type_name(key) + " is not supported yet",
                      f.pos, kFeatureNotSupported};
     }
@@ -9650,9 +9632,11 @@ auto bind_statement(const ast::Statement& stmt, const Catalog& cat, std::span<co
           }
           if (s.refusal) throw *s.refusal;
           CreateTableDdl out{name, {}, s.pk, {}, {}, s.if_not_exists};
+          out.pk_name = s.pk_name;
           for (const auto& c : s.columns) {
             out.columns.push_back(column_spec(c));
             if (c.primary_key) out.pk.push_back(c.name);
+            if (!c.pk_name.empty()) out.pk_name = c.pk_name;
           }
           for (const auto& u : s.unique) out.unique.push_back({u.name, u.columns});
           if (!s.checks.empty()) {

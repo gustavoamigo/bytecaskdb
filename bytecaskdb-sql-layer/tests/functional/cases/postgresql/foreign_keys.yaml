@@ -411,3 +411,125 @@
   teardown:
     - DROP TABLE fk_c
     - DROP TABLE fk_p
+
+- name: a key naming one child column twice, with an index on that column
+  features: [E141-04]
+  setup:
+    - CREATE TABLE fk_p (x INTEGER, y INTEGER, PRIMARY KEY (x, y))
+    - CREATE TABLE fk_c (a INTEGER, b INTEGER, FOREIGN KEY (a, a) REFERENCES fk_p (x, y))
+    - CREATE INDEX fk_c_a ON fk_c (a)
+    - CREATE INDEX fk_c_ab ON fk_c (a, b)
+    - INSERT INTO fk_p VALUES (1, 1), (1, 2), (2, 2)
+    - INSERT INTO fk_c VALUES (1, 2)
+  steps:
+    - sql: DELETE FROM fk_p WHERE x = 1 AND y = 2
+      rowcount: 1
+    - sql: DELETE FROM fk_p WHERE x = 1 AND y = 1
+      error: "23503"
+    - sql: DELETE FROM fk_p WHERE x = 2
+      rowcount: 1
+    - sql: SELECT x, y FROM fk_p
+      expected: [[1, 1]]
+  teardown:
+    - DROP TABLE fk_c
+    - DROP TABLE fk_p
+
+- name: with no child index a NO ACTION key is not checked after a later CASCADE took its child
+  features: [E141-04]
+  setup:
+    - CREATE TABLE fk_p (id INTEGER PRIMARY KEY)
+    - CREATE TABLE fk_c (id INTEGER PRIMARY KEY, b INTEGER REFERENCES fk_p ON DELETE CASCADE, a INTEGER REFERENCES fk_p)
+    - INSERT INTO fk_p VALUES (1), (2)
+    - INSERT INTO fk_c VALUES (1, 2, 1)
+  steps:
+    - sql: DELETE FROM fk_p
+      error: "23503"
+    - sql: SELECT id, b, a FROM fk_c
+      expected: [[1, 2, 1]]
+    - sql: SELECT id FROM fk_p ORDER BY id
+      expected: [[1], [2]]
+  teardown:
+    - DROP TABLE fk_c
+    - DROP TABLE fk_p
+
+- name: with no child index a CASCADE takes a child before a later parent's NO ACTION key is checked
+  features: [E141-04]
+  setup:
+    - CREATE TABLE fk_p (id INTEGER PRIMARY KEY)
+    - CREATE TABLE fk_c (id INTEGER PRIMARY KEY, a INTEGER REFERENCES fk_p, b INTEGER REFERENCES fk_p ON DELETE CASCADE)
+    - INSERT INTO fk_p VALUES (1), (2)
+    - INSERT INTO fk_c VALUES (1, 2, 1)
+  steps:
+    - sql: DELETE FROM fk_p
+      rowcount: 2
+    - sql: SELECT id, a, b FROM fk_c
+      expected: []
+  teardown:
+    - DROP TABLE fk_c
+    - DROP TABLE fk_p
+
+- name: a constraint name is taken by its own table's constraints only
+  features: [E141-04]
+  setup:
+    - CREATE TABLE fk_p (id INTEGER PRIMARY KEY)
+    - CREATE TABLE fk_c (id INTEGER PRIMARY KEY, x INTEGER, CONSTRAINT fk_user FOREIGN KEY (x) REFERENCES fk_p)
+  steps:
+    - sql: CREATE TABLE fk_d (id INTEGER PRIMARY KEY, x INTEGER, CONSTRAINT fk_user FOREIGN KEY (x) REFERENCES fk_p)
+    - sql: CREATE TABLE fk_e (x INTEGER, CONSTRAINT n FOREIGN KEY (x) REFERENCES fk_p, CONSTRAINT n FOREIGN KEY (x) REFERENCES fk_p)
+      error: "42710"
+    - sql: CREATE TABLE fk_e (x INTEGER, CONSTRAINT n UNIQUE (x), CONSTRAINT n FOREIGN KEY (x) REFERENCES fk_p)
+      error: "42710"
+    - sql: CREATE TABLE fk_e (x INTEGER, CONSTRAINT n PRIMARY KEY (x), CONSTRAINT n FOREIGN KEY (x) REFERENCES fk_p)
+      error: "42710"
+    - sql: CREATE TABLE fk_e (x INTEGER PRIMARY KEY, CONSTRAINT fk_e_pkey FOREIGN KEY (x) REFERENCES fk_p)
+      error: "42710"
+  teardown:
+    - DROP TABLE fk_d
+    - DROP TABLE fk_c
+    - DROP TABLE fk_p
+
+- name: a composite key with a NULL part references nothing, whatever its other parts
+  features: [E141-04]
+  setup:
+    - CREATE TABLE fk_p (a SMALLINT, b INTEGER, PRIMARY KEY (a, b))
+    - CREATE TABLE fk_c (id INTEGER PRIMARY KEY, a BIGINT, b INTEGER, FOREIGN KEY (a, b) REFERENCES fk_p)
+  steps:
+    - sql: INSERT INTO fk_c VALUES (1, 100000, NULL)
+      rowcount: 1
+    - sql: INSERT INTO fk_c VALUES (2, 100000, 1)
+      error: "23503"
+  teardown:
+    - DROP TABLE fk_c
+    - DROP TABLE fk_p
+
+- name: an orphan loaded under replica, too wide for its parent's key, can change its other columns
+  features: [pg:session-replication-role]
+  setup:
+    - CREATE TABLE fk_p (id SMALLINT PRIMARY KEY)
+    - CREATE TABLE fk_c (id INTEGER PRIMARY KEY, pid BIGINT REFERENCES fk_p, v INTEGER)
+    - SET session_replication_role = replica
+    - INSERT INTO fk_c VALUES (1, 100000, 0)
+    - SET session_replication_role = origin
+  steps:
+    - sql: UPDATE fk_c SET v = 1
+      rowcount: 1
+    - sql: UPDATE fk_c SET pid = 100001
+      error: "23503"
+  teardown:
+    - DROP TABLE fk_c
+    - DROP TABLE fk_p
+
+- name: DROP of a referenced table an open cursor reads is refused for the key
+  features: [E141-04]
+  setup:
+    - CREATE TABLE fk_p (id INTEGER PRIMARY KEY)
+    - CREATE TABLE fk_c (id INTEGER PRIMARY KEY, pid INTEGER REFERENCES fk_p)
+  steps:
+    - sql: BEGIN
+    - sql: DECLARE cur CURSOR FOR SELECT id FROM fk_p
+    - sql: DROP TABLE fk_p
+      error: "2BP01"
+    - sql: ROLLBACK
+  teardown:
+    - DROP TABLE fk_c
+    - DROP TABLE fk_p

@@ -111,9 +111,14 @@ build, whose row and key formats this build does not read"), so a database
 from before #780 does not open and none of its rows or keys is decoded as
 format 7's. There is no migration: such a database is reloaded.
 
+**A table's foreign keys** trail its record, after the schema of format 8,
+only where it has some (`foreign_keys_design.md`, *The catalog record*); a
+build from before them refuses such a record (trailing bytes).
+
 **A record that does not parse is refused at load**, with the table's id:
 a truncated field, a type kind or tag outside its set, a physical type that
-disagrees with the SQL type, a key or index column that is not a column of
+disagrees with the SQL type, a foreign key whose parent key does not exist,
+a key or index column that is not a column of
 the table or appears twice, a layout that fails the row format's invariants, trailing bytes
 after the last field, a hidden column that is not the whole primary key, a
 BIGINT, nameless and without a default, or that an index names, or a second

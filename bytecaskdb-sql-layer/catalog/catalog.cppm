@@ -485,7 +485,8 @@ struct Table {
 // *The catalog record*): the child's id when its primary key's leading parts
 // are the key's child columns, in any order, else the id of an index of
 // every row and of plain columns whose leading parts are, else 0, and the
-// child table is scanned. Chosen when the catalog version is built.
+// child table is scanned: always for a key that names a child column twice.
+// Chosen when the catalog version is built.
 struct ForeignKeyLink {
   const Table* child;
   const ForeignKey* fk;
@@ -676,6 +677,20 @@ struct UniqueSpec {
   std::vector<std::string> columns;
 };
 
+// A FOREIGN KEY of CREATE TABLE: its name, "" for one the catalog chooses as
+// PostgreSQL does, its columns, the parent table and the columns it
+// references, none for the parent's primary key. The binder has checked
+// the columns, their types and that the parent has such a key; a parent
+// that is the table being created is named by the table's own name.
+struct ForeignKeySpec {
+  std::string name;
+  std::vector<std::string> columns;
+  QualifiedName parent;
+  std::vector<std::string> ref_columns;
+  FkAction on_delete{FkAction::NoAction};
+  FkAction on_update{FkAction::NoAction};
+};
+
 // The stage-1 DDL statements, as values: what LiveCatalog prepares.
 // A CREATE TABLE with no primary key gets a hidden row id as its key; its
 // UNIQUE constraints are unique indexes created with it, in its batch.
@@ -694,19 +709,6 @@ struct CheckSpec {
 // column's physical type and within its SQL type. Only for a table with no
 // primary key: they are written in the table's batch under row ids 1..n,
 // as a backfill, within its limit.
-// A FOREIGN KEY of CREATE TABLE: its name, "" for one the catalog chooses as
-// PostgreSQL does, its columns, the parent table and the columns it
-// references, none for the parent's primary key. The binder has checked
-// the columns, their types and that the parent has such a key; a parent
-// that is the table being created is named by the table's own name.
-struct ForeignKeySpec {
-  std::string name;
-  std::vector<std::string> columns;
-  QualifiedName parent;
-  std::vector<std::string> ref_columns;
-  FkAction on_delete{FkAction::NoAction};
-  FkAction on_update{FkAction::NoAction};
-};
 struct CreateTableDdl {
   QualifiedName name;
   std::vector<ColumnSpec> columns;
@@ -716,6 +718,7 @@ struct CreateTableDdl {
   bool if_not_exists{false};
   std::vector<std::vector<Datum>> rows;
   std::vector<ForeignKeySpec> foreign_keys;
+  std::string pk_name{};  // PRIMARY KEY's, "" for the default: a name no other constraint of it takes
 };
 struct CreateIndexDdl {
   std::string name;
@@ -1238,7 +1241,8 @@ inline constexpr std::uint32_t kInformationSchemaColumns = Table::kSystemBase + 
 // row with a NULL in the key's columns, which references nothing and is
 // referenced by nothing; nothing, for a value the target key's part is too
 // narrow to hold (an INTEGER key and a BIGINT value past it), which no row
-// of the target can hold; or a row that does not parse.
+// of the target can hold, with bytes in `out` that differ where the values
+// do; or a row that does not parse.
 enum class KeyState : std::uint8_t { Value, Null, NoFit, Malformed };
 
 // A foreign key's parent key (docs/foreign_keys_design.md, *Who checks, and
@@ -1249,6 +1253,14 @@ enum class KeyState : std::uint8_t { Value, Null, NoFit, Malformed };
                                  Bytes& out) -> KeyState;
 [[nodiscard]] auto fk_key_of_parent(const Catalog& cat, const Table& parent, const ForeignKey& fk, BytesView parent_row,
                                     Bytes& out) -> KeyState;
+// Whether the runtime may compare a child value with a parent key value by
+// their key encodings, the parent key's part encoding both
+// (docs/foreign_keys_design.md, *The catalog record*): integers of any
+// width, a value past a narrower part's range matching nothing; TEXT,
+// VARCHAR and NAME under one of them; the two timestamps, both UTC
+// microseconds here; else one type, a DECIMAL of one scale, an enum of one
+// type.
+[[nodiscard]] auto fk_encodings_compare(SqlType fk, SqlType key) -> bool;
 // The prefix of the child key (link.child_key, not 0) every child of a
 // parent row has: its first parts, each the referenced parent column's value.
 [[nodiscard]] auto fk_child_prefix(const Catalog& cat, const ForeignKeyLink& link, const Table& parent,
@@ -3171,7 +3183,7 @@ void Catalog::rebuild_lookups() {
       auto serves = [&](std::uint32_t key) {
         const auto& k = key_layouts_.at(key);
         auto n = k.index == nullptr ? k.table->pk_col_ids.size() : k.index_parts;
-        if (n < own.size()) return false;
+        if (n < own.size() || own.size() != fk.columns.size()) return false;
         std::set<std::uint32_t> lead;
         for (std::size_t i = 0; i < own.size(); ++i) lead.insert(key_column(k, i));
         return lead == own;
@@ -3651,7 +3663,7 @@ auto Catalog::next_version(const Ddl& ddl, const RowSource& rows, std::vector<Dd
     std::string detail;
     for (const auto& link : referencing(parent.id)) {
       if (index ? link.fk->key != *index : link.child == &parent) continue;
-      detail += (detail.empty() ? "" : "\n") + std::string{"constraint "} + quoted_ident(link.fk->name) + " on table " +
+      detail += (detail.empty() ? "" : "\n") + std::string{"constraint "} + link.fk->name + " on table " +  // unquoted, as PostgreSQL 17
                 described_table(*link.child) + " depends on " + what;
     }
     if (detail.empty()) return;
@@ -3661,19 +3673,26 @@ auto Catalog::next_version(const Ddl& ddl, const RowSource& rows, std::vector<Dd
   // The FOREIGN KEYs of a CREATE TABLE, on `t`, whose id and unique indexes
   // are set (docs/foreign_keys_design.md, *DDL*): each parent and parent key
   // resolved in this version, which a DDL since the binder may have changed,
-  // and each named as written or as PostgreSQL's ChooseConstraintName names
-  // it, table_columns_fkey, then fkey1, fkey2… where a constraint of the
-  // table, or a foreign key of the schema, has the name.
+  // and each named as written, a name no other constraint of the table has,
+  // or as PostgreSQL's ChooseConstraintName names it, table_columns_fkey,
+  // then fkey1, fkey2… where a constraint of the table, or a foreign key or
+  // CHECK of the schema, has the name. Each other table referenced has its
+  // record written again, as it is: a transaction that deleted a parent row
+  // knowing no key that references it then conflicts at its commit.
   auto add_foreign_keys = [&](const CreateTableDdl& ct, Table& t) {
-    auto taken = [&](const std::string& n) {
-      if (std::ranges::contains(t.checks, n, &CheckConstraint::name) ||
-          std::ranges::contains(t.foreign_keys, n, &ForeignKey::name)) {
-        return true;
-      }
-      return std::ranges::any_of(tables_, [&](const auto& e) {
-        return e.second.schema == t.schema && std::ranges::contains(e.second.foreign_keys, n, &ForeignKey::name);
-      });
+    auto has = [](const Table& of, const std::string& n) {
+      return std::ranges::contains(of.checks, n, &CheckConstraint::name) ||
+             std::ranges::contains(of.foreign_keys, n, &ForeignKey::name);
     };
+    // The table's own: its indexes are its UNIQUE constraints'.
+    auto own = [&](const std::string& n) {
+      return has(t, n) || std::ranges::contains(t.indexes, n, &Index::name) ||
+             (!ct.pk.empty() && n == (ct.pk_name.empty() ? t.name + "_pkey" : ct.pk_name));
+    };
+    auto taken = [&](const std::string& n) {
+      return own(n) || std::ranges::any_of(tables_, [&](const auto& e) { return e.second.schema == t.schema && has(e.second, n); });
+    };
+    std::set<std::uint32_t> parents;
     for (const auto& spec : ct.foreign_keys) {
       const auto* parent = spec.parent == ct.name ? &t : &find_table(spec.parent);
       ForeignKey fk;
@@ -3719,8 +3738,16 @@ auto Catalog::next_version(const Ddl& ddl, const RowSource& rows, std::vector<Dd
         throw DdlRefused("there is no unique constraint matching given keys for referenced table \"" + parent->name + "\"",
                          kInvalidForeignKey);
       }
+      for (std::size_t i = 0; i < fk.columns.size(); ++i) {
+        // The binder checked the types: a parent dropped and created again
+        // since is a conflict with that DDL.
+        if (!fk_encodings_compare(t.column(fk.columns[i])->sql, parent->column(fk.ref_columns[i])->sql)) throw DdlInProgress{};
+      }
+      if (parent != &t && parents.insert(parent->id).second) {
+        put_op(ops, DdlOp::Kind::Put, table_record_key(parent->id), serialize_table(*parent));
+      }
       if (!spec.name.empty()) {
-        if (taken(spec.name)) {
+        if (own(spec.name)) {
           throw DdlRefused("constraint \"" + spec.name + "\" for relation \"" + t.name + "\" already exists", kDuplicateObject);
         }
         fk.name = spec.name;
@@ -4782,6 +4809,7 @@ namespace {
 auto put_key_from(const KeyLayout& kl, std::size_t n, const std::vector<std::uint32_t>& to,
                   const std::vector<std::uint32_t>& from, const Table& src, BytesView row, Bytes& out) -> KeyState {
   key_put_prefix(out, kl.ns, kl.index == nullptr ? kl.table->id : kl.index->id);
+  auto fits = true;
   for (std::size_t i = 0; i < n; ++i) {
     const auto at = std::ranges::find(to, key_column(kl, i));
     if (at == to.end()) throw std::logic_error("a foreign key's key part is none of its columns");
@@ -4796,7 +4824,13 @@ auto put_key_from(const KeyLayout& kl, std::size_t n, const std::vector<std::uin
     const auto part = kl.parts[i];
     switch (slot->type) {
       case PhysType::I64:
-        if (!key_put_i64(out, v.i64(), part)) return KeyState::NoFit;
+        if (!key_put_i64(out, v.i64(), part)) {
+          // A later part may still be NULL, which references nothing.
+          fits = false;
+          const auto wide = static_cast<std::uint64_t>(v.i64());
+          out.push_back(static_cast<std::byte>(i));
+          for (auto shift = 56; shift >= 0; shift -= 8) out.push_back(static_cast<std::byte>(wide >> shift));
+        }
         break;
       case PhysType::F64: key_put_f64(out, v.f64(), part); break;
       case PhysType::Bool: key_put_bool(out, v.boolean(), part); break;
@@ -4805,7 +4839,7 @@ auto put_key_from(const KeyLayout& kl, std::size_t n, const std::vector<std::uin
       case PhysType::Jsonb: return KeyState::Malformed;  // never a key's
     }
   }
-  return KeyState::Value;
+  return fits ? KeyState::Value : KeyState::NoFit;
 }
 
 auto layout_of(const Catalog& cat, std::uint32_t id) -> const KeyLayout& {
@@ -4815,6 +4849,18 @@ auto layout_of(const Catalog& cat, std::uint32_t id) -> const KeyLayout& {
 }
 
 }  // namespace
+
+auto fk_encodings_compare(SqlType fk, SqlType key) -> bool {
+  auto integer = [](SqlType t) { return t.kind == SqlKind::SmallInt || t.kind == SqlKind::Integer || t.kind == SqlKind::BigInt; };
+  auto string = [](SqlType t) { return t.kind == SqlKind::Text || t.kind == SqlKind::Varchar || t.kind == SqlKind::Name; };
+  auto timestamp = [](SqlType t) { return t.kind == SqlKind::Timestamp || t.kind == SqlKind::TimestampTz; };
+  if ((integer(fk) && integer(key)) || (string(fk) && string(key))) return true;
+  if (timestamp(fk) && timestamp(key)) return true;
+  if (fk.kind != key.kind) return false;
+  if (fk.kind == SqlKind::Decimal) return fk.scale == key.scale;
+  if (fk.kind == SqlKind::Enum) return fk.length == key.length;
+  return true;
+}
 
 auto fk_parent_key(const Catalog& cat, const Table& child, const ForeignKey& fk, BytesView child_row, Bytes& out)
     -> KeyState {

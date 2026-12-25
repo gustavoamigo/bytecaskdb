@@ -3835,9 +3835,12 @@ void Transaction::check_in_use(const Ddl& ddl, const Catalog& cat) const {
   };
   if (const auto* d = std::get_if<DropTableDdl>(&ddl)) {
     // PostgreSQL checks dependencies before CheckTableNotInUse: a table a
-    // view depends on is 2BP01, which next_version raises.
+    // view or another table's foreign key depends on is 2BP01, which
+    // next_version raises.
     const auto* t = cat.table(d->name);
-    if (t == nullptr || cat.find_view_dependent(t->id) == nullptr) table_in_use("DROP TABLE", d->name);
+    const auto needed = t != nullptr && (cat.find_view_dependent(t->id) != nullptr ||
+                                         std::ranges::any_of(cat.referencing(t->id), [&](const ForeignKeyLink& l) { return l.child != t; }));
+    if (!needed) table_in_use("DROP TABLE", d->name);
   } else if (const auto* ci = std::get_if<CreateIndexDdl>(&ddl)) {
     table_in_use("CREATE INDEX", ci->table);
   } else if (const auto* ac = std::get_if<AddColumnDdl>(&ddl)) {

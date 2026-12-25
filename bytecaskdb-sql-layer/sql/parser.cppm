@@ -990,6 +990,7 @@ auto column_def(const PgQuery__ColumnDef* cd, int& primary_keys, std::string_vie
     const auto* c = cd->constraints[k]->constraint;
     if (c->contype == PG_QUERY__CONSTR_TYPE__CONSTR_PRIMARY) {
       col.primary_key = true;
+      col.pk_name = c->conname;
       ++primary_keys;
     } else if (c->contype == PG_QUERY__CONSTR_TYPE__CONSTR_NOTNULL) {
       col.not_null = true;
@@ -1066,6 +1067,7 @@ auto create_table(const PgQuery__CreateStmt* s, std::int32_t pos, std::string_vi
         if (c->contype != PG_QUERY__CONSTR_TYPE__CONSTR_PRIMARY) reject("table constraint not supported", c->location);
         ++primary_keys;
         at_most_one(c->location);
+        t.pk_name = c->conname;
         for (std::size_t k = 0; k < c->n_keys; ++k) t.pk.push_back(str(c->keys[k]));
         continue;
       }

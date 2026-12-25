@@ -369,7 +369,6 @@ struct FkEntry {
   const ForeignKeyLink* link{nullptr};
   bool parent{false};
   bool deleted{false};  // a parent entry's: a delete, not a key update
-  bool done{false};     // worked already, with an earlier entry's batch
   Bytes key;
   Bytes row;
   Bytes prefix;
@@ -1384,10 +1383,6 @@ struct bc_ctx {
 
   // The snapshot the execution reads, for a read the token shows recorded.
   [[nodiscard]] auto view(Recorded) const -> const bytecask::Snapshot& { return *base_; }
-  // The same, for a read a guard the commit checks covers instead of the
-  // read set: a foreign key's at the statement's end (docs/foreign_keys_design.md,
-  // *Conflicts*).
-  [[nodiscard]] auto guarded_view() const -> const bytecask::Snapshot& { return *base_; }
   [[nodiscard]] auto has_view() const noexcept -> bool { return base_ != nullptr; }
   void set_view(const bytecask::Snapshot* s) noexcept { base_ = s; }
 
@@ -1531,6 +1526,13 @@ struct bc_ctx {
       if (table) written_tables.push_back(*table);
       return make();
     });
+  }
+
+  // Notes that the statement depends on table `id`'s definition as a write to
+  // it does: the commit guards its record.
+  [[nodiscard]] auto note_table(std::uint32_t id) -> bool {
+    if (std::ranges::contains(written_tables, id)) return ok();
+    return push_write(written_tables, table_bytes(id), [&] { return id; });
   }
 
   // The table a write's key is in when it is one the writes have not yet
@@ -1902,7 +1904,7 @@ struct bc_ctx {
     hashes.clear();
     hash_iters.clear();
     deleted_ranges.clear();
-    fk_queue.clear();
+    clear_write_slots(fk_queue);
     fk_held = 0;
     clear_write_slots(claims);
     clear_write_slots(locks);
@@ -3627,6 +3629,46 @@ void refuse_f64_part(bc_ctx* cx) {
 
 namespace {
 
+// The guards among `effects` that `counts` keeps, into the commit's plan. The
+// engine takes one precondition per key and refuses a second that differs:
+// a key guarded unchanged (FOR UPDATE) is present too if its snapshot held
+// it, so its presence guard (a foreign key's parent) is dropped. A range is
+// planned once: each statement of a transaction that deletes a parent guards
+// the same child table, and the engine checks each under its write lock.
+template <class Counts>
+void plan_guards(bytecask::WritePlan& plan, std::span<const Effect> effects, Counts&& counts) {
+  auto less = [](BytesView a, BytesView b) { return std::is_lt(bytes_cmp(a, b)); };
+  std::vector<BytesView> unchanged;
+  if (std::ranges::contains(effects, EffectKind::GuardPresent, &Effect::kind)) {
+    for (const auto& e : effects) {
+      if (e.kind == EffectKind::GuardUnchanged && counts(e)) unchanged.push_back(e.a);
+    }
+    std::ranges::sort(unchanged, less);
+  }
+  std::vector<const Effect*> ranges;
+  for (const auto& e : effects) {
+    if (is_write(e.kind) || !counts(e)) continue;
+    switch (e.kind) {
+      case EffectKind::GuardUnchanged: plan.ensure_unchanged(e.a); break;
+      case EffectKind::GuardRange: ranges.push_back(&e); break;
+      case EffectKind::GuardUniqueRange: plan.ensure_range_unchanged(e.a, e.b); break;
+      case EffectKind::GuardPresent:
+        if (!std::ranges::binary_search(unchanged, BytesView{e.a}, less)) plan.ensure_present(e.a);
+        break;
+      case EffectKind::GuardAbsent: plan.ensure_absent(e.a); break;
+      case EffectKind::Put:
+      case EffectKind::Del:
+      case EffectKind::DelRange: break;  // skipped above
+    }
+  }
+  std::ranges::sort(ranges, [](const Effect* a, const Effect* b) { return std::tie(a->a, a->b) < std::tie(b->a, b->b); });
+  const Effect* last = nullptr;
+  for (const auto* e : ranges) {
+    if (last == nullptr || e->a != last->a || e->b != last->b) plan.ensure_range_unchanged(e->a, e->b);
+    last = e;
+  }
+}
+
 // Commit step 2 (docs/transaction_design.md, *Mechanism: the serializable
 // commit*): every read range as ensure_range_unchanged and every read point
 // as ensure_unchanged, but a point `written` says the final writes put or
@@ -3993,24 +4035,19 @@ enum bc_commit_result bc_ctx_commit(bc_ctx* cx, bool sync) {
   // the read set's with its entries (read_point_bytes, read_range_bytes).
   bytecask::WritePlan plan{std::move(*cx->snap)};
   cx->snap.reset();
-  // The engine keeps one precondition per key, the last set: a key's
-  // presence guard (a foreign key's parent) goes first, so an unchanged
-  // guard on the same key (FOR UPDATE) replaces it rather than the reverse.
-  for (const auto& e : cx->effects) {
-    if (e.kind == EffectKind::GuardPresent) plan.ensure_present(e.a);
-  }
   for (const auto& e : cx->effects) {
     switch (e.kind) {
       case EffectKind::Put: plan.put(e.a, e.b); break;
       case EffectKind::Del: plan.del(e.a); break;
       case EffectKind::DelRange: plan.del_range(e.a, e.b); break;
-      case EffectKind::GuardUnchanged: plan.ensure_unchanged(e.a); break;
+      case EffectKind::GuardUnchanged:
       case EffectKind::GuardRange:
-      case EffectKind::GuardUniqueRange: plan.ensure_range_unchanged(e.a, e.b); break;
-      case EffectKind::GuardPresent: break;  // above
-      case EffectKind::GuardAbsent: plan.ensure_absent(e.a); break;
+      case EffectKind::GuardUniqueRange:
+      case EffectKind::GuardPresent:
+      case EffectKind::GuardAbsent: break;  // plan_guards
     }
   }
+  plan_guards(plan, cx->effects, [](const Effect&) { return true; });
   // A DDL on a table this plan writes, committed since the snapshot,
   // changes the table's record: the commit is then a conflict, and the
   // retry pins the new catalog version, whose indexes it maintains.
@@ -4167,7 +4204,8 @@ void bc_ctx_fail_for_testing(bc_ctx* cx, bc_error_code code, bytecask::sql::SqlS
 }
 std::uint64_t bc_ctx_held_for_testing(const bc_ctx* cx) { return cx->mem_used; }
 std::size_t bc_ctx_write_set_slots_for_testing(const bc_ctx* cx) {
-  return cx->effects.capacity() + cx->claims.capacity() + cx->locks.capacity() + cx->written_tables.capacity();
+  return cx->effects.capacity() + cx->claims.capacity() + cx->locks.capacity() + cx->written_tables.capacity() +
+         cx->fk_queue.capacity();
 }
 #endif
 
@@ -4808,23 +4846,7 @@ enum bc_commit_result bc_txn_commit(bc_txn* txn, bool sync) {
       plan.del(key);
     }
   }
-  // Presence guards first, as bc_ctx_commit orders them.
-  for (const auto& g : txn->guards) {
-    if (g.kind == EffectKind::GuardPresent && counts(g)) plan.ensure_present(g.a);
-  }
-  for (const auto& g : txn->guards) {
-    if (!counts(g)) continue;
-    switch (g.kind) {
-      case EffectKind::GuardUnchanged: plan.ensure_unchanged(g.a); break;
-      case EffectKind::GuardRange:
-      case EffectKind::GuardUniqueRange: plan.ensure_range_unchanged(g.a, g.b); break;
-      case EffectKind::GuardPresent: break;  // above
-      case EffectKind::GuardAbsent: plan.ensure_absent(g.a); break;
-      case EffectKind::Put:
-      case EffectKind::Del:
-      case EffectKind::DelRange: break;  // never kept as guards
-    }
-  }
+  plan_guards(plan, txn->guards, counts);
   if (serial) guard_reads(plan, txn->reads, txn->guards, [&](BytesView k) { return ov.find(k).has_value(); });
   auto r = BC_FAILED;
   if (txn->has_ddl()) {
@@ -8684,8 +8706,6 @@ struct NewRow {
   return true;
 }
 
-auto clipped(std::string text) -> std::string;
-
 // ------------------------------------------------------------ foreign keys
 //
 // docs/foreign_keys_design.md: a write queues what it owes (queue_child,
@@ -8731,11 +8751,11 @@ auto clipped(std::string text) -> std::string;
       Bytes was;
       auto o = bytecask::sql::fk_parent_key(*cx->cat, t, fk, *old, was);
       if (!fk_key_ok(cx, o, t)) return false;
-      if (s == KeyState::Value && o == KeyState::Value && was == key) continue;
+      if (s == o && was == key) continue;
     }
     if (s == KeyState::NoFit) key.clear();
     const auto* link = fk_link(cx, fk);
-    if (link == nullptr || !queue_fk(cx, FkEntry{link, false, false, false, std::move(key), Bytes(pk.begin(), pk.end()), {}})) {
+    if (link == nullptr || !queue_fk(cx, FkEntry{link, false, false, std::move(key), Bytes(pk.begin(), pk.end()), {}})) {
       return false;
     }
   }
@@ -8758,13 +8778,16 @@ auto clipped(std::string text) -> std::string;
       if (!fk_key_ok(cx, n, t)) return false;
       if (n == KeyState::Value && now == key) continue;
     }
+    // The children are found, and their absence guarded, through a key of the
+    // child table: a commit that drops that key is a conflict.
+    if (!cx->note_table(link.child->id)) return false;
     Bytes prefix;
     if (link.child_key != 0) {
       auto p = bytecask::sql::fk_child_prefix(*cx->cat, link, t, old, prefix);
       if (!fk_key_ok(cx, p, t)) return false;
       if (p != KeyState::Value) continue;  // no child's key can hold the value
     }
-    if (!queue_fk(cx, FkEntry{&link, true, !row, false, std::move(key), {}, std::move(prefix)})) return false;
+    if (!queue_fk(cx, FkEntry{&link, true, !row, std::move(key), {}, std::move(prefix)})) return false;
   }
   return true;
 }
@@ -8785,13 +8808,14 @@ void delete_row(bc_ctx* cx, const Table& t, BytesView o) {
 }
 
 // The view a statement's end reads over [lo, hi): the snapshot, with the
-// transaction's earlier writes and the statement's own (`mine`) over it,
-// merged into one overlay cut to the range and charged while it lives.
+// transaction's earlier writes and the statement's own (`mine`) over it. The
+// two overlays are merged, cut to the range and charged, only where both
+// meet it; `mine` must not change while this lives.
 class EndView {
 public:
-  EndView(bc_ctx* cx, const Overlay& mine, BytesView lo, BytesView hi)
-      : cx_{cx}, ov_{merged(cx->overlay, mine, lo, hi)}, entries_{cx->guarded_view(), &ov_, lo, hi, false} {
-    held_ = cx->take(ov_.bytes) ? ov_.bytes : 0;
+  EndView(bc_ctx* cx, Recorded rec, const Overlay& mine, BytesView lo, BytesView hi)
+      : cx_{cx}, ov_{overlay(cx->overlay, mine, lo, hi)}, entries_{cx->view(rec), ov_, lo, hi, false} {
+    held_ = cx->take(merged_.bytes) ? merged_.bytes : 0;
   }
   ~EndView() { cx_->release(held_); }
   EndView(const EndView&) = delete;
@@ -8801,44 +8825,50 @@ public:
   [[nodiscard]] auto key() const -> BytesView { return entries_.key(); }
   [[nodiscard]] auto value() const -> BytesView { return entries_.value(); }
   // The current entry is a write of the transaction's, not the snapshot's.
-  [[nodiscard]] auto written() const -> bool { return ov_.points.contains(entries_.key()); }
+  [[nodiscard]] auto written() const -> bool { return ov_->points.contains(entries_.key()); }
 
 private:
-  static auto merged(const Overlay* txn, const Overlay& mine, BytesView lo, BytesView hi) -> Overlay {
+  auto overlay(const Overlay* txn, const Overlay& mine, BytesView lo, BytesView hi) -> const Overlay* {
+    if (txn == nullptr || !txn->meets(lo, hi)) return &mine;
+    if (!mine.meets(lo, hi)) return txn;
     auto lt = [](BytesView a, BytesView b) { return std::ranges::lexicographical_compare(a, b); };
-    Overlay out;
-    auto add = [&](const Overlay& ov) {
-      auto r = ov.ranges.upper_bound(lo);
-      if (r != ov.ranges.begin()) --r;
-      for (; r != ov.ranges.end() && lt(r->first, hi); ++r) {
+    for (const auto* ov : {txn, &mine}) {
+      auto r = ov->ranges.upper_bound(lo);
+      if (r != ov->ranges.begin()) --r;
+      for (; r != ov->ranges.end() && lt(r->first, hi); ++r) {
         if (!lt(lo, r->second)) continue;
-        out.del_range(lt(r->first, lo) ? Bytes(lo.begin(), lo.end()) : r->first,
-                      lt(hi, r->second) ? Bytes(hi.begin(), hi.end()) : r->second);
+        merged_.del_range(lt(r->first, lo) ? Bytes(lo.begin(), lo.end()) : r->first,
+                          lt(hi, r->second) ? Bytes(hi.begin(), hi.end()) : r->second);
       }
-      for (auto p = ov.points.lower_bound(lo); p != ov.points.end() && lt(p->first, hi); ++p) {
+      for (auto p = ov->points.lower_bound(lo); p != ov->points.end() && lt(p->first, hi); ++p) {
         if (p->second) {
-          out.put(p->first, *p->second);
+          merged_.put(p->first, *p->second);
         } else {
-          out.del(p->first);
+          merged_.del(p->first);
         }
       }
-    };
-    if (txn != nullptr) add(*txn);
-    add(mine);
-    return out;
+    }
+    return &merged_;
   }
 
   bc_ctx* cx_;
-  Overlay ov_;
+  Overlay merged_;
+  const Overlay* ov_;
   ViewEntries entries_;
   std::uint64_t held_{0};
 };
 
-// "(a, b)=(1, 2)": a key's columns of `t` and their values, as PostgreSQL's
-// DETAIL writes them, from row `row`, or nullopt for a row that does not parse.
-[[nodiscard]] auto key_detail(const Table& t, const std::vector<std::uint32_t>& cols, BytesView row)
+// "(a, b)": columns of `t`, as PostgreSQL's DETAIL names a key.
+[[nodiscard]] auto key_names(const Table& t, const std::vector<std::uint32_t>& cols) -> std::string {
+  std::string out;
+  for (auto id : cols) out += (out.empty() ? "(" : ", ") + t.column(id)->name;
+  return out + ")";
+}
+
+// "(1, 2)": their values in `row`, whole; nullopt for a row that does not parse.
+[[nodiscard]] auto key_values(const Table& t, const std::vector<std::uint32_t>& cols, BytesView row)
     -> std::optional<std::string> {
-  std::string names, values;
+  std::string out;
   for (auto id : cols) {
     const auto* c = t.column(id);
     const auto* slot = t.layout.find(id);
@@ -8856,48 +8886,61 @@ private:
         case PhysType::Jsonb: return std::nullopt;  // never a key's
       }
     }
-    names += (names.empty() ? "" : ", ") + c->name;
-    values += (values.empty() ? "" : ", ") +
-              (std::holds_alternative<std::monostate>(d) ? std::string{"null"} : clipped(bytecask::sql::to_text(d, c->sql)));
+    out += out.empty() ? "(" : ", ";
+    out += std::holds_alternative<std::monostate>(d) ? std::string{"null"} : bytecask::sql::to_text(d, c->sql);
   }
-  return "(" + names + ")=(" + values + ")";
+  return out + ")";
 }
 
-// The work of one statement's end: its writes so far as an overlay of their
-// own, caught up with each new write before an entry is worked, so a
-// cascade's deletes are seen by the entries after it; and the keys and
-// ranges guarded so far, each pushed once.
+// The work of one statement's end. `mine` is its writes so far to the tables
+// and indexes the queue reads, as an overlay, caught up as each entry is
+// taken up, so a cascade's deletes are seen by the entries after it.
 struct FkWork {
+  // One scan of a child table no key of it serves, for the queue's entries of
+  // one link before `through`: each old parent key's children, by row key.
+  // Every entry still acts at its own place in the queue.
+  struct ChildScan {
+    std::size_t through{0};
+    std::map<Bytes, std::vector<Bytes>, BytesLess> children;
+  };
+
   bc_ctx* cx;
   Overlay mine;
-  std::size_t applied{0};
+  std::map<std::uint32_t, std::size_t> applied;  // object id -> the effects seen for it
   std::uint64_t held{0};
   std::set<Bytes, BytesLess> guarded;
+  std::map<const ForeignKeyLink*, ChildScan> scans;
 
-  [[nodiscard]] auto sync() -> bool {
-    const auto before = mine.bytes;
-    for (; applied < cx->effects.size(); ++applied) {
-      const auto& e = cx->effects[applied];
-      switch (e.kind) {
-        case EffectKind::Put: mine.put(e.a, e.b); break;
-        case EffectKind::Del: mine.del(e.a); break;
-        case EffectKind::DelRange: mine.del_range(e.a, e.b); break;
-        case EffectKind::GuardUnchanged:
-        case EffectKind::GuardRange:
-        case EffectKind::GuardUniqueRange:
-        case EffectKind::GuardPresent:
-        case EffectKind::GuardAbsent: break;
-      }
-    }
-    if (mine.bytes <= before) return cx->ok();
-    if (!cx->take(mine.bytes - before)) return false;
-    held += mine.bytes - before;
+  [[nodiscard]] auto hold(std::uint64_t n) -> bool {
+    if (!cx->take(n)) return false;
+    held += n;
     return true;
   }
 
-  // A guard the commit checks, once per key or range start.
+  // Brings `mine` up to the statement's writes to table or index `object`.
+  // Never while an EndView is open.
+  [[nodiscard]] auto sync(std::uint32_t object) -> bool {
+    const auto before = mine.bytes;
+    auto& at = applied[object];
+    for (; at < cx->effects.size(); ++at) {
+      const auto& e = cx->effects[at];
+      if (!is_write(e.kind)) continue;
+      if (auto of = key_object(e.a); !of || of->second != object) continue;
+      if (e.kind == EffectKind::Put) {
+        mine.put(e.a, e.b);
+      } else if (e.kind == EffectKind::Del) {
+        mine.del(e.a);
+      } else {
+        mine.del_range(e.a, e.b);
+      }
+    }
+    return mine.bytes <= before ? cx->ok() : hold(mine.bytes - before);
+  }
+
+  // A guard the commit checks, once per key or range start. At SERIALIZABLE
+  // the read it stands for is in the read set, which the commit checks.
   void guard(EffectKind kind, BytesView a, BytesView b = {}) {
-    if (guarded.contains(a)) return;
+    if (cx->read_set != nullptr || guarded.contains(a)) return;
     guarded.emplace(a.begin(), a.end());
     cx->push_effect(kind, a, b);
   }
@@ -8907,7 +8950,9 @@ struct FkWork {
   // entry: a concurrent delete of the parent then fails this commit.
   [[nodiscard]] auto parent_present(const KeyLayout& kl, BytesView key, bool guard_it) -> std::optional<bool> {
     auto hi = bytecask::sql::key_successor(key);
-    EndView v{cx, mine, key, hi};
+    auto rec = kl.index == nullptr ? cx->record_point(key) : cx->record_range(key, hi);
+    if (!rec) return std::nullopt;
+    EndView v{cx, *rec, mine, key, hi};
     while (v.next()) {
       if (kl.index == nullptr && !std::ranges::equal(v.key(), key)) continue;
       if (guard_it && !v.written()) guard(EffectKind::GuardPresent, v.key());
@@ -8920,7 +8965,9 @@ struct FkWork {
   // The value at row key `key` in the view, into `out`.
   [[nodiscard]] auto row_at(BytesView key, Bytes& out) -> std::optional<bool> {
     auto hi = bytecask::sql::key_successor(key);
-    EndView v{cx, mine, key, hi};
+    auto rec = cx->record_point(key);
+    if (!rec) return std::nullopt;
+    EndView v{cx, *rec, mine, key, hi};
     while (v.next()) {
       if (!std::ranges::equal(v.key(), key)) continue;
       out.assign(v.value().begin(), v.value().end());
@@ -8930,13 +8977,15 @@ struct FkWork {
     return false;
   }
 
-  void child_entry(FkEntry& e);
-  void parent_entries(std::size_t i);
+  void child_entry(const FkEntry& e);
+  void parent_entry(std::size_t i, const FkEntry& e);
+  void children_by_key(const FkEntry& e, const KeyLayout& ckl, const std::function<bool(BytesView)>& found);
+  void children_by_scan(std::size_t i, const FkEntry& e, const std::function<bool(BytesView)>& found);
 };
 
 // A child entry: the parent key the row names is in the view, unless the
 // statement deleted the row again.
-void FkWork::child_entry(FkEntry& e) {
+void FkWork::child_entry(const FkEntry& e) {
   const auto& fk = *e.link->fk;
   const auto& child = *e.link->child;
   const auto* parent = cx->cat->table(fk.parent);
@@ -8947,112 +8996,97 @@ void FkWork::child_entry(FkEntry& e) {
   }
   if (auto it = cx->written_rows.find(e.row); it != cx->written_rows.end() && !it->second) return;
   if (!e.key.empty()) {
+    if (!sync(fk.key)) return;
     auto present = parent_present(*kl, e.key, true);
     if (!present || *present) return;
   }
+  if (!sync(child.id)) return;
   Bytes row;
   auto found = row_at(e.row, row);
   if (!found) return;
-  std::optional<std::string> key;
-  if (*found) key = key_detail(child, fk.columns, row);
-  if (!*found || !key) {
+  std::optional<std::string> values;
+  if (*found) values = key_values(child, fk.columns, row);
+  if (!values) {
     cx->fail(BC_E_CORRUPT, "a row of table " + child.name + " a statement wrote is not in its view");
     return;
   }
   cx->raise(BC_C_FOREIGN_KEY, child.id,
             "insert or update on table \"" + child.name + "\" violates foreign key constraint \"" + fk.name + "\"",
-            "Key " + *key + " is not present in table \"" + parent->name + "\".");
+            "Key " + key_names(child, fk.columns) + "=" + *values + " is not present in table \"" + parent->name + "\".");
 }
 
-// The parent entry at queue[i], with every later one of the same key and
-// kind when the key has no child key, so that one scan of the child table
-// serves them all: the children of each old parent key, deleted under
-// ON DELETE CASCADE, else a violation, unless under NO ACTION the statement
-// put a parent with the key again.
-void FkWork::parent_entries(std::size_t i) {
-  auto& queue = cx->fk_queue;
-  const auto* link = queue[i].link;
-  const auto deleted = queue[i].deleted;
-  const auto& fk = *link->fk;
-  const auto& child = *link->child;
+// A parent entry, queue[i]: the children of the old parent key are deleted
+// under ON DELETE CASCADE, else a violation, unless under NO ACTION the
+// statement put a parent with the key again.
+void FkWork::parent_entry(std::size_t i, const FkEntry& e) {
+  const auto& fk = *e.link->fk;
+  const auto& child = *e.link->child;
   const auto* parent = cx->cat->table(fk.parent);
   const auto* kl = cx->cat->key_layout(fk.key);
-  const auto* ckl = link->child_key == 0 ? nullptr : cx->cat->key_layout(link->child_key);
-  if (parent == nullptr || kl == nullptr || (link->child_key != 0 && ckl == nullptr)) {
+  const auto* ckl = e.link->child_key == 0 ? nullptr : cx->cat->key_layout(e.link->child_key);
+  if (parent == nullptr || kl == nullptr || (e.link->child_key != 0 && ckl == nullptr)) {
     cx->fail(BC_E_HANDLE, "foreign key " + fk.name + " names a key not in the catalog");
     return;
   }
-  const auto action = deleted ? fk.on_delete : fk.on_update;
-  // The old keys, and each one's child prefix, of this batch.
-  std::set<Bytes, BytesLess> keys;
-  std::vector<Bytes> prefixes;
-  for (auto j = i; j < queue.size(); ++j) {
-    auto& e = queue[j];
-    if (e.done || !e.parent || e.link != link || e.deleted != deleted) continue;
-    if (j != i && link->child_key != 0) break;
-    e.done = true;
-    if (action == FkAction::NoAction) {
-      auto again = parent_present(*kl, e.key, false);
-      if (!again) return;
-      if (*again) continue;
-    }
-    if (link->child_key != 0) prefixes.push_back(std::move(e.prefix));
-    keys.insert(std::move(e.key));
+  if (!sync(fk.key) || !sync(child.id) || (ckl != nullptr && !sync(e.link->child_key))) return;
+  const auto action = e.deleted ? fk.on_delete : fk.on_update;
+  if (action == FkAction::NoAction) {
+    auto again = parent_present(*kl, e.key, false);
+    if (!again || *again) return;
   }
-  if (keys.empty()) return;
   // A child the view holds: deleted under CASCADE, else the violation.
-  auto child_found = [&](BytesView row) -> bool {
-    if (action == FkAction::Cascade && deleted) {
+  auto found = [&](BytesView row) -> bool {
+    if (action == FkAction::Cascade) {
       if (current_row(cx, child, row)) delete_row(cx, child, row);
       return cx->ok();
     }
-    Bytes key;
-    auto s = bytecask::sql::fk_parent_key(*cx->cat, child, fk, row, key);
-    if (!fk_key_ok(cx, s, child)) return false;
     // The DETAIL's values are the parent's: its columns, as the child row holds them.
-    auto detail = key_detail(child, fk.columns, row);
-    if (!detail) {
+    auto values = key_values(child, fk.columns, row);
+    if (!values) {
       cx->fail(BC_E_CORRUPT, "malformed row in table " + child.name);
       return false;
     }
-    std::string names;
-    for (auto id : fk.ref_columns) names += (names.empty() ? "" : ", ") + parent->column(id)->name;
     cx->raise(BC_C_FOREIGN_KEY, child.id,
               "update or delete on table \"" + parent->name + "\" violates foreign key constraint \"" + fk.name +
                   "\" on table \"" + child.name + "\"",
-              "Key (" + names + ")=" + detail->substr(detail->find('=') + 1) + " is still referenced from table \"" +
+              "Key " + key_names(*parent, fk.ref_columns) + "=" + *values + " is still referenced from table \"" +
                   child.name + "\".");
     return false;
   };
-  if (ckl == nullptr) {
-    // No child key: one scan of the child table for the whole batch, a
-    // child being a row whose parent key is one of the batch's.
-    auto lo = bytecask::sql::row_prefix(child.id);
-    auto hi = bytecask::sql::key_successor(lo);
-    guard(EffectKind::GuardRange, lo, hi);
-    EndView v{cx, mine, lo, hi};
-    while (v.next()) {
-      Bytes key;
-      auto s = bytecask::sql::fk_parent_key(*cx->cat, child, fk, v.value(), key);
-      if (!fk_key_ok(cx, s, child)) return;
-      if (s == KeyState::Value && keys.contains(key) && !child_found(v.value())) return;
-    }
-    return;
+  if (ckl != nullptr) {
+    children_by_key(e, *ckl, found);
+  } else {
+    children_by_scan(i, e, found);
   }
-  // The child key: its entries under the prefix are the children, a row's
-  // when it is the primary key, else an index entry naming the row's key.
-  const auto& prefix = prefixes.front();
-  auto hi = bytecask::sql::key_successor(prefix);
-  guard(EffectKind::GuardRange, prefix, hi);
-  EndView v{cx, mine, prefix, hi};
+}
+
+// Each child of `e` to `found`, until it is false: the entries of child key
+// `ckl` under the prefix, a row's own when it is the primary key, else an
+// index's, naming the row's key.
+void FkWork::children_by_key(const FkEntry& e, const KeyLayout& ckl, const std::function<bool(BytesView)>& found) {
+  const auto& child = *e.link->child;
+  auto hi = bytecask::sql::key_successor(e.prefix);
+  // The prefix may pass the engine's key limit by a few bytes, for a parent
+  // key at it: a nullable or wider column's part is longer. The parent's own
+  // key is within the limit, and the range under that many bytes of the
+  // prefix covers the children too. For a long key only: a short one would
+  // conflict with its neighbours' children.
+  constexpr std::size_t kLongKey = 1024;
+  auto guarded_lo = BytesView{e.prefix};
+  if (e.key.size() >= kLongKey && e.prefix.size() > e.key.size()) guarded_lo = guarded_lo.first(e.key.size());
+  auto guarded_hi = bytecask::sql::key_successor(guarded_lo);
+  auto rec = cx->record_range(guarded_lo, guarded_hi);
+  if (!rec) return;
+  guard(EffectKind::GuardRange, guarded_lo, guarded_hi);
+  EndView v{cx, *rec, mine, e.prefix, hi};
   while (v.next()) {
-    if (ckl->index == nullptr) {
-      if (!child_found(v.value())) return;
+    if (ckl.index == nullptr) {
+      if (!found(v.value())) return;
       continue;
     }
     KeyReader r{v.key(), bytecask::sql::kKeyPrefixBytes};
-    for (std::size_t p = 0; p < ckl->index_parts; ++p) {
-      if (!r.skip(ckl->parts[p])) {
+    for (std::size_t p = 0; p < ckl.index_parts; ++p) {
+      if (!r.skip(ckl.parts[p])) {
         cx->fail(BC_E_CORRUPT, "unparseable index key");
         return;
       }
@@ -9062,13 +9096,62 @@ void FkWork::parent_entries(std::size_t i) {
     auto rest = r.rest();
     pk.insert(pk.end(), rest.begin(), rest.end());
     Bytes row;
-    auto found = row_at(pk, row);
-    if (!found) return;
-    if (!*found) {
+    auto there = row_at(pk, row);
+    if (!there) return;
+    if (!*there) {
       cx->fail(BC_E_CORRUPT, "table " + child.name + " has an index entry whose row is missing");
       return;
     }
-    if (!child_found(row)) return;
+    if (!found(row)) return;
+  }
+}
+
+// The same with no child key, by a scan of the child table. It serves the
+// link's later entries queued by now too: their children are kept, and acted
+// on when their turn comes, if the row is still there. Only a cascade takes
+// a row away in between, so for a table none reaches one child per key is
+// enough to raise the violation.
+void FkWork::children_by_scan(std::size_t i, const FkEntry& e, const std::function<bool(BytesView)>& found) {
+  const auto& child = *e.link->child;
+  auto& scan = scans[e.link];
+  if (i < scan.through) {
+    auto it = scan.children.find(e.key);
+    if (it == scan.children.end()) return;
+    for (const auto& key : it->second) {
+      Bytes row;
+      auto there = row_at(key, row);
+      if (!there || (*there && !found(row))) return;
+    }
+    return;
+  }
+  scan.children.clear();
+  scan.through = cx->fk_queue.size();
+  for (auto j = i + 1; j < scan.through; ++j) {
+    const auto& later = cx->fk_queue[j];
+    if (!later.parent || later.link != e.link) continue;
+    if (!hold(kUniqueNodeBytes + sizeof(std::vector<Bytes>) + buffer_bytes(later.key.size()))) return;
+    scan.children.try_emplace(later.key);
+  }
+  const auto all = std::ranges::contains(child.foreign_keys, FkAction::Cascade, &ForeignKey::on_delete);
+  auto lo = bytecask::sql::row_prefix(child.id);
+  auto hi = bytecask::sql::key_successor(lo);
+  auto rec = cx->record_range(lo, hi);
+  if (!rec) return;
+  guard(EffectKind::GuardRange, lo, hi);
+  EndView v{cx, *rec, mine, lo, hi};
+  while (v.next()) {
+    Bytes key;
+    auto s = bytecask::sql::fk_parent_key(*cx->cat, child, *e.link->fk, v.value(), key);
+    if (!fk_key_ok(cx, s, child)) return;
+    if (s != KeyState::Value) continue;
+    if (key == e.key) {
+      if (!found(v.value())) return;
+      continue;
+    }
+    auto it = scan.children.find(key);
+    if (it == scan.children.end() || (!all && !it->second.empty())) continue;
+    if (!hold(2 * sizeof(Bytes) + buffer_bytes(v.key().size()))) return;
+    it->second.emplace_back(v.key().begin(), v.key().end());
   }
 }
 
@@ -9077,22 +9160,18 @@ void FkWork::parent_entries(std::size_t i) {
 // worked. False with the error set.
 [[nodiscard]] auto work_foreign_keys(bc_ctx* cx) -> bool {
   if (cx->fk_queue.empty() || !cx->ok()) return cx->ok();
-  FkWork w{cx, {}, 0, 0, {}};
-  for (std::size_t i = 0; i < cx->fk_queue.size(); ++i) {
-    if (cx->fk_queue[i].done) continue;
-    if (!w.sync()) break;
-    if (cx->fk_queue[i].parent) {
-      w.parent_entries(i);
+  FkWork w{cx, {}, {}, 0, {}, {}};
+  for (std::size_t i = 0; i < cx->fk_queue.size() && cx->ok(); ++i) {
+    const auto e = std::move(cx->fk_queue[i]);  // a cascade grows the queue
+    if (e.parent) {
+      w.parent_entry(i, e);
     } else {
-      auto e = std::move(cx->fk_queue[i]);
-      cx->fk_queue[i].done = true;
       w.child_entry(e);
     }
-    if (!cx->ok()) break;
   }
   cx->release(w.held);
   cx->release(std::exchange(cx->fk_held, 0));
-  cx->fk_queue.clear();
+  clear_write_slots(cx->fk_queue);
   return cx->ok();
 }
 

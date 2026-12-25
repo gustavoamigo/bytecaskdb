@@ -40,7 +40,12 @@ without them stay readable):
   the bytes it had; a key whose parent or parent key does not resolve when
   the catalog loads is refused as damage.
 - an unnamed key is named as PostgreSQL names it, `<table>_<cols>_fkey`,
-  with a number appended while the name is taken in the schema.
+  with a number appended while a constraint of the table, or a `CHECK` or
+  foreign key of the schema, has the name (not another table's `UNIQUE`:
+  the catalog does not tell one from `CREATE UNIQUE INDEX`). A written name
+  is refused (42710) only when another constraint of the same table has it.
+- a table created before keys were kept has none, even if its `CREATE
+  TABLE` had `REFERENCES`: it stays unenforced until it is created again.
 - no index of its own, as in PostgreSQL (owner decision, 2026-12-24): the
   catalog and `pg_dump` show only the indexes the user made. A parent's
   children are found through the **child index**, any index the child
@@ -49,7 +54,8 @@ without them stay readable):
   columns, in any order. The choice is made when a catalog version is published, so an
   index created or dropped later is picked up or let go, and `DROP INDEX`
   of it succeeds as in PostgreSQL. Where none serves, the child table is
-  **scanned**. Mattermost and Campfire declare such an index on most keys.
+  **scanned**, as it is for a key that names a child column twice
+  (`FOREIGN KEY (a, a)`). Mattermost and Campfire declare such an index on most keys.
 
 The in-memory catalog keeps the reverse map, parent table to the keys that
 reference it, built when a version is published.
@@ -58,14 +64,17 @@ reference it, built when a version is published.
 operator compares, `integer` to `real` or `numeric(8,0)` to `numeric(6,2)`
 among them. The runtime compares a child's key with its parent's by their
 encoded bytes, so it takes only pairs whose encodings agree: any two
-integer types, a string key (`text`, `varchar`, `name`) from a string or
-`char` column, `timestamp` with `timestamptz`, and otherwise the same
+integer types, any two of `text`, `varchar` and `name`, `timestamp` with `timestamptz`, and otherwise the same
 type, a `numeric` of the same scale and an enum of the same type. Any
 other pair PostgreSQL takes is 0A000 `a foreign key from type X to type Y
-is not supported yet`; one it refuses keeps its 42804. Before keys were
+is not supported yet`; one it refuses keeps its 42804, and so does a
+`char` column referencing a string key, which PostgreSQL takes. Before keys were
 enforced those pairs were accepted and ignored, so this narrows what
 `CREATE TABLE` accepts. An integer child value too wide for the parent's
-column (a `bigint` past a `smallint` key) has no parent: 23503.
+column (a `bigint` past a `smallint` key) has no parent: 23503, unless
+another part of the key is NULL. `CREATE TABLE` checks the types again
+against the version it commits on, so a parent dropped and created again
+with another type in between is a conflict.
 
 ### Who checks, and when
 
@@ -84,7 +93,9 @@ so break a reference and repair it.
   a referenced column changes): for each key referencing the table, the
   key and the old parent key.
 
-At the end of the statement, in queue order, each entry is checked
+At the end of the statement, in queue order, each entry is worked at its
+own place, never earlier with another of its key: a `CASCADE` queued before
+a `NO ACTION` check may take the child it would find. Each is checked
 against the view with the statement's own writes applied:
 
 - **A parent entry, `CASCADE` on delete:** the children of the old key are
@@ -104,19 +115,40 @@ against the view with the statement's own writes applied:
   statement deleted again owes nothing.
 
 Finding a parent's children: one probe of the child index per old key, or,
-without one, **one scan of the child table per key and statement**,
-matching each row against the statement's old keys as a set: a `DELETE`
-of many parents reads the child table once, not once per parent.
+without one, **one scan of the child table per key**, for every entry of it
+queued by then: a `DELETE` of many parents reads the child table once, not
+once per parent. The scan keeps the children of the later entries by row
+key, and each entry acts on its own when its turn comes, if they are still
+there. Entries a cascade queues after a scan need another, so a cascade
+down a self-reference scans once per level.
 
 **Conflicts.** A parent check or cascade pushes `GuardRange` over what it
 read, so a concurrent commit that adds a child loses (40001). With a child
 index that is the old key's prefix of it. Without one it is the whole
 child table: a parent delete then also retries (40001) when a concurrent
-commit wrote any row of the child table, the price of the scan. A parent
-key the statement checks twice is guarded once. The engine keeps one
-precondition per key, so a commit applies every `GuardPresent` before the
-range and unchanged guards: a row the transaction read and also found as a
-parent keeps the stricter unchanged guard.
+commit wrote any row of the child table, the price of the scan. The engine
+takes one precondition per key and refuses a second that differs, so a
+commit drops the `GuardPresent` of a key it also guards unchanged (`SELECT
+… FOR UPDATE` of the parent), which says more; a range several statements
+of a transaction guard is planned once.
+
+At `SERIALIZABLE` these reads join the read set, as a point or a range,
+in place of the guards (`transaction_design.md`, *What each read
+records*): one a failed statement made, or one rolled back to a savepoint,
+still counts.
+
+**DDL.** The delete rests on which keys reference the parent and how their
+children are found, so DDL that changes either is a conflict too: a parent
+write guards the child table's catalog record, which `DROP INDEX` of the
+child index rewrites, and `CREATE TABLE` with a key writes the parent's
+record again, unchanged, which every write of the parent guards.
+
+**The writer stall.** The engine checks a range guard under its write lock
+when a write reached the range since the plan was made. With no child index
+that is a walk of the whole child table, and every writer of the database
+waits for it, once per attempt: about 100 ms for 100,000 child rows in a
+release build, while another session inserted children. An index on the
+child columns avoids it.
 
 **Switching checks off.** `ExecutionOptions::check_foreign_keys` (default
 on) skips the queue for an execution; the server sets it from
@@ -135,7 +167,11 @@ check makes, moved later, plus a lookup of the statement's own writes.
 - **Races are 40001**, as #657 chose: the commit-time guards decide them,
   where PostgreSQL makes the second writer wait (`FOR KEY SHARE`). Without
   a child index, a parent delete also conflicts with any concurrent write
-  to the child table.
+  to the child table, and stalls other writers (*Who checks, and when*).
+- **A parent committed after the snapshot** is not seen: in a transaction,
+  a child insert naming it is 23503, and a retry of the statement in the
+  same transaction gives the same. PostgreSQL's check reads the latest
+  committed rows at `READ COMMITTED`.
 - **The order of the actions in one statement** is the queue's. PostgreSQL
   fires one trigger per row in event order too; a difference would show
   only in which of two 23503s is reported.
@@ -177,7 +213,8 @@ check makes, moved later, plus a lookup of the statement's own writes.
 
 Built as: `tests/functional/cases/postgresql/foreign_keys.yaml` (the
 recorded cases), `tests/api_foreign_keys_test.cpp` (the races, the
-conflict with and without a child index, a reopen, `check_foreign_keys`),
+conflict with and without a child index, the DDL races, `FOR UPDATE` of a
+parent, the `SERIALIZABLE` reads, a reopen, `check_foreign_keys`),
 and the proof machine's `test_a_foreign_key_is_checked_when_created_and_enforced`.
 
 ## Guarantees
