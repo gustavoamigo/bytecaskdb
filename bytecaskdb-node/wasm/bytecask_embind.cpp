@@ -203,7 +203,7 @@ struct JsWritePlan {
   }
 
   void check() const {
-    if (!plan) throw HandleClosed("WritePlan already applied");
+    if (!plan) throw HandleClosed("WritePlan consumed by applyBatch");
   }
 };
 

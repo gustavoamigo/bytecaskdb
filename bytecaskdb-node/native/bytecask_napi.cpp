@@ -418,7 +418,7 @@ class NapiWritePlan : public Napi::ObjectWrap<NapiWritePlan> {
   bool on_snapshot{false};
 
   auto Check() const -> void {
-    if (!plan) throw HandleClosed("WritePlan is closed or has already been applied");
+    if (!plan) throw HandleClosed("WritePlan is closed or has been consumed by applyBatch");
   }
 
  private:
@@ -694,10 +694,12 @@ auto NapiDB::ApplyBatch(const Napi::CallbackInfo& info) -> Napi::Value {
   auto* plan_wrap = NapiWritePlan::Unwrap(info[0].As<Napi::Object>());
   plan_wrap->Check();
   auto wo = extract_write_options(opt_arg(info, 1));
-  // Consumed before the call: it stays consumed when apply_batch throws.
+  // A closed DB throws here and leaves the plan usable. Past this the plan is
+  // consumed, and stays so when apply_batch throws.
+  auto& engine = Db();
   auto plan = std::move(*plan_wrap->plan);
   plan_wrap->plan.reset();
-  auto result = Db().apply_batch(wo, std::move(plan));
+  auto result = engine.apply_batch(wo, std::move(plan));
   if (!result) return env.Null();
   return commit_result_to_js(env, *result);
 }

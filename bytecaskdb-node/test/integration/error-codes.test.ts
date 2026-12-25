@@ -85,6 +85,21 @@ test('a plan whose applyBatch threw is consumed and reports BC_CLOSED', async ({
   db.close()
 })
 
+test('applyBatch on a closed DB leaves the plan usable', async ({ tmpDir, wasmBackend }) => {
+  const path = join(tmpDir, 'plan-outlives-close')
+  const closed = wasmBackend.open(path)
+  const plan = new wasmBackend.WritePlan()
+  plan.put('a', '1')
+  closed.close()
+  expectCode(() => closed.applyBatch(plan), 'BC_CLOSED')
+
+  const db = wasmBackend.open(path)
+  expect(db.applyBatch(plan)).not.toBeNull()
+  expect(db.get('a')).not.toBeNull()
+  plan.close()
+  db.close()
+})
+
 test('a closed iterator is done, not an error', async ({ db }) => {
   db.put('a', '1')
   const it = db.entries('')

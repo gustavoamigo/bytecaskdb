@@ -4,7 +4,8 @@
 // The C++20 header API (include/bytecask.hpp), which out-of-tree callers
 // such as the MariaDB plugin use. Its Snapshot and WritePlan wrap the
 // engine's behind a pointer, so a moved-from one holds none: every use of it
-// must throw rather than dereference it.
+// must throw rather than dereference it, except WritePlan::read_sequence(),
+// which returns nullopt.
 
 #include "../include/bytecask.hpp"
 

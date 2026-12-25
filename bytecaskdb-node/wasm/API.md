@@ -131,7 +131,7 @@ Capture a frozen, read-only view of the database at this instant.
 
 Atomically apply all operations in a `WritePlan`. Returns `null` on conflict when the plan has a snapshot or guards.
 
-- **plan** `WritePlan` — consumed by this call
+- **plan** `WritePlan` — consumed by this call, even if it throws; build a new plan to retry. Only a closed database leaves the plan usable
 - **opts** `WriteOptions?`
 - **returns** `CommitResult | null` — `null` on conflict; an empty or guard-only plan that passes writes nothing and returns `{ sequence: 0n, durable: true }`; with `sync` (the default) it first makes every earlier write durable, so an empty plan flushes earlier `sync: false` writes
 - **throws** on I/O failure or `DbDegraded`
