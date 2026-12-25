@@ -2003,9 +2003,24 @@ TEST_CASE("binder: a GROUP BY name is an input column first, else an output name
   CHECK(error_of("SELECT g1.id AS z, id AS z FROM g0 LEFT JOIN g1 USING (id) GROUP BY z").starts_with("42702 "));
   CHECK(error_of("SELECT g0.id AS z, id AS z FROM g0 RIGHT JOIN g1 USING (id) GROUP BY z").starts_with("42702 "));
   CHECK(error_of("SELECT g0.id AS z, id AS z FROM g0 RIGHT JOIN g1 USING (id) ORDER BY z").starts_with("42702 "));
-  CHECK(error_of("SELECT g1.id AS z, id AS z FROM g0 NATURAL JOIN g1 ORDER BY z").starts_with("42601 "));
+  CHECK(error_of("SELECT g1.id AS z, id AS z FROM g0 NATURAL JOIN g1 ORDER BY z").starts_with("42702 "));
+  CHECK(error_of("SELECT g1.id AS z, id AS z FROM g0 NATURAL JOIN g1 GROUP BY z").starts_with("42702 "));
   (void)bind_sql(cat, "SELECT g1.id AS z, id AS z FROM g0 RIGHT JOIN g1 USING (id) ORDER BY z");
   (void)bind_sql(cat, "SELECT g0.id AS z, id AS z FROM g0 NATURAL JOIN g1 ORDER BY z");
+  // Two items of an ORDER BY name are ambiguous unless they are one column
+  // or one expression, a subquery's too, as the names resolve.
+  CHECK(error_of("SELECT id AS a, a FROM g0 ORDER BY a") == "42702 ORDER BY \"a\" is ambiguous @35");
+  CHECK(error_of("SELECT a AS x, id AS x FROM g0 ORDER BY x").starts_with("42702 "));
+  CHECK(error_of("SELECT a, count(*) AS a FROM g0 GROUP BY a ORDER BY a").starts_with("42702 "));
+  CHECK(error_of("SELECT -a AS x, a + 1 AS x FROM g0 ORDER BY x").starts_with("42702 "));
+  CHECK(error_of("SELECT (SELECT d FROM g1 WHERE id = 1), (SELECT d FROM g1 WHERE id = 2) FROM g0 ORDER BY d").starts_with("42702 "));
+  CHECK(error_of("SELECT a, nosuch.a FROM g0 ORDER BY a").starts_with("42P01 "));
+  CHECK(error_of("SELECT *, -a AS a FROM nosuch ORDER BY a").starts_with("42P01 "));
+  for (const auto* sql : {"SELECT -a AS x, -a AS x FROM g0 ORDER BY x", "SELECT a AS x, g0.a AS x FROM g0 ORDER BY x",
+                          "SELECT -a AS x, -g0.a AS x FROM g0 ORDER BY x",
+                          "SELECT (SELECT d FROM g1 WHERE id = 1), (SELECT d FROM g1 WHERE id = 1) FROM g0 ORDER BY d"}) {
+    CHECK(error_of(sql) == "bound");
+  }
   // A subquery's output name the query around it has as a column is still
   // the subquery's item, not a correlation.
   (void)bind_sql(cat, "SELECT id FROM g1 WHERE id IN (SELECT a AS d FROM g0 GROUP BY d)");

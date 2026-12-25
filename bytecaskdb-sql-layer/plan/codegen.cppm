@@ -42,6 +42,7 @@ export module bytecask.sql.codegen;
 export import bytecask.sql.binder;
 export import bytecask.sql.search;
 import bytecask.sql.rewrite;
+import bytecask.sql.stack;
 import bytecask.sql.text;
 
 export namespace bytecask::sql {
@@ -232,17 +233,32 @@ auto comment_line(std::string_view s) -> std::string {
   return out + "\n";
 }
 
+// The spaces before a line `depth` blocks down: no more past the 64th, or the
+// text of a deep plan would be mostly these.
+auto indent(std::size_t depth) -> std::string { return std::string(2 * std::min<std::size_t>(depth, 64), ' '); }
+
 // Writes the body line by line, and records which constants it used and
 // which objects and columns it read or set.
 class Writer {
 public:
+  // A plan's text takes up to eight times its size in memory until it is
+  // compiled. An INSERT's that is this long has a frame of some 8 MiB, what a
+  // thread's stack holds by default.
+  static constexpr std::size_t kMostText = std::size_t{128} << 20;
+
   explicit Writer(const physical::Plan& p, std::string sub_prefix = "sub") : p_{p}, sub_prefix_{std::move(sub_prefix)} {}
 
   // The name of the plan's subquery function `i`.
   [[nodiscard]] auto sub(std::size_t i) const -> std::string { return sub_prefix_ + std::to_string(i); }
 
-  void line(const std::string& s) { body_ += std::string(2 * depth_, ' ') + s + "\n"; }
+  void line(const std::string& s) {
+    room_for(s.size());
+    body_ += indent(depth_) + s + "\n";
+  }
+  // Throws too_complex at a block deeper than TinyCC could parse, so before
+  // the rest is printed.
   void open(const std::string& s) {
+    if (depth_ > stack_left() / kBracketStack) throw ast::too_complex();
     line(s.empty() ? "{" : s + " {");
     ++depth_;
   }
@@ -328,7 +344,8 @@ public:
     std::string_view text = inner.body_;
     while (!text.empty()) {
       auto end = text.find('\n');
-      body_ += std::string(2 * (depth_ - 1), ' ');
+      room_for(end);
+      body_ += indent(depth_ - 1);
       body_ += text.substr(0, end + 1);
       text.remove_prefix(end + 1);
     }
@@ -342,6 +359,14 @@ public:
   }
 
 private:
+  // Refuses text past kMostText. A short statement can ask for any amount:
+  // each LEFT JOIN on a column with no key prints what reads its rows twice.
+  void room_for(std::size_t more) const {
+    if (body_.size() + more <= kMostText) return;
+    throw ast::SqlError{"the statement's plan would be more than " + std::to_string(kMostText >> 20) + " MiB of code", -1, kStatementTooComplex}
+        .with_notes("", "Simplify or split the statement.");
+  }
+
   // The table whose rows a table of the plan reads: its own, or, for an
   // instance of it (Table::source), the table it is an instance of. Any other
   // object is itself.
@@ -608,6 +633,7 @@ public:
     const auto& subs = w_.p().subs;
     std::vector<std::size_t> out;
     std::function<void(const Expr&)> walk = [&](const Expr& e) {
+      ast::check_stack();
       for (std::size_t i = 0; i < subs.size(); ++i) {
         if (subs[i].args.empty() || std::ranges::contains(out, i)) continue;
         auto set = e.kind == Expr::Kind::InSet && std::cmp_equal(e.constant, i);
@@ -1149,6 +1175,7 @@ private:
   // under its filters and sort, or a hash join's build side, or a join whose
   // outer side a hash join is; null for a NULL split.
   static auto counted_scan(const physical::Node& n, const physical::Scan& counted) -> const physical::Scan* {
+    ast::check_stack();
     if (const auto* sc = std::get_if<physical::Scan>(&n.op)) return sc->table == counted.table ? sc : nullptr;
     if (const auto* f = std::get_if<physical::Filter>(&n.op)) return counted_scan(*f->input, counted);
     if (const auto* o = std::get_if<physical::Sort>(&n.op)) return counted_scan(*o->input, counted);
@@ -1267,6 +1294,7 @@ private:
   // first: its one table, or each of a group's, inner nested loops of each
   // other.
   static auto inner_tables(const physical::Node& n) -> std::vector<std::uint32_t> {
+    ast::check_stack();
     const auto* j = std::get_if<physical::NestedLoop>(&n.op);
     if (j == nullptr) return {inner_table(n)};
     auto out = inner_tables(*j->outer);
@@ -2535,8 +2563,11 @@ private:
     return {"n" + id, "v" + id, type};
   }
 
-  // A value held in a local, to be read any number of times.
-  auto held(const Val& v) -> Val { return guarded(c_type(v.type), zero(v.type), v.null, v.value, v.type); }
+  // A value held in a local, to be read any number of times. A handle's local
+  // is declared with no zero (declared).
+  auto held(const Val& v) -> Val {
+    return guarded(c_type(v.type), is_handle(v.type) ? "" : zero(v.type), v.null, v.value, v.type);
+  }
 
   // A comparison as a value: NULL if an operand is. Numbers meet at the
   // finer scale, text and bytes compare as bytes (COLLATE "C").
@@ -4066,6 +4097,7 @@ private:
 
   // The rows of `side` are the node's, streamed after the held side's.
   void stream(const physical::SetPlan& n, const Sink& sink, bool direct) {
+    ast::check_stack();
     if (n.select) {
       leaf(n, sink, direct);
       return;
@@ -4089,8 +4121,7 @@ private:
         sink(w, row);
         w.close();
       };
-      side(*n.left, once, direct);
-      side(*n.right, once, direct);
+      union_arms(n, once, direct);
       return;
     }
     // EXCEPT returns the left arm's rows the right's did not use up;
@@ -4124,6 +4155,21 @@ private:
     side(probed, match, direct);
   }
 
+  // The rows of the arms of n, a UNION, and of each UNION that is one of
+  // them: `sink` drops the rows it has seen, so theirs need not (PostgreSQL's
+  // plan_union_children).
+  void union_arms(const physical::SetPlan& n, const Sink& sink, bool direct) {
+    ast::check_stack();
+    for (const auto* s : {n.left.get(), n.right.get()}) {
+      auto into = converted(s->types, n.types, sink);
+      if (!s->select && s->kind == logical::SetOp::Kind::Union) {
+        union_arms(*s, into, direct);
+      } else {
+        stream(*s, into, direct);
+      }
+    }
+  }
+
   // The arm as a block of its own, its rows held in locals and converted by
   // the node above before the sink sees them.
   void leaf(const physical::SetPlan& n, const Sink& sink, bool direct) {
@@ -4153,6 +4199,7 @@ void print_body(Writer& w, const physical::Plan& p) {
 // The inner side of a nested loop: a scan or point lookup under filters, a
 // pure function of the outer row.
 auto resumable_inner(const physical::Node& n) -> bool {
+  ast::check_stack();
   if (const auto* f = std::get_if<physical::Filter>(&n.op)) return resumable_inner(*f->input);
   return std::holds_alternative<physical::Scan>(n.op) || std::holds_alternative<physical::PointGet>(n.op);
 }
@@ -4271,6 +4318,7 @@ auto set_root(const logical::Node& n) -> std::optional<SetRoot> {
 auto set_tree(const logical::Node& n, const Catalog& cat, const RowCounts& counts, std::uint64_t memory_bytes,
               const std::vector<PhysType>& param_types, const std::vector<std::uint32_t>& never_null,
               physical::Plan& into) -> std::shared_ptr<const physical::SetPlan> {
+  ast::check_stack();
   auto out = std::make_shared<physical::SetPlan>();
   if (const auto* s = std::get_if<logical::SetOp>(&n.op)) {
     out->kind = s->kind;
@@ -4399,6 +4447,7 @@ private:
   }
 
   void stmts(const proc::Body& body) {
+    ast::check_stack();
     for (const auto& s : body) std::visit([&](const auto& x) { stmt(x); }, s.v);
   }
 

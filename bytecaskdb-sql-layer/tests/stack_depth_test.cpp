@@ -23,8 +23,12 @@
 #include <vector>
 
 #include <pthread.h>
+#include <spawn.h>
 #include <sys/mman.h>
+#include <sys/resource.h>
+#include <sys/wait.h>
 #include <ucontext.h>
+#include <unistd.h>
 
 #include "bytecaskdb-sql-layer/algebra/bc_plan.h"
 
@@ -43,13 +47,13 @@ namespace {
 #endif
 #endif
 
-// The stacks the sweeps run on: two small ones and Linux's default. A
+// The stacks the sweeps run on: small ones and Linux's default. A
 // sanitizer's build, some ten times slower and its frames some times wider,
 // takes one between them.
 #ifdef BYTECASK_WIDE_FRAMES
 constexpr std::array kStacks{std::size_t{2} << 20};
 #else
-constexpr std::array kStacks{std::size_t{256} << 10, std::size_t{512} << 10, std::size_t{8} << 20};
+constexpr std::array kStacks{std::size_t{128} << 10, std::size_t{256} << 10, std::size_t{512} << 10, std::size_t{8} << 20};
 #endif
 
 // Runs f on a thread whose stack has `bytes`, above a page none may touch.
@@ -121,6 +125,10 @@ auto shapes() -> std::vector<Shape> {
       {"a || a || …", [](auto n) { return from_t(chain(n, "s", " || ")); }},
       {"a + a + …", [](auto n) { return from_t(chain(n, "k", " + ")); }},
       {"1 + 1 + …", [](auto n) { return "SELECT " + chain(n, "1", " + "); }},
+      // Keywords as names, none of which ends an operand.
+      {"t.or + t.or + …", [](auto n) { return from_t(chain(n, "t.or", " + ")); }},
+      {"t.case + t.end + …", [](auto n) { return from_t(chain(n, "t.k + t.case + t.end", " + ")); }},
+      {"join(a) + a + …", [](auto n) { return from_t(chain(n, "join(k) + k", " + ")); }},
       {"(a + (a + …))", [](auto n) { return from_t(nested(n, "(k + ", "k", ")")); }},
       {"lower(lower(…))", [](auto n) { return from_t(nested(n, "lower(", "s", ")")); }},
       {"lower of a constant", [](auto n) { return "SELECT " + nested(n, "lower(", "'A'", ")"); }},
@@ -141,6 +149,13 @@ auto shapes() -> std::vector<Shape> {
       {"jsonb_build_array", [](auto n) { return from_t(nested(n, "jsonb_build_array(", "k", ")")); }},
       {"array ||", [](auto n) { return from_t(chain(n, "a", " || ")); }},
       {"parentheses", [](auto n) { return from_t(nested(n, "(", "k", ")")); }},
+      {"(VALUES ((VALUES …", [](auto n) { return "SELECT " + nested(n, "(VALUES (", "1", "))"); }},
+      {"(a, a, …) < (a, a, …)",
+       [](auto n) {
+         const auto row = chain(std::min(n, std::size_t{1700}), "k", ", ");
+         return where("(" + row + ") < (" + row + ")");
+       }},
+      {"UNION", [](auto n) { return chain(n, "SELECT k FROM t", " UNION "); }},
       {"UNION ALL", [](auto n) { return chain(n, "SELECT k FROM t", " UNION ALL "); }},
       {"(UNION ALL (…))", [](auto n) { return nested(n, "SELECT k FROM t UNION ALL (", "SELECT k FROM t", ")"); }},
       {"EXISTS (… EXISTS", [](auto n) { return nested(n, "SELECT id FROM t WHERE EXISTS (", "SELECT 1", ")"); }},
@@ -174,14 +189,42 @@ auto shapes() -> std::vector<Shape> {
        [](auto n) {
          return "CREATE OR REPLACE PROCEDURE p() LANGUAGE plpgsql AS $$ BEGIN " + nested(n, "BEGIN ", "NULL;", " END;") + " END $$";
        }},
+      {"nested BEGIN, its END written with an escape",
+       [](auto n) {
+         return "CREATE OR REPLACE PROCEDURE p() LANGUAGE plpgsql AS E'BEGIN " + nested(n, "BEGIN ", "NULL;", " \\x45ND;") + " END'";
+       }},
+      {"many ELSIFs in a procedure",
+       [](auto n) {
+         return "CREATE OR REPLACE PROCEDURE p() LANGUAGE plpgsql AS $$ BEGIN IF true THEN NULL;" + times(n, " ELSIF false THEN NULL;") +
+                " END IF; END $$";
+       }},
   };
 }
 
 auto open_table(const sql_test::TempDir& dir) -> std::unique_ptr<Database> {
   auto db = Database::open(dir.path());
-  (void)db->execute("CREATE TABLE t (id INT PRIMARY KEY, k INT, s TEXT, b BOOLEAN, j JSONB, a TEXT[])");
-  (void)db->execute("INSERT INTO t VALUES (1, 1, 'q', true, '{\"a\": 1}', '{x}')");
+  (void)db->execute(
+      "CREATE TABLE t (id INT PRIMARY KEY, k INT, s TEXT, b BOOLEAN, j JSONB, a TEXT[], \"or\" INT, \"case\" INT, \"end\" INT)");
+  (void)db->execute("INSERT INTO t VALUES (1, 1, 'q', true, '{\"a\": 1}', '{x}', 0, 0, 0)");
   return db;
+}
+
+// How deep `shape` is at the depth nearest the last that runs on this
+// thread: 0 where the first is refused.
+auto deepest(Database& db, const Shape& shape) -> std::size_t {
+  auto runs = [&](std::size_t n) {
+    if (!outcome([&] { (void)db.execute(shape.sql(n)); }).empty()) return false;
+    if (!shape.undo.empty()) (void)db.execute(shape.undo);
+    return true;
+  };
+  std::size_t low = 0;
+  std::size_t high = 4096;
+  for (std::size_t n = 4; n < high; n *= 2) (runs(n) ? low : high) = n;
+  while (high - low > low / 8 + 1) {
+    auto middle = low + (high - low) / 2;
+    (runs(middle) ? low : high) = middle;
+  }
+  return low;
 }
 
 }  // namespace
@@ -215,10 +258,50 @@ TEST_CASE("a statement nested too deeply is 54001 on any stack, never a crash", 
         INFO(g);
         const auto state = std::string_view{g}.substr(g.find(' ') + 1);
         // Else a limit of the grammar's or the layer's own, which a
-        // statement this deep or long may meet first.
-        CHECK((state.empty() || state == "54001" || state == "42601" || state == "0A000" || state == "54000" || state == "54011"));
+        // statement this deep or long may meet first, or a function that is
+        // none (42883).
+        CHECK((state.empty() || state == "54001" || state == "42601" || state == "0A000" || state == "54000" || state == "54011" ||
+               state == "42883"));
       }
     }
+  }
+}
+
+// The parsed statement is kept, and bound again once a DDL has run: by a
+// thread that did not parse it, so no walk may rely on the parser's having
+// refused a deeper one. It is freed by the thread that closes the database.
+TEST_CASE("a statement prepared on a large stack is bound and freed on a small one", "[sql][stack]") {
+  constexpr auto kLarge = std::size_t{8} << 20;
+  constexpr auto kSmall = kLarge / 32;
+  for (const auto& shape : shapes()) {
+    sql_test::TempDir dir{"stack_rebind"};
+    auto db = open_table(dir);
+    INFO(shape.name);
+    std::string sql;
+    on_stack(kLarge, [&] { sql = shape.sql(deepest(*db, shape)); });
+    if (outcome([&] { (void)db->execute(shape.sql(1)); }) != "") continue;  // it never runs
+    if (!shape.undo.empty()) (void)db->execute(shape.undo);
+    std::string first;
+    std::string again;
+    std::string block;
+    auto ddl = [&](std::string_view name) { (void)db->execute("CREATE TABLE " + std::string{name} + " (i INT)"); };
+    on_stack(kLarge, [&] { first = outcome([&] { (void)db->execute(sql); }); });
+    CHECK(first.empty());
+    if (!shape.undo.empty()) (void)db->execute(shape.undo);
+    ddl("z1");
+    on_stack(kSmall, [&] { again = outcome([&] { (void)db->execute(sql); }); });
+    CHECK((again.empty() || again == "54001"));
+    if (again.empty() && !shape.undo.empty()) (void)db->execute(shape.undo);
+    ddl("z2");
+    on_stack(kSmall, [&] {
+      block = outcome([&] {
+        auto txn = db->begin();
+        (void)txn.execute("CREATE TABLE z3 (i INT)");
+        (void)txn.execute(sql);
+      });
+    });
+    CHECK((block.empty() || block == "54001"));
+    on_stack(kSmall, [&] { db->close(); });
   }
 }
 
@@ -281,6 +364,19 @@ TEST_CASE("a plan's text nested too deeply for TinyCC is 54001", "[sql][stack]")
   }
 }
 
+TEST_CASE("a plan of too much code is 54001, and a long UNION's is not", "[sql][stack]") {
+  sql_test::TempDir dir{"stack_text"};
+  auto db = open_table(dir);
+  // Each of these joins prints what is above it twice.
+  std::string sql = "SELECT t.k FROM t";
+  for (std::size_t i = 0; i < 24; ++i) sql += " LEFT JOIN t t" + std::to_string(i) + " ON t" + std::to_string(i) + ".k = t.k";
+  CHECK(outcome([&] { (void)db->execute(sql); }) == "54001");
+  // One table for all of a UNION's arms, whichever are written together.
+  const auto arms = chain(500, "SELECT k FROM t", " UNION ");
+  CHECK(db->prepare(arms).plan_source().size() < std::size_t{1} << 20);
+  CHECK(db->execute(arms).rows.size() == 1);
+}
+
 TEST_CASE("brackets in a statement's text are not its depth", "[sql][stack]") {
   sql_test::TempDir dir{"stack_text"};
   auto db = open_table(dir);
@@ -293,6 +389,51 @@ TEST_CASE("brackets in a statement's text are not its depth", "[sql][stack]") {
     });
   });
   CHECK(state.empty());
+}
+
+// What nests in no other expression takes nothing of the stack, so it is not
+// taken for a depth that would.
+#ifndef BYTECASK_WIDE_FRAMES
+TEST_CASE("a long statement that nests nothing deep is not refused", "[sql][stack]") {
+  sql_test::TempDir dir{"stack_flat"};
+  auto db = open_table(dir);
+  std::string elements;
+  for (auto i = 0; i < 400; ++i) elements += " CREATE TABLE t" + std::to_string(i) + " (a INT, b INT NOT NULL)";
+  const std::vector<std::string> flat{
+      "SELECT k FROM t WHERE k = 1 " + times(20000, "/* c */ ") + "-- end",
+      "SELECT " + nested(1500, "(", "k", ")") + " FROM t",
+      "CREATE SCHEMA s" + elements,
+      "SELECT " + chain(1000, "k AS or", ", ") + " FROM t",
+      "SELECT k FROM t WHERE k IN (" + chain(20000, "1", ", ") + ")",
+      "SELECT k FROM t WHERE " + chain(1000, "k BETWEEN 1 AND 2", " AND "),
+  };
+  for (const auto& sql : flat) {
+    std::string state;
+    on_stack(std::size_t{2} << 20, [&] { state = outcome([&] { (void)db->execute(sql); }); });
+    INFO(sql.substr(0, 80));
+    CHECK(state.empty());
+  }
+}
+#endif
+
+// What a thread's stack has left is a call's own: CREATE TABLE IF NOT EXISTS
+// keeps what refuses its definition for a free name, but not that.
+TEST_CASE("a stack too small for a definition is not kept as its refusal", "[sql][stack]") {
+  sql_test::TempDir dir{"stack_refusal"};
+  auto db = open_table(dir);
+  std::string small;
+  std::string large;
+  // Refused at every depth past the first, so within its definition for some.
+  for (std::size_t n = 1; n <= 400; n = n * 5 / 4 + 1) {
+    const auto name = "c" + std::to_string(n);
+    const auto sql = "CREATE TABLE IF NOT EXISTS " + name + " (k INT CHECK (" + chain(n, "k", " + ") + " > 0))";
+    on_stack(kStacks.front(), [&] { small = outcome([&] { (void)db->execute(sql); }); });
+    on_stack(std::size_t{64} << 20, [&] { large = outcome([&] { (void)db->execute(sql); }); });
+    INFO(n << ": " << small);
+    CHECK((small.empty() || small == "54001"));
+    CHECK(large.empty());
+  }
+  CHECK(small == "54001");
 }
 
 // Off its thread's own stack, as a coroutine runs, how much is left cannot
@@ -313,3 +454,35 @@ TEST_CASE("a stack that is not its thread's has no limit", "[sql][stack]") {
   CHECK(stack_left() < (std::size_t{1} << 40));
 }
 #endif
+
+// The system reads a main thread's stack from /proc, which it cannot while
+// the process is out of file descriptors. In a process of its own: the bounds
+// are asked for once.
+TEST_CASE("the main thread's stack is asked for again until the system answers", "[sql][stack]") {
+  std::string binary = "/proc/self/exe";
+  std::string child = "a main thread's stack while there is no descriptor to read it with";
+  std::array<char*, 3> argv{binary.data(), child.data(), nullptr};
+  pid_t pid = 0;
+  REQUIRE(posix_spawn(&pid, binary.c_str(), nullptr, nullptr, argv.data(), environ) == 0);
+  int status = 0;
+  REQUIRE(waitpid(pid, &status, 0) == pid);
+  CHECK((WIFEXITED(status) && WEXITSTATUS(status) == 0));
+}
+
+TEST_CASE("a main thread's stack while there is no descriptor to read it with", "[.][stack_child]") {
+  rlimit files{};
+  REQUIRE(getrlimit(RLIMIT_NOFILE, &files) == 0);
+  const rlimit none{0, files.rlim_max};
+  REQUIRE(setrlimit(RLIMIT_NOFILE, &none) == 0);
+  const auto unknown = stack_left();
+  const auto still_unknown = stack_left();
+  REQUIRE(setrlimit(RLIMIT_NOFILE, &files) == 0);
+  const auto known = stack_left();
+  CHECK(unknown > 0);
+  CHECK(unknown < (std::size_t{1} << 20));
+  CHECK(still_unknown <= unknown);
+  rlimit stack{};
+  REQUIRE(getrlimit(RLIMIT_STACK, &stack) == 0);
+  CHECK((known > unknown || stack.rlim_cur < (std::size_t{2} << 20)));
+  CHECK(known < std::numeric_limits<std::size_t>::max());
+}

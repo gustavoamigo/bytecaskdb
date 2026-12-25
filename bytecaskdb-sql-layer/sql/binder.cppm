@@ -848,6 +848,7 @@ auto literal_constant(const ast::Literal& l) -> Constant {
 // PostgreSQL's exprLocation reports an expression (`a + 1` at `a`, not
 // `+`).
 auto leftmost(const ast::Expr& e) -> std::int32_t {
+  ast::check_stack();
   auto out = e.pos;
   auto take = [&](std::int32_t p) {
     if (p >= 0 && (out < 0 || p < out)) out = p;
@@ -873,6 +874,7 @@ auto fold(const ast::Expr& e) -> Constant;
 // or a scalar subquery.
 template <typename Leaf>
 auto written_array(const ast::Expr& e, const Leaf& leaf) -> bool {
+  ast::check_stack();
   using K = ast::Expr::Kind;
   auto array = [&](const ast::Expr& x) { return written_array(x, leaf); };
   switch (e.kind) {
@@ -923,6 +925,7 @@ auto is_array_call(const ast::Expr& e, const Leaf& leaf) -> bool {
 }
 
 auto is_constant(const ast::Expr& e) -> bool {
+  ast::check_stack();
   using K = ast::Expr::Kind;
   switch (e.kind) {
     case K::Const:
@@ -943,9 +946,10 @@ auto is_constant(const ast::Expr& e) -> bool {
     case K::Or:
     // random(lo, hi) draws anew at each evaluation: never folded.
     // unnest gives rows, not a value. Nor is x op ANY (array), or another array call: bound over its constants, as of any values.
+    // Whether it is one is asked last: that walks a chain of || once more, at each of its operators.
     case K::Func:
-      return e.func != "random" && e.func != "unnest" && !is_array_any(e) && !is_array_call(e, [](const ast::Expr&) { return false; }) &&
-             std::ranges::all_of(e.args, is_constant);
+      return e.func != "random" && e.func != "unnest" && !is_array_any(e) && std::ranges::all_of(e.args, is_constant) &&
+             !is_array_call(e, [](const ast::Expr&) { return false; });
     case K::Case:
       return (!e.lhs || is_constant(*e.lhs)) && (!e.rhs || is_constant(*e.rhs)) && std::ranges::all_of(e.args, is_constant);
     case K::Column:
@@ -3078,6 +3082,7 @@ auto select_param_count(const ast::Select& s) -> std::uint32_t;
 // The largest $n the statement names, its subqueries' included: its own
 // parameters, which come before the constants' (Binder::fixed).
 void params_in(const ast::Expr& e, std::uint32_t& n) {
+  ast::check_stack();
   if (e.kind == ast::Expr::Kind::Param) n = std::max(n, e.param + 1);
   if (e.subquery) n = std::max(n, select_param_count(*e.subquery));
   if (e.lhs) params_in(*e.lhs, n);
@@ -3086,6 +3091,7 @@ void params_in(const ast::Expr& e, std::uint32_t& n) {
 }
 
 void params_in(const ast::Compare& c, std::uint32_t& n) {
+  ast::check_stack();
   if (c.kind == ast::Compare::Kind::Compare || c.kind == ast::Compare::Kind::IsNull || c.kind == ast::Compare::Kind::Value) {
     params_in(c.lhs, n);
     if (c.kind == ast::Compare::Kind::Compare) params_in(c.rhs, n);
@@ -3102,6 +3108,7 @@ void params_in(const ast::Compare& c, std::uint32_t& n) {
 // The parameters e names, zero-based, and every one below the largest a
 // subquery in it names (params_in).
 void params_used(const ast::Expr& e, std::set<std::uint32_t>& out) {
+  ast::check_stack();
   if (e.kind == ast::Expr::Kind::Param) out.insert(e.param);
   if (e.subquery) {
     for (std::uint32_t i = 0; i < select_param_count(*e.subquery); ++i) out.insert(i);
@@ -3112,6 +3119,7 @@ void params_used(const ast::Expr& e, std::set<std::uint32_t>& out) {
 }
 
 void params_used(const ast::Compare& c, std::set<std::uint32_t>& out) {
+  ast::check_stack();
   std::uint32_t n = 0;
   params_in(c, n);
   // A conjunct's operands as params_in walks them; a subquery's, ESCAPE's
@@ -3126,11 +3134,14 @@ void params_used(const ast::Compare& c, std::set<std::uint32_t>& out) {
   }
 }
 
-// s with its GROUP BY output names resolved (ast::group_output_names);
-// nullopt where it has none.
+// The output names of select items, and the clauses that may name one
+// (OutputNames).
+auto output_name(const ast::Expr& e, const Catalog& cat) -> std::string;
+void place_order_names(ast::Select& s, const Catalog& cat, bool stored = false);
 auto group_names_resolved(const ast::Select& s, const Catalog& cat) -> std::optional<ast::Select>;
 
 auto select_param_count(const ast::Select& s) -> std::uint32_t {
+  ast::check_stack();
   std::uint32_t n = 0;
   ast::each_operand(s, [&](const auto& x) { params_in(x, n); });
   for (const auto& item : s.from) {
@@ -3526,18 +3537,20 @@ public:
     return expr;
   }
   // A clock reading of a TIME (LOCALTIME) compared with a TIME WITH TIME
-  // ZONE, `peer`: its slot read as a time with time zone instead, the same
-  // reading at offset 0, as PostgreSQL casts a time to one. False for any
+  // ZONE, `peer`: a slot of its own that reads it as a time with time zone,
+  // the same reading at offset 0, as PostgreSQL casts a time to one. x's slot
+  // stays a TIME, as others may read it (NULLIF's result). False for any
   // other pair.
   auto clock_as_timetz(logical::Expr& x, const logical::Expr& peer) -> bool {
     if (x.type.kind != SqlKind::Time || peer.type.kind != SqlKind::TimeTz) return false;
     if (x.kind != logical::Expr::Kind::Param || !is_fixed(x.param)) return false;
     auto slot = x.param - own_params_;
-    auto k = std::ranges::find_if(clocks_, [&](const ClockSlot& c) { return c.slot == slot; });
+    auto k = std::ranges::find(clocks_, slot, &ClockSlot::slot);
     if (k == clocks_.end() || k->kind != ClockSlot::Kind::Time) return false;
-    k->kind = ClockSlot::Kind::TimeTz;
-    x.type = SqlType{SqlKind::TimeTz};
-    fixed_sql_.at(slot) = x.type;
+    const auto precision = k->precision;
+    const SqlType type{SqlKind::TimeTz};
+    x = fixed(clock_placeholder(type), type);
+    clocks_.push_back({x.param - own_params_, ClockSlot::Kind::TimeTz, precision});
     return true;
   }
   [[nodiscard]] auto take_clocks() -> std::vector<ClockSlot> { return std::move(clocks_); }
@@ -3675,6 +3688,7 @@ public:
     if (q.from[0].derived) not_yet("a correlated subquery of a grouped view", pos);
     auto outer = [&](const ast::Expr& e) { return outer_ref(q, scope_, e); };
     std::function<void(const ast::Expr&, const char*)> none = [&](const ast::Expr& e, const char* where) {
+      ast::check_stack();
       if (e.kind == ast::Expr::Kind::Column && outer(e)) {
         not_yet(std::string{"a column of the query around a subquery "} + where, e.pos);
       }
@@ -3684,6 +3698,7 @@ public:
     };
     constexpr auto kElsewhere = "other than compared with a column of the subquery";
     std::function<void(const ast::Compare&)> conjunct = [&](const ast::Compare& c) {
+      ast::check_stack();
       using K = ast::Compare::Kind;
       switch (c.kind) {
         case K::And:
@@ -3716,6 +3731,7 @@ public:
     for (const auto& e : q.group_by) none(e, "in its GROUP BY");
     for (const auto& o : q.order_by) none(o.expr, "in its ORDER BY");
     std::function<void(const ast::Compare&)> having = [&](const ast::Compare& c) {
+      ast::check_stack();
       none(c.lhs, "in its HAVING");
       none(c.rhs, "in its HAVING");
       for (const auto& a : c.args) having(a);
@@ -3756,6 +3772,7 @@ public:
   // The select list of a bound SELECT: its Project's or its Aggregate's,
   // under any Sort, Limit or HAVING Filter.
   static auto outputs_of(const logical::Node& n) -> const std::vector<logical::Output>& {
+    ast::check_stack();
     if (const auto* p = std::get_if<logical::Project>(&n.op)) return p->exprs;
     if (const auto* a = std::get_if<logical::Aggregate>(&n.op)) return a->aggs;
     if (const auto* o = std::get_if<logical::SetOp>(&n.op)) return o->outputs;
@@ -3787,12 +3804,15 @@ public:
 
   // Whether the subquery names a column of the query around it.
   auto correlated(const ast::Select& q) const -> bool {
+    ast::check_stack();
     if (q.set) return correlated(q.set->left) || correlated(q.set->right);
     std::function<bool(const ast::Expr&)> in_expr = [&](const ast::Expr& e) {
+      ast::check_stack();
       if (e.kind == ast::Expr::Kind::Column && outer_ref(q, scope_, e)) return true;
       return (e.lhs && in_expr(*e.lhs)) || (e.rhs && in_expr(*e.rhs)) || std::ranges::any_of(e.args, in_expr);
     };
     std::function<bool(const ast::Compare&)> in_compare = [&](const ast::Compare& c) {
+      ast::check_stack();
       return in_expr(c.lhs) || in_expr(c.rhs) || std::ranges::any_of(c.args, in_compare);
     };
     return std::ranges::any_of(q.targets, in_expr) || std::ranges::any_of(q.where, in_compare) ||
@@ -4244,7 +4264,7 @@ public:
         }
         a.v = value(*a.ast, resolve, Peer{as, nullptr, nullptr, Use::Operand});
       } else if (a.v->type.kind == SqlKind::Name && a.v->kind != logical::Expr::Kind::Cast) {
-        a.v->type = SqlType{SqlKind::Text};  // a relabel, as cast_of's
+        a.v = relabelled(std::move(*a.v), SqlType{SqlKind::Text});
       } else if (a.v->type.kind == SqlKind::Char || a.v->type.kind == SqlKind::Name) {
         a.v = cast_node(std::move(*a.v), SqlType{SqlKind::Text});  // a CHAR(n) without its trailing spaces
       }
@@ -4460,6 +4480,7 @@ public:
   auto array_as_rows(const ast::Expr& e, const Resolve& resolve) const -> bool {
     if (!arrays_as_rows_ || depth_ > 0 || e.args[0].kind != ast::Expr::Kind::Column || !array_element(resolve(e.args[0]).second->sql)) return false;
     std::function<bool(const ast::Expr&)> fixed_value = [&](const ast::Expr& a) {
+      ast::check_stack();
       if (a.kind == ast::Expr::Kind::Param || is_constant(a)) return true;
       if (a.kind == ast::Expr::Kind::Cast) return fixed_value(*a.rhs);
       return a.kind == ast::Expr::Kind::Func &&
@@ -4624,6 +4645,12 @@ public:
     not_yet(e.func + " of other than constants", e.pos);
   }
 
+  // Whether x costs nothing to read again, and gives the same each time.
+  static auto read_freely(const logical::Expr& x) -> bool {
+    using L = logical::Expr::Kind;
+    return x.kind == L::Column || x.kind == L::Param || x.kind == L::Const;
+  }
+
   auto conditional_value(const ast::Expr& e, const Resolve& resolve) -> logical::Expr {
     using K = ast::Expr::Kind;
     // PostgreSQL evaluates the x of NULLIF(x, y) and of CASE x WHEN … once,
@@ -4633,18 +4660,19 @@ public:
     const auto* tested = e.kind == K::Coalesce ? nullptr : e.lhs.get();
     if (tested == nullptr || is_constant(*tested) || tested->kind == K::Param) return branches(e, resolve, false);
     auto x = value(*tested, resolve);
-    using L = logical::Expr::Kind;
-    auto itself = x.kind == L::Column || x.kind == L::Param || x.kind == L::Const;
+    auto itself = read_freely(x);
     // Dropped however the branches' binding ends: a folding error it throws
     // is recorded and the statement's binding goes on (FoldedErrors).
     struct Once {
       std::vector<BoundOnce>& seen;
       ~Once() { seen.pop_back(); }
     };
-    bound_once_.push_back({tested, itself ? x : logical::expr(L::Local, x.type)});
+    bound_once_.push_back({tested, itself ? x : logical::expr(logical::Expr::Kind::Local, x.type)});
     const Once once{bound_once_};
     auto out = branches(e, resolve, true);
-    return itself ? std::move(out) : logical::let(std::move(x), std::move(out));
+    // PostgreSQL drops a WHEN it folds to NULL; where none is left, x is not
+    // evaluated.
+    return itself || !logical::reads_local(out) ? std::move(out) : logical::let(std::move(x), std::move(out));
   }
 
   // The branches of a CASE, COALESCE or NULLIF. `once`: its tested x is
@@ -4870,6 +4898,7 @@ public:
   // Whether x is a jsonb value: a column of jsonb, a cast to jsonb, or ->
   // or #> (whose own binding refuses a left operand that is no jsonb).
   auto jsonb_operand(const ast::Expr& x, const Resolve& resolve) -> bool {
+    ast::check_stack();
     using K = ast::Expr::Kind;
     switch (x.kind) {
       case K::Column: return resolve(x).second->sql.kind == SqlKind::Jsonb;
@@ -5292,6 +5321,14 @@ public:
     return cast_of(e, value(array ? *array : *e.rhs, resolve));
   }
 
+  // v read as `to`, a type of the same bytes. A Let is of its body's type.
+  static auto relabelled(logical::Expr v, SqlType to) -> logical::Expr {
+    for (auto* at = &v;; at = &at->args[1]) {
+      at->type = to;
+      if (at->kind != logical::Expr::Kind::Let) return v;
+    }
+  }
+
   // Cast e of the operand v, bound.
   auto cast_of(const ast::Expr& e, logical::Expr v) -> logical::Expr {
     auto to = e.cast_type == "numeric" && e.cast_typmods.empty() && e.cast_schema.empty() ? SqlType{SqlKind::Numeric}
@@ -5303,10 +5340,7 @@ public:
     refuse_cast(v.type, to, e.pos);
     // A relabel retypes its operand, but a cast's type is what it computes
     // (bo::name is boolout's text): over a cast it is a node of its own.
-    if (kind == CastKind::Relabel && v.kind != logical::Expr::Kind::Cast) {
-      v.type = to;
-      return v;
-    }
+    if (kind == CastKind::Relabel && v.kind != logical::Expr::Kind::Cast) return relabelled(std::move(v), to);
     if (kind == CastKind::Relabel && v.type == to) return v;
     return cast_node(std::move(v), to);
   }
@@ -5486,6 +5520,7 @@ public:
   }
 
   static void refuse_in_procedure(const ast::Expr& e) {
+    ast::check_stack();
     using K = ast::Expr::Kind;
     switch (e.kind) {
       case K::Param: throw SqlError{"there is no parameter $" + std::to_string(e.param + 1), e.pos, kUndefinedParameter};
@@ -5520,6 +5555,7 @@ public:
   }
 
   static void refuse_in_check(const ast::Expr& e) {
+    ast::check_stack();
     using K = ast::Expr::Kind;
     switch (e.kind) {
       case K::Param: throw SqlError{"there is no parameter $" + std::to_string(e.param + 1) + " in a CHECK constraint", e.pos, kUndefinedParameter};
@@ -5611,6 +5647,7 @@ public:
   // bound: the same tree, its constants of equal values. A parameter of the
   // statement's own, or a clock reading, equals nothing.
   auto same_conjunct(const logical::Expr& mine, const logical::Expr& pred, const Binder& scratch) const -> bool {
+    ast::check_stack();
     using K = logical::Expr::Kind;
     if (mine.kind == K::Param || pred.kind == K::Param) {
       if (mine.kind != pred.kind || !(mine.type == pred.type)) return false;
@@ -6010,6 +6047,7 @@ public:
     if (e.star) return {};
     const auto& a = e.args.at(0);
     std::function<const ast::Expr*(const ast::Expr&)> inner = [&](const ast::Expr& x) -> const ast::Expr* {
+      ast::check_stack();
       if (x.kind == ast::Expr::Kind::Aggregate) return &x;
       for (const auto* side : {x.lhs.get(), x.rhs.get()}) {
         if (side == nullptr) continue;
@@ -6052,6 +6090,7 @@ public:
     // `a + 1` differ). One that draws random() is never shared: each call
     // draws its own values, as PostgreSQL shares no volatile aggregate.
     std::function<bool(const logical::Expr&)> draws = [&](const logical::Expr& x) {
+      ast::check_stack();
       return x.kind == logical::Expr::Kind::Random || std::ranges::any_of(x.args, draws);
     };
     if (distinct_args_ != nullptr && !draws(arg)) {
@@ -6284,6 +6323,7 @@ public:
   // What a SET value may not hold, wherever in it: an aggregate (42803, as
   // PostgreSQL), a subquery (not wired to writes yet).
   static void set_refusals(const ast::Expr& e) {
+    ast::check_stack();
     if (e.kind == ast::Expr::Kind::Aggregate) {
       throw SqlError{"aggregate functions are not allowed in UPDATE", e.pos, kGroupingError};
     }
@@ -6342,16 +6382,18 @@ public:
   }
 
   // An enum's label per row, as a value of string type `to`: one WHEN per
-  // label, so a NULL is no label's and the CASE's NULL.
-  auto enum_label_value(const logical::Expr& v, SqlType to) -> logical::Expr {
+  // label, so a NULL is no label's and the CASE's NULL. v is evaluated once.
+  auto enum_label_value(logical::Expr v, SqlType to) -> logical::Expr {
     auto out = logical::expr(logical::Expr::Kind::Case, to);
     const auto& labels = v.type.enum_type->labels;
+    if (labels.empty()) return fixed(std::monostate{}, to);
+    const auto itself = read_freely(v);
+    const auto read = itself ? v : logical::expr(logical::Expr::Kind::Local, v.type);
     for (std::size_t i = 0; i < labels.size(); ++i) {
-      out.args.push_back(logical::compare(logical::Op::Eq, v, logical::constant(static_cast<std::int64_t>(i), v.type)));
+      out.args.push_back(logical::compare(logical::Op::Eq, read, logical::constant(static_cast<std::int64_t>(i), v.type)));
       out.args.push_back(fixed(bytes_of(labels[i]), to));
     }
-    if (labels.empty()) return fixed(std::monostate{}, to);
-    return out;
+    return itself ? out : logical::let(std::move(v), std::move(out));
   }
 
   // The type a value's text is assigned to string column `to` through: a
@@ -6403,6 +6445,7 @@ public:
   static auto top_level(const std::vector<ast::Compare>& in) -> std::vector<const ast::Compare*> {
     std::vector<const ast::Compare*> out;
     std::function<void(const ast::Compare&)> add = [&](const ast::Compare& c) {
+      ast::check_stack();
       if (c.kind != ast::Compare::Kind::And) {
         out.push_back(&c);
         return;
@@ -6490,6 +6533,7 @@ public:
   // A subquery is a query of its own, checked when it is bound.
   static void filter_refusals(const ast::Compare& w) {
     std::function<void(const ast::Expr&)> walk = [&](const ast::Expr& e) {
+      ast::check_stack();
       if (e.kind == ast::Expr::Kind::Aggregate) {
         throw SqlError{std::string{"aggregate functions are not allowed in "} + (w.on != 0 ? "JOIN conditions" : "WHERE"), e.pos,
                        kGroupingError};
@@ -6500,6 +6544,7 @@ public:
       for (const auto& a : e.args) walk(a);
     };
     std::function<void(const ast::Compare&)> each = [&](const ast::Compare& c) {
+      ast::check_stack();
       walk(c.lhs);
       walk(c.rhs);
       for (const auto& a : c.args) each(a);
@@ -6584,6 +6629,7 @@ public:
 
   // Whether predicate c holds a NULL constant.
   static auto null_constant(const ast::Compare& c) -> bool {
+    ast::check_stack();
     if (c.kind == ast::Compare::Kind::Const) return !c.truth.has_value();
     return std::ranges::any_of(c.args, [](const ast::Compare& a) { return null_constant(a); });
   }
@@ -7070,6 +7116,7 @@ public:
   auto unnest_relation(const ast::FromItem& item, std::int32_t pos) -> const Table* {
     const auto& array = *item.unnest;
     std::function<bool(const ast::Expr&)> reads_column = [&](const ast::Expr& e) {
+      ast::check_stack();
       return e.kind == ast::Expr::Kind::Column || (e.lhs && reads_column(*e.lhs)) || (e.rhs && reads_column(*e.rhs)) ||
              std::ranges::any_of(e.args, reads_column);
     };
@@ -7295,6 +7342,12 @@ public:
       if (assign) not_supported("INSERT … SELECT of a set operation (UNION, INTERSECT, EXCEPT)", s.pos);
       return set_operation(s);
     }
+    if (std::ranges::any_of(s.order_by, &ast::OrderItem::unplaced)) {
+      auto placed = ast::clone(s);
+      place_order_names(placed, cat_);
+      assign_ = std::move(assign);
+      return select(placed);
+    }
     // GROUP BY k naming no input column: the item named k (PostgreSQL's rule).
     if (auto resolved = group_names_resolved(s, cat_)) {
       assign_ = std::move(assign);
@@ -7469,6 +7522,7 @@ public:
     // subtree alike a key is grouped, an aggregate is folded, and any other
     // column must be grouped or dependent (42803 at it).
     std::function<void(const ast::Expr&)> check_grouped = [&](const ast::Expr& x) {
+      ast::check_stack();
       if (x.kind == ast::Expr::Kind::Aggregate || x.kind == ast::Expr::Kind::Subquery || key_of(x)) return;
       if (x.kind == ast::Expr::Kind::Column) {
         auto [t, c] = resolve(x);
@@ -7712,6 +7766,7 @@ public:
     // each NOT down (negate_clause): NOT (a <> b), the parser's NOT (NOT
     // (a = b)), is a = b, and NOT (x OR y) is NOT x AND NOT y.
     std::function<bool(const logical::Expr&, bool)> joins = [&](const logical::Expr& c, bool negated) {
+      ast::check_stack();
       using K = logical::Expr::Kind;
       if (c.kind == K::Not && c.args.size() == 1) return joins(c.args[0], !negated);
       if ((c.kind == K::And && !negated) || (c.kind == K::Or && negated)) {
@@ -7765,6 +7820,7 @@ public:
   auto order_key(const ast::Expr& e, const Resolve& resolve) -> std::optional<logical::Expr> {
     std::function<bool(const ast::Expr&, ast::Expr::Kind, const char*)> holds = [&](const ast::Expr& x, ast::Expr::Kind k,
                                                                                     const char* func) {
+      ast::check_stack();
       if (x.kind == k && (func == nullptr || x.func == func)) return true;
       return (x.lhs && holds(*x.lhs, k, func)) || (x.rhs && holds(*x.rhs, k, func)) ||
              std::ranges::any_of(x.args, [&](const ast::Expr& a) { return holds(a, k, func); });
@@ -7838,6 +7894,7 @@ public:
   }
 
   auto set_arm(const ast::Select& q, bool root) -> Arm {
+    ast::check_stack();
     if (q.set) {
       if (!root && !q.order_by.empty()) not_yet("ORDER BY on a parenthesised set operation inside another", q.pos);
       if (!root && q.limit) not_yet("LIMIT on a parenthesised set operation inside another", q.pos);
@@ -7942,6 +7999,7 @@ public:
   // the plan tests it. The join's own predicate and inputs read real rows;
   // a later join's ON is marked where it is bound.
   static void mark_nullable(logical::Expr& e, std::uint32_t table) {
+    ast::check_stack();
     if (e.kind == logical::Expr::Kind::Column && e.col.table == table) e.col.nullable = true;
     for (auto& a : e.args) mark_nullable(a, table);
   }
@@ -8018,7 +8076,10 @@ public:
         return out;
       }
     }
-    if (e.kind != ast::Expr::Kind::Column) return {value(e, resolve), ast::figure_colname(e).first};
+    if (e.kind != ast::Expr::Kind::Column) {
+      auto bound = value(e, resolve);
+      return {std::move(bound), output_name(e, cat_)};
+    }
     auto [t, c] = resolve(e);
     return {logical::column_of(t->id, *c), c->name};
   }
@@ -8126,6 +8187,7 @@ public:
     const std::string what = distinct ? "SELECT DISTINCT" : "GROUP BY";
     std::function<const ast::Expr*(const ast::Expr&, const std::function<bool(const ast::Expr&)>&)> find =
         [&](const ast::Expr& x, const std::function<bool(const ast::Expr&)>& is) -> const ast::Expr* {
+      ast::check_stack();
       if (is(x)) return &x;
       for (const auto* side : {x.lhs.get(), x.rhs.get()}) {
         if (side == nullptr) continue;
@@ -8485,6 +8547,7 @@ private:
 // the shared_ptr (const or not as `e` is).
 template <typename E, typename F>
 void subqueries_in(E& e, F& f) {
+  ast::check_stack();
   if (e.subquery) f(e.subquery);
   if (e.lhs) subqueries_in(*e.lhs, f);
   if (e.rhs) subqueries_in(*e.rhs, f);
@@ -8493,6 +8556,7 @@ void subqueries_in(E& e, F& f) {
 
 template <typename C, typename F>
 void subqueries_in_compare(C& c, F& f) {
+  ast::check_stack();
   subqueries_in(c.lhs, f);
   subqueries_in(c.rhs, f);
   if (c.subquery) f(c.subquery);
@@ -8501,6 +8565,7 @@ void subqueries_in_compare(C& c, F& f) {
 
 template <typename S, typename F>
 void each_subquery(S& s, F&& f) {
+  ast::check_stack();
   for (auto& e : s.targets) subqueries_in(e, f);
   for (auto& e : s.group_by) subqueries_in(e, f);
   for (auto& c : s.where) subqueries_in_compare(c, f);
@@ -8513,6 +8578,7 @@ void each_subquery(S& s, F&& f) {
 using ColumnSwap = std::function<std::optional<ast::Expr>(ast::Expr&)>;
 
 void qualify(ast::Expr& e, const std::string& table) {
+  ast::check_stack();
   if (e.kind == ast::Expr::Kind::Column && e.table.empty()) {
     e.table = table;
   }
@@ -8522,6 +8588,7 @@ void qualify(ast::Expr& e, const std::string& table) {
 }
 
 void qualify(ast::Compare& c, const std::string& table) {
+  ast::check_stack();
   using K = ast::Compare::Kind;
   switch (c.kind) {
     case K::Compare:
@@ -8560,6 +8627,7 @@ void swap_columns(ast::Expr& e, const ColumnSwap& swap) {
 }
 
 void swap_columns(ast::Compare& c, const ColumnSwap& swap) {
+  ast::check_stack();
   using K = ast::Compare::Kind;
   switch (c.kind) {
     case K::Compare:
@@ -8592,6 +8660,7 @@ auto is_group_column(const ast::Expr& e, const std::vector<ast::Expr>& group) ->
 
 // Whether `e` reads only columns of `group` and calls no aggregate.
 auto over_group(const ast::Expr& e, const std::vector<ast::Expr>& group) -> bool {
+  ast::check_stack();
   if (e.kind == ast::Expr::Kind::Column) return is_group_column(e, group);
   if (e.kind == ast::Expr::Kind::Aggregate) return false;
   return (!e.lhs || over_group(*e.lhs, group)) && (!e.rhs || over_group(*e.rhs, group)) &&
@@ -8599,6 +8668,7 @@ auto over_group(const ast::Expr& e, const std::vector<ast::Expr>& group) -> bool
 }
 
 auto over_group(const ast::Compare& c, const std::vector<ast::Expr>& group) -> bool {
+  ast::check_stack();
   using K = ast::Compare::Kind;
   switch (c.kind) {
     case K::Compare:
@@ -8636,6 +8706,7 @@ struct ViewBody {
 // the view stores no schema for is an internal error. A view written before
 // schemas stores none, and its names are public's, the only schema there was.
 void stored_names(ast::Select& s, const View& v, const Catalog& cat) {
+  ast::check_stack();
   if (s.set) {
     ast::SetOperation set{s.set->kind, s.set->all, ast::clone(s.set->left), ast::clone(s.set->right)};
     stored_names(set.left, v, cat);
@@ -8662,6 +8733,7 @@ void stored_names(ast::Select& s, const View& v, const Catalog& cat) {
 // position, given the schema the path finds it in when that is the new one:
 // the binder records the name with that schema, as a view's stored names.
 void path_names(ast::Select& s, const std::function<void(ast::ObjectName&)>& on_path) {
+  ast::check_stack();
   if (s.set) {
     ast::SetOperation set{s.set->kind, s.set->all, ast::clone(s.set->left), ast::clone(s.set->right)};
     path_names(set.left, on_path);
@@ -8680,10 +8752,11 @@ void path_names(ast::Select& s, const std::function<void(ast::ObjectName&)>& on_
 }
 
 auto view_definition(const View& v, const Catalog& cat) -> ast::CreateView {
-  auto parsed = ast::parse(v.definition);
+  auto parsed = ast::parse(v.definition, v.columns);
   auto* def = std::get_if<ast::CreateView>(&parsed);
   if (def == nullptr) throw SqlError{"the definition of view \"" + v.name + "\" is not a CREATE VIEW", -1};
   if (!v.public_names) stored_names(def->query, v, cat);
+  place_order_names(def->query, cat, true);
   return std::move(*def);
 }
 
@@ -8691,30 +8764,33 @@ auto view_definition(const View& v, const Catalog& cat) -> ast::CreateView {
 // its subqueries' and a derived relation's among them, is of_view. A
 // subquery shared by two places (an ORDER BY key written as a select item)
 // stays one, so the binder still finds them alike.
-// Whether FROM item `item` gives a column `name`: a table's visible column
-// or a view's, under the names the item's alias gives the first of them, a
-// derived relation's or an unnest's. An item that names no relation counts
-// as having it: binding the query reports that.
-auto item_column(const ast::FromItem& item, const std::string& name, const Catalog& cat) -> bool {
-  if (std::ranges::contains(item.column_aliases, name)) return true;
-  if (item.derived) return false;
-  if (item.unnest) return std::ranges::contains(item.unnest_columns(), name);
-  auto past_aliases = [&](const std::vector<std::string>& columns) {
-    for (std::size_t i = item.column_aliases.size(); i < columns.size(); ++i) {
-      if (columns[i] == name) return true;
-    }
-    return false;
-  };
+// The columns FROM item `item` gives: a table's visible ones or a view's,
+// under the names the item's alias gives the first of them, a derived
+// relation's or an unnest's. Nullopt for an item that names no relation:
+// binding the query reports that.
+auto item_columns(const ast::FromItem& item, const Catalog& cat) -> std::optional<std::vector<std::string>> {
+  if (item.derived) return item.column_aliases;
+  if (item.unnest) return item.unnest_columns();
+  std::vector<std::string> columns;
   auto relation = lookup_name(item.table, cat);
   if (const auto* t = cat.table(relation)) {
-    std::vector<std::string> columns;
     for (const auto& c : t->columns) {
       if (!c.hidden) columns.push_back(c.name);
     }
-    return past_aliases(columns);
+  } else if (const auto* v = cat.view(relation)) {
+    columns = v->columns;
+  } else {
+    return std::nullopt;
   }
-  if (const auto* v = cat.view(relation)) return past_aliases(v->columns);
-  return true;
+  std::copy_n(item.column_aliases.begin(), std::min(item.column_aliases.size(), columns.size()), columns.begin());
+  return columns;
+}
+
+// Whether FROM item `item` gives a column `name`. An item that names no
+// relation counts as having it.
+auto item_column(const ast::FromItem& item, const std::string& name, const Catalog& cat) -> bool {
+  auto columns = item_columns(item, cat);
+  return !columns || std::ranges::contains(*columns, name);
 }
 
 // Whether `name` is a column of one of s's FROM items (item_column), as
@@ -8732,18 +8808,179 @@ auto input_column(const ast::Select& s, const std::string& name, const Catalog& 
   });
 }
 
+// Select item e's output name (ast::output_name), that of a (SELECT * …)
+// its first column's; "?column?" where it has none.
+auto output_name(const ast::Expr& e, const Catalog& cat) -> std::string {
+  ast::check_stack();
+  if (auto name = ast::output_name(e); !name.empty()) return name;
+  using K = ast::Expr::Kind;
+  const auto* x = &e;  // the subquery that names it: a CASE's ELSE, or what is cast or subscripted
+  while (x->kind != K::Subquery) x = x->kind == K::Func ? &x->args[0] : x->rhs.get();
+  const auto* q = x->subquery.get();
+  while (q->set) q = &q->set->left;
+  if (q->targets.empty()) return "?column?";
+  const auto& first = q->targets[0];
+  if (first.kind != K::Star) return output_name(first, cat);
+  for (const auto& item : q->from) {
+    if (!first.table.empty() && item.name() != first.table) continue;
+    if (auto columns = item_columns(item, cat); columns && !columns->empty()) return columns->front();
+  }
+  return "?column?";
+}
+
+// The output names of a plain SELECT whose views are not yet merged, one of
+// which an ORDER BY or a GROUP BY name may be: its items', and the columns
+// each * stands for.
+class OutputNames {
+public:
+  OutputNames(const ast::Select& s, const Catalog& cat) : s_{s}, cat_{cat} {}
+
+  // What the output name `name` stands for: the item, or a *'s column;
+  // nullopt where no item has it. Two items of the name are 42702 (`clause`
+  // "name" is ambiguous, at `pos`) unless they are one, as PostgreSQL's
+  // equal() finds them: one column, or expressions written alike.
+  [[nodiscard]] auto find(const std::string& name, const std::string& clause, std::int32_t pos) const -> std::optional<ast::Expr> {
+    auto hits = named(name);
+    if (!alike(hits)) throw SqlError{clause + " \"" + name + "\" is ambiguous", pos, kAmbiguousColumn};
+    return first(std::move(hits));
+  }
+
+  // The same in the query of a stored view. A version that named fewer items
+  // took a name that is ambiguous now for the one item it named so, an item
+  // with AS or a column, cast or subscripted too; else for an input column.
+  // The view keeps that meaning.
+  [[nodiscard]] auto find_stored(const std::string& name) const -> std::optional<ast::Expr> {
+    auto hits = named(name);
+    if (!alike(hits)) std::erase_if(hits, [](const Hit& h) { return h.star || !named_before(h.item); });
+    return first(std::move(hits));
+  }
+
+private:
+  struct Hit {
+    ast::Expr item;
+    bool star;
+  };
+
+  static auto first(std::vector<Hit> hits) -> std::optional<ast::Expr> {
+    return hits.empty() ? std::nullopt : std::optional{std::move(hits.front().item)};
+  }
+
+  static auto named_before(const ast::Expr& e) -> bool {
+    if (!e.alias.empty()) return true;
+    const auto* x = &e;
+    while (true) {
+      if (x->kind == ast::Expr::Kind::Cast) {
+        x = x->rhs.get();
+      } else if (x->kind == ast::Expr::Kind::Func && x->func == "subscript") {
+        x = &x->args[0];
+      } else {
+        return x->kind == ast::Expr::Kind::Column;
+      }
+    }
+  }
+
+  [[nodiscard]] auto named(const std::string& name) const -> std::vector<Hit> {
+    std::vector<Hit> hits;
+    for (const auto& e : s_.targets) {
+      if (e.kind != ast::Expr::Kind::Star) {
+        if (output_name(e, cat_) != name) continue;
+        hits.push_back({ast::clone(e), false});
+        hits.back().item.alias = e.alias;
+        continue;
+      }
+      ast::Expr column{ast::Expr::Kind::Column, name, 0, nullptr, nullptr, e.pos};
+      column.table = e.table;
+      const auto of = origins(column);
+      for (auto k : of) {
+        hits.push_back({ast::clone(column), true});
+        if (of.size() > 1) hits.back().item.table = s_.from[k % s_.from.size()].name();
+      }
+    }
+    return hits;
+  }
+
+  [[nodiscard]] auto alike(const std::vector<Hit>& hits) const -> bool {
+    auto same = [&](const ast::Expr& x, const ast::Expr& y) { return same_column(x, y); };
+    return std::ranges::all_of(hits, [&](const Hit& h) { return ast::same_expr(h.item, hits.front().item, same); });
+  }
+
+  // Whether two column references are one column. One of no FROM item, or of
+  // two, is refused where it is bound, whatever it is compared with.
+  [[nodiscard]] auto same_column(const ast::Expr& x, const ast::Expr& y) const -> bool {
+    if (x.column != y.column) return false;
+    if (x.table == y.table) return true;
+    auto a = origins(x);
+    auto b = origins(y);
+    return a.size() != 1 || b.size() != 1 || a == b;
+  }
+
+  // The FROM items a column reference is of. Where a USING or NATURAL join
+  // merges the name, an unqualified one is of the left side of an inner or
+  // LEFT join, of the right table of a RIGHT join, and of neither side of a
+  // FULL join (a COALESCE): a number of its own, past the items'.
+  [[nodiscard]] auto origins(const ast::Expr& ref) const -> std::vector<std::size_t> {
+    std::vector<std::size_t> out;
+    for (std::size_t k = 0; k < s_.from.size(); ++k) {
+      const auto& item = s_.from[k];
+      if ((!ref.table.empty() && item.name() != ref.table) || !item_column(item, ref.column, cat_)) continue;
+      auto merges = ref.table.empty() && (item.natural || std::ranges::contains(item.using_columns, ref.column));
+      auto left = std::ranges::find_if(out, [&](std::size_t i) { return i >= item.join_from; });
+      if (!merges || left == out.end()) {
+        out.push_back(k);
+      } else if (item.kind == ast::JoinKind::Right) {
+        *left = k;
+      } else if (item.kind == ast::JoinKind::Full) {
+        *left = s_.from.size() + k;
+      }
+    }
+    return out;
+  }
+
+  const ast::Select& s_;
+  const Catalog& cat_;
+};
+
+// s's ORDER BY names that the parser left (ast::OrderItem::unplaced), each
+// given its item's expression, or left an input column. Before s's views are
+// merged and a procedure's variables replaced. `stored`: s is a stored
+// view's query.
+void place_order_names(ast::Select& s, const Catalog& cat, bool stored) {
+  const OutputNames names{s, cat};
+  // A relation that does not exist is 42P01 as the FROM is bound, before this.
+  auto known = std::ranges::all_of(s.from, [&](const ast::FromItem& item) { return item_columns(item, cat).has_value(); });
+  for (auto& o : s.order_by) {
+    if (!std::exchange(o.unplaced, false) || !known) continue;
+    auto item = stored ? names.find_stored(o.expr.column) : names.find(o.expr.column, "ORDER BY", o.pos);
+    if (item) o.expr = std::move(*item);
+  }
+}
+
+// s with each GROUP BY name that is no input column given the item whose
+// output name it is (PostgreSQL 17's findTargetlistEntrySQL92); nullopt
+// where there is none (docs/frontend_design.md, *GROUP BY of an expression*).
 auto group_names_resolved(const ast::Select& s, const Catalog& cat) -> std::optional<ast::Select> {
   if (s.set) return std::nullopt;
-  auto keys = ast::group_output_names(s, [&](const std::string& name) { return input_column(s, name, cat); });
-  if (!keys) return std::nullopt;
-  auto out = ast::clone(s);
-  out.group_by = std::move(*keys);
+  std::optional<ast::Select> out;
+  for (std::size_t i = 0; i < s.group_by.size(); ++i) {
+    const auto& g = s.group_by[i];
+    if (g.kind != ast::Expr::Kind::Column || !g.table.empty() || input_column(s, g.column, cat)) continue;
+    auto item = OutputNames{s, cat}.find(g.column, "GROUP BY", g.pos);
+    if (!item) continue;  // no column of the name: 42703 as it is bound
+    // An item that is itself no input column: PostgreSQL reports it first,
+    // binding its select list before its GROUP BY.
+    if (item->kind == ast::Expr::Kind::Column && item->table.empty() && !input_column(s, item->column, cat)) {
+      throw SqlError{"column \"" + item->column + "\" does not exist", item->pos, kUndefinedColumn};
+    }
+    if (!out) out = ast::clone(s);
+    out->group_by[i] = ast::group_key(*item);
+  }
   return out;
 }
 
 class ViewMarker {
 public:
   void select(ast::Select& s) {
+    ast::check_stack();
     if (s.set) {
       ast::SetOperation set{s.set->kind, s.set->all, ast::clone(s.set->left), ast::clone(s.set->right)};
       select(set.left);
@@ -9074,6 +9311,7 @@ private:
       -> std::vector<ast::Insert::ViewCheck> {
     // A column reference of level k's query, as an expression over the table.
     std::function<ast::Expr(std::size_t, const ast::Expr&)> down = [&](std::size_t k, const ast::Expr& ref) -> ast::Expr {
+      ast::check_stack();
       const auto& l = chain[k];
       auto at = std::ranges::find(l.named, ref.column);
       if (at == l.named.end()) throw SqlError{"column \"" + ref.column + "\" does not exist", ref.pos, kUndefinedColumn};
@@ -9108,6 +9346,7 @@ private:
   // the plan evaluates over the row written. A subquery, LIKE, EXISTS or
   // IN of a subquery is refused (0A000).
   static auto checked_expr(const ast::Compare& w) -> ast::Expr {
+    ast::check_stack();
     using K = ast::Compare::Kind;
     auto node = [&](ast::Expr::Kind kind) { return ast::Expr{kind, {}, 0, nullptr, nullptr, w.pos}; };
     switch (w.kind) {
@@ -9163,6 +9402,7 @@ private:
   }
 
   static auto has_subquery(const ast::Expr& e) -> bool {
+    ast::check_stack();
     if (e.kind == ast::Expr::Kind::Subquery) return true;
     return (e.lhs && has_subquery(*e.lhs)) || (e.rhs && has_subquery(*e.rhs)) ||
            std::ranges::any_of(e.args, [](const ast::Expr& a) { return has_subquery(a); });
@@ -9197,6 +9437,7 @@ private:
   }
 
   static auto has_aggregate(const ast::Expr& e) -> bool {
+    ast::check_stack();
     if (e.kind == ast::Expr::Kind::Aggregate) return true;
     return (e.lhs && has_aggregate(*e.lhs)) || (e.rhs && has_aggregate(*e.rhs)) ||
            std::ranges::any_of(e.args, [](const ast::Expr& a) { return has_aggregate(a); });
@@ -9204,6 +9445,7 @@ private:
 
   // The number of columns a query gives, its stars written out.
   auto query_width(const ast::Select& q) -> std::size_t {
+    ast::check_stack();
     if (q.set) return query_width(q.set->left);
     if (std::ranges::none_of(q.targets, [](const ast::Expr& e) { return e.kind == ast::Expr::Kind::Star; })) {
       return q.targets.size();
@@ -9218,6 +9460,7 @@ private:
   // the FROM around it, qualified by its name and none of the subquery's,
   // or unqualified, of none of the subquery's relations.
   void refuse_correlated(const std::vector<ast::FromItem>& outer, const ast::Select& q) const {
+    ast::check_stack();
     if (q.set) {
       refuse_correlated(outer, q.set->left);
       refuse_correlated(outer, q.set->right);
@@ -9240,12 +9483,14 @@ private:
       return !has(q.from, e.column) && has(outer, e.column);
     };
     std::function<void(const ast::Expr&)> expr = [&](const ast::Expr& e) {
+      ast::check_stack();
       if (e.kind == ast::Expr::Kind::Column && outer_ref(e)) not_yet("a correlated subquery where a view is read", e.pos);
       if (e.lhs) expr(*e.lhs);
       if (e.rhs) expr(*e.rhs);
       for (const auto& a : e.args) expr(a);
     };
     std::function<void(const ast::Compare&)> compare = [&](const ast::Compare& c) {
+      ast::check_stack();
       expr(c.lhs);
       expr(c.rhs);
       for (const auto& a : c.args) compare(a);
@@ -9266,6 +9511,7 @@ private:
   }
 
   [[nodiscard]] auto mentions(const ast::Select& s) const -> bool {
+    ast::check_stack();
     if (s.set) return mentions(s.set->left) || mentions(s.set->right);
     auto found = std::ranges::any_of(s.from, [&](const ast::FromItem& item) { return names_view(item); });
     each_subquery(s, [&](const std::shared_ptr<const ast::Select>& q) { found = found || mentions(*q); });
@@ -9344,6 +9590,7 @@ private:
     };
     each_subquery(s, expand_slot);
     // Resolved against the views' columns, before they are merged away.
+    place_order_names(s, cat_);
     if (auto resolved = group_names_resolved(s, cat_)) s.group_by = std::move(resolved->group_by);
     if (views == 0) return s;
     if (std::ranges::any_of(s.from, [](const ast::FromItem& item) { return item.unnest != nullptr; })) {
@@ -9516,20 +9763,10 @@ private:
     return true;
   }
 
-  // The alias that keeps e's output name once its view's columns are
-  // replaced: of a column, or a subscript or a cast of one, the column's.
+  // The alias that keeps item e's output name once its view's columns are
+  // replaced; none for a star, or where only the catalog has the name.
   static auto kept_name(const ast::Expr& e) -> std::string {
-    if (!e.alias.empty()) return e.alias;
-    const auto* x = &e;
-    while (true) {
-      if (x->kind == ast::Expr::Kind::Cast) {
-        x = x->rhs.get();
-      } else if (x->kind == ast::Expr::Kind::Func && x->func == "subscript") {
-        x = &x->args[0];
-      } else {
-        return x->kind == ast::Expr::Kind::Column ? x->column : std::string{};
-      }
-    }
+    return e.kind == ast::Expr::Kind::Star ? e.alias : ast::output_name(e);
   }
 
   // The query's clauses, each view column replaced by its item. A select-list
@@ -9761,6 +9998,7 @@ public:
 private:
   // The tables and views a statement names, in every FROM, subqueries' included.
   void names(const ast::Select& q) {
+    ast::check_stack();
     for (const auto& f : q.from) {
       if (f.unnest) not_supported("unnest in a procedure", f.pos);
       scope_.insert(lookup_name(f.table, cat_));
@@ -9772,12 +10010,14 @@ private:
     }
   }
   void names(const ast::Expr& e) {
+    ast::check_stack();
     if (e.subquery) names(*e.subquery);
     if (e.lhs) names(*e.lhs);
     if (e.rhs) names(*e.rhs);
     for (const auto& a : e.args) names(a);
   }
   void names(const ast::Compare& c) {
+    ast::check_stack();
     names(c.lhs);
     names(c.rhs);
     for (const auto& a : c.args) names(a);
@@ -9791,6 +10031,7 @@ private:
   }
 
   void expr(ast::Expr& e) {
+    ast::check_stack();
     if (e.kind == ast::Expr::Kind::Column && e.table.empty()) {
       if (const auto* var = frame_.column(e.column)) {
         for (const auto& t : scope_) {
@@ -9819,6 +10060,7 @@ private:
     for (auto& a : e.args) expr(a);
   }
   void expr(ast::Compare& c) {
+    ast::check_stack();
     expr(c.lhs);
     expr(c.rhs);
     for (auto& a : c.args) expr(a);
@@ -9827,9 +10069,10 @@ private:
   // Whether q returns a column `name`, one of a star's or, unless
   // `stars_only`, any item's; a set operation returns its left arm's.
   auto returns(const ast::Select& q, const std::string& name, bool stars_only) const -> bool {
+    ast::check_stack();
     if (q.set) return returns(q.set->left, name, stars_only);
     return std::ranges::any_of(q.targets, [&](const ast::Expr& e) {
-      if (e.kind != ast::Expr::Kind::Star) return !stars_only && ast::output_name(e) == name;
+      if (e.kind != ast::Expr::Kind::Star) return !stars_only && output_name(e, cat_) == name;
       return std::ranges::any_of(q.from, [&](const ast::FromItem& item) {
         return (e.table.empty() || item.name() == e.table) && item_column(item, name, cat_);
       });
@@ -9845,6 +10088,8 @@ private:
     return returns(q, e.column, !q.set);
   }
   void select(ast::Select& q) {
+    ast::check_stack();
+    place_order_names(q, cat_);
     std::set<const void*> outputs;
     for (const auto& e : q.group_by) {
       if (names_output(q, e, true)) outputs.insert(&e);
@@ -9881,6 +10126,7 @@ private:
 
 // Each constant of `e` from `first` on, and each variable its slot.
 void to_frame(logical::Expr& e, const Table& frame, std::uint32_t first) {
+  ast::check_stack();
   if (e.kind == logical::Expr::Kind::Column && e.col.table == frame.id) {
     e = logical::param(e.col.col, e.type);
     return;
@@ -10112,6 +10358,7 @@ void check_index_predicate(const Table& t, const std::string& text, const Catalo
   auto conjuncts = b.index_predicate(t, text);
   if (!b.take_subqueries().empty()) throw SqlError{"cannot use subquery in index predicate", pos, kFeatureNotSupported};
   std::function<bool(const logical::Expr&)> volatile_ = [&](const logical::Expr& e) {
+    ast::check_stack();
     if (e.kind == logical::Expr::Kind::Random) return true;
     if (e.kind == logical::Expr::Kind::Param && b.is_clock(e.param)) return true;
     return std::ranges::any_of(e.args, volatile_);
@@ -10142,6 +10389,7 @@ auto conflict_update(Binder& b, const Table& t, const std::vector<ast::Assignmen
   };
   // The references inside a value: none unqualified, no EXCLUDED.
   auto qualified = [&](this const auto& self, const ast::Expr& e) -> void {
+    ast::check_stack();
     if (e.kind == ast::Expr::Kind::Column && e.table == kExcluded) {
       (void)excluded_column(e);
       not_yet("EXCLUDED in an expression", e.pos);
@@ -10555,12 +10803,14 @@ auto bind_statement(const ast::Statement& stmt, const Catalog& cat, std::span<co
 namespace {
 
 auto has_pos(const ast::Expr& e, std::int32_t pos) -> bool {
+  ast::check_stack();
   return e.pos == pos || (e.lhs && has_pos(*e.lhs, pos)) || (e.rhs && has_pos(*e.rhs, pos)) ||
          std::ranges::any_of(e.args, [&](const ast::Expr& a) { return has_pos(a, pos); });
 }
 
 // The largest constant expression in e holding the node at `pos`, made NULL.
 auto null_constant_at(ast::Expr& e, std::int32_t pos) -> bool {
+  ast::check_stack();
   if (is_constant(e)) {
     if (!has_pos(e, pos)) return false;
     ast::Expr null{ast::Expr::Kind::Literal, {}, 0, nullptr, nullptr, e.pos};
@@ -10573,6 +10823,7 @@ auto null_constant_at(ast::Expr& e, std::int32_t pos) -> bool {
 }
 
 auto null_constant_at(ast::Compare& c, std::int32_t pos) -> bool {
+  ast::check_stack();
   return null_constant_at(c.lhs, pos) || null_constant_at(c.rhs, pos) ||
          std::ranges::any_of(c.args, [&](ast::Compare& a) { return null_constant_at(a, pos); });
 }

@@ -2913,6 +2913,13 @@ TEST_CASE("embedded API: NULLIF and CASE x WHEN evaluate the value they test onc
   // The scale of the value tested is the result's.
   CHECK(db->execute("SELECT NULLIF(n + 1, 3.25) FROM t ORDER BY id").rows == Grid{{i(250)}, {kNull}, {kNull}});
   CHECK(db->execute("SELECT NULLIF(n + 1, $1) FROM t WHERE id = 1", {i(250)}).rows == Grid{{kNull}});
+  // The statement's time is one reading, whatever type a comparison takes it as.
+  constexpr std::int64_t kNoon = 43'200'000'000;
+  db->clock_for_testing([] { return 20'000 * 2 * kNoon + kNoon; });
+  (void)db->execute("CREATE TABLE z (id BIGINT PRIMARY KEY, tz TIMETZ)");
+  (void)db->execute("INSERT INTO z VALUES (1, '12:00+00'), (2, '13:00+01'), (3, NULL)");
+  CHECK(db->execute("SELECT NULLIF(LOCALTIME, tz), CASE LOCALTIME WHEN tz THEN 1 WHEN LOCALTIME THEN 2 END FROM z ORDER BY id").rows ==
+        Grid{{kNull, i(1)}, {i(kNoon), i(2)}, {i(kNoon), i(2)}});
   // Nested past what evaluating each twice could reach.
   std::string deep = "s";
   for (auto n = 0; n < 40; ++n) deep = "NULLIF(" + deep + ", 'x')";
@@ -4179,11 +4186,49 @@ TEST_CASE("embedded API: ORDER BY finds an item by the name PostgreSQL gives it"
   CHECK(rows("SELECT CASE WHEN k = 1 THEN 9 ELSE k + 0 END FROM t ORDER BY k") == Grid{{i(9)}, {i(2)}, {i(3)}});
   CHECK(rows("SELECT id FROM t GROUP BY id, s ORDER BY s") == Grid{{i(3)}, {i(1)}, {i(2)}});
   CHECK(rows("SELECT k % 2, count(*) FROM t GROUP BY k % 2 ORDER BY count") == Grid{{i(0), i(1)}, {i(1), i(2)}});
-  // Only the catalog names (SELECT * …), so whether k is that item's is not
-  // told: refused, unless an AS names it.
-  CHECK(sql_refusal(*db, "SELECT id, (SELECT * FROM one) FROM t ORDER BY k", {}) ==
-        "ORDER BY a name beside a (SELECT * …) without AS in the select list is not supported yet");
+  // (SELECT * …) is named by its column, from the catalog.
+  CHECK(rows("SELECT id, (SELECT * FROM one) FROM t ORDER BY k, id DESC").at(0).at(0) == i(3));
   CHECK(rows("SELECT id, (SELECT * FROM one) AS z FROM t ORDER BY k DESC").at(0).at(0) == i(3));
+  // In a procedure too, where the item's name comes before a variable's.
+  auto call = [&](const std::string& query) {
+    (void)db->execute("CREATE PROCEDURE p(INOUT o BIGINT, INOUT q BIGINT) LANGUAGE plpgsql AS $$ DECLARE k BIGINT; x BIGINT := 1; BEGIN " + query +
+                      " END $$");
+    auto out = db->call("p", {i(0), i(0)}).rows;
+    (void)db->execute("DROP PROCEDURE p");
+    return out;
+  };
+  CHECK(call("SELECT id, (SELECT * FROM one) INTO o, q FROM t ORDER BY id DESC LIMIT 1;") == Grid{{i(3), i(5)}});
+  CHECK(call("SELECT id, -id AS k INTO o, q FROM t ORDER BY k LIMIT 1;") == Grid{{i(3), i(-3)}});
+  CHECK(call("SELECT id, CASE WHEN t.id > 9 THEN 0 ELSE t.k END INTO o, q FROM t ORDER BY k DESC LIMIT 1;") == Grid{{i(3), i(3)}});
+  // A number does not change what it is by the way its column is written.
+  CHECK(rows("SELECT CASE WHEN k = 1 THEN 9 ELSE k END, CASE WHEN t.k = 1 THEN 9 ELSE t.k END FROM t ORDER BY k").at(2).at(0) == i(9));
+}
+
+TEST_CASE("embedded API: a comparison of rows of more than 1,664 entries is 54011", "[sql][api]") {
+  sql_test::TempDir dir{"api_row_width"};
+  auto db = Database::open(dir.path());
+  (void)db->execute("CREATE TABLE t (id BIGINT PRIMARY KEY, k BIGINT)");
+  (void)db->execute("INSERT INTO t VALUES (1, 1), (2, 2)");
+  auto row = [](std::size_t n, const std::string& last) {
+    std::string out = "(";
+    for (std::size_t j = 1; j < n; ++j) out += "k, ";
+    return out + last + ")";
+  };
+  auto ids = [&](std::size_t n, const std::string& op) {
+    try {
+      return db->execute("SELECT id FROM t WHERE " + row(n, "k") + op + row(n, "2 * id - 2")).rows.size();
+    } catch (const std::exception& e) {
+      CHECK(sqlstate(e) == "54011");
+      CHECK(std::string{e.what()} == "ROW expressions can have at most 1664 entries");
+      return std::size_t{99};
+    }
+  };
+  // k > 2 * id - 2 of row 1 alone, = of row 2; the entries before are alike.
+  CHECK(ids(1664, " = ") == 1);
+  CHECK(ids(300, " > ") == 1);
+  CHECK(ids(300, " >= ") == 2);
+  CHECK(ids(1665, " = ") == 99);
+  CHECK(ids(1665, " > ") == 99);
 }
 
 TEST_CASE("embedded API: ORDER BY of a set operation's rows is charged to the statement's budget, a LIMIT bounds it", "[sql][api][setop]") {

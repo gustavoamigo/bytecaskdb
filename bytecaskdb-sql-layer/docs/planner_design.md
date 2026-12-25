@@ -1176,7 +1176,7 @@ NULL equals NULL, and the key goes to a `bc_agg` as its group key:
 | Operation | Streams | Holds |
 |---|---|---|
 | `UNION ALL` | both arms, left first, to the parent | nothing |
-| `UNION [DISTINCT]` | both arms through one aggregate: a row is returned the first time its group is seen | the keys of the rows returned |
+| `UNION [DISTINCT]` | both arms through one aggregate: a row is returned the first time its group is seen. A `UNION`, `ALL` or not, that is an arm of it needs none of its own, as in PostgreSQL | the keys of the rows returned |
 | `EXCEPT [DISTINCT]` | the right arm into the aggregate, then the left: returned if its group holds no right row, once | the keys of the right rows, then of the left |
 | `EXCEPT ALL` | the same: slot 0 counts the right rows, slot 1 the left rows they cancelled; a left row cancels one while slot 1 < slot 0, else it is returned | as above |
 | `INTERSECT [DISTINCT]` | the left arm into the aggregate, then the right: returned if its group holds a left row, once | the keys of the left rows, then of the right |
@@ -2408,31 +2408,61 @@ refuses the text first, with PostgreSQL's 42601 `memory exhausted`.
 
 `stack_left()` (`sql/stack.cppm`) says what a thread's stack has left, less
 a reserve for the calls below a check: 512 KiB, as PostgreSQL keeps, or an
-eighth of a stack smaller than 4 MiB. On a stack that is not the
-thread's own, a coroutine's, it cannot tell and says there is no limit.
+eighth of a stack smaller than 4 MiB, but never less than 64 KiB. The
+longest chain of calls below a check takes some 42 KB in a debug build, so a
+thread with a stack of 64 KiB or less is refused every statement. A thread's
+bounds are asked for once. For the main thread glibc reads them from
+`/proc`, which fails while the process is out of file descriptors: until it
+answers, `stack_left()` takes the thread to have 1 MiB below the first call,
+and asks again at each one.
+
+It cannot tell in two cases. On a stack that is not the thread's own, a
+coroutine's, it says there is no limit. And a program that lowers its own
+`RLIMIT_STACK` once its main thread has run a statement is still measured by
+the old one.
+
 Four kinds of code use the stack, and each has its check:
 
 - **The layer's own walks.** `ast::check_stack()` throws when nothing is
-  left. A function that recurses once per level calls it first, or is only
-  reached from one that does and has the larger frame. A new walk does the
-  same.
+  left. Every function that recurses once per level of a statement, or of
+  its logical or physical plan, calls it first, however small its frame: a
+  walk called at each level of another one starts where that one has used
+  the stack. A logical expression is copied and compared by recursion too,
+  so its base, `EachLevel`, checks there. Destructors check nothing: one
+  takes less stack than the walk that built the value. Only a parsed
+  statement is freed by another thread than the one that built it: the cache
+  keeps it, for a DDL to bind again, until `close()`. `kept()`
+  (`api/database.cppm`) notes the stack its parse took, and a thread with
+  less left than that has another thread free it.
 - **libpg_query and protobuf-c**, which write and read the parse tree by
   recursion that checks no limit. The nesting is counted before each is
   called: `nodes_nested` (`sql/parser.cppm`) gives the most the text's
   tokens can make, `messages_nested` what the packed tree has, and
   `blocks_in` (`sql/plpgsql.cppm`) the most blocks a procedure's body can
   hold. Each count times the stack one level takes, measured and rounded
-  up, must fit.
+  up, must fit. The counts are upper bounds, so a statement that would just
+  fit can be refused. What nests in nothing is not counted: comments, the
+  operands of one list, `AND` and `OR`, parentheses straight inside others,
+  and each element of `CREATE SCHEMA`, a statement of its own.
 - **TinyCC's parser**, which recurses per bracket of the plan's text.
-  `TccPlan::build` counts the brackets first.
+  `TccPlan::build` counts the brackets, and codegen refuses a block deeper
+  than that before it prints the rest (`Writer::open`).
 - **The plan's frame**, which grows with the statement's length, not its
-  depth: 48 bytes for each row of `VALUES`, so an `INSERT` of 200,000 rows
-  takes 9.6 MB. TinyCC does not say what a function takes, so
+  depth. Each row of `VALUES` takes 48 bytes in a plain `INSERT`, and 128 to
+  640 in one with `ON CONFLICT DO UPDATE` or `RETURNING`, by its columns: on
+  an 8 MiB stack, about 160,000 plain rows, or 12,000 to 60,000 of the
+  others. TinyCC does not say what a function takes, so
   its package is built with one function more, `tcc_frame_bytes()`
   (`xmake.lua` has the patch, and the package's build fails if the patch no
   longer applies). `TccPlan::fn()` compares that with the stack of the
   thread about to call the plan: a cached plan may run on another thread
   than the one that compiled it.
+
+**A plan's text is at most 128 MiB** (`Writer::kMostText`), 54001 past it:
+it takes up to eight times its size in memory until it is compiled. A short
+statement can ask for any amount, since a `LEFT JOIN` on a column with no key
+prints what reads its rows twice, once for a match and once for the row
+without one: 20 of them would be a gigabyte.
 
 The tests (`tests/stack_depth_test.cpp`) run each recursive shape of
 statement on small stacks at depths around the one where it stops running.
@@ -2446,7 +2476,10 @@ binds `x` once and builds `Let(x, CASE WHEN Local = y THEN NULL ELSE Local
 END)`. Codegen holds the value in a C local. So `NULLIF(random(1, 3), 2)`
 is never 2, and nested `NULLIF`s take work in proportion to their depth,
 not 2 to its power. A tested column, parameter or constant needs no `Let`:
-reading it again gives the same value.
+reading it again gives the same value. An enum expression cast to text, a
+`CASE` over its labels, is bound the same way. Nor does a value no `Local` reads,
+each `WHEN` folded to NULL: it is not evaluated, as PostgreSQL drops such a
+`WHEN`.
 
 ## Memory
 

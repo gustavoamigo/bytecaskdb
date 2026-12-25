@@ -93,9 +93,6 @@ auto as_proc_fn(void* p) -> bc_proc_fn { return reinterpret_cast<bc_proc_fn>(p);
 // the statement's subquery.
 constexpr std::size_t kCallDepth = 3;
 
-// What TinyCC's parser takes of the stack for one more level of brackets.
-constexpr std::size_t kBracketStack = 2048;
-
 // Its deepest brackets, less those of its // comments, which hold the
 // statement's own text.
 auto brackets_nested(std::string_view source) -> std::size_t {

@@ -328,12 +328,16 @@ constexpr std::size_t kBlockStack = 160;
 constexpr std::size_t kMostBlocks = 3334;
 
 // How many blocks a procedure's text can hold, so also how deep they can
-// nest: each needs an END. One in a name, a literal or a comment counts too.
+// nest: each needs an END. One in a name, a literal or a comment counts too,
+// and so does every backslash, as a letter of an END may be written \x45, \105
+// or \0045 where the body is E'…' or U&'…'. With a UESCAPE, whose character
+// is any, so does every third byte.
 auto blocks_in(std::string_view text) -> std::size_t {
-  std::size_t n = 0;
-  for (std::size_t i = 0; i + 3 <= text.size(); ++i) {
-    if ((text[i] | 0x20) == 'e' && (text[i + 1] | 0x20) == 'n' && (text[i + 2] | 0x20) == 'd') ++n;
-  }
+  std::string lower{text};
+  std::ranges::transform(lower, lower.begin(), [](char c) { return c >= 'A' && c <= 'Z' ? static_cast<char>(c | 0x20) : c; });
+  if (lower.contains("uescape")) return std::min(text.size() / 3, kMostBlocks);
+  auto n = static_cast<std::size_t>(std::ranges::count(lower, '\\'));
+  for (std::size_t at = lower.find("end"); at != std::string::npos; at = lower.find("end", at + 3)) ++n;
   return std::min(n, kMostBlocks);
 }
 

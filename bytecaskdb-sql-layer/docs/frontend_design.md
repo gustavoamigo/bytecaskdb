@@ -307,17 +307,22 @@ kind the transformer doesn't take is refused with its position.
   column's, a `CASE`'s from its `ELSE` where that has one of these. An
   unqualified `ORDER BY name` that is an item's name orders by that item
   (PostgreSQL looks at output names first there, at input columns first
-  in `GROUP BY`: *GROUP BY and HAVING*, below). The parser resolves the
-  name to a copy of the item's expression, a column or any other
-  (`resolve_output_names`, before positions are resolved, so `ORDER BY 1`
-  names item 1 whatever another item is called): the output name hides any
+  in `GROUP BY`: *GROUP BY and HAVING*, below). The parser resolves a
+  name that one item has to a copy of the item's expression, a column or any
+  other (`resolve_output_names`, before positions are resolved, so `ORDER BY
+  1` names item 1 whatever another item is called): the output name hides any
   input column of that name, so `SELECT -a AS a ... ORDER BY a` orders by
   `-a`, and `SELECT CASE WHEN k = 1 THEN 9 ELSE k END ... ORDER BY k` by the
-  `CASE`. The name of a `(SELECT * …)` item is in the catalog only, so
-  beside one a name that is no other item's is refused (0A000). Two items of
-  the name are 42702 unless they are one, as in
-  PostgreSQL: one column named twice, qualified or not, or one expression
-  written twice alike (`ast::same_expr`, PostgreSQL's `equal()`). A
+  `CASE`. Where only the catalog can tell whose a name is, the parser leaves
+  it (`OrderItem::unplaced`): two items have it, or a `*` or a `(SELECT * …)`
+  stands beside it, whose column may. The binder then places it
+  (`place_order_names`, `sql/binder.cppm`), before a view is merged into the
+  query and before a procedure's variables are replaced, so among the items
+  as they are written: each item, `(SELECT * …)` named by its column, and
+  each column of a `*` (`OutputNames`). Two of the name are 42702 unless they
+  are one, as in PostgreSQL: one column named twice, qualified or not, or one
+  expression written twice alike (`ast::same_expr`, PostgreSQL's `equal()`),
+  a subquery's too. A
   subquery resolves its own aliases; a qualifier in it that names the
   outer query's alias is the outer table's, as in the outer query (a
   correlated subquery, *Subqueries* below). One that names a table the
@@ -876,6 +881,16 @@ EXISTS] name`:
   replace the name, and each reference to one of its columns becomes the
   select-list item it is. Planner, plans and runtime see base tables
   only. A view of views is expanded through, to a depth of 16.
+- **Its columns keep their names.** The catalog holds the names a view was
+  created with. The name of an item without `AS` is figured from the item,
+  by rules a later version may change, so parsing the stored text gives
+  such an item its stored name (`name_items`, `sql/parser.cppm`); PostgreSQL
+  stores the names with the query. An item between two `*` is the
+  exception: which columns are the stars' is not known there. Its `ORDER
+  BY` keeps its meaning too. An earlier version named fewer items, so it took
+  a name that is ambiguous now, beside a column list that hides the clash of
+  names, for the one item it did name, or for an input column; read from a
+  stored view, the name still is that (`OutputNames::find_stored`).
 - **Where it is read:** alone, as the table of a `FROM`; inner, `LEFT` and
   `RIGHT` joined with a table or another view; in a subquery (in the
   select list, `WHERE` or `ORDER BY`), and in the subquery of an
@@ -2746,13 +2761,12 @@ keys stay columns, so nothing below the binder changed.
   32 bits are 42601 `non-integer constant in GROUP BY`. It copies the item
   before `resolve_aliases`, so the copy is requalified as the item is.
 - The binder resolves a bare name that names no input column
-  (`ast::group_output_names`, the input columns from the catalog by
+  (`group_names_resolved`, the input columns from the catalog by
   `input_column`, `sql/binder.cppm`): in `ViewExpander::expand`, against a
   view's columns before the view is merged away, and at the start of
   `Binder::select` for a query that reads no view. A view's own `GROUP BY`
   is resolved when its body is expanded, before a query merges it.
-  `ORDER BY`'s `resolve_output_names` and this share `output_item` (its
-  42702 and its preference for a qualified item).
+  `ORDER BY`'s `place_order_names` and this share `OutputNames` (its 42702).
 - A table's input columns include PG's system columns (`ctid`, `xmin`,
   `xmax`, `cmin`, `cmax`, `tableoid`), as PG's `colNameToVar` finds them:
   `SELECT a AS ctid … GROUP BY ctid` names the system column, which the
@@ -2768,16 +2782,11 @@ keys stay columns, so nothing below the binder changed.
   count, as PG).
 - Two items of a name, an unqualified column and a qualified one, are one
   item only where PG 17's two references are one column
-  (`unqualified_is`, `sql/parser.cppm`): a `USING` column is the merged
+  (`OutputNames::origins`): a `USING` or `NATURAL` column is the merged
   one, the left side's of an inner or `LEFT` join and the right table's of
   a `RIGHT` join, neither's of a `FULL` join, so `SELECT s.id AS z, id AS
   z FROM r JOIN s USING (id) GROUP BY z` is 42702 as PG's. This also fixes
   `ORDER BY` of such a name, which returned rows where PG 17 reports 42702.
-  Under a `NATURAL` join the parser cannot tell which columns merge: an
-  unqualified and a qualified item of one name are one where the qualifier
-  is the first `FROM` item and no join is `RIGHT` or `FULL`, and otherwise
-  refused, 42601 `an output name of both a qualified column and an
-  unqualified one in a query of a NATURAL join is not supported yet`.
 - A subquery's `GROUP BY` output names are resolved before the binder looks
   for correlation (`Binder::subquery`, `refuse_correlated`): PG 17 reads
   only the subquery's own `FROM` for input columns, so `… WHERE id IN
@@ -2871,7 +2880,7 @@ PG 17 matches a constant by its typed value **and** its literal class:
 
 The binder matches on the AST, before binding, by extending
 `ast::same_expr` (`ast.cppm:253`, already PG's `equal()` for DISTINCT's
-42P10 and `resolve_output_names`): two column references are equal when
+42P10 and `OutputNames`): two column references are equal when
 they resolve to the same column (`lower(t.b)` matches `lower(b)`); an
 integer literal equals one of the same value (`01` and `1`); a numeric
 literal one of the same digits **and scale** (`1.0` and `1.00` differ); a
@@ -3624,7 +3633,8 @@ Name) IN ((…))`, so the layer refused it before any schema loaded.
   subquery's row (`(a, b) IN (SELECT …)`)
   stays 42601; rows of different lengths, 42601 `unequal number of
   entries in row expressions`, as PostgreSQL. A row anywhere else (select
-  list, `SET`, `ORDER BY`) stays refused as before. `IS [NOT] DISTINCT
+  list, `SET`, `ORDER BY`) stays refused as before. A row of more than 1,664
+  entries is 54011, as PostgreSQL's. `IS [NOT] DISTINCT
   FROM` of rows and row `IS NULL` stay refused.
 - **Tests.** `tests/functional/cases/postgresql/row_values.yaml`, run
   against PostgreSQL 18 as the reference, and parser cases.

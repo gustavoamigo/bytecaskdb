@@ -230,6 +230,7 @@ auto empty_of(const Node& n) -> Node {
 }
 
 auto fold_constants(Node& n) -> bool {
+  ast::check_stack();
   auto never = false;
   auto changed = std::visit(
       [&](auto& op) {
@@ -290,6 +291,7 @@ auto fold_constants(Node& n) -> bool {
 }
 
 void tables_of(const Node& n, std::vector<const Table*>& out, bool base) {
+  ast::check_stack();
   if (const auto* g = std::get_if<Get>(&n.op)) {
     out.push_back(g->table);
     return;
@@ -316,6 +318,7 @@ void tables_of(const Node& n, std::vector<const Table*>& out, bool base) {
 
 // Each derived relation's query, rewritten alone, as a query of its own.
 void rewrite_derived(Node& n) {
+  ast::check_stack();
   if (auto* d = std::get_if<Derived>(&n.op)) {
     rewrite(*d->plan);
     return;
@@ -356,6 +359,7 @@ void push_onto(NodePtr& side, std::vector<Expr> conjuncts) {
 }
 
 auto push_down(Node& n) -> bool {
+  ast::check_stack();
   auto changed = false;
   // Two Filters in a row are one, the lower one's conjuncts first: a Get has
   // at most one.
@@ -499,6 +503,7 @@ auto prune(Node& n, std::vector<ColumnRef> needed) -> bool {
 }  // namespace
 
 void rewrite(Node& root) {
+  ast::check_stack();
   // A set operation's arms are queries of their own, rewritten alone.
   auto* top = &root;
   if (auto* l = std::get_if<Limit>(&top->op)) top = l->input.get();

@@ -167,6 +167,7 @@ private:
   }
 
   auto stmts(const pl::Body& body) -> proc::Body {
+    ast::check_stack();
     proc::Body out;
     for (const auto& s : body) out.push_back(std::visit([&](const auto& x) { return stmt(x); }, s.v));
     return out;

@@ -102,6 +102,8 @@ inline constexpr SqlState kUntranslatableCharacter{"22P05"};
 inline constexpr SqlState kProgramLimitExceeded{"54000"};
 inline constexpr SqlState kStatementTooComplex{"54001"};
 inline constexpr SqlState kArraySubscriptError{"2202E"};
+// A row of more than 1,664 entries (MaxTupleAttributeNumber).
+inline constexpr SqlState kTooManyColumns{"54011"};
 // A call of more than 100 arguments (FUNC_MAX_ARGS).
 inline constexpr SqlState kTooManyArguments{"54023"};
 
@@ -129,7 +131,7 @@ inline constexpr SqlState kTooManyArguments{"54023"};
                  kInvalidRowCountInLimit, kInvalidRowCountInOffset, kReservedName, kInvalidGrantOperation,
                  kInvalidSavepointSpecification, kReadOnlySqlTransaction, kActiveSqlTransaction, kObjectInUse, kInvalidSchemaName,
                  kDuplicateSchema, kInvalidName, kInsufficientPrivilege, kInvalidSchemaDefinition, kWithCheckOptionViolation, kInternalError,
-                 kUntranslatableCharacter, kProgramLimitExceeded, kStatementTooComplex, kArraySubscriptError, kTooManyArguments}) {
+                 kUntranslatableCharacter, kProgramLimitExceeded, kStatementTooComplex, kArraySubscriptError, kTooManyColumns, kTooManyArguments}) {
     if (s.view() == code) return s;
   }
   return std::nullopt;

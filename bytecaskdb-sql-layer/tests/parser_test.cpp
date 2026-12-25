@@ -286,24 +286,24 @@ TEST_CASE("parser: ORDER BY an output name orders by its item, never the input c
     CHECK(p.order_by[0].expr.column == "qty");
   }
   CHECK(std::get<Select>(parse("SELECT qty AS id, id AS qty FROM t ORDER BY 2")).order_by[0].expr.column == "id");
-  // An unaliased column's name is an output name too; two different items of
-  // one name are ambiguous (42702), one column or one expression twice is not.
-  auto sqlstate_of = [](const char* sql) {
-    try {
-      (void)parse(sql);
-    } catch (const SqlError& e) {
-      return std::string{e.sqlstate()};
-    }
-    return std::string{"parsed"};
+  // Where two items have the name, or a * or a (SELECT * …) may, only the
+  // catalog tells whose it is: left to the binder. No other name is.
+  auto left = [](const char* sql) {
+    auto o = std::move(std::get<Select>(parse(sql)).order_by.at(0));
+    CHECK((!o.unplaced || o.expr.kind == Expr::Kind::Column));
+    return o.unplaced;
   };
-  CHECK(sqlstate_of("SELECT id AS qty, qty FROM t ORDER BY qty") == "42702");
-  CHECK(sqlstate_of("SELECT qty AS x, id AS x FROM t ORDER BY x") == "42702");
-  CHECK(sqlstate_of("SELECT id, count(*) AS id FROM t GROUP BY id ORDER BY id") == "42702");
-  CHECK(sqlstate_of("SELECT -qty AS x, qty + 1 AS x FROM t ORDER BY x") == "42702");
-  CHECK(sqlstate_of("SELECT -qty AS x, -qty AS x FROM t ORDER BY x") == "parsed");
-  auto twice = std::get<Select>(parse("SELECT qty AS x, t.qty AS x FROM t ORDER BY x"));
-  CHECK(twice.order_by[0].expr.column == "qty");
-  CHECK(twice.order_by[0].expr.table == "t");
+  CHECK(left("SELECT id AS qty, qty FROM t ORDER BY qty"));
+  CHECK(left("SELECT -qty AS x, -qty AS x FROM t ORDER BY x"));
+  CHECK(left("SELECT *, -qty AS x FROM t ORDER BY x"));
+  CHECK(left("SELECT * FROM t ORDER BY qty"));
+  CHECK(left("SELECT id, (SELECT * FROM u) FROM t ORDER BY qty"));
+  CHECK(!left("SELECT id, (SELECT * FROM u) AS u FROM t ORDER BY qty"));
+  CHECK(!left("SELECT id, qty FROM t ORDER BY qty"));
+  CHECK(!left("SELECT id FROM t ORDER BY qty"));
+  CHECK(!left("SELECT *, -qty AS x FROM t ORDER BY t.qty"));
+  CHECK(!left("SELECT id AS qty, qty FROM t ORDER BY 1"));
+  CHECK(!left("SELECT *, qty AS x FROM t ORDER BY x + 1"));
 }
 
 TEST_CASE("parser: GROUP BY positions name select items, with PostgreSQL 17's errors (#904 G0)", "[sql][parser][group]") {
@@ -482,6 +482,26 @@ TEST_CASE("parser: CREATE VIEW and DROP VIEW", "[sql][parser][view]") {
   CHECK(std::get<CreateView>(parse("CREATE VIEW v AS SELECT a FROM t UNION SELECT a FROM u")).query.set != nullptr);
   CHECK_THROWS_AS(parse("DROP VIEW a, b"), SqlError);
   CHECK_THROWS_AS(parse("DROP VIEW v CASCADE"), SqlError);
+}
+
+TEST_CASE("parser: a stored view's items keep the names of its columns", "[sql][parser][view]") {
+  auto aliases = [](std::string_view sql, std::vector<std::string> columns) {
+    std::vector<std::string> out;
+    const auto v = std::get<CreateView>(parse(sql, columns));
+    const auto* q = &v.query;
+    while (q->set) q = &q->set->left;
+    for (const auto& e : q->targets) out.push_back(e.alias);
+    return out;
+  };
+  using V = std::vector<std::string>;
+  CHECK(aliases("CREATE VIEW v AS SELECT a, lower(b), c + 1 AS d FROM t", {"a", "x", "d"}) == V{"", "x", "d"});
+  CHECK(aliases("CREATE VIEW v (p) AS SELECT lower(a), lower(b) FROM t", {"p", "x"}) == V{"", "x"});
+  CHECK(aliases("CREATE VIEW v AS SELECT lower(a), *, lower(b) FROM t", {"x", "a", "b", "y"}) == V{"x", "", "y"});
+  CHECK(aliases("CREATE VIEW v AS SELECT t.*, lower(a), u.*, lower(b) FROM t, u", {"a", "x", "b", "y"}) == V{"", "", "", "y"});
+  CHECK(aliases("CREATE VIEW v AS SELECT lower(a) FROM t UNION SELECT b FROM t", {"x"}) == V{"x"});
+  // Not the columns of this query: left as written.
+  CHECK(aliases("CREATE VIEW v AS SELECT lower(a), lower(b) FROM t", {"x"}) == V{"", ""});
+  CHECK(aliases("CREATE VIEW v AS SELECT lower(a), *, lower(b) FROM t", {"x"}) == V{"", "", ""});
 }
 
 TEST_CASE("parser: DROP SCHEMA takes a list, IF EXISTS, and RESTRICT or CASCADE", "[sql][parser][schemas]") {

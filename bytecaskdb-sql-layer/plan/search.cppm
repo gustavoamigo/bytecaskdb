@@ -960,6 +960,7 @@ private:
   // The tables the statement reads, instances (Table::source) among them,
   // which the catalog does not hold: by id.
   void note_tables(const logical::Node& n) {
+    ast::check_stack();
     if (const auto* g = std::get_if<logical::Get>(&n.op)) tables_.emplace(g->table->id, g->table);
     if (const auto* d = std::get_if<logical::Derived>(&n.op)) tables_.emplace(d->table->id, d->table);
     if (const auto* e = std::get_if<logical::Empty>(&n.op)) {
@@ -1037,6 +1038,7 @@ private:
   }
 
   void flatten(const logical::Node& n, Query& q) {
+    ast::check_stack();
     if (const auto* f = std::get_if<logical::Filter>(&n.op)) {
       const auto* g = std::get_if<logical::Get>(&f->input->op);
       const auto* d = std::get_if<logical::Derived>(&f->input->op);
@@ -2455,6 +2457,7 @@ private:
   }
 
   auto select(const logical::Node& root) -> std::vector<Finished> {
+    ast::check_stack();
     if (grouped(root) || derived_below(root) != nullptr) return group_select(root);
     auto s = select_parts(root);
     if (const auto* d = derived_of(*s.source); d != nullptr && !derived_pick_) return with_derived(root, *d);
@@ -2558,6 +2561,7 @@ private:
 
   // The derived relation a SELECT's source reads, or null.
   static auto derived_of(const logical::Node& n) -> const logical::Derived* {
+    ast::check_stack();
     if (const auto* d = std::get_if<logical::Derived>(&n.op)) return d;
     if (const auto* f = std::get_if<logical::Filter>(&n.op)) return derived_of(*f->input);
     if (const auto* j = std::get_if<logical::Join>(&n.op)) {
@@ -2789,6 +2793,7 @@ private:
   // streamed plan avoids it, is instead the first plan of a choice point by
   // the count of its input's range, the cheapest streamed plan the second.
   auto group_select(const logical::Node& root) -> std::vector<Finished> {
+    ast::check_stack();
     const auto g = group_parts(root);
     const auto& agg = *g.aggregate;
     for (const auto& o : agg.aggs) {
@@ -2818,6 +2823,7 @@ private:
       }
     }
     std::function<void(Expr&)> renumber = [&](Expr& e) {
+      ast::check_stack();
       if (e.kind == Expr::Kind::GroupKey) {
         if (e.constant < 0 || std::cmp_greater_equal(e.constant, agg.group_by.size()) ||
             agg.group_by[static_cast<std::size_t>(e.constant)].kind == Expr::Kind::Column) {
@@ -3123,6 +3129,7 @@ private:
   // Whether a plan's rows are at most one, read once: a point lookup, then
   // lookups by key, under filters.
   static auto one_row(const physical::Node& n) -> bool {
+    ast::check_stack();
     if (std::holds_alternative<physical::PointGet>(n.op)) return true;
     if (const auto* f = std::get_if<physical::Filter>(&n.op)) return one_row(*f->input);
     if (const auto* j = std::get_if<physical::IndexJoin>(&n.op)) return one_row(*j->outer);

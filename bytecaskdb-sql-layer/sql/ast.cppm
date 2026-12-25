@@ -100,8 +100,9 @@ private:
 [[nodiscard]] auto too_complex() -> SqlError;
 
 // Throws too_complex when the thread's stack is all but used. Each function
-// that recurses once per level of a statement calls it first, or is called
-// under one that does and uses more of the stack than it.
+// that recurses once per level of a statement or its plan calls it first,
+// however small its frame: a walk called at each level of another one starts
+// where that one has used the stack.
 void check_stack();
 
 // A statement the layer does not support where it was given, the API's
@@ -245,6 +246,7 @@ struct Compare {
   out.cast_typmods = e.cast_typmods;
   out.cast_schema = e.cast_schema;
   out.subquery = e.subquery;  // never changed once parsed: shared
+  out.exists = e.exists;
   for (const auto& a : e.args) out.args.push_back(clone(a));
   out.func = e.func;
   return out;
@@ -263,10 +265,13 @@ struct OrderItem {
   // NULLS FIRST (true) or NULLS LAST (false); nullopt for PostgreSQL's
   // default, last under ASC and first under DESC.
   std::optional<bool> nulls_first;
+  // `expr` is an unqualified name the parser could not place: only the
+  // catalog tells which select item's output name it is, if any's.
+  bool unplaced{false};
 };
 
 [[nodiscard]] auto clone(const OrderItem& o) -> OrderItem {
-  return {clone(o.expr), o.position, o.desc, o.pos, o.nulls_first};
+  return {clone(o.expr), o.position, o.desc, o.pos, o.nulls_first, o.unplaced};
 }
 
 [[nodiscard]] auto clone(const std::vector<OrderItem>& order_by) -> std::vector<OrderItem> {
@@ -277,15 +282,18 @@ struct OrderItem {
 
 // Whether two expressions are written alike, as PostgreSQL's equal() finds
 // two select items or an ORDER BY key and a select item one: their kinds,
-// names, constants and operands; never their positions or AS names. A
-// subquery is the same one only as the same parse. Two column references
+// names, constants and operands, a subquery's too (same_select); never their
+// positions or AS names. Two column references
 // are alike where `same_column` says: by default as written; the binder's
 // GROUP BY matching passes one that compares the columns they resolve to,
 // so `lower(t.b)` is `lower(b)`. A literal is alike only one of its class
 // and text: `1` and `1.0`, `1.0` and `1.00`, `'1'` and `1` differ, and an
 // integer's text is its value's (the parser prints it), so `01` is `1`.
+[[nodiscard]] auto same_select(const Select& a, const Select& b) -> bool;
+
 template <typename SameColumn>
 [[nodiscard]] auto same_expr(const Expr& a, const Expr& b, const SameColumn& same_column) -> bool {
+  check_stack();
   if (a.kind == Expr::Kind::Column && b.kind == Expr::Kind::Column) return same_column(a, b);
   auto alike = [&](const Expr& x, const Expr& y) { return same_expr(x, y, same_column); };
   auto both = [&](const std::unique_ptr<Expr>& x, const std::unique_ptr<Expr>& y) {
@@ -294,7 +302,8 @@ template <typename SameColumn>
   return a.kind == b.kind && a.column == b.column && a.param == b.param && a.table == b.table && a.schema == b.schema &&
          a.constant == b.constant && a.fn == b.fn && a.distinct == b.distinct && a.order == b.order && a.star == b.star && a.negated == b.negated &&
          a.literal.kind == b.literal.kind && a.literal.text == b.literal.text && a.literal.b == b.literal.b &&
-         a.cmp == b.cmp && a.cast_type == b.cast_type && a.cast_schema == b.cast_schema && a.cast_typmods == b.cast_typmods && a.subquery == b.subquery &&
+         a.cmp == b.cmp && a.cast_type == b.cast_type && a.cast_schema == b.cast_schema && a.cast_typmods == b.cast_typmods && a.exists == b.exists &&
+         (a.subquery == b.subquery || (a.subquery && b.subquery && same_select(*a.subquery, *b.subquery))) &&
          a.func == b.func && both(a.lhs, b.lhs) && both(a.rhs, b.rhs) &&
          std::ranges::equal(a.args, b.args, alike);
 }
@@ -614,6 +623,39 @@ struct SetOperation {
   out.row_key = s.row_key;
   out.set = s.set;  // never changed once parsed: shared
   return out;
+}
+
+// Whether two queries are written alike, as same_expr compares expressions:
+// `t.k` is not `k` here. For subqueries, so what only a statement has
+// (LIMIT's spelling, a cursor's row key) is not compared.
+[[nodiscard]] auto same_compare(const Compare& a, const Compare& b) -> bool {
+  check_stack();
+  return a.kind == b.kind && a.op == b.op && a.on == b.on && a.on_from == b.on_from && a.escape == b.escape &&
+         a.escape_param == b.escape_param && a.fold == b.fold && a.quantified == b.quantified && a.all == b.all && a.ne == b.ne &&
+         a.truth == b.truth && same_expr(a.lhs, b.lhs) && same_expr(a.rhs, b.rhs) && std::ranges::equal(a.args, b.args, same_compare) &&
+         (a.subquery == b.subquery || (a.subquery && b.subquery && same_select(*a.subquery, *b.subquery)));
+}
+
+auto same_select(const Select& a, const Select& b) -> bool {
+  check_stack();
+  auto exprs = [](const Expr& x, const Expr& y) { return x.alias == y.alias && same_expr(x, y); };
+  auto items = [](const FromItem& x, const FromItem& y) {
+    return x.table == y.table && x.alias == y.alias && x.column_aliases == y.column_aliases && x.kind == y.kind && x.join_from == y.join_from &&
+           x.using_columns == y.using_columns && x.natural == y.natural && x.using_alias == y.using_alias && x.derived == y.derived &&
+           x.ordinality == y.ordinality && (x.unnest == y.unnest || (x.unnest && y.unnest && same_expr(*x.unnest, *y.unnest)));
+  };
+  auto keys = [](const OrderItem& x, const OrderItem& y) {
+    return x.position == y.position && x.desc == y.desc && x.nulls_first == y.nulls_first && x.unplaced == y.unplaced && same_expr(x.expr, y.expr);
+  };
+  if ((a.set == nullptr) != (b.set == nullptr)) return false;
+  if (a.set && !(a.set->kind == b.set->kind && a.set->all == b.set->all && same_select(a.set->left, b.set->left) &&
+                 same_select(a.set->right, b.set->right))) {
+    return false;
+  }
+  return a.distinct == b.distinct && a.limit == b.limit && a.offset == b.offset && a.for_update == b.for_update &&
+         std::ranges::equal(a.targets, b.targets, exprs) && std::ranges::equal(a.from, b.from, items) &&
+         std::ranges::equal(a.where, b.where, same_compare) && std::ranges::equal(a.group_by, b.group_by, exprs) &&
+         std::ranges::equal(a.having, b.having, same_compare) && std::ranges::equal(a.order_by, b.order_by, keys);
 }
 
 // The name of PostgreSQL's function `fn`, as a message and a result column

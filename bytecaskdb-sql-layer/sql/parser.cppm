@@ -43,7 +43,9 @@ export namespace bytecask::sql::ast {
 
 // Parses exactly one statement. Throws SqlError for a syntax error (with
 // PostgreSQL's message and position) or a form the prototype does not take.
-[[nodiscard]] auto parse(std::string_view sql) -> Statement;
+// `view_columns`, of a stored CREATE VIEW: its columns' names, which a select
+// item without AS keeps whatever name it would be given now.
+[[nodiscard]] auto parse(std::string_view sql, std::span<const std::string> view_columns = {}) -> Statement;
 
 // Parses a DECLARE, FETCH, MOVE or CLOSE; nullopt for any other statement,
 // which is parse()'s to take. Throws SqlError as parse() does. A DECLARE's
@@ -62,15 +64,11 @@ export namespace bytecask::sql::ast {
 // statement. Throws SqlError as parse() does.
 [[nodiscard]] auto parse_variable(std::string_view sql) -> std::optional<VariableStatement>;
 
-// GROUP BY's bare names that `input` says name no input column, each the
-// select item whose output name it is (PostgreSQL 17's
-// findTargetlistEntrySQL92: an input column first, then an output name);
-// nullopt where none is. Only the binder knows the input columns, so it
-// calls this, before views are merged (docs/frontend_design.md, *GROUP BY of
-// an expression*). Throws SqlError as group_key does, and 42702 for an
-// ambiguous name.
-[[nodiscard]] auto group_output_names(const Select& s, const std::function<bool(const std::string&)>& input)
-    -> std::optional<std::vector<Expr>>;
+// A GROUP BY key: a column or any value expression of the FROM's columns
+// (docs/frontend_design.md, *GROUP BY of an expression*). One holding an
+// aggregate is 42803 at the aggregate, as PostgreSQL's; a subquery is not
+// taken yet.
+[[nodiscard]] auto group_key(const Expr& key) -> Expr;
 
 // Throws SqlError for what PostgreSQL's raw parser refuses, a syntax error,
 // and nothing else: what an aborted transaction reports before 25P02, where
@@ -273,7 +271,9 @@ auto object_name(const PgQuery__Node* n, std::int32_t pos) -> ObjectName;
 // `into_taken`: the statement's INTO, which its caller reads (SELECT … INTO);
 // an INTO anywhere else is refused. `nested`: a subquery's, whose
 // qualifiers may name the query around it (resolve_aliases).
-auto select(const PgQuery__SelectStmt* s, std::int32_t pos, bool into_taken = false, bool nested = false) -> Select;
+// `names`, of a stored view's query: its columns' (name_items).
+auto select(const PgQuery__SelectStmt* s, std::int32_t pos, bool into_taken = false, bool nested = false,
+            std::span<const std::string> names = {}) -> Select;
 
 // A subquery's SELECT, parsed as any SELECT is.
 auto subquery(const PgQuery__SubLink* l) -> std::shared_ptr<const Select> {
@@ -656,6 +656,9 @@ auto negated(Compare c) -> Compare {
   return of_kind(Compare::Kind::Not, std::move(one), pos, on);
 }
 
+// PostgreSQL's MaxTupleAttributeNumber.
+constexpr std::size_t kMostRowEntries = 1664;
+
 // A row constructor's fields, ROW(a, b) or (a, b); nullopt for any other
 // node.
 auto row_fields(const PgQuery__Node* n) -> std::optional<std::span<PgQuery__Node* const>> {
@@ -673,6 +676,10 @@ auto row_compare(const std::string& op, const PgQuery__Node* l, const PgQuery__N
   auto lf = row_fields(l);
   auto rf = row_fields(r);
   if (!lf || !rf) reject("operator does not exist: a row compared with a value that is not a row", pos, kUndefinedFunction);
+  for (const auto* row : {l, r}) {
+    if (row->row_expr->n_args <= kMostRowEntries) continue;
+    reject("ROW expressions can have at most " + std::to_string(kMostRowEntries) + " entries", row->row_expr->location, kTooManyColumns);
+  }
   if (lf->size() != rf->size()) reject("unequal number of entries in row expressions", pos);
   if (lf->empty()) reject("cannot compare rows of zero length", pos, kFeatureNotSupported);
   const auto n = lf->size();
@@ -688,18 +695,21 @@ auto row_compare(const std::string& op, const PgQuery__Node* l, const PgQuery__N
   }
   const auto last = compare_op(op, pos);
   const auto strict = last == Compare::Op::Lt || last == Compare::Op::Le ? Compare::Op::Lt : Compare::Op::Gt;
-  // From the last field back: f_i strict OR (f_i = AND the rest).
-  auto acc = field(last, n - 1);
-  for (std::size_t i = n - 1; i-- > 0;) {
-    std::vector<Compare> equal_then;
-    equal_then.push_back(field(Compare::Op::Eq, i));
-    equal_then.push_back(std::move(acc));
+  // Field i and those after it: f_i strict OR (f_i = AND the rest). It
+  // recurses, though a loop could build it, so that a row too long for what
+  // reads the result is refused before there is a tree to free.
+  auto from = [&](this const auto& self, std::size_t i) -> Compare {
+    check_stack();
+    if (i == n - 1) return field(last, i);
     std::vector<Compare> either;
     either.push_back(field(strict, i));
+    std::vector<Compare> equal_then;
+    equal_then.push_back(field(Compare::Op::Eq, i));
+    equal_then.push_back(self(i + 1));
     either.push_back(of_kind(Compare::Kind::And, std::move(equal_then), pos, on));
-    acc = of_kind(Compare::Kind::Or, std::move(either), pos, on);
-  }
-  return acc;
+    return of_kind(Compare::Kind::Or, std::move(either), pos, on);
+  };
+  return from(0);
 }
 
 // A WHERE clause's conjunct, as a comparison or a predicate over them:
@@ -907,6 +917,7 @@ auto predicate(const PgQuery__Node* n, const std::string& clause, std::int32_t p
 // `arg_of`: AND, once inside one.
 void where(const PgQuery__Node* n, std::vector<Compare>& out, const std::string& clause = "WHERE",
            std::int32_t pos = -1, std::uint32_t on = 0, std::string_view arg_of = {}) {
+  check_stack();
   if (n == nullptr) return;
   if (n->node_case == PG_QUERY__NODE__NODE_BOOL_EXPR && n->bool_expr->boolop == PG_QUERY__BOOL_EXPR_TYPE__AND_EXPR) {
     const auto* b = n->bool_expr;
@@ -1123,10 +1134,12 @@ auto create_table(const PgQuery__CreateStmt* s, std::int32_t pos, std::string_vi
     return t;
   }
   // PostgreSQL looks for the name before it reads the definition: what the
-  // definition would be refused for is raised only if the name is free.
+  // definition would be refused for is raised only if the name is free. A
+  // stack too small for it is not the definition's, but this call's.
   try {
     elements();
   } catch (const SqlError& e) {
+    if (e.sqlstate() == kStatementTooComplex.view()) throw;
     CreateTable skipped{t.table, {}, {}, pos};
     skipped.if_not_exists = true;
     skipped.refusal = e;
@@ -1552,7 +1565,8 @@ auto insert(const PgQuery__InsertStmt* s, std::int32_t pos) -> Insert {
 // CREATE VIEW name [(columns)] AS SELECT … [WITH [LOCAL | CASCADED] CHECK
 // OPTION]: not OR REPLACE, TEMPORARY or view options (WITH (check_option=…)
 // among them).
-auto create_view(const PgQuery__ViewStmt* s, std::int32_t pos) -> CreateView {
+// `stored`: the view's columns, where s is a stored view's.
+auto create_view(const PgQuery__ViewStmt* s, std::int32_t pos, std::span<const std::string> stored = {}) -> CreateView {
   auto name = from_relation(s->view);
   if (s->replace || s->n_options != 0 || (!empty(s->view->relpersistence) && s->view->relpersistence[0] != 'p')) {
     reject("CREATE VIEW takes no OR REPLACE, TEMPORARY or options", s->view->location);
@@ -1562,7 +1576,11 @@ auto create_view(const PgQuery__ViewStmt* s, std::int32_t pos) -> CreateView {
   }
   std::vector<std::string> columns;
   for (std::size_t i = 0; i < s->n_aliases; ++i) columns.push_back(str(s->aliases[i]));
-  CreateView out{std::move(name), std::move(columns), select(s->query->select_stmt, pos), pos, {}, CheckOption::None};
+  // A column CREATE VIEW's own list names says nothing of its item's name.
+  std::vector<std::string> names{stored.begin(), stored.end()};
+  for (std::size_t i = 0; i < columns.size() && i < names.size(); ++i) names[i].clear();
+  auto query = select(s->query->select_stmt, pos, false, false, names);
+  CreateView out{std::move(name), std::move(columns), std::move(query), pos, {}, CheckOption::None};
   switch (s->with_check_option) {
     case PG_QUERY__VIEW_CHECK_OPTION__LOCAL_CHECK_OPTION: out.check_option = CheckOption::Local; break;
     case PG_QUERY__VIEW_CHECK_OPTION__CASCADED_CHECK_OPTION: out.check_option = CheckOption::Cascaded; break;
@@ -1630,6 +1648,7 @@ void requalify(Compare& c, const Names& n);
 // of the subquery's own FROM is its own. One level: a subquery inside a
 // subquery is refused by the binder.
 void requalify_outer(Expr& e, const Names& outer, const std::vector<std::string>& own) {
+  check_stack();
   if (!e.table.empty() && !std::ranges::contains(own, e.table)) {
     for (std::size_t i = 0; i < outer.tables.size(); ++i) {
       if (outer.aliases[i].empty()) continue;
@@ -1653,12 +1672,14 @@ void requalify_outer(Expr& e, const Names& outer, const std::vector<std::string>
 }
 
 void requalify_outer(Compare& c, const Names& outer, const std::vector<std::string>& own) {
+  check_stack();
   requalify_outer(c.lhs, outer, own);
   requalify_outer(c.rhs, outer, own);
   for (auto& a : c.args) requalify_outer(a, outer, own);
 }
 
 void requalify_outer(Select& q, const Names& outer) {
+  check_stack();
   if (q.set) {
     auto set = std::make_shared<SetOperation>(SetOperation{q.set->kind, q.set->all, clone(q.set->left), clone(q.set->right)});
     requalify_outer(set->left, outer);
@@ -1683,6 +1704,7 @@ auto requalified(const Select& q, const Names& outer) -> std::shared_ptr<const S
 }
 
 void requalify(Expr& e, const Names& n) {
+  check_stack();
   if (e.subquery && !n.keep) e.subquery = requalified(*e.subquery, n);
   if (!e.table.empty()) {
     auto named = [&](std::size_t i) { return n.visible(i) == e.table; };
@@ -1704,101 +1726,34 @@ void requalify(Expr& e, const Names& n) {
 }
 
 void requalify(Compare& c, const Names& n) {
+  check_stack();
   if (c.subquery && !n.keep) c.subquery = requalified(*c.subquery, n);
   requalify(c.lhs, n);
   requalify(c.rhs, n);
   for (auto& a : c.args) requalify(a, n);
 }
 
-// Whether unqualified column `name` of sel is the column `qualified` names,
-// as PostgreSQL 17 compares them. Where a USING or NATURAL join merges the
-// name, the unqualified column is the merged one: the left side's of an
-// inner or LEFT join, the right table's of a RIGHT join, neither's of a
-// FULL join (a COALESCE). Throws 42601 where only the binder could tell: a
-// NATURAL join's columns are the catalog's.
-auto unqualified_is(const Select& sel, const std::string& name, const Expr& qualified, std::int32_t pos) -> bool {
-  // The items the merged column may be: none merged yet (nullopt), or
-  // [first, last) of the FROM items, the one of them that has the name.
-  std::optional<std::pair<std::size_t, std::size_t>> merged;
-  auto natural = false;
-  for (std::size_t k = 1; k < sel.from.size(); ++k) {
-    const auto& item = sel.from[k];
-    natural = natural || item.natural;
-    if (!std::ranges::contains(item.using_columns, name)) continue;
-    if (item.kind == JoinKind::Full) return false;
-    if (item.kind == JoinKind::Right) {
-      merged = {k, k + 1};
-    } else if (!merged) {
-      merged = {0, k};
-    }
-  }
-  auto at = std::ranges::find_if(sel.from, [&](const FromItem& f) { return f.name() == qualified.table; });
-  if (at == sel.from.end()) return true;  // the binder's 42P01
-  if (natural) {
-    // The first item's column, with no RIGHT or FULL join, is the left
-    // side's at every join, merged or not.
-    auto keeps_left = std::ranges::none_of(sel.from, [](const FromItem& f) {
-      return f.kind == JoinKind::Right || f.kind == JoinKind::Full;
-    });
-    if (at == sel.from.begin() && keeps_left) return true;
-    reject("an output name of both a qualified column and an unqualified one in a query of a NATURAL join is not supported yet",
-           pos);
-  }
-  auto index = static_cast<std::size_t>(at - sel.from.begin());
-  if (!merged) return true;
-  return index >= merged->first && index < merged->second;
-}
-
-// The select item whose output name `name` is, null for none. Two items of
-// the name are 42702 (`clause` "name" is ambiguous, at `pos`) unless they
-// are one: two column items naming one column, an unqualified reference and a
-// qualified one included where they are one column (unqualified_is; the
-// binder rejects the unqualified one if ambiguous), or expressions written
-// alike. Of a qualified and an unqualified item, the qualified one.
-auto output_item(const Select& sel, const std::string& name, const char* clause, std::int32_t pos) -> const Expr* {
-  auto same_item = [&](const Expr& x, const Expr& y) {
-    if (x.kind == Expr::Kind::Column && y.kind == Expr::Kind::Column) {
-      if (x.column != y.column) return false;
-      if (x.table == y.table) return true;
-      if (x.table.empty()) return unqualified_is(sel, x.column, y, pos);
-      if (y.table.empty()) return unqualified_is(sel, y.column, x, pos);
-      return false;
-    }
-    return same_expr(x, y);
-  };
-  std::vector<const Expr*> hits;
-  for (const auto& t : sel.targets) {
-    if (t.kind != Expr::Kind::Star && output_name(t) == name) hits.push_back(&t);
-  }
-  if (hits.empty()) return nullptr;
-  for (std::size_t i = 0; i < hits.size(); ++i) {
-    for (std::size_t j = 0; j < i; ++j) {
-      if (!same_item(*hits[i], *hits[j])) reject(std::string{clause} + " \"" + name + "\" is ambiguous", pos, kAmbiguousColumn);
-    }
-  }
-  return *std::ranges::max_element(hits, {}, [](const Expr* t) { return !t->table.empty(); });
-}
-
 // An unqualified ORDER BY name of a plain SELECT is an output name first, as
 // PostgreSQL reads it (output_name). It orders by that item's expression,
 // which hides any input column of the name; only a name no item has is an
-// input column, so beside an item only the catalog names, (SELECT * …), it
-// is refused. Two items of the name are 42702 unless they are one: the same
-// column, or expressions written alike. Runs before resolve_positions, whose
-// positions already name their item.
+// input column. Left to the binder (OrderItem::unplaced), which knows the
+// columns: a name two items have, or one beside a * or a (SELECT * …), whose
+// column may have it too. Runs before resolve_positions, whose positions
+// already name their item.
 void resolve_output_names(Select& sel) {
+  auto unnamed = std::ranges::any_of(sel.targets, [](const Expr& t) { return t.kind == Expr::Kind::Star || output_name(t).empty(); });
   for (auto& o : sel.order_by) {
     if (o.position != 0 || o.expr.kind != Expr::Kind::Column || !o.expr.table.empty()) continue;
-    if (const auto* hit = output_item(sel, o.expr.column, "ORDER BY", o.pos)) {
-      o.expr = clone(*hit);
-    } else if (std::ranges::any_of(sel.targets, [](const Expr& t) { return output_name(t).empty(); })) {
-      reject("ORDER BY a name beside a (SELECT * …) without AS in the select list is not supported yet", o.pos, kFeatureNotSupported);
-    }
+    auto named = [&](const Expr& t) { return output_name(t) == o.expr.column; };
+    auto hit = std::ranges::find_if(sel.targets, named);
+    o.unplaced = unnamed || (hit != sel.targets.end() && std::find_if(hit + 1, sel.targets.end(), named) != sel.targets.end());
+    if (!o.unplaced && hit != sel.targets.end()) o.expr = clone(*hit);
   }
 }
 
 // The aggregate call in e, or null: the first, outermost and leftmost.
 auto aggregate_in(const Expr& e) -> const Expr* {
+  check_stack();
   if (e.kind == Expr::Kind::Aggregate) return &e;
   for (const auto* x : {e.lhs.get(), e.rhs.get()}) {
     if (x == nullptr) continue;
@@ -1808,16 +1763,6 @@ auto aggregate_in(const Expr& e) -> const Expr* {
     if (const auto* found = aggregate_in(a)) return found;
   }
   return nullptr;
-}
-
-// A GROUP BY key: a column or any value expression of the FROM's columns
-// (docs/frontend_design.md, *GROUP BY of an expression*). One holding an
-// aggregate is 42803 at the aggregate, as PostgreSQL's; a subquery is not
-// taken yet.
-auto group_key(const Expr& key) -> Expr {
-  if (const auto* a = aggregate_in(key)) reject("aggregate functions are not allowed in GROUP BY", a->pos, kGroupingError);
-  if (key.kind == Expr::Kind::Subquery) reject("a subquery in GROUP BY is not supported yet", key.pos);
-  return clone(key);
 }
 
 // ORDER BY 2 of a plain SELECT orders by the second select-list item's
@@ -1850,9 +1795,11 @@ auto names_hidden(const Select& sel, const Names& n) -> bool {
     return false;
   };
   std::function<bool(const Expr&)> in_expr = [&](const Expr& e) {
+    check_stack();
     return hidden(e.table) || (e.lhs && in_expr(*e.lhs)) || (e.rhs && in_expr(*e.rhs)) || std::ranges::any_of(e.args, in_expr);
   };
   std::function<bool(const Compare&)> in_compare = [&](const Compare& c) {
+    check_stack();
     return in_expr(c.lhs) || in_expr(c.rhs) || std::ranges::any_of(c.args, in_compare);
   };
   return std::ranges::any_of(sel.targets, in_expr) || std::ranges::any_of(sel.where, in_compare) ||
@@ -1870,6 +1817,7 @@ void check_on_scope(const Select& sel, const Names& n) {
   // still the invalid reference. An earlier item is matched by either name.
   auto reaches = [&](const std::string& q, std::size_t i) { return n.visible(i) == q || n.tables[i] == q; };
   std::function<void(const Expr&, const Compare&)> in_expr = [&](const Expr& e, const Compare& c) {
+    check_stack();
     if (!e.table.empty()) {
       auto own = false;
       for (auto i = std::size_t{c.on_from}; i <= c.on && i < n.tables.size(); ++i) own = own || n.visible(i) == e.table;
@@ -1884,6 +1832,7 @@ void check_on_scope(const Select& sel, const Names& n) {
     for (const auto& a : e.args) in_expr(a, c);
   };
   std::function<void(const Compare&)> in_compare = [&](const Compare& c) {
+    check_stack();
     in_expr(c.lhs, c);
     in_expr(c.rhs, c);
     for (const auto& a : c.args) in_compare(a);
@@ -1907,6 +1856,7 @@ auto same_schema(std::string_view a, std::string_view b) -> bool {
 // forms (docs/catalog_design.md, *FROM and column references*). In a
 // subquery, one that names no item of its own FROM is not supported yet.
 void resolve_schema_qualifier(Expr& e, std::span<const FromItem> items, bool nested) {
+  check_stack();
   if (!e.schema.empty()) {
     auto named = [&](const FromItem& item) { return item.table.name == e.table && same_schema(item.table.schema, e.schema); };
     if (std::ranges::any_of(items, [&](const FromItem& item) { return item.alias.empty() && !item.unnest && named(item); })) {
@@ -1936,6 +1886,7 @@ void resolve_schema_qualifier(Expr& e, std::span<const FromItem> items, bool nes
 }
 
 void resolve_schema_qualifier(Compare& c, std::span<const FromItem> items, bool nested) {
+  check_stack();
   resolve_schema_qualifier(c.lhs, items, nested);
   resolve_schema_qualifier(c.rhs, items, nested);
   for (auto& a : c.args) resolve_schema_qualifier(a, items, nested);
@@ -2075,6 +2026,7 @@ auto order_items(const PgQuery__SelectStmt* s, std::int32_t pos) -> std::vector<
 // An INTO in a set operation's arms. PostgreSQL takes the leftmost arm's as
 // the statement's (a gap here: refused, 0A000) and refuses any other.
 void refuse_arm_into(const PgQuery__SelectStmt* s, bool leftmost, std::int32_t pos) {
+  check_stack();
   if (s == nullptr) return;
   if (s->op != PG_QUERY__SET_OPERATION__SETOP_NONE) {
     refuse_arm_into(s->larg, leftmost, pos);
@@ -2092,7 +2044,7 @@ void refuse_arm_into(const PgQuery__SelectStmt* s, bool leftmost, std::int32_t p
 // UNION, INTERSECT or EXCEPT of the statement's two queries, whose own
 // ORDER BY and LIMIT are the combined rows'. Each arm is parsed as any
 // SELECT is; a parenthesised one keeps its ORDER BY and LIMIT.
-auto set_operation(const PgQuery__SelectStmt* s, std::int32_t pos, bool nested) -> Select {
+auto set_operation(const PgQuery__SelectStmt* s, std::int32_t pos, bool nested, std::span<const std::string> names) -> Select {
   if (s->larg == nullptr || s->rarg == nullptr) reject("a set operation needs two queries", pos);
   refuse_arm_into(s->larg, true, pos);
   refuse_arm_into(s->rarg, false, pos);
@@ -2110,7 +2062,8 @@ auto set_operation(const PgQuery__SelectStmt* s, std::int32_t pos, bool nested) 
   sel.limit = limit(s);
   sel.limit_written = s->limit_count != nullptr;
   sel.order_by = order_items(s, pos);
-  sel.set = std::make_shared<const SetOperation>(SetOperation{kind, s->all != 0, select(s->larg, pos, false, nested), select(s->rarg, pos, false, nested)});
+  sel.set = std::make_shared<const SetOperation>(
+      SetOperation{kind, s->all != 0, select(s->larg, pos, false, nested, names), select(s->rarg, pos, false, nested)});
   return sel;
 }
 
@@ -2177,6 +2130,7 @@ void unnest_in_select_list(Select& sel) {
   Expr* call = nullptr;
   Expr* item = nullptr;
   std::function<bool(const Expr&)> aggregate = [&](const Expr& e) {
+    check_stack();
     return e.kind == Expr::Kind::Aggregate || (e.lhs && aggregate(*e.lhs)) || (e.rhs && aggregate(*e.rhs)) ||
            std::ranges::any_of(e.args, aggregate);
   };
@@ -2208,6 +2162,7 @@ void unnest_in_select_list(Select& sel) {
 // Each conjunct of an ON, and what it is made of, sees the FROM items from
 // `first` on (Compare::on_from).
 void scope_on(Compare& c, std::uint32_t first) {
+  check_stack();
   c.on_from = first;
   for (auto& a : c.args) scope_on(a, first);
 }
@@ -2282,9 +2237,34 @@ void join_items(const PgQuery__Node* n, std::int32_t pos, std::vector<FromItem>&
   for (auto i = written; i < on.size(); ++i) scope_on(on[i], first);
 }
 
-auto select(const PgQuery__SelectStmt* s, std::int32_t pos, bool into_taken, bool nested) -> Select {
+// The items of a stored view's query named as they were when it was created,
+// `names` its columns: each that is written without AS and is no column, so a
+// view keeps its columns where output_name gives an item another name than
+// it did. A * stands for as many columns as its table has, so the items past
+// one are counted from the end; between two there is no telling.
+void name_items(std::vector<Expr>& items, std::span<const std::string> names) {
+  auto name = [](std::span<Expr> of, std::span<const std::string> as) {
+    for (std::size_t i = 0; i < of.size(); ++i) {
+      if (of[i].alias.empty() && of[i].kind != Expr::Kind::Column) of[i].alias = as[i];
+    }
+  };
+  const std::span all{items};
+  auto star = [](const Expr& e) { return e.kind == Expr::Kind::Star; };
+  if (std::ranges::none_of(items, star)) {
+    if (names.size() == all.size()) name(all, names);
+    return;
+  }
+  const auto before = static_cast<std::size_t>(std::ranges::find_if(items, star) - items.begin());
+  const auto after = static_cast<std::size_t>(std::ranges::find_if(items.rbegin(), items.rend(), star) - items.rbegin());
+  if (names.size() < before + after) return;
+  name(all.first(before), names.first(before));
+  name(all.last(after), names.last(after));
+}
+
+auto select(const PgQuery__SelectStmt* s, std::int32_t pos, bool into_taken, bool nested, std::span<const std::string> names)
+    -> Select {
   check_stack();
-  if (s->op != PG_QUERY__SET_OPERATION__SETOP_NONE) return set_operation(s, pos, nested);
+  if (s->op != PG_QUERY__SET_OPERATION__SETOP_NONE) return set_operation(s, pos, nested, names);
   // No table, or tables joined: FROM a, b, c, or a [INNER] JOIN b ON … JOIN
   // c …, or both, whose ON conjuncts join the WHERE's.
   if (s->n_values_lists != 0) reject("VALUES is supported only in INSERT", pos);
@@ -2346,6 +2326,7 @@ auto select(const PgQuery__SelectStmt* s, std::int32_t pos, bool into_taken, boo
     sel.targets.push_back(expr(rt->val));
     if (!empty(rt->name)) sel.targets.back().alias = rt->name;
   }
+  if (!names.empty()) name_items(sel.targets, names);
   sel.where = std::move(on);
   where(s->where_clause, sel.where);
   group_items(s, sel, pos);
@@ -2497,13 +2478,16 @@ constexpr std::size_t kMessageStack = 1200;
 // tokens alone. Each token nests at most one more node, and one that ends an
 // operand nests none around what follows it: a comma, AND and OR (the
 // grammar keeps a chain of either flat; BETWEEN's AND ends none), the parts
-// of a CASE. What is in brackets nests in what is around them.
+// of a CASE, a join's ON and USING. What is in brackets nests in what is
+// around them. A keyword after a dot or AS is a name (t.or), as JOIN may be
+// anywhere (a function's), which so counts as a join and as any other token.
 auto nodes_nested(const std::string& text) -> std::size_t {
   // One pair of brackets, or one CASE: the tokens since an operand ended, the
   // most any brackets among them nest, and the most any operand did.
   struct Level {
     bool is_case{false};
     bool query{false};
+    bool grouping{false};  // parentheses straight inside others: no node, unless a comma makes them a row
     std::size_t betweens{0};  // those whose AND is still to come
     std::size_t clauses{0};  // the JOINs and set operations, each around the ones before it
     std::size_t tokens{0};
@@ -2516,12 +2500,14 @@ auto nodes_nested(const std::string& text) -> std::size_t {
     // A query's list, target and expression are nodes of its own.
     auto nested() -> std::size_t {
       end_operand();
-      return deepest + clauses + (query ? 10 : 2);
+      return deepest + clauses + (query ? 10 : grouping ? 0 : 2);
     }
   };
   TokenScan scan{text};
   if (scan.tree == nullptr) return 0;  // no parse tree: the scanner's error is the parse's
   std::vector<Level> open(1);
+  std::size_t elements = 0;  // the most any statement nests, or element of CREATE SCHEMA, that has ended
+  int previous = PG_QUERY__TOKEN__NUL;
   auto close = [&](bool is_case) {
     if (open.size() == 1 || open.back().is_case != is_case) return;
     auto inner = open.back().nested();
@@ -2529,31 +2515,69 @@ auto nodes_nested(const std::string& text) -> std::size_t {
     open.back().inner = std::max(open.back().inner, inner);
   };
   for (const auto* t : std::span{scan.tree->tokens, scan.tree->n_tokens}) {
-    if (t->token == PG_QUERY__TOKEN__ASCII_40 || t->token == PG_QUERY__TOKEN__ASCII_91) {  // ( [
-      open.emplace_back();
-    } else if (t->token == PG_QUERY__TOKEN__CASE) {
-      open.emplace_back().is_case = true;
-    } else if (t->token == PG_QUERY__TOKEN__ASCII_41 || t->token == PG_QUERY__TOKEN__ASCII_93) {  // ) ]
-      close(false);
-    } else if (t->token == PG_QUERY__TOKEN__END_P) {
-      close(true);
-    } else if (t->token == PG_QUERY__TOKEN__AND && open.back().betweens > 0) {
-      --open.back().betweens;
-    } else if (t->token == PG_QUERY__TOKEN__ASCII_44 || t->token == PG_QUERY__TOKEN__AND || t->token == PG_QUERY__TOKEN__OR ||
-               t->token == PG_QUERY__TOKEN__WHEN || t->token == PG_QUERY__TOKEN__THEN || t->token == PG_QUERY__TOKEN__ELSE) {
-      open.back().end_operand();
-    } else if (t->token == PG_QUERY__TOKEN__JOIN || t->token == PG_QUERY__TOKEN__UNION ||
-               t->token == PG_QUERY__TOKEN__INTERSECT || t->token == PG_QUERY__TOKEN__EXCEPT) {
-      open.back().end_operand();
-      ++open.back().clauses;
-    } else {
-      if (t->token == PG_QUERY__TOKEN__SELECT) open.back().query = true;
-      if (t->token == PG_QUERY__TOKEN__BETWEEN) ++open.back().betweens;
-      ++open.back().tokens;
+    if (t->token == PG_QUERY__TOKEN__SQL_COMMENT || t->token == PG_QUERY__TOKEN__C_COMMENT) continue;
+    const int token = t->token;
+    const auto before = std::exchange(previous, token);
+    auto& level = open.back();
+    switch (token) {
+      case PG_QUERY__TOKEN__ASCII_40:  // (
+      case PG_QUERY__TOKEN__ASCII_91:  // [
+        open.emplace_back().grouping = before == PG_QUERY__TOKEN__ASCII_40 && token == before;
+        continue;
+      case PG_QUERY__TOKEN__ASCII_41:  // )
+      case PG_QUERY__TOKEN__ASCII_93:  // ]
+        close(false);
+        continue;
+      case PG_QUERY__TOKEN__SELECT:
+      case PG_QUERY__TOKEN__VALUES:
+      case PG_QUERY__TOKEN__TABLE: level.query = true; break;
+      default: break;
+    }
+    if (before == PG_QUERY__TOKEN__ASCII_46 || before == PG_QUERY__TOKEN__AS) {
+      ++level.tokens;
+      continue;
+    }
+    switch (token) {
+      case PG_QUERY__TOKEN__CASE: open.emplace_back().is_case = true; break;
+      case PG_QUERY__TOKEN__END_P: close(true); break;
+      case PG_QUERY__TOKEN__ASCII_44:  // ,
+        level.grouping = false;
+        level.end_operand();
+        break;
+      case PG_QUERY__TOKEN__AND:
+        if (level.betweens > 0) {
+          --level.betweens;
+        } else {
+          level.end_operand();
+        }
+        break;
+      case PG_QUERY__TOKEN__OR:
+      case PG_QUERY__TOKEN__WHEN:
+      case PG_QUERY__TOKEN__THEN:
+      case PG_QUERY__TOKEN__ELSE:
+      case PG_QUERY__TOKEN__ON:
+      case PG_QUERY__TOKEN__USING: level.end_operand(); break;
+      case PG_QUERY__TOKEN__UNION:
+      case PG_QUERY__TOKEN__INTERSECT:
+      case PG_QUERY__TOKEN__EXCEPT:
+        level.end_operand();
+        ++level.clauses;
+        break;
+      case PG_QUERY__TOKEN__JOIN:
+        ++level.clauses;
+        ++level.tokens;
+        break;
+      case PG_QUERY__TOKEN__CREATE:
+      case PG_QUERY__TOKEN__GRANT:
+      case PG_QUERY__TOKEN__ASCII_59:  // ;
+        if (open.size() == 1) elements = std::max(elements, std::exchange(level, {}).nested());
+        break;
+      case PG_QUERY__TOKEN__BETWEEN: ++level.betweens; [[fallthrough]];
+      default: ++level.tokens; break;
     }
   }
   while (open.size() > 1) close(open.back().is_case);
-  return open.front().nested();
+  return std::max(elements, open.front().nested()) + 2;
 }
 
 // How deep the messages of `bytes` nest, a packed message of type `top`.
@@ -2720,6 +2744,7 @@ auto member_at(ProtobufCMessage* m, unsigned offset) -> T& {
 // Every `location` in a parse tree set to 0, so two trees of one statement
 // read alike wherever its text sat.
 void zero_locations(ProtobufCMessage* m) {
+  check_stack();
   const auto* d = m->descriptor;
   for (const auto& f : std::span{d->fields, d->n_fields}) {
     if (f.type == PROTOBUF_C_TYPE_INT32 && f.label != PROTOBUF_C_LABEL_REPEATED && std::string_view{f.name} == "location") {
@@ -2741,6 +2766,7 @@ void zero_locations(ProtobufCMessage* m) {
 
 // Every message of a parse tree, `m` first, given to `visit`.
 void each_message(ProtobufCMessage* m, const std::function<void(ProtobufCMessage*)>& visit) {
+  check_stack();
   visit(m);
   const auto* d = m->descriptor;
   for (const auto& f : std::span{d->fields, d->n_fields}) {
@@ -3064,29 +3090,13 @@ void check_syntax(std::string_view sql) {
   ParseResources{text}.check();
 }
 
-auto group_output_names(const Select& s, const std::function<bool(const std::string&)>& input)
-    -> std::optional<std::vector<Expr>> {
-  std::optional<std::vector<Expr>> out;
-  for (std::size_t i = 0; i < s.group_by.size(); ++i) {
-    const auto& g = s.group_by[i];
-    if (g.kind != Expr::Kind::Column || !g.table.empty() || input(g.column)) continue;
-    const auto* hit = output_item(s, g.column, "GROUP BY", g.pos);
-    if (hit == nullptr) continue;  // no column of the name: the binder's 42703
-    // An item that is itself no input column: PostgreSQL reports it first,
-    // binding its select list before its GROUP BY.
-    if (hit->kind == Expr::Kind::Column && hit->table.empty() && !input(hit->column)) {
-      reject("column \"" + hit->column + "\" does not exist", hit->pos, kUndefinedColumn);
-    }
-    if (!out) {
-      out.emplace();
-      for (const auto& e : s.group_by) out->push_back(clone(e));
-    }
-    (*out)[i] = group_key(*hit);
-  }
-  return out;
+auto group_key(const Expr& key) -> Expr {
+  if (const auto* a = aggregate_in(key)) reject("aggregate functions are not allowed in GROUP BY", a->pos, kGroupingError);
+  if (key.kind == Expr::Kind::Subquery) reject("a subquery in GROUP BY is not supported yet", key.pos);
+  return clone(key);
 }
 
-auto parse(std::string_view sql) -> Statement {
+auto parse(std::string_view sql, std::span<const std::string> view_columns) -> Statement {
   std::string text{sql};  // libpg_query takes a NUL-terminated string
   ParseResources res{text};
   res.check();
@@ -3100,7 +3110,7 @@ auto parse(std::string_view sql) -> Statement {
   if (n->node_case == PG_QUERY__NODE__NODE_DROP_STMT) return drop(n->drop_stmt, pos);
   if (n->node_case == PG_QUERY__NODE__NODE_ALTER_TABLE_STMT) return alter_table(n->alter_table_stmt, pos, sql);
   if (n->node_case == PG_QUERY__NODE__NODE_VIEW_STMT) {
-    auto view = create_view(n->view_stmt, pos);
+    auto view = create_view(n->view_stmt, pos, view_columns);
     view.definition = std::string{sql};
     return view;
   }
