@@ -10,18 +10,22 @@
 // form, give a value or an error with a SQLSTATE, never undefined behaviour
 // or a hang. A value's text and binary forms read back as a value of the
 // same text, and a value matches or not, without an error. Not its bytes:
-// PostgreSQL's receive functions keep the words in the order they came. A
+// PostgreSQL's receive functions keep the words in the order they came. Each
+// function over the values gives one that reads back so too, or a rank that
+// is a number, and a headline an error only for a text it cannot parse. A
 // query may nest too deep for a step after the one that made it (54001),
 // sooner under a sanitizer, whose stack frames are larger.
 
 #pragma once
 
 #include <array>
+#include <cmath>
 #include <cstddef>
 #include <cstdint>
 #include <expected>
 #include <string>
 #include <string_view>
+#include <utility>
 
 namespace tsearch_fuzz {
 
@@ -66,6 +70,40 @@ inline auto query_holds(const std::string& value) -> bool {
   return binary && reads_back(Text, *text) && reads_back(Binary, *binary);
 }
 
+// What each function gives of a document's value, a query's and the text.
+inline auto functions_hold(ts::Config config, std::string_view data, const std::string& vector, const std::string& query) -> bool {
+  using enum ts::Function;
+  using Args = ts::Arguments;
+  const auto word = data.substr(0, 3);
+  for (const auto& [function, args] : {std::pair{Strip, Args{.first = vector}}, std::pair{Concat, Args{.first = vector, .second = vector}},
+                                       std::pair{SetWeight, Args{.first = vector, .weight = 'B'}},
+                                       std::pair{SetWeightOf, Args{.first = vector, .strings = {&word, 1}, .weight = 'C'}}}) {
+    auto made = ts::call(function, args, kLimits);
+    // A word cut inside a character is no text.
+    if (made ? !vector_holds(made->data) : function != SetWeightOf || made.error().state.view() != "22021") return false;
+  }
+  for (const auto& [function, args] : {std::pair{And, Args{.first = query, .second = query}}, std::pair{Or, Args{.first = query, .second = query}},
+                                       std::pair{Phrase, Args{.first = query, .second = query, .number = 16384}},
+                                       std::pair{Not, Args{.first = query}}}) {
+    auto made = ts::call(function, args, kLimits);
+    // Or too many NOTs in one another for a text that reads back.
+    if (made ? !query_holds(made->data) : !too_deep(made) && made.error().message != "tsquery is too complex") return false;
+  }
+  for (auto function : {Rank, RankCd}) {
+    for (auto method : {0, 63}) {
+      auto made = ts::call(function, Args{.first = vector, .second = query, .number = method}, kLimits);
+      if (made ? !std::isfinite(made->rank) : !too_deep(made)) return false;
+    }
+  }
+  auto nodes = ts::call(NumNode, Args{.first = query}, kLimits);
+  auto length = ts::call(Length, Args{.first = vector}, kLimits);
+  if (!nodes || nodes->number < 0 || !length || length->number < 0) return false;
+  auto tree = ts::call(QueryTree, Args{.first = query}, kLimits);
+  if (!tree && !too_deep(tree)) return false;
+  auto headline = ts::call(Headline, Args{.first = query, .text = data, .options = "MaxFragments=2", .config = config}, kLimits);
+  return headline.has_value() || headline.error().why == ts::Failure::Why::Error;
+}
+
 inline auto holds(ts::Config config, std::string_view data) -> bool {
   std::string document;
   for (auto from : {ts::VectorFrom::Document, ts::VectorFrom::Text, ts::VectorFrom::Binary}) {
@@ -79,6 +117,7 @@ inline auto holds(ts::Config config, std::string_view data) -> bool {
     if (!settled(q, from == ts::QueryFrom::Binary) || (q && !query_holds(*q))) return false;
     if (!q || document.empty()) continue;
     if (auto matches = ts::matches(document, *q, kLimits); !matches && !too_deep(matches)) return false;
+    if (!functions_hold(config, data, document, *q)) return false;
   }
   return true;
 }

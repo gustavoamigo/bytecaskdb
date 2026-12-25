@@ -3,7 +3,8 @@
 //
 // tsearch.cppm — PostgreSQL 17's text search over UTF-8 text
 // (docs/text_search_design.md): tsvector and tsquery values, to_tsvector,
-// the tsquery functions and @@. The one importer of tsearch/pg_tsearch.h,
+// the tsquery functions, @@, and the functions and operators over the two
+// types. The one importer of tsearch/pg_tsearch.h,
 // PostgreSQL's own code: its results are copied out before its memory goes,
 // and its errors come back as values.
 //
@@ -20,6 +21,7 @@ module;
 #include <limits>
 #include <new>
 #include <optional>
+#include <span>
 #include <string>
 #include <string_view>
 #include <utility>
@@ -40,6 +42,15 @@ enum class Config : std::uint8_t { Simple = PG_TS_SIMPLE };
 // The configuration pg_catalog.<name>, and its name.
 [[nodiscard]] auto config_named(std::string_view name) noexcept -> std::optional<Config>;
 [[nodiscard]] auto config_name(Config config) noexcept -> std::string_view;
+// default_text_search_config where nothing sets it.
+[[nodiscard]] auto default_config() -> Config;
+
+struct Failure;
+
+// The configuration a string names, as regconfigin reads one: `english`,
+// `pg_catalog.english`, quoted or not. A number, which there is an OID, is
+// refused.
+[[nodiscard]] auto config_of(std::string_view text) -> std::expected<Config, Failure>;
 
 // The forms a tsvector or a tsquery is given and taken in: its text, its
 // binary form on the wire (tsvectorsend, tsquerysend), or its value.
@@ -137,6 +148,60 @@ private:
     -> std::expected<std::string, Failure>;
 [[nodiscard]] auto query(QueryFrom from, Config config, std::string_view data, Form as, Limits limits = Scope::limits())
     -> std::expected<std::string, Failure>;
+
+// PostgreSQL's functions and operators over the two types; what each reads
+// of Arguments, and gives in Result, is beside pg_ts_function in
+// tsearch/pg_tsearch.h.
+enum class Function : std::uint8_t {
+  Strip = PG_TS_STRIP,
+  Length = PG_TS_LENGTH,
+  SetWeight = PG_TS_SETWEIGHT,
+  SetWeightOf = PG_TS_SETWEIGHT_OF,
+  Concat = PG_TS_CONCAT,
+  NumNode = PG_TS_NUMNODE,
+  QueryTree = PG_TS_QUERYTREE,
+  And = PG_TS_AND,
+  Or = PG_TS_OR,
+  Not = PG_TS_NOT,
+  Phrase = PG_TS_PHRASE,
+  Rank = PG_TS_RANK,
+  RankCd = PG_TS_RANK_CD,
+  Headline = PG_TS_HEADLINE,
+  OfStrings = PG_TS_STRINGS_TO_TSVECTOR
+};
+
+// ts_rank's array of weights: its elements in order, and what PostgreSQL
+// checks of it beside them.
+struct Weights {
+  std::vector<float> values{0.1F, 0.2F, 0.4F, 1.0F};
+  int dimensions{1};
+  bool nulls{false};
+};
+
+struct Arguments {
+  std::string_view first{};   // a tsvector's or a tsquery's value
+  std::string_view second{};  // the other operand's
+  std::string_view text{};
+  std::optional<std::string_view> options{};
+  std::span<const std::string_view> strings{};
+  Weights weights{};
+  Config config{Config::Simple};
+  std::int32_t number{0};
+  char weight{'\0'};
+};
+
+struct Result {
+  std::string data;  // a value of the type the function gives, or its text
+  std::int32_t number{0};
+  float rank{0};
+};
+
+[[nodiscard]] auto call(Function function, const Arguments& args, Limits limits = Scope::limits())
+    -> std::expected<Result, Failure>;
+
+// The weight a string gives setweight, as PostgreSQL reads a "char": its
+// first byte, 0 for an empty one, or the byte `\ooo` names in octal.
+[[nodiscard]] auto weight_of(std::string_view text) noexcept -> char;
 
 // tsvector @@ tsquery, of two values.
 [[nodiscard]] auto matches(std::string_view vector, std::string_view query, Limits limits = Scope::limits())
@@ -255,6 +320,98 @@ auto config_named(std::string_view name) noexcept -> std::optional<Config> {
 auto config_name(Config config) noexcept -> std::string_view {
   const auto* name = pg_ts_config_name(static_cast<int>(config));
   return name == nullptr ? std::string_view{} : std::string_view{name};
+}
+
+auto default_config() -> Config { return config_named("english").value(); }
+
+namespace {
+
+// The parts of a qualified name written in a string, as PostgreSQL's
+// SplitIdentifierString reads them: an unquoted one in lower case. nullopt
+// where it is no such name.
+auto name_parts(std::string_view s) -> std::optional<std::vector<std::string>> {
+  constexpr std::string_view kSpaces{" \t\n\r\v\f"};
+  std::size_t i = 0;
+  auto spaces = [&] {
+    while (i < s.size() && kSpaces.contains(s[i])) ++i;
+  };
+  std::vector<std::string> parts;
+  for (;;) {
+    spaces();
+    std::string part;
+    if (i < s.size() && s[i] == '"') {
+      for (++i;; ++i) {
+        if (i == s.size()) return std::nullopt;
+        if (s[i] == '"') {
+          if (i + 1 == s.size() || s[i + 1] != '"') break;
+          ++i;  // a doubled one is one of the name's
+        }
+        part.push_back(s[i]);
+      }
+      ++i;
+    } else {
+      auto end = std::min(s.find_first_of(". \t\n\r\v\f", i), s.size());
+      if (end == i) return std::nullopt;
+      for (auto c : s.substr(i, end - i)) part.push_back(c >= 'A' && c <= 'Z' ? static_cast<char>(c - 'A' + 'a') : c);
+      i = end;
+    }
+    parts.push_back(std::move(part));
+    spaces();
+    if (i == s.size()) return parts;
+    if (s[i++] != '.') return std::nullopt;
+  }
+}
+
+}  // namespace
+
+auto config_of(std::string_view text) -> std::expected<Config, Failure> {
+  auto refused = [](std::string why, SqlState state) {
+    return std::unexpected(Failure{.why = Failure::Why::Error, .state = state, .message = std::move(why)});
+  };
+  auto digits = [](char ch) { return ch >= '0' && ch <= '9'; };
+  if (text == "-" || (!text.empty() && std::ranges::all_of(text, digits))) {
+    return refused("a text search configuration given by its OID is not supported yet", kFeatureNotSupported);
+  }
+  auto parts = name_parts(text);
+  if (!parts) return refused("invalid name syntax", kInvalidName);
+  std::string name;
+  for (const auto& p : *parts) name += (name.empty() ? "" : ".") + p;
+  if (parts->size() > 3) return refused("improper qualified name (too many dotted names): " + name, kSyntaxError);
+  if (parts->size() == 3) return refused("cross-database references are not implemented: " + name, kFeatureNotSupported);
+  auto system = parts->size() == 1 || parts->front() == "pg_catalog";
+  auto config = system ? config_named(parts->back()) : std::nullopt;
+  if (!config) return refused("text search configuration \"" + name + "\" does not exist", kUndefinedObject);
+  return *config;
+}
+
+auto call(Function function, const Arguments& args, Limits limits) -> std::expected<Result, Failure> {
+  auto bytes = [](std::string_view s) { return pg_ts_bytes{s.data(), s.size()}; };
+  std::vector<pg_ts_bytes> strings;
+  for (auto s : args.strings) strings.push_back(bytes(s));
+  const auto& w = args.weights;
+  const pg_ts_arguments in{.first = bytes(args.first),
+                           .second = bytes(args.second),
+                           .text = bytes(args.text),
+                           .options = args.options ? pg_ts_bytes{args.options->empty() ? "" : args.options->data(), args.options->size()}
+                                                   : pg_ts_bytes{nullptr, 0},
+                           .strings = strings.data(),
+                           .string_count = strings.size(),
+                           .weights = {w.values.data(), static_cast<int>(w.values.size()), w.dimensions, w.nulls},
+                           .config = static_cast<int>(args.config),
+                           .number = args.number,
+                           .weight = args.weight};
+  return run(limits, [&](pg_ts_limits l) { return pg_ts_call(l, static_cast<pg_ts_function>(function), &in); },
+             [](const pg_ts_result& r) {
+               return Result{.data = r.data == nullptr ? std::string{} : as_string(r), .number = r.number, .rank = r.rank};
+             });
+}
+
+auto weight_of(std::string_view text) noexcept -> char {
+  auto octal = [](char c) { return c >= '0' && c <= '7'; };
+  if (text.size() == 4 && text[0] == '\\' && std::ranges::all_of(text.substr(1), octal)) {
+    return static_cast<char>((text[1] - '0') * 64 + (text[2] - '0') * 8 + (text[3] - '0'));
+  }
+  return text.empty() ? '\0' : text.front();
 }
 
 auto vector(VectorFrom from, Config config, std::string_view data, Form as, Limits limits) -> std::expected<std::string, Failure> {

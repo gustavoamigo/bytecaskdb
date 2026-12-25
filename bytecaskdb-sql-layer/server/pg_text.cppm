@@ -30,6 +30,9 @@ export import bytecask.sql.text;
 
 export namespace bytecask::sql::pg {
 
+// The type a parameter is described as, by its OID.
+auto inferred_oid(const ParamInfo& p) -> std::int32_t;
+
 // A type as RowDescription and ParameterDescription carry it.
 struct TypeInfo {
   std::int32_t oid;
@@ -106,7 +109,7 @@ auto wire_of_oid(std::int32_t oid) -> std::optional<Wire> {
 
 // A parameter type's family: a binary value of one family is read only as
 // a type of the same family, or as PostgreSQL converts it (check_readable).
-enum class Family { String, Bytea, Json, Bool, Integer, Float, Numeric, Date, Time, TimeTz, Timestamp, TextArray, TsVector, TsQuery, Other };
+enum class Family { String, Bytea, Json, Bool, Integer, Float, Numeric, Date, Time, TimeTz, Timestamp, TextArray, RealArray, TsVector, TsQuery, Config, Other };
 
 auto family_of_oid(std::int32_t oid) -> Family {
   switch (oid) {
@@ -114,6 +117,7 @@ auto family_of_oid(std::int32_t oid) -> Family {
     case 1043:   // varchar
     case 1042:   // bpchar
     case 19:     // name
+    case 18:     // "char", setweight's weight
       return Family::String;
     case 17: return Family::Bytea;
     case 114:    // json
@@ -134,8 +138,10 @@ auto family_of_oid(std::int32_t oid) -> Family {
     case 1009:   // text[]
     case 1015:   // varchar[]
       return Family::TextArray;
+    case 1021: return Family::RealArray;  // ts_rank's weights
     case 3614: return Family::TsVector;
     case 3615: return Family::TsQuery;
+    case 3734: return Family::Config;  // regconfig
     default: return Family::Other;
   }
 }
@@ -146,13 +152,16 @@ auto oid_name(std::int32_t oid) -> std::string {
     case 1043: return "character varying";
     case 1042: return "character";
     case 19: return "name";
+    case 18: return "\"char\"";
     case 17: return "bytea";
     case 114: return "json";
     case 3802: return "jsonb";
     case 1009: return "text[]";
     case 1015: return "character varying[]";
+    case 1021: return "real[]";
     case 3614: return "tsvector";
     case 3615: return "tsquery";
+    case 3734: return "regconfig";
     case 16: return "boolean";
     case 21: return "smallint";
     case 23: return "integer";
@@ -169,8 +178,6 @@ auto oid_name(std::int32_t oid) -> std::string {
   }
 }
 
-// The type the statement reads a parameter as.
-auto inferred_oid(const ParamInfo& p) -> std::int32_t { return p.path ? 1009 : type_info(p.type).oid; }
 
 // Throws unless a binary value of the client's type may be read as the
 // inferred one: the same family, between the numbers, or a date as a
@@ -300,10 +307,11 @@ auto text_array_send(std::string_view text, SqlType t) -> std::string {
   return out;
 }
 
-// array_recv of a text or varchar array, as its array_out text: at most one
-// dimension of lower bound 1, the arrays the layer has (text_array_in).
-// `element` is the OID its elements must name.
-auto text_array_recv(std::string_view bytes, std::int32_t element) -> std::string {
+// array_recv of an array, as its array_out text: at most one dimension of
+// lower bound 1, the arrays the layer has (text_array_in). `element` is the
+// OID its elements must name, and `text_of_element` reads one's bytes.
+template <typename Read>
+auto array_recv(std::string_view bytes, std::int32_t element, const Read& text_of_element) -> std::string {
   Reader r{bytes};
   const auto dimensions = r.i32();
   if (dimensions < 0) throw TextError("invalid number of dimensions: " + std::to_string(dimensions), "22P03");
@@ -333,16 +341,21 @@ auto text_array_recv(std::string_view bytes, std::int32_t element) -> std::strin
         continue;
       }
       if (size < 0 || static_cast<std::size_t>(size) > r.s.size()) throw TextError("insufficient data left in message", "22P03");
-      const auto text = r.s.substr(0, static_cast<std::size_t>(size));
-      if (auto why = out_of_range(SqlType{SqlKind::Text}, std::as_bytes(std::span{text.data(), text.size()}))) {
-        throw TextError(*why, "22021");
-      }
-      elements.emplace_back(text);
-      r.s.remove_prefix(text.size());
+      elements.emplace_back(text_of_element(r.s.substr(0, static_cast<std::size_t>(size))));
+      r.s.remove_prefix(static_cast<std::size_t>(size));
     }
   }
   if (!r.s.empty()) throw TextError("incorrect binary data format", "22P03");
   return text_array_out(elements);
+}
+
+auto text_array_recv(std::string_view bytes, std::int32_t element) -> std::string {
+  return array_recv(bytes, element, [](std::string_view text) {
+    if (auto why = out_of_range(SqlType{SqlKind::Text}, std::as_bytes(std::span{text.data(), text.size()}))) {
+      throw TextError(*why, "22021");
+    }
+    return std::string{text};
+  });
 }
 
 // numeric_send of numeric's text: base-10000 digits around the point,
@@ -492,12 +505,34 @@ auto wire_text(Wire w, Reader& r, SqlType target) -> std::string {
   return {};
 }
 
+auto real_array_recv(std::string_view bytes) -> std::string {
+  return array_recv(bytes, 700, [](std::string_view element) {
+    Reader r{element};
+    auto text = wire_text(Wire::Float4, r, SqlType{SqlKind::Real});
+    if (!r.s.empty()) throw TextError("incorrect binary data format", "22P03");
+    return text;
+  });
+}
+
 }  // namespace
+
+auto inferred_oid(const ParamInfo& p) -> std::int32_t {
+  using Role = ParamInfo::Role;
+  switch (p.role) {
+    case Role::Path: return 1009;     // text[]
+    case Role::Config: return 3734;   // regconfig
+    case Role::Weight: return 18;     // "char"
+    case Role::Weights: return 1021;  // real[]
+    case Role::Searched:
+    case Role::Value: break;
+  }
+  return type_info(p.type).oid;
+}
 
 auto from_text(std::string_view text, const ParamInfo& p, std::int32_t client_oid) -> Value {
   const auto family = family_of_oid(client_oid);
   if (family == Family::TsVector || family == Family::TsQuery) check_readable(client_oid, inferred_oid(p), "");
-  if (family == Family::Json && p.searched) {
+  if (family == Family::Json && p.role == ParamInfo::Role::Searched) {
     throw TextError("text search in a parameter of type " + oid_name(client_oid) + " is not supported", "0A000");
   }
   auto value = sql::from_text(text, p.type, p.assigned_only);
@@ -513,6 +548,10 @@ auto from_binary(std::string_view bytes, const ParamInfo& p, std::int32_t client
   if (p.type.kind == SqlKind::Enum && client == inferred) return from_text(bytes, p);  // enum_recv: the label's text
   check_readable(client, inferred);
   if (family_of_oid(client) == Family::TextArray) return from_text(text_array_recv(bytes, client == 1009 ? 25 : 1043), p);
+  if (family_of_oid(client) == Family::RealArray) return from_text(real_array_recv(bytes), p);
+  if (family_of_oid(client) == Family::Config) {
+    throw TextError("a text search configuration given by its OID, as binary format gives one, is not supported yet", "0A000");
+  }
   if (auto wire = wire_of_oid(client)) {
     Reader r{bytes};
     auto text = wire_text(*wire, r, p.type);
@@ -553,6 +592,8 @@ auto from_binary(std::string_view bytes, const ParamInfo& p, std::int32_t client
     case Family::TimeTz:
     case Family::Timestamp:
     case Family::TextArray:
+    case Family::RealArray:
+    case Family::Config:
     case Family::Other: break;  // read by wire above, or refused by check_readable
   }
   throw TextError("binary format is not supported for a parameter of type " + oid_name(client), "0A000");

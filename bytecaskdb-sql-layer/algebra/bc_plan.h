@@ -1,7 +1,7 @@
 /* SPDX-License-Identifier: MIT
    Copyright (c) 2026 Gustavo Amigo
 
-   bc_plan.h — the plan API of docs/plan_api_design.md (revision 33). A plan is
+   bc_plan.h — the plan API of docs/plan_api_design.md (revision 34). A plan is
    a function in a restricted subset of C that calls these functions and
    nothing else. Declarations are the document's, verbatim; bc_db, bc_catalog
    and bc_params are opaque here and built by the runtime
@@ -585,12 +585,27 @@ bc_tarr  bc_tarr_split(bc_ctx *, bc_view s, bool separator_null, bc_view separat
                 last few a statement read are kept.
    bc_tsv_text  its text, as tsvectorout writes it; bc_tsq_text, tsqueryout.
    bc_ts_match  tsvector @@ tsquery.
-   `config` is a configuration's number (sql/tsearch.cppm), the binder's to
-   give; another is BC_E_HANDLE. A value lives as long as the step it was made
-   in. What a call allocates counts towards the statement's memory while it
-   runs, and it stops when the statement is cancelled or its time is up.
+   bc_ts_config      the number of the configuration a text names, as
+                     regconfigin reads it: 42704 for none.
+   bc_tsv_of_jsonb   to_tsvector(config, jsonb), of the strings it holds.
+   bc_tsv_strip, bc_tsv_length, bc_tsv_concat
+                     strip, length and ||.
+   bc_tsv_setweight  setweight, the weight's first byte (22023 for none);
+                     bc_tsv_setweight_of, of an array's lexemes alone.
+   bc_tsq_nodes, bc_tsq_tree
+                     numnode and querytree.
+   bc_tsq_join       two queries joined by a bc_ts_join, &&, || or a phrase
+                     of `distance` (22023 past 0 to 16384); bc_tsq_not, !!.
+   bc_ts_rank        ts_rank, or ts_rank_cd for `cover_density`; the weights
+                     an array's text, the default ones if not `weighted`.
+   bc_ts_headline    ts_headline(config, text, query [, options]).
+   `config` is a configuration's number (sql/tsearch.cppm), the binder's or
+   bc_ts_config's to give; another is BC_E_HANDLE. A value lives as long as
+   the step it was made in. What a call allocates counts towards the
+   statement's memory while it runs, and it stops when the statement is
+   cancelled or its time is up.
    PostgreSQL's errors are BC_E_DATA with its SQLSTATE (42601, 22023, 54000,
-   54001, 22021), and its NOTICEs the statement's. */
+   54001, 22021, 2202E, 22004), and its NOTICEs the statement's. */
 enum bc_ts_query { BC_TS_TO = 1, BC_TS_PLAIN = 2, BC_TS_PHRASE = 3, BC_TS_WEB = 4 };
 bc_tsv   bc_tsv_of(bc_ctx *, uint32_t config, bc_view text);
 bc_tsq   bc_tsq_of(bc_ctx *, uint32_t from, uint32_t config, bc_view text);
@@ -599,6 +614,20 @@ bc_tsq   bc_tsq_in(bc_ctx *, bc_view text, bool carried);
 bc_view  bc_tsv_text(bc_ctx *, bc_tsv);
 bc_view  bc_tsq_text(bc_ctx *, bc_tsq);
 bool     bc_ts_match(bc_ctx *, bc_tsv, bc_tsq);
+enum bc_ts_join { BC_TS_AND = 1, BC_TS_OR = 2, BC_TS_FOLLOWED = 3 };
+uint32_t bc_ts_config(bc_ctx *, bc_view name);
+bc_tsv   bc_tsv_of_jsonb(bc_ctx *, uint32_t config, bc_jsonb);
+bc_tsv   bc_tsv_strip(bc_ctx *, bc_tsv);
+int64_t  bc_tsv_length(bc_ctx *, bc_tsv);
+bc_tsv   bc_tsv_concat(bc_ctx *, bc_tsv a, bc_tsv b);
+bc_tsv   bc_tsv_setweight(bc_ctx *, bc_tsv, bc_view weight);
+bc_tsv   bc_tsv_setweight_of(bc_ctx *, bc_tsv, bc_view weight, bc_tarr lexemes);
+int64_t  bc_tsq_nodes(bc_ctx *, bc_tsq);
+bc_view  bc_tsq_tree(bc_ctx *, bc_tsq);
+bc_tsq   bc_tsq_join(bc_ctx *, uint32_t join, bc_tsq a, bc_tsq b, int64_t distance);
+bc_tsq   bc_tsq_not(bc_ctx *, bc_tsq);
+double   bc_ts_rank(bc_ctx *, bool cover_density, bool weighted, bc_view weights, bc_tsv, bc_tsq, int64_t method);
+bc_view  bc_ts_headline(bc_ctx *, uint32_t config, bc_view text, bc_tsq, bool has_options, bc_view options);
 /* Casts computed per row (docs/planner_design.md, *Plan API calls for runtime
    casts*), each over the same functions the binder folds a constant's cast
    with (sql/text.cppm), so a constant, a parameter and a row's value cast

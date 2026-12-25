@@ -2092,4 +2092,4 @@ pg:text-array:
 pg:session-replication-role:
   description: SET [LOCAL] session_replication_role, whose replica turns foreign keys off, as loaders that disable referential integrity use it
 pg:text-search:
-  description: text search, the tsvector and tsquery types, the functions that make them, and @@ (docs/text_search_design.md)
+  description: text search, the tsvector and tsquery types, the functions that make them, @@, ranks and headlines (docs/text_search_design.md)

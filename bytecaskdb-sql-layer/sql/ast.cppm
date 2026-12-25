@@ -521,7 +521,15 @@ struct FromItem {
   // of no relation, and `alias` empty. Null for any other item.
   std::shared_ptr<const Expr> unnest;
   bool ordinality{false};
+  // Any other function, which gives one value: the call, and the name of its
+  // one column. `table` is then the item's name, of no relation, and `alias`
+  // empty. The binder puts the call where the column is read (called_items),
+  // so only the names are resolved with the item there.
+  std::shared_ptr<const Expr> call;
+  std::string call_column;
 
+  // Whether the item reads a table or a view, by its name.
+  [[nodiscard]] auto names_relation() const -> bool { return !unnest && !call; }
   // An unnest's column names, as its alias gives them: the elements' its
   // alias's own where it lists none.
   [[nodiscard]] auto unnest_columns() const -> std::vector<std::string>;

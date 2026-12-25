@@ -2,7 +2,8 @@
 // Copyright (c) 2026 Gustavo Amigo
 //
 // pg_tsearch_port.h — included ahead of every one of PostgreSQL's text
-// search files, which are compiled unmodified. It points what they ask of
+// search files, which are compiled unmodified, but for one line of tsrank.c
+// (the package postgresql_tsearch, in xmake.lua). It points what they ask of
 // the server at pg_tsearch.c instead: the stack check and the interrupt
 // check, which libpg_query's runtime leaves out; allocation, which is
 // bounded; and character classes and case, which come from PostgreSQL's

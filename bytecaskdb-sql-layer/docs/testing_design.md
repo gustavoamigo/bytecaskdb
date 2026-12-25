@@ -273,12 +273,16 @@ The schema is read from `tests/tprocc_schema.cppm`, its one definition.
 casts on both sides, with no machine: each of the 29 configurations over the
 five functions and `@@`, documents built of what PostgreSQL's parser tells
 apart (addresses, URLs, numbers, markup, scripts), text cast to `tsvector` and
-`tsquery`, and searches of a table. Results compare as text, errors by
+`tsquery`, and searches of a table; the functions that rank, show, weigh and
+join them, of random values with positions and weights, jsonb documents, a
+configuration from a column and from the session, and queries in `FROM`.
+Results compare as text, a rank to its last bit, errors by
 SQLSTATE. PostgreSQL is `postgres:17.12` in CI, the release the analyzer's
 files come from; the two are raised together. `fuzz_sql_tsearch` holds the
 analyzer's C library to its own property on any bytes, one
 `tsearch_test.cpp` also runs over seeded mutations: a value whose text and
-binary forms read back as it, or an error.
+binary forms read back as it, or an error; and of each function over two
+such values, a value that does too, a rank that is a number, or an error.
 
 Fixed cases are plain pytest functions at the end of the file. They call
 the machine's steps in a set order. Every failure Hypothesis finds is

@@ -2,7 +2,9 @@
 # Copyright (c) 2026 Gustavo Amigo
 """Text search against PostgreSQL (docs/text_search_design.md, *Tests*): each
 of the 29 configurations over documents in its language, and random documents
-and queries, with to_tsvector, the four query functions, the casts and @@.
+and queries, with to_tsvector, the four query functions, the casts, @@, the
+functions and operators over both types, ranks and headlines, the
+configuration of a row and of the session, and a function in FROM.
 Values are compared as text, errors by SQLSTATE.
 
 PostgreSQL classifies characters by its database's locale, so the oracle is a
@@ -10,6 +12,7 @@ C.UTF-8 database (the c_utf8_dsn fixture)."""
 
 from __future__ import annotations
 
+import json
 import random
 import unicodedata
 
@@ -76,6 +79,18 @@ queries = st.recursive(
     lambda q: st.one_of(q.map(lambda a: f"!({a})"),
                         st.tuples(q, st.sampled_from(["&", "|", "<->", "<2>"]), q).map(lambda t: f"({t[0]}) {t[1]} ({t[2]})")),
     max_leaves=5)
+
+
+# A tsvector's text: words with positions, some weighted, and some without.
+vectors = st.lists(st.tuples(words, st.lists(st.tuples(st.integers(1, 40) | st.just(16383), st.sampled_from(["", "", "A", "B", "C", "D"])), max_size=4)),
+                   max_size=6).map(lambda ws: " ".join(f"'{w}'" + (":" if ps else "") + ",".join(f"{p}{x}" for p, x in ps) for w, ps in ws))
+weights = st.lists(st.sampled_from(["0", "0.1", "0.25", "0.4", "1", "-1", "1.5", "NULL"]), min_size=3, max_size=5) | st.lists(
+    st.floats(0, 1, width=32).map(repr), min_size=4, max_size=4)
+options = st.lists(st.sampled_from(["StartSel=<<", "StopSel = \">>\"", "MaxWords=6", "MaxWords=12", "MinWords=1", "MinWords=4", "ShortWord=0", "ShortWord=5",
+                                    "HighlightAll=true", "HighlightAll=off", "MaxFragments=1", "MaxFragments=3", "FragmentDelimiter=\" | \"",
+                                    "MinWords=9", "MaxWords=x", "Nope=1"]), max_size=5).map(", ".join)
+json_values = st.recursive(st.text(characters.filter(lambda c: c.isprintable()), max_size=12) | st.sampled_from(["the fat cats", "Running dogs", 1.5, True, None]),
+                           lambda v: st.lists(v, max_size=4) | st.dictionaries(st.sampled_from(["a", "b", "cats"]), v, max_size=3), max_leaves=8)
 
 
 class Search(Sides):
@@ -158,6 +173,120 @@ def test_random_texts_cast_to_each_type_agree_with_postgresql(sides):
         sides.search("SELECT $1::tsquery, $1::tsquery::text::tsquery", (query,))
         sides.search("SELECT $1::tsvector @@ $2::tsquery", (vector, query))
         sides.search(f"SELECT {quoted(vector)}::tsvector @@ {quoted(query)}::tsquery")
+
+    agree()
+
+
+def test_random_calls_of_the_functions_agree_with_postgresql(sides):
+    """The functions and operators over both types and their ranks, of any
+    values of theirs: as parameters, and as constants, which the binder folds."""
+
+    @given(v=vectors, w=vectors | documents, q=queries, r=queries | documents, weight=st.sampled_from("ABCDabcdx"), ranks=weights,
+           method=st.integers(-1, 64), distance=st.integers(-1, 5) | st.sampled_from([16384, 16385]), lexemes=st.lists(words, max_size=3))
+    def agree(v, w, q, r, weight, ranks, method, distance, lexemes):
+        note(repr((v, w, q, r, weight, ranks, method, distance, lexemes)))
+        chosen = "{" + ",".join(f'"{x}"' for x in lexemes) + "}"
+        array = "{" + ",".join(ranks) + "}"
+        for sql, params in [
+            ("SELECT strip($1::tsvector), length($1::tsvector), $1::tsvector || $2::tsvector", (v, w)),
+            (f"SELECT setweight($1::tsvector, '{weight}'), setweight($1::tsvector, '{weight}', $2::text[])", (v, chosen)),
+            ("SELECT numnode($1::tsquery), querytree($1::tsquery), !! $1::tsquery", (r,)),
+            ("SELECT $1::tsquery && $2::tsquery, $1::tsquery || $2::tsquery, $1::tsquery <-> $2::tsquery", (q, r)),
+            (f"SELECT tsquery_phrase($1::tsquery, $2::tsquery, {distance})", (q, r)),
+            (f"SELECT ts_rank($1::tsvector, $2::tsquery, {method}), ts_rank_cd($1::tsvector, $2::tsquery, {method})", (v, q)),
+            (f"SELECT ts_rank('{array}', $1::tsvector, $2::tsquery), ts_rank_cd('{array}', $1::tsvector, $2::tsquery, {method})", (v, q)),
+            ("SELECT $1::tsvector || $1::tsvector @@ ($2::tsquery <-> $2::tsquery)", (v, q)),
+        ]:
+            sides.search(sql, params)
+            for i, p in enumerate(params, 1):
+                sql = sql.replace(f"${i}", quoted(p))
+            sides.search(sql)
+
+    agree()
+
+
+def test_random_headlines_agree_with_postgresql(sides):
+    """ts_headline of any document and query, with its options."""
+
+    @given(config=st.sampled_from(["english", "simple", "russian"]), f=st.sampled_from(FUNCTIONS), query=queries,
+           doc=st.lists(documents | st.sampled_from([SENTENCES["english"], SENTENCES["russian"]]), max_size=5).map(" ".join), opts=options)
+    def agree(config, f, query, doc, opts):
+        note(repr((config, f, query, doc, opts)))
+        sides.search(f"SELECT ts_headline('{config}', $1, {f}('{config}', $2))", (doc, query))
+        sides.search(f"SELECT ts_headline('{config}', $1, {f}('{config}', $2), $3)", (doc, query, opts))
+        sides.search(f"SELECT ts_headline('{config}', {quoted(doc)}, {f}('{config}', {quoted(query)}), {quoted(opts)})")
+
+    agree()
+
+
+def test_random_jsonb_documents_agree_with_postgresql(sides):
+    """to_tsvector of a jsonb value: its strings, in the order PostgreSQL
+    stores them, a gap between each two."""
+
+    @given(config=st.sampled_from(["english", "simple"]), value=json_values)
+    def agree(config, value):
+        text = json.dumps(value)
+        note(text)
+        sides.search(f"SELECT to_tsvector('{config}', $1::jsonb)", (text,))
+        sides.search(f"SELECT to_tsvector('{config}', {quoted(text)}::jsonb)")
+
+    agree()
+
+
+def test_the_configuration_of_a_row_and_of_the_session_agree_with_postgresql(sides):
+    """One read from a column, whose name is any text, and a call's that names
+    none, SET between two runs of one prepared statement."""
+    names = [*SENTENCES, "pg_catalog.german", "ENGLISH", '"simple"', " danish ", None]
+    sides.both("CREATE TABLE d (id INTEGER PRIMARY KEY, lang TEXT, doc TEXT)")
+    for i, name in enumerate(names):
+        plain = (name or "simple").strip().lower().strip('"').removeprefix("pg_catalog.")
+        sides.both("INSERT INTO d VALUES ($1, $2, $3)", (i, name, SENTENCES[plain]), types=(o.INTEGER, o.TEXT, o.TEXT))
+    sides.search("SELECT id, to_tsvector(lang::regconfig, doc), plainto_tsquery(lang::regconfig, doc) FROM d ORDER BY id")
+    sides.search("SELECT id, ts_headline(lang::regconfig, doc, phraseto_tsquery(lang::regconfig, doc)) FROM d ORDER BY id")
+    for bad in ["klingon", "a b", "", "public.english", "English.x", '"English"', "a.b.c", "a.b.c.d"]:
+        sides.search("SELECT to_tsvector($1, 'the cats')", (bad,))
+        sides.search(f"SELECT to_tsvector({quoted(bad)}::regconfig, 'the cats')")
+        sides.both("INSERT INTO d VALUES (1000, $1, 'the cats')", (bad,), types=(o.TEXT,))
+        sides.search("SELECT to_tsvector(lang::regconfig, doc) FROM d WHERE id = 1000")
+        sides.both("DELETE FROM d WHERE id = 1000")
+    if sides.wire is None:
+        return
+    for config in [*SENTENCES, "pg_catalog.english"]:  # SET is the server's
+        for sql, params in [(f"SET default_text_search_config = '{config}'", ()), ("SHOW default_text_search_config", ()),
+                            ("SELECT id, to_tsvector(doc), doc @@ 'cats' FROM d ORDER BY id", ()),
+                            ("SELECT to_tsvector('the cats'), websearch_to_tsquery($1), ts_headline('the cats', to_tsquery('cat'))", ("the cats",))]:
+            wire, pg = o.run_wire(sides.wire, sql, params), o.run_pg(sides.pg.conn, sql, params)
+            assert (wire.sqlstate, wire.rows) == (pg.sqlstate, pg.rows), f"{config}: {sql}"
+
+
+def test_a_function_in_from_agrees_with_postgresql(sides):
+    """A query, a document or any value beside each row, read everywhere a
+    column is, over random searches of a table."""
+    rng = random.Random(934)
+    sides.both("CREATE TABLE d (id BIGINT PRIMARY KEY, n BIGINT, title VARCHAR(80), body TEXT)")
+    for i in range(40):
+        title, body = (None if rng.random() < 0.15 else " ".join(rng.choices(TOKENS[:20], k=rng.randint(0, 6)))[:80] for _ in range(2))
+        sides.both("INSERT INTO d VALUES ($1, $2, $3, $4)", (i, i % 5, title, body), types=(o.BIGINT, o.BIGINT, o.varchar(80), o.TEXT))
+
+    @given(query=queries | documents, f=st.sampled_from(FUNCTIONS), shape=st.sampled_from([
+        "SELECT id, ts_rank_cd(to_tsvector(body), q) AS rank FROM d, {q} q WHERE q @@ to_tsvector(body) ORDER BY rank DESC, id LIMIT 7",
+        "SELECT q, id FROM {q} AS q, d WHERE to_tsvector(title) @@ q.q ORDER BY 2",
+        "SELECT * FROM d, {q} AS q(word) WHERE to_tsvector(title) @@ word ORDER BY id DESC",
+        "SELECT q.*, d.n FROM d JOIN {q} q ON to_tsvector(body) @@ q ORDER BY id",
+        "SELECT id, ts_headline(body, q, 'MinWords=1, MaxWords=5'), length(v), v FROM d, to_tsvector(body) v, {q} q WHERE v @@ q ORDER BY id",
+        "SELECT id, ts_rank(v.v || w, q) FROM d CROSS JOIN LATERAL to_tsvector('english', title) v CROSS JOIN LATERAL setweight(to_tsvector(body), 'B') w(w), "
+        "{q} q WHERE numnode(q) > 0 ORDER BY id",
+        "SELECT a.id, b.id FROM d a, d b, {q} q WHERE a.n = b.id AND to_tsvector(a.body) @@ q AND NOT to_tsvector(b.body) @@ q ORDER BY 1, 2",
+        "SELECT a.id, b.n FROM d a JOIN {q} q ON to_tsvector(a.body) @@ q LEFT JOIN d b ON b.id = a.id + 20 AND to_tsvector(b.title) @@ q ORDER BY 1",
+        "SELECT n, count(*) FROM d, {q} q WHERE to_tsvector(body) @@ q GROUP BY n HAVING count(*) > 1 ORDER BY n",
+        "SELECT id FROM d WHERE id IN (SELECT e.id + 1 FROM d e, {q} q WHERE to_tsvector(e.body) @@ q) ORDER BY id",
+        "SELECT id FROM d, {q} q WHERE EXISTS (SELECT 1 FROM d e WHERE e.id = d.n AND to_tsvector(e.body) @@ q) ORDER BY id",
+        "SELECT id FROM d, {q} q WHERE to_tsvector(body) @@ q UNION ALL SELECT n FROM d, {q} z WHERE to_tsvector(title) @@ z ORDER BY 1",
+        "SELECT q, numnode, length FROM {q} q, numnode(q), length(querytree(q))"]))
+    def agree(query, f, shape):
+        note(repr((shape, f, query)))
+        sides.search(shape.replace("{q}", f"{f}('english', $1)"), (query,))
+        sides.search(shape.replace("{q}", f"{f}({quoted(query)})"))
 
     agree()
 

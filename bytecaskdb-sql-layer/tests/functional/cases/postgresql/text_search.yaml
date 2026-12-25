@@ -1,6 +1,6 @@
 # Text search (docs/text_search_design.md): documents and queries, matched over
-# a table scan. The cases of later stages are marked unimplemented until they
-# land. Results recorded from PostgreSQL 17.12, on a C.UTF-8 database.
+# a table scan, ranked and shown. The cases of later stages are marked
+# unimplemented until they land. Results recorded from PostgreSQL 17.12, on a C.UTF-8 database.
 
 - name: "to_tsvector and the four query functions, with a configuration"
   features: [pg:text-search]
@@ -407,8 +407,6 @@
 
 - name: "ranking and headlines"
   features: [pg:text-search]
-  # ts_rank, ts_rank_cd, ts_headline (3)
-  unimplemented: true
   steps:
     - sql: "SELECT ts_rank(to_tsvector('fat cats and fat dogs'), to_tsquery('fat & cat')), ts_rank_cd(to_tsvector('fat cats'), to_tsquery('fat <-> cat'))"
       expected: [["0.18784232", "0.1"]]
@@ -417,16 +415,59 @@
         - [The most common type of search is to find all documents containing given <b>query</b> <b>terms</b>]
     - sql: "SELECT ts_headline('english', 'containing given query terms', to_tsquery('english', 'terms'), 'StartSel = <, StopSel = >')"
       expected: [[containing given query <terms>]]
+    - sql: "SELECT ts_rank('{0.1, 0.2, 0.4, 1.0}', setweight(to_tsvector('fat cats'), 'B'), to_tsquery('cat')), ts_rank(to_tsvector('fat cats'), to_tsquery('cat'), 2), ts_rank_cd('{0, 0, 0, 1}', to_tsvector('fat cats'), to_tsquery('cat'), 32)"
+      expected: [["0.24317084", "0.030396355", "0"]]
+    - sql: "SELECT ts_headline('the <b>fat</b> cats sat on the mat', to_tsquery('cat & mat'), 'MaxFragments=2, MaxWords=3, MinWords=1, FragmentDelimiter=\" ... \"')"
+      expected: [["<b>cats</b> ... <b>mat</b>"]]
+    - sql: "SELECT ts_headline('english', 'no match here', to_tsquery('english', 'cat')), ts_headline('english', '', to_tsquery('english', 'cat')), ts_headline('english', NULL, to_tsquery('english', 'cat'))"
+      expected: [[no match here, "", null]]
+    - sql: "SELECT ts_headline('english', 'a cat', to_tsquery('english', 'cat'), 'Colour=red')"
+      error: "22023"
+    - sql: "SELECT ts_rank('{0.1, 0.2}', to_tsvector('fat cats'), to_tsquery('cat'))"
+      error: "2202E"
+    - sql: "SELECT ts_rank('{0.1, 0.2, 0.4, NULL}', to_tsvector('fat cats'), to_tsquery('cat'))"
+      error: "22004"
+    - sql: "SELECT ts_rank(to_tsvector('fat cats'), 'cat'::text)"
+      error: "42883"
+
+- name: "a search ranked, its best rows first, with the words found marked"
+  features: [pg:text-search]
+  setup:
+    - "CREATE TABLE d (id INTEGER PRIMARY KEY, title TEXT, body TEXT)"
+    - "INSERT INTO d VALUES (1, 'Fat cats', 'sat on a mat'), (2, 'Dogs', 'chase cats and other cats'), (3, 'Birds', NULL), (4, NULL, 'a cat')"
+  steps:
+    - sql: "SELECT id, ts_rank(setweight(to_tsvector('english', coalesce(title, '')), 'A') || setweight(to_tsvector('english', coalesce(body, '')), 'D'), to_tsquery('english', 'cat')) AS rank FROM d ORDER BY rank DESC, id"
+      expected: [[1, "0.6079271"], [2, "0.075990885"], [4, "0.06079271"], [3, "0"]]
+      ordered: true
+    - sql: "SELECT id, ts_headline('english', body, query) FROM d, to_tsquery('english', 'cat') query WHERE to_tsvector('english', body) @@ query ORDER BY ts_rank_cd(to_tsvector('english', body), query) DESC, id"
+      expected: [[2, "chase <b>cats</b> and other <b>cats</b>"], [4, "a <b>cat</b>"]]
+      ordered: true
+  teardown:
+    - "DROP TABLE d"
 
 - name: "weights, concatenation and query operators"
   features: [pg:text-search]
-  # setweight, || of vectors, &&, ||, !! and <-> of queries (3)
-  unimplemented: true
   steps:
     - sql: "SELECT setweight(to_tsvector('fat cats'), 'A') || setweight(to_tsvector('dogs'), 'B')"
       expected: [["'cat':2A 'dog':3B 'fat':1A"]]
     - sql: "SELECT to_tsquery('a_b') && to_tsquery('cat'), to_tsquery('fat') || to_tsquery('cat'), !! to_tsquery('cat'), to_tsquery('fat') <-> to_tsquery('cat')"
       expected: [["'b' & 'cat'", "'fat' | 'cat'", "!'cat'", "'fat' <-> 'cat'"]]
+    - sql: "SELECT setweight('a:1 b:2,3A'::tsvector, 'C', '{b}'), strip('a:1 b:2,3A'::tsvector), length('a:1 b:2,3A'::tsvector)"
+      expected: [["'a':1 'b':2C,3C", "'a' 'b'", 2]]
+    - sql: "SELECT numnode('(fat & cat) | !dog'::tsquery), querytree('fat & !cat'), querytree('!cat'), tsquery_phrase('fat', 'cat', 3)"
+      expected: [[6, "'fat'", "T", "'fat' <3> 'cat'"]]
+    - sql: "SELECT !! (to_tsquery('a | b') || 'c') <-> 'd'::tsquery, '!!a'::tsquery"
+      expected: [["!( 'b' | 'c' ) <-> 'd'", "!!'a'"]]
+    - sql: "SELECT 'a:1'::tsvector || NULL, NULL::tsquery && 'a', setweight('a:1'::tsvector, NULL)"
+      expected: [[null, null, null]]
+    - sql: "SELECT setweight('a:1'::tsvector, 'E')"
+      error: "22023"
+    - sql: "SELECT tsquery_phrase('fat', 'cat', 16385)"
+      error: "22023"
+    - sql: "SELECT 'a' && 'b'"
+      error: "42725"
+    - sql: "SELECT 'a:1'::tsvector || 'b'::tsquery"
+      error: "42883"
 
 - name: "the search Rails' pg_search runs"
   features: [pg:text-search]
@@ -444,8 +485,6 @@
 
 - name: "to_tsvector of a jsonb's strings, and a configuration read from a row"
   features: [pg:text-search]
-  # to_tsvector(jsonb), and a configuration known only at run time (3)
-  unimplemented: true
   setup:
     - "CREATE TABLE m (id INTEGER PRIMARY KEY, lang TEXT, body TEXT, j jsonb)"
     - "INSERT INTO m VALUES (1, 'english', 'the cats', '{\"a\": \"the cats\", \"b\": [\"dogs\", 5]}'), (2, 'simple', 'the cats', '\"x\"')"
@@ -454,19 +493,106 @@
       expected: [[1, "'cat':2 'dog':4"], [2, "'x':1"]]
     - sql: "SELECT id, to_tsvector(lang::regconfig, body) FROM m"
       expected: [[1, "'cat':2"], [2, "'cats':2 'the':1"]]
+    - sql: "SELECT id FROM m WHERE to_tsvector(lang::regconfig, body) @@ to_tsquery(lang::regconfig, 'the')"
+      expected: [[2]]
+    - sql: "INSERT INTO m VALUES (3, 'klingon', 'the cats', NULL)"
+      rowcount: 1
+    - sql: "SELECT to_tsvector(lang::regconfig, body) FROM m"
+      error: "42704"
+    - sql: "SELECT to_tsvector(lang, body) FROM m"
+      error: "42883"
   teardown:
     - "DROP TABLE m"
 
-- name: "a query function in FROM, and its value grouped and compared"
+- name: "default_text_search_config set for the session and for a transaction"
   features: [pg:text-search]
-  # a query function in FROM (stage 3); =, DISTINCT and GROUP BY of the types (stage 4)
+  setup:
+    - "CREATE TABLE d (id INTEGER PRIMARY KEY, body TEXT)"
+    - "INSERT INTO d VALUES (1, 'the cats'), (2, 'cat')"
+  steps:
+    - sql: "SELECT id FROM d WHERE to_tsvector(body) @@ to_tsquery('cats')"
+      expected: [[1], [2]]
+    - sql: "SET default_text_search_config = 'simple'"
+    - sql: "SHOW default_text_search_config"
+      expected: [[pg_catalog.simple]]
+    - sql: "SELECT id FROM d WHERE to_tsvector(body) @@ to_tsquery('cats')"
+      expected: [[1]]
+    - sql: "SELECT id FROM d WHERE body @@ 'the'"
+      expected: [[1]]
+    - sql: "SET default_text_search_config = 'klingon'"
+      error: "22023"
+    - sql: "BEGIN"
+    - sql: "SET LOCAL default_text_search_config = 'pg_catalog.german'"
+    - sql: "SELECT to_tsvector('die Katzen')"
+      expected: [["'katz':2"]]
+    - sql: "COMMIT"
+    - sql: "SELECT to_tsvector('die Katzen')"
+      expected: [["'die':1 'katzen':2"]]
+    - sql: "RESET default_text_search_config"
+    - sql: "SHOW default_text_search_config"
+      expected: [[pg_catalog.english]]
+  teardown:
+    - "DROP TABLE d"
+
+- name: "a query function in FROM, read as a column is"
+  features: [pg:text-search]
+  setup:
+    - "CREATE TABLE d (id INTEGER PRIMARY KEY, body TEXT)"
+    - "INSERT INTO d VALUES (1, 'fat cats'), (2, 'cats fat'), (3, 'a dog'), (4, NULL)"
+    - "CREATE TABLE n (id INTEGER PRIMARY KEY, d_id INTEGER, note TEXT)"
+    - "INSERT INTO n VALUES (1, 1, 'cats'), (2, 1, 'dogs'), (3, 3, 'none')"
+  steps:
+    - sql: "SELECT id FROM d, plainto_tsquery('fat cats') AS query WHERE to_tsvector(body) @@ query"
+      expected: [[1], [2]]
+    - sql: "SELECT id, q FROM d JOIN to_tsquery('dog') q ON to_tsvector(body) @@ q"
+      expected: [[3, "'dog'"]]
+    - sql: "SELECT * FROM to_tsquery('dog') AS q(word), d WHERE to_tsvector(body) @@ word"
+      expected: [["'dog'", 3, a dog]]
+    - sql: "SELECT id, v FROM d, to_tsvector(body) v WHERE v @@ 'cat & !fat' OR v IS NULL"
+      expected: [[4, null]]
+    - sql: "SELECT d.id, n.id FROM d JOIN to_tsquery('cat') q ON to_tsvector(body) @@ q LEFT JOIN n ON n.d_id = d.id AND to_tsvector(n.note) @@ q"
+      expected: [[1, 1], [2, null]]
+    - sql: "SELECT id FROM d WHERE id IN (SELECT d_id FROM n, to_tsquery('dog') q WHERE to_tsvector(note) @@ q)"
+      expected: [[1]]
+    - sql: "SELECT upper FROM upper('abc')"
+      expected: [[ABC]]
+    - sql: "SELECT id FROM to_tsvector(body) v, d"
+      error: "42703"
+    - sql: "SELECT id FROM d, to_tsquery('cat') d"
+      error: "42712"
+    - sql: "SELECT q FROM to_tsquery('cat') q(a, b)"
+      error: "42P10"
+  teardown:
+    - "DROP TABLE n"
+    - "DROP TABLE d"
+
+- name: "a function in FROM, joined outer, unread, numbered, and named as its row"
+  features: [pg:text-search]
+  # what docs/frontend_design.md, *A function in FROM*, lists as refused
+  unimplemented: true
+  setup:
+    - "CREATE TABLE d (id INTEGER PRIMARY KEY, body TEXT)"
+    - "INSERT INTO d VALUES (1, 'fat cats'), (2, 'a dog')"
+  steps:
+    - sql: "SELECT id, q FROM d LEFT JOIN to_tsquery('dog') q ON to_tsvector(body) @@ q"
+      expected: [[1, null], [2, "'dog'"]]
+    - sql: "SELECT id FROM d, to_tsquery('dog') q"
+      expected: [[1], [2]]
+    - sql: "SELECT * FROM to_tsquery('dog') WITH ORDINALITY"
+      expected: [["'dog'", 1]]
+    - sql: "SELECT q FROM to_tsquery('dog') q(word)"
+      expected: [["'dog'"]]
+  teardown:
+    - "DROP TABLE d"
+
+- name: "a tsvector grouped, compared and combined"
+  features: [pg:text-search]
+  # =, DISTINCT, GROUP BY and set operations of the types (stage 4)
   unimplemented: true
   setup:
     - "CREATE TABLE d (id INTEGER PRIMARY KEY, body TEXT)"
     - "INSERT INTO d VALUES (1, 'fat cats'), (2, 'cats fat'), (3, 'fat cat')"
   steps:
-    - sql: "SELECT id FROM d, plainto_tsquery('fat cats') AS query WHERE to_tsvector(body) @@ query"
-      expected: [[1], [2], [3]]
     - sql: "SELECT to_tsvector(body), count(*) FROM d GROUP BY to_tsvector(body)"
       expected: [["'cat':1 'fat':2", 1], ["'cat':2 'fat':1", 2]]
     - sql: "SELECT DISTINCT to_tsvector(body) FROM d"

@@ -148,6 +148,10 @@ struct Outcome {
 [[nodiscard]] auto value_text(ByteView value, std::string& out) -> Outcome;
 // An Alloc into a vector, uncharged: for constants folded by the binder.
 [[nodiscard]] auto vector_out(std::vector<std::byte>& v) -> Alloc;
+// The values of a node that are strings, at any depth and in its text's
+// order, an object's keys left out: their number, and with `out` the views of
+// them added to it.
+[[nodiscard]] auto string_values(ByteView node, Memory mem, std::size_t& count, std::vector<std::string_view>* out) -> Outcome;
 // A node's text, uncharged; Corrupt when it does not decode.
 [[nodiscard]] auto node_text(ByteView node, std::string& out) -> Outcome;
 // Text parsed into a stored value, uncharged.
@@ -1465,7 +1469,8 @@ auto emit_number(ByteView v, std::size_t b, std::size_t e, Sink& out) -> Outcome
 // full check's key order and UTF-8 checked on the way. kPretty writes
 // jsonb_pretty's text instead of jsonb_out's: each element and key on its
 // own line, four spaces a level, "," between them. A sink with a depth()
-// member is told the number of open containers each time one opens.
+// member is told the number of open containers each time one opens, one with
+// a string() member each value that is a string.
 template <bool kPretty = false, typename Sink>
 auto walk(ByteView v, Memory mem, Sink& out) -> Outcome {
   Scratch<Frame> stack{mem, Site::Stack};
@@ -1484,7 +1489,9 @@ auto walk(ByteView v, Memory mem, Sink& out) -> Outcome {
         }
         return {};
       case kTagNumber: return emit_number(v, b, e, out);
-      case kTagString: return emit_string(v, b + 1, e, out);
+      case kTagString:
+        if constexpr (requires { out.string(ByteView{}); }) out.string(v.subspan(b + 1, e - b - 1));
+        return emit_string(v, b + 1, e, out);
       case kTagArray:
       case kTagObject: {
         if (e - b < 5) return corrupt("a container shorter than its header");
@@ -1639,6 +1646,21 @@ auto parse_value(std::string_view text, std::vector<std::byte>& out) -> Outcome 
 }
 
 auto vector_out(std::vector<std::byte>& v) -> Alloc { return {&v, vector_alloc}; }
+
+auto string_values(ByteView node, Memory mem, std::size_t& count, std::vector<std::string_view>* out) -> Outcome {
+  struct StringSink : CountSink {
+    std::size_t strings{0};
+    std::vector<std::string_view>* out{nullptr};
+    void string(ByteView s) {
+      ++strings;
+      if (out != nullptr) out->emplace_back(reinterpret_cast<const char*>(s.data()), s.size());
+    }
+  } sink;
+  sink.out = out;
+  auto r = walk(node, mem, sink);
+  count = sink.strings;
+  return r;
+}
 
 auto node_text(ByteView node, std::string& out) -> Outcome {
   std::vector<std::byte> buf;

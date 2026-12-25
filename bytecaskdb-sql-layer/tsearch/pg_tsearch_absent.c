@@ -2,8 +2,8 @@
 // Copyright (c) 2026 Gustavo Amigo
 //
 // pg_tsearch_absent.c — the server functions that PostgreSQL's text search
-// files name in functions the layer never calls: triggers, ts_headline,
-// ts_stat, unnest, jsonb documents and dictionary files. The files are
+// files name in functions the layer never calls: triggers, ts_headline of
+// JSON, ts_stat, ts_parse, unnest, JSON documents and dictionary files. The files are
 // compiled whole, so the names must link. Each fails if it is ever reached.
 
 #include "postgres.h"
@@ -21,6 +21,7 @@ ABSENT(CreateTemplateTupleDesc)
 ABSENT(FreeFile)
 ABSENT(HeapTupleHeaderGetDatum)
 ABSENT(IsBinaryCoercible)
+ABSENT(OidFunctionCall1Coll)
 ABSENT(SPI_connect)
 ABSENT(SPI_cursor_close)
 ABSENT(SPI_cursor_fetch)
@@ -35,22 +36,22 @@ ABSENT(SPI_prepare)
 ABSENT(TupleDescGetAttInMetadata)
 ABSENT(TupleDescInitEntry)
 ABSENT(construct_array_builtin)
-ABSENT(deconstruct_array_builtin)
-ABSENT(defGetString)
 ABSENT(end_MultiFuncCall)
 ABSENT(get_call_result_type)
 ABSENT(get_ts_config_oid)
+ABSENT(get_ts_parser_oid)
 ABSENT(heap_form_tuple)
 ABSENT(heap_modify_tuple_by_cols)
 ABSENT(init_MultiFuncCall)
 ABSENT(iterate_json_values)
-ABSENT(iterate_jsonb_values)
 ABSENT(parse_jsonb_index_flags)
 ABSENT(per_MultiFuncCall)
 ABSENT(pg_any_to_server)
 ABSENT(pg_get_line_buf)
-ABSENT(pg_strtoint32)
 ABSENT(stringToQualifiedNameList)
+ABSENT(textToQualifiedNameList)
+ABSENT(transform_json_string_values)
+ABSENT(transform_jsonb_string_values)
 
 uint64 SPI_processed = 0;
 void* SPI_tuptable = NULL;

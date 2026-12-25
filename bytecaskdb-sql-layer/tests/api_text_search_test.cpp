@@ -2,14 +2,17 @@
 // Copyright (c) 2026 Gustavo Amigo
 //
 // Text search through the embedded API (docs/text_search_design.md): search
-// values as parameters and results, notices from every way of running a
-// statement, and what ends a text search early, while a statement compiles
-// as while it runs. The results and errors themselves are compared with
+// values as parameters and results, the configuration a statement names or
+// its session gives, a search query in FROM, notices from every way of
+// running a statement, and what ends a text search early, while a statement
+// compiles as while it runs. The results and errors themselves are compared with
 // PostgreSQL in tests/functional/cases/postgresql/text_search.yaml and the
 // proof machine.
 
 #include <catch2/catch_test_macros.hpp>
 
+#include <algorithm>
+#include <array>
 #include <chrono>
 #include <cstddef>
 #include <cstdint>
@@ -262,6 +265,178 @@ TEST_CASE("embedded API: a constant search text's error is raised as PostgreSQL'
   }
 }
 
+TEST_CASE("embedded API: ranks, headlines and the functions of both types, of constants as of columns and parameters",
+          "[sql][api][tsearch]") {
+  sql_test::TempDir dir{"api_tsearch_functions"};
+  auto db = documents(dir);
+  (void)db->execute("CREATE TABLE f (id INTEGER PRIMARY KEY, v TEXT, q TEXT, w TEXT, c TEXT, o TEXT)");
+  (void)db->execute("INSERT INTO f VALUES (1, 'big:2A bigger cat:1,5B dog:3', 'cat & dog', 'C', 'english', "
+                    "'StartSel=<,StopSel=>')");
+  // One call three ways: `$v` is a tsvector, `$q` a tsquery, and so on.
+  struct Call {
+    std::string_view sql, out;
+  };
+  constexpr std::array<std::array<std::string_view, 4>, 6> kNames{{{"$v", "'big:2A bigger cat:1,5B dog:3'::tsvector", "v::tsvector", "$1::tsvector"},
+                                                                   {"$q", "'cat & dog'::tsquery", "q::tsquery", "$2::tsquery"},
+                                                                   {"$w", "'C'", "w::\"char\"", "$3"},
+                                                                   {"$r", "'{0.1,0.2,0.4,1}'", "'{0.1,0.2,0.4,1}'::real[]", "$4"},
+                                                                   {"$c", "'english'", "c::regconfig", "$5"},
+                                                                   {"$o", "'StartSel=<,StopSel=>'", "o", "$6"}}};
+  const std::vector<Value> kParams{bytes("big:2A bigger cat:1,5B dog:3"), bytes("cat & dog"), bytes("C"), bytes("{0.1,0.2,0.4,1}"),
+                                   bytes("english"), bytes("StartSel=<,StopSel=>")};
+  for (const auto& c : {Call{"strip($v)", "'big' 'bigger' 'cat' 'dog'"}, Call{"length($v)", "4"},
+                        Call{"setweight($v, $w)", "'big':2C 'bigger' 'cat':1C,5C 'dog':3C"},
+                        Call{"$v || $v", "'big':2A,7A 'bigger' 'cat':1,5B,6,10B 'dog':3,8"}, Call{"numnode($q)", "3"},
+                        Call{"querytree($q)", "'cat' & 'dog'"}, Call{"$q && $q", "'cat' & 'dog' & 'cat' & 'dog'"},
+                        Call{"$q || $q", "'cat' & 'dog' | 'cat' & 'dog'"}, Call{"!! $q", "!( 'cat' & 'dog' )"},
+                        Call{"$q <-> $q", "( 'cat' & 'dog' ) <-> ( 'cat' & 'dog' )"},
+                        Call{"tsquery_phrase($q, $q, 2)", "( 'cat' & 'dog' ) <2> ( 'cat' & 'dog' )"}, Call{"ts_rank($v, $q)", "0.2760977"},
+                        Call{"ts_rank($r, $v, $q, 3)", "0.021361835"}, Call{"ts_rank_cd($v, $q)", "0.13"},
+                        Call{"ts_headline($c, 'A dog and cats', $q, $o)", "A <dog> and <cats>"},
+                        Call{"to_tsvector($c, '[\"cats\", {\"cat\": \"dogs\"}]'::jsonb)", "'cat':1 'dog':3"}}) {
+    for (std::size_t way = 1; way < 4; ++way) {
+      std::string sql{c.sql};
+      auto params = way == 3 ? kParams : std::vector<Value>{};
+      for (const auto& name : kNames) {
+        for (auto at = sql.find(name[0]); at != std::string::npos; at = sql.find(name[0], at)) {
+          sql.replace(at, 2, name[way]);
+          at += name[way].size();
+        }
+      }
+      if (way == 3) {  // a statement takes the parameters it names, from $1
+        std::vector<Value> used;
+        for (std::size_t n = 0; n < kParams.size(); ++n) {
+          const auto written = "$" + std::to_string(n + 1);
+          if (!sql.contains(written)) continue;
+          used.push_back(kParams[n]);
+          for (auto at = sql.find(written); at != std::string::npos; at = sql.find(written, at)) {
+            sql.replace(at, 2, "@" + std::to_string(used.size()));
+          }
+        }
+        std::ranges::replace(sql, '@', '$');
+        params = std::move(used);
+      }
+      sql = "SELECT " + sql + " FROM f";
+      INFO(sql);
+      CHECK(one(db->execute(sql, params)) == c.out);
+      // Of a NULL, NULL: each of them is strict.
+      if (way == 3) CHECK(db->execute(sql, std::vector<Value>(params.size())).rows.at(0).at(0) == Value{});
+    }
+  }
+}
+
+TEST_CASE("embedded API: the configuration of a search is a statement's, a row's or its session's", "[sql][api][tsearch]") {
+  sql_test::TempDir dir{"api_tsearch_config"};
+  auto db = Database::open(dir.path());
+  (void)db->execute("CREATE TABLE d (id INTEGER PRIMARY KEY, doc TEXT, lang TEXT)");
+  (void)db->execute("INSERT INTO d VALUES (1, 'die Katzen', 'german'), (2, 'the cats', 'english'), (3, 'the cats', NULL), (4, 'the cats', 'pg_catalog.simple')");
+  auto column = [](const Rows& r) {
+    std::vector<std::string> out;
+    for (const auto& row : r.rows) out.push_back(row.at(0) == Value{} ? "NULL" : to_text(row.at(0), r.types.at(0)));
+    return out;
+  };
+  CHECK(column(db->execute("SELECT to_tsvector(lang::regconfig, doc) FROM d ORDER BY id")) ==
+        std::vector<std::string>{"'katz':2", "'cat':2", "NULL", "'cats':2 'the':1"});
+  CHECK(column(db->execute("SELECT id FROM d WHERE to_tsvector(lang::regconfig, doc) @@ plainto_tsquery(lang::regconfig, 'cats') ORDER BY id")) ==
+        std::vector<std::string>{"2", "4"});
+  CHECK(state_of([&] { (void)db->execute("SELECT to_tsvector(doc::regconfig, doc) FROM d"); }) == "42602");
+  CHECK(state_of([&] { (void)db->execute("SELECT to_tsvector(doc::regconfig, doc) FROM d WHERE id > 9"); }) == "ran");
+  // A parameter's, whose name is read whether or not a row reaches it.
+  constexpr auto kNamed = "SELECT to_tsvector($1, doc) FROM d WHERE id = $2";
+  CHECK(one(db->execute(kNamed, {bytes("simple"), i(2)})) == "'cats':2 'the':1");
+  CHECK(state_of([&] { (void)db->execute(kNamed, {bytes("klingon"), i(9)}); }) == "42704");
+
+  // The session's, of a call that names none: a plan reads it at each run.
+  constexpr auto kDefault = "SELECT to_tsvector(doc) FROM d WHERE id = 2";
+  const ExecutionOptions simple{.text_search_config = "simple"};
+  CHECK(one(db->execute(kDefault)) == "'cat':2");
+  CHECK(one(db->execute(kDefault, {}, simple)) == "'cats':2 'the':1");
+  CHECK(one(db->execute(kDefault, {}, {.text_search_config = "pg_catalog.german"})) == "'cat':2 'the':1");
+  CHECK(one(db->execute(kDefault)) == "'cat':2");
+  CHECK(state_of([&] { (void)db->execute(kDefault, {}, {.text_search_config = "klingon"}); }) == "42704");
+  CHECK(one(db->execute("SELECT to_tsvector('the cats')", {}, simple)) == "'cats':2 'the':1");
+  CHECK(one(db->execute("SELECT doc @@ 'cats' FROM d WHERE id = 2", {}, simple)) == "t");
+  CHECK(one(db->execute("SELECT ts_headline(doc, 'cats'::tsquery) FROM d WHERE id = 2", {}, simple)) == "the <b>cats</b>");
+  CHECK(one(db->execute("SELECT ts_headline(doc, 'cats'::tsquery) FROM d WHERE id = 2")) == "the cats");
+  auto t = db->begin();
+  CHECK(one(t.execute(kDefault, {}, simple)) == "'cats':2 'the':1");
+  // A cursor's is its session's as it opens.
+  const auto& all = db->prepare("SELECT to_tsvector(doc) FROM d WHERE id > 1 ORDER BY id");
+  for (auto hold : {Holdability::Plain, Holdability::Hold}) {
+    auto c = t.open_cursor(all, {}, hold, Scrolling::Any, "simple");
+    CHECK(column(c.fetch(1)) == std::vector<std::string>{"'cats':2 'the':1"});
+    CHECK(column(c.fetch(1, {})) == std::vector<std::string>{"'cats':2 'the':1"});
+  }
+  t.rollback();
+  // A procedure's is its caller's.
+  (void)db->execute(R"(CREATE PROCEDURE lexemes(word TEXT, INOUT n BIGINT) LANGUAGE plpgsql AS $$
+BEGIN
+  SELECT length(to_tsvector(word)) INTO n FROM d WHERE id = 1;
+END $$)");
+  CHECK(db->call("lexemes", {bytes("the cats"), i(0)}).rows == std::vector<std::vector<Value>>{{i(1)}});
+  CHECK(db->call("lexemes", {bytes("the cats"), i(0)}, simple).rows == std::vector<std::vector<Value>>{{i(2)}});
+  // A CHECK's is its writer's, as PostgreSQL's.
+  (void)db->execute("CREATE TABLE c (id INTEGER PRIMARY KEY, doc TEXT CHECK (to_tsvector(doc) @@ 'cats'::tsquery))");
+  CHECK(state_of([&] { (void)db->execute("INSERT INTO c VALUES (1, 'the cats')", {}, simple); }) == "ran");
+  CHECK(state_of([&] { (void)db->execute("INSERT INTO c VALUES (2, 'the cats')"); }) == "23514");
+}
+
+TEST_CASE("embedded API: a function in FROM is a value beside each row", "[sql][api][tsearch]") {
+  sql_test::TempDir dir{"api_tsearch_from"};
+  auto db = documents(dir);
+  auto ids = [&](std::string_view sql, const std::vector<Value>& params = {}) {
+    std::vector<std::int64_t> out;
+    for (const auto& row : db->execute(std::string{sql}, params).rows) out.push_back(std::get<std::int64_t>(row.at(0)));
+    return out;
+  };
+  auto state = [&](std::string_view sql) { return state_of([&] { (void)db->execute(std::string{sql}); }); };
+  using Ids = std::vector<std::int64_t>;
+  CHECK(ids("SELECT id, ts_rank(to_tsvector(doc), query) AS rank FROM d, to_tsquery('cat | dog') query "
+            "WHERE query @@ to_tsvector(doc) ORDER BY rank DESC, id LIMIT 2") == Ids{4, 1});
+  CHECK(ids("SELECT id FROM d, to_tsquery($1) AS query WHERE to_tsvector(doc) @@ query ORDER BY id", {bytes("cat")}) == Ids{1, 4});
+  CHECK(ids("SELECT id FROM d CROSS JOIN LATERAL to_tsvector(doc) v(lexemes) JOIN to_tsquery('dog') ON lexemes @@ to_tsquery ORDER BY id") ==
+        Ids{2, 4});
+  CHECK(ids("SELECT id FROM d WHERE EXISTS (SELECT 1 FROM d e, to_tsquery('fat') z WHERE e.id = d.id AND to_tsvector(e.doc) @@ z)") == Ids{1});
+  auto star = db->execute("SELECT * FROM to_tsquery('cat') q, d, length('abc') n WHERE d.id = 2");
+  CHECK(star.columns == std::vector<std::string>{"q", "id", "doc", "q", "n"});
+  CHECK(star.rows.at(0).at(4) == i(3));
+  CHECK(one(db->execute("SELECT x FROM upper('abc') x")) == "ABC");
+  // As a view's, a name is read where it is written.
+  (void)db->execute("CREATE VIEW found AS SELECT id, query::text AS q FROM d, to_tsquery('english', 'cat') query WHERE to_tsvector('english', doc) @@ query");
+  CHECK(ids("SELECT id FROM found ORDER BY id") == Ids{1, 4});
+  (void)db->execute("INSERT INTO d SELECT id + 10, doc, 'x' FROM d, to_tsquery('fat') f WHERE to_tsvector(doc) @@ f");
+  CHECK(ids("SELECT id FROM d WHERE q = 'x'") == Ids{11});
+
+  CHECK(state("SELECT q FROM d, to_tsquery('cat') q") == "42702");
+  CHECK(state("SELECT z.nope FROM d, to_tsquery('cat') z") == "42703");
+  CHECK(state("SELECT z FROM to_tsquery('cat') z(a, b)") == "42P10");
+  CHECK(state("SELECT v FROM to_tsvector(doc) v, d") == "42703");
+  CHECK(state("SELECT v FROM to_tsvector(d.doc) v, d") == "42P01");
+  CHECK(state("SELECT z FROM nope, to_tsquery('cat') z") == "42P01");
+  CHECK(state("SELECT id, z FROM d, length(doc) z FOR UPDATE OF z") == "0A000");
+  CHECK(state("SELECT id, z FROM d, length(doc) z FOR UPDATE OF d") == "ran");
+  // A chain whose every item names the one before it three times.
+  auto chain = [](int items) {
+    std::string sql = "SELECT v" + std::to_string(items) + " FROM d, lower(doc) v0";
+    for (int n = 1; n <= items; ++n) {
+      const auto before = "v" + std::to_string(n - 1);
+      sql += ", translate(" + before + ", " + before + ", " + before + ") v" + std::to_string(n);
+    }
+    return sql;
+  };
+  CHECK(state(chain(5)) == "ran");
+  CHECK(state(chain(12)) == "54001");
+  CHECK(state("SELECT d.id FROM to_tsquery('cat') z, d JOIN d e ON to_tsvector(e.doc) @@ z") == "42703");
+  for (auto refused : {"SELECT id, z FROM d LEFT JOIN to_tsquery('cat') z ON true", "SELECT id, z FROM to_tsquery('cat') z LEFT JOIN d ON true",
+                       "SELECT id, z FROM d FULL JOIN to_tsquery('cat') z ON true", "SELECT id FROM d, to_tsquery('cat') z",
+                       "SELECT z, ordinality FROM to_tsquery('cat') WITH ORDINALITY z", "SELECT z FROM random() z", "SELECT z FROM now() z",
+                       "SELECT z FROM to_tsquery('cat') z(word)", "SELECT z FROM to_tsquery((SELECT 'a')) z",
+                       "SELECT id FROM d, to_tsvector(doc) v WHERE EXISTS (SELECT 1 FROM d e WHERE v @@ to_tsquery(e.q))"}) {
+    INFO(refused);
+    CHECK(state(refused) == "0A000");
+  }
+}
+
 TEST_CASE("embedded API: a text search's notices come with its statement, each once", "[sql][api][tsearch]") {
   sql_test::TempDir dir{"api_tsearch_notices"};
   auto db = documents(dir);
@@ -409,11 +584,11 @@ TEST_CASE("embedded API: what a text search is refused in, until its stage lands
     CHECK(state("CREATE INDEX d_doc ON d " + std::string{index}) == "0A000");
     CHECK(state("CREATE INDEX e_doc ON empty " + std::string{index}) == "0A000");
   }
-  for (auto absent : {"'a'::tsquery && 'b'::tsquery", "to_tsquery(q) && 'b'", "'a'::tsquery || 'b'::tsquery", "'a'::tsquery @> 'b'::tsquery",
-                      "to_tsquery(q) <@ 'b'", "!! to_tsquery(q)", "to_tsquery(q) <-> to_tsquery(q)", "'a b'::tsvector || 'c'::tsvector",
-                      "doc @@ ANY(ARRAY['cat', 'dog'])", "ts_rank(to_tsvector(doc), to_tsquery(q))",
-                      "ts_headline(doc, to_tsquery(q))", "setweight(to_tsvector(doc), 'A')", "strip(to_tsvector(doc))",
-                      "array_agg(to_tsvector(doc))"}) {
+  for (auto absent : {"'a'::tsquery @> 'b'::tsquery", "to_tsquery(q) <@ 'b'", "doc @@ ANY(ARRAY['cat', 'dog'])",
+                      "ts_rewrite(to_tsquery(q), 'a', 'b')", "ts_delete(to_tsvector(doc), 'a')", "ts_filter(to_tsvector(doc), '{a}')",
+                      "ts_lexize('english_stem', doc)", "tsvector_to_array(to_tsvector(doc))", "array_to_tsvector('{a}')",
+                      "ts_headline('english', '{}'::jsonb, 'a')", "json_to_tsvector('english', '{}', '\"all\"')",
+                      "to_tsvector(3734, doc)", "to_tsvector('13000'::regconfig, doc)", "array_agg(to_tsvector(doc))"}) {
     INFO(absent);
     CHECK(state("SELECT " + std::string{absent} + " FROM d") == "0A000");
   }
@@ -421,7 +596,6 @@ TEST_CASE("embedded API: what a text search is refused in, until its stage lands
   CHECK(state("SELECT * FROM unnest('a b'::tsvector)") == "0A000");
   CHECK(state("SELECT unnest('a b'::tsvector)") == "0A000");
   CHECK(state("CREATE TEXT SEARCH CONFIGURATION mine (COPY = pg_catalog.english)") == "0A000");
-  CHECK(state("SELECT to_tsvector(q::regconfig, doc) FROM d") == "0A000");
   CHECK(state("SELECT DISTINCT to_tsvector('english', doc) FROM d") == "0A000");
   CHECK(state("SELECT id FROM d ORDER BY to_tsvector('english', doc)") == "0A000");
   CHECK(state("SELECT to_tsvector('klingon', doc) FROM d") == "42704");

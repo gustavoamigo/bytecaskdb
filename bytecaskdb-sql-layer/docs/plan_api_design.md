@@ -1,6 +1,8 @@
 # Plan API: a physical algebra for generated plans
 
-Status: **built**, revision 33 (revision 33 with text search, `bc_tsv` and
+Status: **built**, revision 34 (revision 34 with text search's ranks,
+headlines, query operators and `bc_ts_config` (*Text search in the plan API*
+below); revision 33 with text search, `bc_tsv` and
 `bc_tsq` and their calls (*Text search in the plan API* below), and
 `bc_translate`; revision 32 with arrays as key parts and in
 aggregates, `bc_key_tarr`, `bc_key_part_tarr`, `bc_agg_min_tarr`,
@@ -881,16 +883,37 @@ void    bc_emit_tsv(bc_ctx *, bc_tsv);
 void    bc_emit_tsq(bc_ctx *, bc_tsq);
 void    bc_sub_arg_tsv(bc_ctx *, uint32_t i, bc_tsv);
 void    bc_sub_arg_tsq(bc_ctx *, uint32_t i, bc_tsq);
+uint32_t bc_ts_config(bc_ctx *, bc_view name);
+bc_tsv  bc_tsv_of_jsonb(bc_ctx *, uint32_t config, bc_jsonb);
+bc_tsv  bc_tsv_strip(bc_ctx *, bc_tsv);
+int64_t bc_tsv_length(bc_ctx *, bc_tsv);
+bc_tsv  bc_tsv_concat(bc_ctx *, bc_tsv a, bc_tsv b);
+bc_tsv  bc_tsv_setweight(bc_ctx *, bc_tsv, bc_view weight);
+bc_tsv  bc_tsv_setweight_of(bc_ctx *, bc_tsv, bc_view weight, bc_tarr lexemes);
+int64_t bc_tsq_nodes(bc_ctx *, bc_tsq);
+bc_view bc_tsq_tree(bc_ctx *, bc_tsq);
+bc_tsq  bc_tsq_join(bc_ctx *, uint32_t join, bc_tsq a, bc_tsq b, int64_t distance);
+bc_tsq  bc_tsq_not(bc_ctx *, bc_tsq);
+double  bc_ts_rank(bc_ctx *, bool cover_density, bool weighted, bc_view weights, bc_tsv, bc_tsq, int64_t method);
+bc_view bc_ts_headline(bc_ctx *, uint32_t config, bc_view text, bc_tsq, bool has_options, bc_view options);
 ```
 
 | Call | What it does |
 |---|---|
-| `bc_tsv_of` | `to_tsvector(config, text)`. `config` is a number of the build's, which the binder gives; another is `BC_E_HANDLE`. |
+| `bc_tsv_of` | `to_tsvector(config, text)`. `config` is a number of the build's, which the binder or `bc_ts_config` gives; another is `BC_E_HANDLE`. |
+| `bc_ts_config` | The number of the configuration a text names, read as `regconfigin` reads it: 42704 for none. |
+| `bc_tsv_of_jsonb` | `to_tsvector(config, jsonb)`: of the strings it holds, in jsonb's order, a position apart. |
 | `bc_tsq_of` | `to_tsquery` and its kin, by `from` (`enum bc_ts_query`). |
 | `bc_tsv_in`, `bc_tsq_in` | Text read as `tsvectorin` and `tsqueryin` read it. `carried`: the text of a value the plan made before and carried through a sorter or a subquery, so read with no NOTICE. |
 | `bc_tsv_text`, `bc_tsq_text` | Its text, as `tsvectorout` and `tsqueryout` write it. |
 | `bc_ts_match` | `tsvector @@ tsquery`. |
 | `bc_emit_tsv`, `bc_emit_tsq` | The value as the next result column: its text, or `tsvectorsend`'s or `tsquerysend`'s bytes in a column the caller reads in binary (`bc_ctx_set_result_formats`). A subquery's is its text. |
+| `bc_tsv_strip`, `bc_tsv_length`, `bc_tsv_concat` | `strip`, `length` and `||`. |
+| `bc_tsv_setweight`, `bc_tsv_setweight_of` | `setweight`, of every lexeme or of an array's. The weight is the view's first byte; none of `A` to `D` is 22023. |
+| `bc_tsq_nodes`, `bc_tsq_tree` | `numnode` and `querytree`. |
+| `bc_tsq_join`, `bc_tsq_not` | `&&`, `||` and `<->` with its distance (`enum bc_ts_join`), and `!!`. Another `join` is `BC_E_HANDLE`. |
+| `bc_ts_rank` | `ts_rank`, or `ts_rank_cd` for `cover_density`: a `REAL`, as a double. `weights` is an array's text, read only if `weighted`. |
+| `bc_ts_headline` | `ts_headline`, with its options' text only if `has_options`. |
 | `bc_param_tsv`, `bc_param_tsq` | Parameter i's text, read once per execution, with no NOTICE: `Database` read it as it bound the parameter. |
 
 - **A query is made once.** The context keeps the last eight texts it made a

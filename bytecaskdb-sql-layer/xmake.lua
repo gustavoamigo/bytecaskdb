@@ -51,9 +51,9 @@ package_end()
 add_requires("libpg_query 6.2.5")
 
 -- PostgreSQL's text search sources (docs/text_search_design.md, *The
--- analyzer*): the files pg_tsearch compiles, unmodified, and the headers
--- they need. The version is the proof machine's, to the minor
--- (.github/workflows/sql-layer.yml): raise the two together, with the
+-- analyzer*): the files pg_tsearch compiles, unmodified but for one line,
+-- and the headers they need. The version is the proof machine's, to the
+-- minor (.github/workflows/sql-layer.yml): raise the two together, with the
 -- analyzer version. Under the PostgreSQL licence, but for the stemmer,
 -- BSD-3-Clause.
 package("postgresql_tsearch")
@@ -61,18 +61,39 @@ package("postgresql_tsearch")
     set_urls("https://ftp.postgresql.org/pub/source/v$(version)/postgresql-$(version).tar.bz2")
     add_versions("17.12", "9cf136a703d8ee2f83465c43be4e9e8e7930c82b0bfba13be7e2537be769ac55")
     set_policy("package.install_always", false)
+    add_configs("revision", {description = "Counts the changes to what on_install takes, so that an earlier copy is not used.", default = 1, type = "number"})
     on_install(function (package)
         local sources = {
-            "backend/tsearch/wparser_def.c", "backend/tsearch/ts_parse.c", "backend/tsearch/to_tsany.c",
-            "backend/tsearch/ts_locale.c", "backend/utils/adt/tsvector.c", "backend/utils/adt/tsvector_parser.c",
-            "backend/utils/adt/tsvector_op.c", "backend/utils/adt/tsquery.c", "backend/utils/adt/tsquery_util.c",
-            "backend/utils/adt/tsquery_cleanup.c", "backend/utils/hash/pg_crc.c", "port/qsort_arg.c",
+            "backend/tsearch/wparser.c", "backend/tsearch/wparser_def.c", "backend/tsearch/ts_parse.c",
+            "backend/tsearch/to_tsany.c", "backend/tsearch/ts_locale.c", "backend/utils/adt/tsvector.c",
+            "backend/utils/adt/tsvector_parser.c", "backend/utils/adt/tsvector_op.c", "backend/utils/adt/tsquery.c",
+            "backend/utils/adt/tsquery_util.c", "backend/utils/adt/tsquery_cleanup.c", "backend/utils/adt/tsquery_op.c",
+            "backend/utils/adt/tsrank.c", "backend/utils/hash/pg_crc.c", "port/qsort_arg.c",
             "common/unicode_category.c", "common/unicode_case.c", "backend/snowball/libstemmer/api.c",
             "backend/snowball/libstemmer/utilities.c", "backend/snowball/libstemmer/stem_UTF_8_*.c",
         }
         for _, source in ipairs(sources) do
             os.cp(path.join("src", source), package:installdir("src") .. "/")
         end
+        -- The one line changed: tsrank.c returns the weights it is given from
+        -- a static array, which two threads would share.
+        local _, shared = io.replace(path.join(package:installdir("src"), "tsrank.c"), "static float ws[",
+                                     "static _Thread_local float ws[", {plain = true})
+        assert(shared == 1, "postgresql_tsearch: tsrank.c no longer keeps its weights in a static array")
+        -- The parser of ts_headline's options, alone of the commands on text
+        -- search objects.
+        local commands = io.readfile("src/backend/commands/tsearchcmds.c")
+        local function_named = function (name)
+            local at = commands:find("\n" .. name .. "(", 1, true)
+            local first = at and commands:sub(1, at - 1):match("^.*\n()")
+            local last = at and commands:find("\n}\n", at, true)
+            assert(first and last, "postgresql_tsearch: no function " .. name .. " in tsearchcmds.c")
+            return commands:sub(first, last + 2)
+        end
+        io.writefile(path.join(package:installdir("src"), "deflist.c"), table.concat({
+            '#include "postgres.h"\n#include "commands/defrem.h"\n#include "common/string.h"\n#include "nodes/makefuncs.h"\n',
+            '#include "utils/builtins.h"\n#include "varatt.h"\n', function_named("buildDefItem"),
+            function_named("deserialize_deflist")}, "\n"))
         -- Headers in two directories, since libpg_query's stand between
         -- them: `first` holds what its copies, of another minor, must not
         -- hide; `rest` is read for what it does not have.
@@ -106,7 +127,7 @@ package("postgresql_tsearch")
         io.writefile(path.join(first, "stop_words.inc"), table.concat(lists))
     end)
 package_end()
-add_requires("postgresql_tsearch 17.12")
+add_requires("postgresql_tsearch 17.12", {configs = {revision = 2}})
 
 -- TinyCC: compiles plans in process (the run-time tier, #493). LGPL-2.1;
 -- linked statically here, which is acceptable for a prototype that does not

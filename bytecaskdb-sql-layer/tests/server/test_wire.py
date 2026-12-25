@@ -733,6 +733,123 @@ def test_text_search_values_on_the_wire(server):
     assert states(c.until_ready()) == ["0A000"]
 
 
+def real_array(*items) -> bytes:
+    """array_send's form of a float4[]; None is a NULL."""
+    out = struct.pack("!iiiii", 1, int(None in items), 700, len(items), 1)
+    return out + b"".join(struct.pack("!i", -1) if x is None else struct.pack("!if", 4, x) for x in items)
+
+
+# A statement and its parameters: text, or bytes for a binary one.
+SEARCH_PARAMETERS = [
+    ("SELECT to_tsvector($1, $2)", ["english", "fat cats"]),
+    ("SELECT to_tsvector($1, $2)", ["nope", "fat cats"]),
+    ("SELECT to_tsvector($1, $2)", [None, "fat cats"]),
+    ("SELECT to_tsvector($1::regconfig, $2)", ["english", "fat cats"]),
+    ("SELECT to_tsvector($1::text::regconfig, $2)", ["english", "fat cats"]),
+    ("SELECT to_tsquery($1::regconfig, $2) || to_tsquery($1, $3)", ["german", "Katzen", "Hunde"]),
+    ("SELECT ts_rank($1, to_tsvector('english', $2), to_tsquery('english', $3))", ["{0.1,0.2,0.4,1}", "fat cats", "cat"]),
+    ("SELECT ts_rank($1, to_tsvector('english', $2), to_tsquery('english', $3))", [real_array(0.1, 0.2, 0.4, 1), "fat cats", "cat"]),
+    ("SELECT ts_rank_cd($1::float4[], to_tsvector('english', $2), to_tsquery('english', $3))", [real_array(0.5, 0.2, 0.4, 1), "fat cats", "cat"]),
+    ("SELECT ts_rank($1::float4[], to_tsvector('english', $2), to_tsquery('english', $3))", [real_array(0.5, 0.2), "fat cats", "cat"]),
+    ("SELECT ts_rank($1::float4[], to_tsvector('english', $2), to_tsquery('english', $3))", [real_array(0.5, 0.2, None, 1), "fat cats", "cat"]),
+    ("SELECT ts_rank($1::float4[], to_tsvector('english', $2), to_tsquery('english', $3))", ["{1,x}", "fat cats", "cat"]),
+    ("SELECT ts_rank($1, $2, $3)", ["'a':1A", "'a'", struct.pack("!i", 2)]),
+    ("SELECT setweight($1, $2)", ["'a':1A 'b':2", "D"]),
+    ("SELECT setweight($1, $2)", ["'a':1A 'b':2", b"C"]),
+    ("SELECT setweight($1, $2)", ["'a':1A 'b':2", "x"]),
+    ("SELECT setweight($1, $2, $3)", ["'a':1A 'b':2", "C", "{a}"]),
+    ("SELECT ts_headline($1, $2, $3)", ["english", "a cat", "cat"]),
+    ("SELECT ts_headline($1, $2, $3::tsquery, $4)", ["english", "a cat", "cat", "StartSel=<<"]),
+    ("SELECT to_tsvector('simple', 'a') || $1", ["b:2"]),
+    ("SELECT to_tsquery('simple', 'a') && $1, $2 <-> to_tsquery('simple', 'a'), !! $3::tsquery", ["b", "c", "d"]),
+    ("SELECT $1 && $2", ["b", "c"]),
+    ("SELECT $1 <-> $2", ["b", "c"]),
+    ("SELECT numnode($1), querytree($1), strip($2)", ["a & !b", "a:1 b:2"]),
+    ("SELECT tsquery_phrase($1, $2, $3)", ["a", "b", "4"]),
+    ("SELECT to_tsvector($1, $2::jsonb)", ["simple", '{"a": "cats"}']),
+    ("SELECT q FROM websearch_to_tsquery('english', $1) q", ['fat -cats "a b"']),
+    ("SELECT q, ts_rank(v, q) FROM to_tsvector($1, $2) v, to_tsquery($1, $3) AS q", ["english", "fat cats", "cat"]),
+]
+
+
+@pytest.mark.parametrize("sql, params", SEARCH_PARAMETERS)
+def test_text_search_parameters_match_postgresql(server, sql, params):
+    """The types a statement gives its parameters and results, its row in
+    text and in binary, and its SQLSTATE, are PostgreSQL 17's."""
+    import psycopg
+
+    dsn = os.environ.get("BYTECASK_SQL_ORACLE")
+    if not dsn:
+        pytest.skip("BYTECASK_SQL_ORACLE is not set: no PostgreSQL to compare with")
+    values = [p.encode() if isinstance(p, str) else p for p in params]
+    formats = [int(isinstance(p, bytes)) for p in params]
+
+    def outcome(conn):
+        refused = lambda r: r.error_field(psycopg.pq.DiagnosticField.SQLSTATE)
+        r = conn.pgconn.prepare(b"s", sql.encode())
+        if r.status != psycopg.pq.ExecStatus.COMMAND_OK:
+            return ("prepare", refused(r))
+        d = conn.pgconn.describe_prepared(b"s")
+        out = [[d.param_type(i) for i in range(d.nparams)], [(d.fname(i), d.ftype(i)) for i in range(d.nfields)]]
+        for result_format in (0, 1):
+            r = conn.pgconn.exec_prepared(b"s", values, formats, result_format)
+            if r.status != psycopg.pq.ExecStatus.TUPLES_OK:
+                return (*out, refused(r))
+            out.append([[r.get_value(i, j) for j in range(r.nfields)] for i in range(r.ntuples)])
+        return out
+
+    with (psycopg.connect(dsn, autocommit=True, prepare_threshold=None) as pg,
+          psycopg.connect(server.dsn(), autocommit=True, prepare_threshold=None) as ours):
+        assert outcome(ours) == outcome(pg)
+
+
+def test_default_text_search_config_is_a_session_setting(server):
+    """docs/server_design.md, *Run-time parameters*: what a search that names
+    no configuration reads, set for the session or the transaction, by every
+    way of running a statement."""
+    c = connect(server)
+    search = "SELECT to_tsvector('the cats')"
+    english, simple, german = "'cat':2", "'cats':2 'the':1", "'cat':2 'the':1"
+    shown = lambda: data(q(c, "SHOW default_text_search_config"))[0][0]
+    c.send(parse("SELECT to_tsvector($1)", name="s"), SYNC)
+    c.until_ready()
+    # The setting, then what it is shown as and what a search gives.
+    for sql, name, lexemes in (("SET default_text_search_config = 'simple'", "simple", simple),
+                               ("SET default_text_search_config TO german", "german", german),
+                               ("SET SESSION default_text_search_config = 'pg_catalog.simple'", "simple", simple),
+                               ("SET default_text_search_config TO DEFAULT", "english", english),
+                               ("SET default_text_search_config = 'SIMPLE'", "simple", simple),
+                               ("RESET default_text_search_config", "english", english)):
+        assert states(q(c, sql)) == [], sql
+        assert shown() == f"pg_catalog.{name}", sql
+        assert data(q(c, search)) == [[lexemes]], sql
+        c.send(bind(["the cats"], statement="s"), execute(), SYNC)
+        assert data(c.until_ready()) == [[lexemes]], sql
+    for value, state in (("'klingon'", "22023"), ("''", "22023"), ("'a b'", "22023"), ("'public.simple'", "22023"), ("3748", "22023"),
+                         ("simple, german", "22023"), ("'a.b.c.d'", "42601")):
+        assert states(q(c, f"SET default_text_search_config = {value}")) == [state], value
+        assert shown() == "pg_catalog.english"
+    # A transaction's, and a SET a transaction takes back.
+    q(c, "BEGIN")
+    q(c, "SET LOCAL default_text_search_config = simple")
+    assert data(q(c, search)) == [[simple]]
+    q(c, "DECLARE a CURSOR FOR SELECT to_tsvector('the cats')")
+    q(c, "SET LOCAL default_text_search_config = german")
+    assert data(q(c, "FETCH a")) == [[simple]]
+    q(c, "COMMIT")
+    assert data(q(c, search)) == [[english]]
+    q(c, "BEGIN")
+    q(c, "SET default_text_search_config = simple")
+    q(c, "ROLLBACK")
+    assert shown() == "pg_catalog.english"
+    q(c, "SET default_text_search_config = simple")
+    q(c, "RESET ALL")
+    assert shown() == "pg_catalog.english"
+    # Another session's is its own.
+    q(c, "SET default_text_search_config = simple")
+    assert data(q(connect(server), search)) == [[english]]
+
+
 def test_text_search_notices_reach_the_client_before_the_command_tag(server):
     """docs/text_search_design.md: a query of stop words alone is a NOTICE, in
     either protocol, of DECLARE, FETCH and CALL too, and once per statement."""
