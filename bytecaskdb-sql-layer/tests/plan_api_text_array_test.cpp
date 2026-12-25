@@ -4,15 +4,17 @@
 // The text array calls (docs/arrays_design.md): of plan API revision 28,
 // bc_param_tarr, bc_col_tarr, bc_row_set_tarr, bc_tarr_in, bc_tarr_text,
 // bc_tarr_build, bc_tarr_cmp and bc_emit_tarr; of 29, bc_tarr_any and
-// bc_sub_elements. A call given a handle of
-// another form is BC_E_HANDLE, a handle dies with its row's step, a damaged
+// bc_sub_elements; of 30, BC_SUB_UNNEST. A call given a handle of another
+// form is BC_E_HANDLE, a handle dies with its row's step, a damaged
 // stored value is BC_E_CORRUPT where it is compared, and a budget sweep
 // gives 54000 or the whole result.
 
 #include <catch2/catch_test_macros.hpp>
 
+#include <algorithm>
 #include <array>
 #include <cstdint>
+#include <iterator>
 #include <span>
 #include <string>
 #include <variant>
@@ -36,6 +38,7 @@ namespace {
 // at (k BIGINT PRIMARY KEY, a TEXT[], v VARCHAR(2)[]): its id, set by make_at.
 std::uint32_t g_at = 0;
 constexpr std::uint32_t kKCol = 0, kACol = 1, kVCol = 2;
+constexpr std::uint32_t kUnnest = bytecask::sql::Table::unnest_id(0, true);
 constexpr std::array<PhysType, 1> kArrayRow{PhysType::TextArray};
 constexpr std::array<PhysType, 1> kBytesRow{PhysType::Bytes};
 constexpr std::array<PhysType, 1> kIntRow{PhysType::I64};
@@ -53,6 +56,9 @@ auto run(Fixture& f, bc_plan_fn plan, std::vector<bc_value> p, std::span<const P
     -> int {
   auto ps = params(std::move(p));
   SchemaRef sr{all_objects(f.cat()), all_tables(f.cat()), all_cols(f.cat()), type_codes(result), f.cat().version()};
+  // The unnest relation the plans below fill, which no list of the catalog's has.
+  sr.read.push_back(kUnnest);
+  std::ranges::copy(table_cols(f.cat(), kUnnest), std::back_inserter(sr.cols));
   auto ref = sr.get();
   return bc_execute(f.cx, plan, &ref, &ps, budget, false, 0);
 }
@@ -158,6 +164,47 @@ void elements_after_a_row(bc_ctx* cx) {
   bc_emit_bytes(cx, bc_param_bytes(cx, 0));
   bc_emit_end(cx);
   bc_sub_elements(cx);
+}
+
+// unnest($1) WITH ORDINALITY, its rows last first, then their count.
+void fill(bc_ctx* cx) {
+  bc_sub_begin(cx, 0, BC_SUB_UNNEST, BC_T_TEXT_ARRAY, kUnnest);
+  bc_emit_begin(cx);
+  if (bc_param_null(cx, 0)) bc_emit_null(cx);
+  else bc_emit_tarr(cx, bc_param_tarr(cx, 0));
+  bc_emit_end(cx);
+  bc_sub_end(cx);
+}
+void read_unnest(bc_ctx* cx) {
+  bc_cursor c = bc_scan_open(cx, kUnnest, bc_empty(cx), bc_empty(cx), BC_SCAN_REVERSE);
+  while (bc_scan_next(cx, c)) {
+    bc_view row = bc_scan_row(cx, c);
+    bc_emit_begin(cx);
+    if (bc_col_null(cx, row, 0)) bc_emit_null(cx);
+    else bc_emit_bytes(cx, bc_col_bytes(cx, row, 0));
+    bc_emit_i64(cx, bc_col_i64(cx, row, 1));
+    bc_emit_end(cx);
+  }
+  bc_emit_begin(cx);
+  bc_emit_null(cx);
+  bc_emit_i64(cx, bc_count_range(cx, kUnnest, bc_empty(cx), bc_empty(cx), INT64_MAX));
+  bc_emit_end(cx);
+}
+void unnest(bc_ctx* cx) {
+  fill(cx);
+  read_unnest(cx);
+}
+// Its rows filled twice, of a table, and of another type's rows.
+void unnest_twice(bc_ctx* cx) {
+  fill(cx);
+  fill(cx);
+}
+void unnest_of_a_table(bc_ctx* cx) { bc_sub_begin(cx, 0, BC_SUB_UNNEST, BC_T_TEXT_ARRAY, g_at); }
+void unnest_of_bytes(bc_ctx* cx) { bc_sub_begin(cx, 0, BC_SUB_UNNEST, BC_T_BYTES, kUnnest); }
+void unnest_two_arrays(bc_ctx* cx) {
+  bc_sub_begin(cx, 0, BC_SUB_UNNEST, BC_T_TEXT_ARRAY, kUnnest);
+  emit(cx, bc_param_tarr(cx, 0));
+  emit(cx, bc_param_tarr(cx, 0));
 }
 
 // The order of a stored a and '{a}'.
@@ -297,6 +344,33 @@ TEST_CASE("plan API text arrays: ANY of an array, and a subquery's rows folded b
   }
 }
 
+TEST_CASE("plan API text arrays: an unnest relation holds an array's elements for one execution", "[sql][algebra][array]") {
+  Fixture f;
+  make_at(f);
+  constexpr std::array<PhysType, 2> kRow{PhysType::Bytes, PhysType::I64};
+  // Each element and its position, last first, then the count.
+  auto rows = [&](bc_value array) {
+    auto ran = run(f, unnest, {std::move(array)}, kRow);
+    INFO(bc_error_message(f.cx));
+    REQUIRE(ran == BC_COMMITTED);
+    std::string out;
+    for (const auto& r : f.results(kRow)) {
+      out += (std::holds_alternative<std::monostate>(r[0]) ? "-" : text(r[0])) + std::to_string(std::get<std::int64_t>(r[1])) + " ";
+    }
+    return out;
+  };
+  CHECK(rows(bytes("{b,NULL,\"\",b}")) == "b4 3 -2 b1 -4 ");
+  CHECK(rows(bytes("{a}")) == "a1 -1 ");  // the execution before's rows are gone
+  CHECK(rows(bytes("{}")) == "-0 ");
+  CHECK(rows(bc_value{}) == "-0 ");
+  for (auto* plan : {read_unnest, unnest_twice, unnest_of_a_table, unnest_of_bytes}) {
+    CHECK(run(f, plan, {bytes("{a}")}, kRow) == BC_FAILED);
+    CHECK(bc_error(f.cx) == BC_E_HANDLE);
+  }
+  CHECK(run(f, unnest_two_arrays, {bytes("{a}")}, kRow) == BC_FAILED);
+  CHECK(bc_error(f.cx) == BC_E_CARDINALITY);
+}
+
 TEST_CASE("plan API text arrays: a handle of another form, or past its row's step, is BC_E_HANDLE", "[sql][algebra][array]") {
   Fixture f;
   make_at(f);
@@ -334,9 +408,11 @@ TEST_CASE("plan API text arrays: a budget sweep gives 54000 or the whole result"
   std::string big = "{";
   for (int i = 0; i < 200; ++i) big += (i == 0 ? "\"" : ",\"") + std::string(40, ' ') + "\"";
   big += "}";
-  for (auto* plan : {param_cut, param_text, build, compare, any_all_ops, set_of_elements}) {
+  constexpr std::array<PhysType, 2> kUnnestRow{PhysType::Bytes, PhysType::I64};
+  for (auto* plan : {param_cut, param_text, build, compare, any_all_ops, set_of_elements, unnest}) {
     auto limits = 0;
     std::span<const PhysType> result = plan == param_text ? std::span<const PhysType>{kBytesRow}
+                                       : plan == unnest ? std::span<const PhysType>{kUnnestRow}
                                        : plan == compare || plan == any_all_ops || plan == set_of_elements ? std::span<const PhysType>{kIntRow}
                                                           : std::span<const PhysType>{kArrayRow};
     for (std::uint64_t max = 1;; max += 509) {  // 0 is no budget

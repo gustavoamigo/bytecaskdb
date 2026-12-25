@@ -693,6 +693,7 @@ public:
       case logical::Subquery::Kind::Exists: return "BC_SUB_EXISTS";
       case logical::Subquery::Kind::Bounds: return "BC_SUB_BOUNDS";
       case logical::Subquery::Kind::Set: return "BC_SUB_SET";
+      case logical::Subquery::Kind::Unnest: return "BC_SUB_UNNEST";
     }
     return "BC_SUB_VALUE";
   }

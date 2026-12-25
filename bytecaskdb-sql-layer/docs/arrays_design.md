@@ -1,7 +1,7 @@
 # Queries over text arrays
 
 Status: **approved by the owner on 2026-12-25, as recommended under
-*Decisions for the owner*; stages 1 and 2 built** (plan API revision 29). It
+*Decisions for the owner*; stages 1 to 3 built** (plan API revision 30). It
 follows #945 (Mattermost plan phase 2f), which stores and returns
 `text[]` and `varchar(n)[]` columns and refuses everything else an array
 does (`types_design.md`, *Arrays*). This document covers what comes next:
@@ -22,7 +22,7 @@ be a primary key, `UNIQUE` or index column. `x = ANY(arr)` and `x <> ALL(arr)`
 over a row-independent array (a parameter, a constant) fill the runtime set
 that `IN (SELECT …)` already uses, so each row costs one set lookup;
 over a column, each row's elements are read. `unnest` of a row-independent
-array is a derived relation, which the layer already reads; `unnest` of a
+array is a system relation the statement fills before it reads it; `unnest` of a
 column (a lateral function scan) waits for the leaf jsonb's set-returning
 functions need. GIN indexes are not built.
 
@@ -185,12 +185,26 @@ index holding an array. *Decisions for the owner*, Q2.
 - **Any other `ANY` or `ALL`** (`arr` read from the row, `x` an expression,
   in a select list, inside a subquery): one call per row, `bc_tarr_any`,
   which reads the elements and gives the three-valued result above.
-- **`unnest` of a row-independent array** is a derived relation
-  (`planner_design.md`, *Derived relations*) whose plan is a loop over the
-  elements: a leaf `ArrayRows(arr, ordinality)` in place of a view's
-  `GroupEmit`. It is read as the plan's first loop, so it joins tables by
-  key lookup or hash (`SELECT t.* FROM unnest($1::text[]) u(id) JOIN t
-  USING (id)` reads each `id` by its primary key).
+- **`unnest` of a row-independent array** is a system relation
+  (`catalog_design.md`, *System relations*) that no name finds: columns
+  `unnest`, `ordinality` where it is asked for, and a hidden row id, the
+  element's position. Each `unnest` of a statement takes one of 64
+  (`Table::unnest`), read by an instance whose columns carry the alias's
+  names. Its rows are filled before the plan reads anything, by a subquery
+  `SELECT arr` of kind `Unnest` (`logical::Subquery`, `BC_SUB_UNNEST`),
+  charged to the statement's budget and dropped with the execution. To the
+  planner it is a table of 10 rows, PostgreSQL's estimate for an array it
+  cannot see, so every join, sort, group and subquery takes it with no
+  form of its own: `SELECT t.* FROM unnest($1::text[]) u(id) JOIN t USING
+  (id)` reads each `id` by its primary key when `t` is large. The first
+  draft of this document made it a derived relation, which is read only as
+  a plan's first loop, not NULL-extended, and not sorted or grouped by text
+  (#833, #834).
+- **`SELECT unnest(arr), …` without `FROM`** is rewritten by the parser to
+  `SELECT u, … FROM unnest(arr) u`, `u` a name no statement can write (it holds a NUL byte). The
+  call may be cast. Two calls (PostgreSQL pads the shorter with NULLs), a
+  call inside another expression, beside an aggregate or in a query with a
+  `FROM` are 0A000.
 - **`unnest` of a column, lateral** is an inner loop per outer row, which
   derived relations can't be. jsonb's set-returning functions need the same
   physical leaf (`jsonb_design.md`, *jsonb set-returning functions*), so

@@ -509,6 +509,160 @@
     - DROP VIEW w12
     - DROP TABLE r12
 
+- name: unnest of an array in FROM, its names and WITH ORDINALITY
+  features: [pg:text-array]
+  ordered: true
+  steps:
+    - sql: SELECT * FROM unnest('{b,NULL,a,"",b}'::text[])
+      expected: [[b], [null], [a], [""], [b]]
+    - sql: SELECT u, u.u FROM unnest(ARRAY['b', NULL, 'a']) AS u ORDER BY u DESC
+      expected: [[null, null], [b, b], [a, a]]
+    - sql: SELECT * FROM unnest($1::text[]) WITH ORDINALITY
+      params: ['{b,NULL,a}']
+      expected: [[b, 1], [null, 2], [a, 3]]
+    - sql: SELECT x.id, n FROM unnest($1::varchar[]) WITH ORDINALITY AS x (id, n) WHERE n > 1 ORDER BY n DESC
+      params: ['{b,NULL,a}']
+      expected: [[a, 3], [null, 2]]
+    - sql: SELECT x.*, ordinality + 1 FROM unnest('{b,a}'::varchar(3)[]) WITH ORDINALITY x (id)
+      expected: [[b, 1, 2], [a, 2, 3]]
+    - sql: SELECT unnest.unnest FROM LATERAL unnest('{p}'::text[])
+      expected: [[p]]
+    - sql: SELECT count(*), count(e), min(e), max(e) FROM unnest('{b,NULL,a}'::text[]) e
+      expected: [[3, 2, a, b]]
+    - sql: SELECT count(*) FROM unnest($1::text[]) e
+      params: [null]
+      expected: [[0]]
+    - sql: SELECT * FROM unnest('{}'::text[])
+      expected: []
+    - sql: SELECT * FROM unnest(NULL::text[])
+      expected: []
+    - sql: SELECT e, count(*) FROM unnest('{b,a,b,NULL,NULL}'::text[]) e GROUP BY e HAVING count(*) > 1 ORDER BY e
+      expected: [[b, 2], [null, 2]]
+    - sql: SELECT DISTINCT upper(e) FROM unnest('{b,a,B}'::text[]) e ORDER BY 1 LIMIT 1 OFFSET 1
+      expected: [[B]]
+    - sql: SELECT e FROM unnest('{b,a}'::text[]) e UNION ALL SELECT f FROM unnest('{c}'::text[]) f ORDER BY 1
+      expected: [[a], [b], [c]]
+    - sql: SELECT a, b FROM unnest('{1,2}'::text[]) a, unnest('{x,y}'::text[]) b ORDER BY a, b
+      expected: [[1, x], [1, y], [2, x], [2, y]]
+    - sql: SELECT a.n, a.e, b.e FROM unnest('{p,q,r}'::text[]) WITH ORDINALITY a (e, n) LEFT JOIN unnest('{x,y}'::text[]) WITH ORDINALITY b (e, n) ON a.n = b.n ORDER BY 1
+      expected: [[1, p, x], [2, q, y], [3, r, null]]
+    - sql: SELECT unnest FROM unnest('{a}'::text[]) AS u
+      error: "42703"
+    - sql: SELECT nothing FROM unnest('{a}'::text[]) AS u (e)
+      error: "42703"
+    - sql: SELECT * FROM unnest('{a}'::text[]) AS u (a, b)
+      error: "42P10"
+    - sql: SELECT * FROM unnest('{a}')
+      error: "42725"
+    - sql: SELECT * FROM unnest('a'::text)
+      error: "42883"
+    - sql: SELECT * FROM unnest(1)
+      error: "42883"
+    - sql: SELECT * FROM unnest('{a'::text[])
+      error: "22P02"
+    - sql: SELECT * FROM unnest('{a}'::text[]) e, unnest('{b}'::text[]) e
+      error: "42712"
+
+- name: unnest of a parameter joined with tables
+  features: [pg:text-array]
+  ordered: true
+  setup:
+    - CREATE TABLE r13 (id VARCHAR(10) PRIMARY KEY, name TEXT, qty INTEGER)
+    - INSERT INTO r13 VALUES ('a', 'ann', 1), ('b', 'bob', 2), ('c', NULL, 3), ('e', 'a', 5)
+    - CREATE TABLE r14 (k INTEGER PRIMARY KEY, ref TEXT)
+    - INSERT INTO r14 VALUES (1, 'a'), (2, 'a'), (3, 'c'), (4, NULL)
+  steps:
+    - sql: SELECT t.id, t.name FROM unnest($1::text[]) AS u (id) JOIN r13 t ON t.id = u.id ORDER BY t.id
+      params: ['{c,a,zz,NULL,a}']
+      expected: [[a, ann], [a, ann], [c, null]]
+    - sql: SELECT id, qty, n FROM r13 JOIN unnest($1::text[]) WITH ORDINALITY AS u (id, n) USING (id) ORDER BY n
+      params: ['{c,a,zz,b}']
+      expected: [[c, 3, 1], [a, 1, 2], [b, 2, 4]]
+    - sql: SELECT u.id, t.qty FROM unnest($1::text[]) WITH ORDINALITY u (id, n) LEFT JOIN r13 t ON t.id = u.id ORDER BY u.n
+      params: ['{c,zz,NULL,a}']
+      expected: [[c, 3], [zz, null], [null, null], [a, 1]]
+    - sql: SELECT t.id, u.x FROM unnest('{a,b}'::text[]) u (x) RIGHT JOIN r13 t ON t.id = u.x ORDER BY t.id
+      expected: [[a, a], [b, b], [c, null], [e, null]]
+    - sql: SELECT u.x, t.qty, s.k FROM unnest('{a,c}'::text[]) u (x) JOIN r13 t ON t.id = u.x JOIN r14 s ON s.ref = u.x ORDER BY s.k
+      expected: [[a, 1, 1], [a, 1, 2], [c, 3, 3]]
+    - sql: SELECT id FROM r13 WHERE id IN (SELECT unnest($1::text[])) ORDER BY id
+      params: ['{c,a,zz}']
+      expected: [[a], [c]]
+    - sql: SELECT id FROM r13 WHERE id NOT IN (SELECT x FROM unnest($1::text[]) x WHERE x <> 'a') ORDER BY id
+      params: ['{c,a,zz}']
+      expected: [[a], [b], [e]]
+    - sql: SELECT id FROM r13 t WHERE NOT EXISTS (SELECT 1 FROM unnest($1::text[]) AS u (x) WHERE u.x = t.id) ORDER BY id
+      params: ['{c,a,NULL}']
+      expected: [[b], [e]]
+    - sql: SELECT name, (SELECT count(*) FROM unnest($1::text[])) FROM r13 WHERE id = ANY($1::text[])
+      params: ['{b,x,y}']
+      expected: [[bob, 3]]
+    - sql: SELECT id FROM r13 JOIN unnest('{ann,a}'::text[]) id ON r13.name = id.id ORDER BY r13.id
+      error: "42702"
+    - sql: SELECT r13.id, r13 FROM r13 x, unnest('{t}'::text[]) r13 WHERE x.id = 'a'
+      error: "42703"
+    - sql: SELECT x.id, r13 FROM r13 x, unnest('{t}'::text[]) r13 WHERE x.id = 'a'
+      expected: [[a, t]]
+    - sql: INSERT INTO r13 (id, qty) SELECT id, 9 FROM unnest($1::text[]) AS id ON CONFLICT (id) DO NOTHING
+      params: ['{a,n1,n2}']
+      rowcount: 2
+    - sql: UPDATE r13 SET qty = 8 WHERE id IN (SELECT u.id FROM unnest($1::text[]) u (id))
+      params: ['{a,zz}']
+      rowcount: 1
+    - sql: INSERT INTO r14 (k, ref) SELECT n + 10, e FROM unnest($1::text[]) WITH ORDINALITY u (e, n)
+      params: ['{r,s}']
+      rowcount: 2
+    - sql: DELETE FROM r13 WHERE id IN (SELECT unnest($1::text[]))
+      params: ['{n1,b}']
+      rowcount: 2
+    - sql: SELECT id, qty FROM r13 ORDER BY id
+      expected: [[a, 8], [c, 3], [e, 5], [n2, 9]]
+    - sql: SELECT k, ref FROM r14 WHERE k > 10 ORDER BY k
+      expected: [[11, r], [12, s]]
+    - sql: INSERT INTO r13 (id) SELECT unnest('{a_long_name_of_an_id}'::text[])
+      error: "22001"
+  teardown:
+    - DROP TABLE r13
+    - DROP TABLE r14
+
+- name: unnest in the select list of a query without FROM
+  features: [pg:text-array]
+  ordered: true
+  setup:
+    - CREATE TABLE r15 (id TEXT PRIMARY KEY, n INTEGER)
+  steps:
+    - sql: SELECT unnest($1::text[])
+      params: ['{b,NULL,a}']
+      expected: [[b], [null], [a]]
+    - sql: SELECT unnest('{3,1,2}'::text[])::integer AS n, 'x' ORDER BY n
+      expected: [[1, x], [2, x], [3, x]]
+    - sql: SELECT unnest('{3,1,2}'::text[])::integer WHERE false
+      expected: []
+    - sql: SELECT DISTINCT unnest('{b,a,b}'::text[]) ORDER BY unnest LIMIT 1
+      expected: [[a]]
+    - sql: SELECT unnest('{b}'::text[]) UNION SELECT unnest('{a,b}'::text[]) ORDER BY 1
+      expected: [[a], [b]]
+    - sql: INSERT INTO r15 (id) SELECT unnest($1::text[])
+      params: ['{k1,k2}']
+      rowcount: 2
+    - sql: INSERT INTO r15 (id, n) SELECT unnest($1::text[]), $2 ON CONFLICT DO NOTHING
+      params: ['{k2,k3}', 7]
+      rowcount: 1
+    - sql: SELECT * FROM r15 ORDER BY id
+      expected: [[k1, null], [k2, null], [k3, 7]]
+    - sql: SELECT unnest('{}'::text[])
+      expected: []
+    - sql: SELECT unnest('{a}')
+      error: "42725"
+    - sql: SELECT unnest('a'::text)
+      error: "42883"
+    - sql: SELECT unnest('{a}'::text[]) ORDER BY upper(unnest)
+      error: "42703"
+    - sql: SELECT id FROM r15 WHERE unnest('{a}'::text[]) = id
+      error: "0A000"
+  teardown:
+    - DROP TABLE r15
+
 - name: which of text[] and varchar[] an ARRAY, a CASE and a NULLIF are
   features: [pg:text-array]
   ordered: true

@@ -73,6 +73,9 @@ using RowCounts = std::function<std::optional<std::uint64_t>(const Table&)>;
 // System R's, for bounds that depend on $n; checked on the harness
 // (*Decisions*, 9).
 inline constexpr double kUncountedRows = 1'000'000;
+// The rows an unnest is costed at, its array's length unknown until it runs:
+// PostgreSQL's estimate for an array it cannot see.
+inline constexpr std::uint64_t kUnnestRows = 10;
 inline constexpr double kEqSelectivity = 1.0 / 10;
 inline constexpr double kRangeSelectivity = 1.0 / 3;
 // bc_count_range's charge: at most two record reads, whatever the range holds.
@@ -969,7 +972,11 @@ private:
   auto table_rows(const Table& t) -> double {
     if (auto it = rows_.find(t.id); it != rows_.end()) return it->second;
     std::optional<std::uint64_t> n;
-    if (counts_) n = counts_(t);
+    if (Table::unnest(t.storage_id())) {
+      n = kUnnestRows;
+    } else if (counts_) {
+      n = counts_(t);
+    }
     auto rows = n ? static_cast<double>(*n) : kUncountedRows;
     rows_.emplace(t.id, rows);
     return rows;

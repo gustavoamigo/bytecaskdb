@@ -1,6 +1,7 @@
 # Plan API: a physical algebra for generated plans
 
-Status: **built**, revision 29 (revision 29 with
+Status: **built**, revision 30 (revision 30 with `BC_SUB_UNNEST`, the rows
+of `unnest` (*Text arrays in the plan API* below); revision 29 with
 `bc_tarr_any` and `bc_sub_elements`, `ANY` and `ALL` of an array (*Text
 arrays in the plan API* below); revision 28 with text arrays, `bc_tarr` and
 its calls (*Text arrays in the plan API* below); revision 27 with partial indexes: the
@@ -829,6 +830,7 @@ bool    bc_sub_has_tarr(bc_ctx *, uint32_t sub, bc_tarr);
 | `bc_tarr_cmp` | -1, 0 or 1, `memcmp` of the two array sort keys, which `bc_sort_key_tarr` writes, so `ORDER BY`, `GROUP BY` and `=` agree. A stored value that is no `array_out` text is `BC_E_CORRUPT`. |
 | `bc_tarr_any` | `x op ANY (a)`, `op` a `bc_any_op`, `x` NULL where `x_null`: 1 where an element makes it true, else -1 (NULL) where an element is NULL, or `x` is and `a` is not empty, else 0. Elements compare bytewise. |
 | `bc_sub_elements` | Right after `bc_sub_begin` of a `BC_SUB_SET` or `BC_SUB_BOUNDS` of `BC_T_BYTES`: each row emitted is an array, and its elements are what is folded, a NULL array as one NULL. Anywhere else it is `BC_E_HANDLE`. |
+| `bc_sub_begin` of `BC_SUB_UNNEST` | `unnest`: its `param` is no parameter but the id of an unnest relation (`arrays_design.md`, *How each form is planned*), its type `BC_T_TEXT_ARRAY`. The one row emitted is the array, and `bc_sub_end` makes its elements the relation's rows, none for NULL or no row, a second row `BC_E_CARDINALITY`. They are charged and live until reset. Reading the relation before, filling it twice, or another id or type is `BC_E_HANDLE`. |
 | `bc_row_set_tarr` | A row's array column; an element past a `varchar(n)[]`'s n is `BC_C_RANGE`. |
 | `bc_sub_arg_tarr`, `bc_sub_has_tarr` | A correlated subquery's argument, and membership of a set of arrays, by sort key. |
 
@@ -1427,7 +1429,7 @@ first in parameters of its own (`bc_sub_arg_*`): a correlated subquery,
 one run per outer row (`planner_design.md`, *Subqueries*):
 
 ```c
-enum bc_sub_kind { BC_SUB_VALUE = 0, BC_SUB_EXISTS = 1, BC_SUB_BOUNDS = 2, BC_SUB_SET = 3 };
+enum bc_sub_kind { BC_SUB_VALUE = 0, BC_SUB_EXISTS = 1, BC_SUB_BOUNDS = 2, BC_SUB_SET = 3, BC_SUB_UNNEST = 4 };
 void bc_sub_begin(bc_ctx *, uint32_t sub, int32_t kind, int32_t type, uint32_t param);  /* type: a bc_type */
 void bc_sub_elements(bc_ctx *);  /* text arrays, above */
 void bc_sub_end(bc_ctx *);
@@ -1446,7 +1448,7 @@ void bc_sub_arg_jsonb(bc_ctx *, uint32_t i, bc_jsonb);  /* as its text (revision
 | Function | What it does |
 |---|---|
 | `bc_sub_begin` | Starts subquery `sub`: until `bc_sub_end`, each row emitted is one column of `type`, folded as `kind` says, or, for `BC_SUB_EXISTS`, a row of any columns, counted. One at a time. Its parameters, from `param` on, must be ones the caller passed as NULL, so `bc_sub_end` never overwrites a value the caller gave; one that is not is `BC_E_HANDLE`, before the run starts. An id run before runs again: its set starts empty and what the last run's set was charged is released. |
-| `bc_sub_end` | Sets its parameters, which every `bc_param_*` reads from then on until reset. `BC_SUB_VALUE`: its row's value, NULL for none; a second row fails the plan with `BC_E_CARDINALITY`. `BC_SUB_EXISTS`: a BOOL, whether a row came. `BC_SUB_BOUNDS`: the largest non-NULL value, then the smallest (NULL for none), then NULL if a row was NULL else FALSE, then whether a row came. `BC_SUB_SET`: the last two. Then it releases what the run made, as the end of a loop's step does: the handles (views, keys, rows, cursors, probes) and copies made since `bc_sub_begin`, and the sorters, hash tables and aggregates opened since, with their charge; a handle of one is stale. A subquery that sorts, hashes or groups therefore holds one run's worth however often it runs. A loop outside the subquery that moved on inside it is `BC_E_HANDLE`. |
+| `bc_sub_end` | Sets its parameters, which every `bc_param_*` reads from then on until reset. `BC_SUB_VALUE`: its row's value, NULL for none; a second row fails the plan with `BC_E_CARDINALITY`. `BC_SUB_EXISTS`: a BOOL, whether a row came. `BC_SUB_BOUNDS`: the largest non-NULL value, then the smallest (NULL for none), then NULL if a row was NULL else FALSE, then whether a row came. `BC_SUB_SET`: the last two. `BC_SUB_UNNEST`: none, but the relation's rows. Then it releases what the run made, as the end of a loop's step does: the handles (views, keys, rows, cursors, probes) and copies made since `bc_sub_begin`, and the sorters, hash tables and aggregates opened since, with their charge; a handle of one is stale. A subquery that sorts, hashes or groups therefore holds one run's worth however often it runs. A loop outside the subquery that moved on inside it is `BC_E_HANDLE`. |
 | `bc_sub_has_*` | Whether a `BC_SUB_SET` subquery's non-NULL values hold the value, as PostgreSQL's `=` compares: bytes bytewise, a DOUBLE's -0.0 equal to 0.0 and NaN to NaN. The set is charged and lives until reset or until `sub` runs again; a `sub` not run is `BC_E_HANDLE`. |
 | `bc_sub_arg_*` | Sets parameter `i` to the value, for the subquery's next run to read with `bc_param_*`, until it is set again. `i` must be a parameter the caller passed as NULL: a value the caller gave is never overwritten, and another `i` is `BC_E_HANDLE`. Bytes are copied and charged; a jsonb is set as its text (`jsonb_out`'s), which `bc_param_jsonb` parses back (revision 26); the parameter is charged its current value only, so setting it again releases the old one. Each write of a parameter, by `bc_sub_arg_*` or by `bc_sub_end`, makes a `bc_param_bytes` view of its old value stale: reading it is `BC_E_HANDLE`, never a dangling read. |
 

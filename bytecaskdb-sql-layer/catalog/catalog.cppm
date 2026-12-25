@@ -467,6 +467,15 @@ struct Table {
   static constexpr std::uint32_t kSystemBase = kDerivedEnd;
   static constexpr std::uint32_t kSystemEnd = kSystemBase + 256;
   [[nodiscard]] static constexpr auto system(std::uint32_t id) -> bool { return id >= kSystemBase && id < kSystemEnd; }
+  // An unnest(array) of a statement's FROM (docs/arrays_design.md): a system
+  // relation no name finds, whose rows the statement fills from its array
+  // before it reads any. One id per unnest, the upper half WITH ORDINALITY.
+  static constexpr std::uint32_t kUnnestBase = kSystemBase + 128;
+  static constexpr std::uint32_t kMaxUnnests = (kSystemEnd - kUnnestBase) / 2;
+  [[nodiscard]] static constexpr auto unnest(std::uint32_t id) -> bool { return id >= kUnnestBase && id < kSystemEnd; }
+  [[nodiscard]] static constexpr auto unnest_id(std::uint32_t n, bool ordinality) -> std::uint32_t {
+    return kUnnestBase + n + (ordinality ? kMaxUnnests : 0);
+  }
 
   // The table whose rows this one reads: its own, or its source's.
   [[nodiscard]] auto storage_id() const -> std::uint32_t;
@@ -1230,6 +1239,9 @@ struct ParsedAcl {
 inline constexpr std::uint32_t kInformationSchemaTables = Table::kSystemBase;
 inline constexpr std::uint32_t kInformationSchemaColumns = Table::kSystemBase + 1;
 [[nodiscard]] auto system_tables() -> const std::map<std::uint32_t, Table>&;
+// The relations of Table::unnest's ids: unnest, a text, then ordinality, a
+// bigint, for one WITH ORDINALITY.
+[[nodiscard]] auto unnest_tables() -> const std::map<std::uint32_t, Table>&;
 [[nodiscard]] auto system_key_layout(std::uint32_t id) -> const KeyLayout*;
 // Encodes the index entry of row: kNsIndex, the index id, the parts, the
 // primary key. `prefix_len`, if given, receives the length of the index-part
@@ -3244,8 +3256,9 @@ auto Catalog::table(const QualifiedName& name) const -> const Table* {
 
 auto Catalog::table(std::uint32_t id) const -> const Table* {
   if (Table::system(id)) {
-    auto s = system_tables().find(id);
-    return s == system_tables().end() ? nullptr : &s->second;
+    const auto& tables = Table::unnest(id) ? unnest_tables() : system_tables();
+    auto s = tables.find(id);
+    return s == tables.end() ? nullptr : &s->second;
   }
   auto it = tables_.find(id);
   return it == tables_.end() ? nullptr : &it->second;
@@ -3306,14 +3319,34 @@ auto system_tables() -> const std::map<std::uint32_t, Table>& {
   return tables;
 }
 
+auto unnest_tables() -> const std::map<std::uint32_t, Table>& {
+  // Built once and kept for the process: the destructor at exit is harmless.
+#pragma clang diagnostic push
+#pragma clang diagnostic ignored "-Wexit-time-destructors"
+  static const auto tables = [] {
+    std::map<std::uint32_t, Table> out;
+    for (std::uint32_t n = 0; n < Table::kMaxUnnests; ++n) {
+      for (auto ordinality : {false, true}) {
+        std::vector<std::pair<std::string, SqlType>> cols{{"unnest", {SqlKind::Text}}};
+        if (ordinality) cols.emplace_back("ordinality", SqlType{SqlKind::BigInt});
+        auto id = Table::unnest_id(n, ordinality);
+        out.emplace(id, system_table(id, "unnest", std::move(cols)));
+      }
+    }
+    return out;
+  }();
+#pragma clang diagnostic pop
+  return tables;
+}
+
 auto system_key_layout(std::uint32_t id) -> const KeyLayout* {
   // Built once and kept for the process: the destructor at exit is harmless.
 #pragma clang diagnostic push
 #pragma clang diagnostic ignored "-Wexit-time-destructors"
   static const auto layouts = [] {
     std::map<std::uint32_t, KeyLayout> out;
-    for (const auto& [tid, t] : system_tables()) {
-      out.emplace(tid, KeyLayout{kNsRow, &t, nullptr, {key_part(*t.row_id())}, 0});
+    for (const auto* tables : {&system_tables(), &unnest_tables()}) {
+      for (const auto& [tid, t] : *tables) out.emplace(tid, KeyLayout{kNsRow, &t, nullptr, {key_part(*t.row_id())}, 0});
     }
     return out;
   }();
@@ -4075,6 +4108,7 @@ auto Catalog::next_version(const Ddl& ddl, const RowSource& rows, std::vector<Dd
     std::ranges::sort(v.depends_on);
     v.depends_on.erase(std::unique(v.depends_on.begin(), v.depends_on.end()), v.depends_on.end());
     for (auto dep : v.depends_on) {
+      if (Table::unnest(dep)) throw DdlRefused("unnest in a view is not supported yet", kFeatureNotSupported);
       if (Table::system(dep)) throw DdlRefused("a view of information_schema's views is not supported yet", kFeatureNotSupported);
       if (table(dep) == nullptr && view(dep) == nullptr) {
         throw DdlRefused("a relation view \"" + v.name + "\" reads does not exist", kUndefinedTable);

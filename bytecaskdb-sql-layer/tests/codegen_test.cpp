@@ -481,6 +481,28 @@ TEST_CASE("codegen: ANY of an array the same for every row is read once, before 
   CHECK(has(generate(f.cat(), "SELECT " + nested + " FROM w"), "bc_tarr_any(cx, BC_ANY_EQ, "));
 }
 
+TEST_CASE("codegen: unnest fills its relation before the plan, and joins a table by its key", "[sql][codegen][array]") {
+  sql_test::Fixture f;
+  f.ddl(CreateTableDdl{{kPublicSchema, "w"}, {{"s", bytecask::sql::SqlType{bytecask::sql::SqlKind::Text}, false, {}, {}}, sql_test::Fixture::col("k", PhysType::I64, false)}, {"s"}});
+  auto has = [](const GeneratedPlan& p, std::string_view s) { return p.source.find(s) != std::string::npos; };
+  using bytecask::sql::Table;
+  auto fill = [](std::uint32_t sub, std::uint32_t id) {
+    auto n = std::to_string(sub);
+    return "bc_sub_begin(cx, " + n + ", BC_SUB_UNNEST, BC_T_TEXT_ARRAY, " + std::to_string(id) + ");\n  sub" + n + "(cx);\n  bc_sub_end(cx);";
+  };
+  // A table of many rows is read by key, one lookup an element.
+  auto join = bytecask::sql::generate_plan(
+      bytecask::sql::bound::bind(bytecask::sql::ast::parse("SELECT w.k FROM w JOIN unnest($1::text[]) u (id) ON w.s = u.id"), f.cat()), f.cat(), "",
+      [](const Table&) { return std::optional<std::uint64_t>{100'000}; });
+  CHECK(has(join, fill(0, Table::unnest_id(0, false))));
+  CHECK(has(join, "bc_get("));
+  // One relation for each unnest, a subquery's filled before the subquery runs.
+  auto two = generate(f.cat(), "SELECT k FROM w, unnest($1::text[]) WITH ORDINALITY u WHERE s IN (SELECT unnest($2::text[]))");
+  CHECK(has(two, fill(0, Table::unnest_id(0, true))));
+  CHECK(has(two, fill(1, Table::unnest_id(1, false))));
+  CHECK(two.source.find("BC_SUB_UNNEST") < two.source.find("BC_SUB_SET"));
+}
+
 TEST_CASE("codegen: a correlated subquery runs at its conjunct, for the row in hand", "[sql][codegen]") {
   sql_test::Fixture f;
   f.ddl(CreateTableDdl{{kPublicSchema, "u"}, {sql_test::Fixture::col("k", PhysType::I64, false), sql_test::Fixture::col("v", PhysType::I64, true)},

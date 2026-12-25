@@ -882,8 +882,8 @@ auto is_constant(const ast::Expr& e) -> bool {
     case K::And:
     case K::Or:
     // random(lo, hi) draws anew at each evaluation: never folded.
-    // Nor is x op ANY (array): bound over its constants, as of any values.
-    case K::Func: return e.func != "random" && !is_array_any(e) && std::ranges::all_of(e.args, is_constant);
+    // unnest gives rows, not a value. Nor is x op ANY (array): bound over its constants, as of any values.
+    case K::Func: return e.func != "random" && e.func != "unnest" && !is_array_any(e) && std::ranges::all_of(e.args, is_constant);
     case K::Case:
       return (!e.lhs || is_constant(*e.lhs)) && (!e.rhs || is_constant(*e.rhs)) && std::ranges::all_of(e.args, is_constant);
     case K::Column:
@@ -3077,6 +3077,9 @@ auto select_param_count(const ast::Select& s) -> std::uint32_t {
   if (s.set) return std::max(select_param_count(s.set->left), select_param_count(s.set->right));
   std::uint32_t n = 0;
   for (const auto& e : s.targets) params_in(e, n);
+  for (const auto& item : s.from) {
+    if (item.unnest) params_in(*item.unnest, n);
+  }
   for (const auto& e : s.group_by) params_in(e, n);
   for (const auto& c : s.where) params_in(c, n);
   for (const auto& c : s.having) params_in(c, n);
@@ -3716,6 +3719,8 @@ public:
     for (const auto& item : q.from) {
       if (item.derived) {  // its columns are its aliases
         if (std::ranges::contains(item.column_aliases, e.column)) return false;
+      } else if (item.unnest) {
+        if (std::ranges::contains(item.unnest_columns(), e.column)) return false;
       } else if (const auto* t = cat_.table(lookup_name(item.table, cat_)); t != nullptr && t->column(e.column) != nullptr) {
         return false;
       }
@@ -4181,6 +4186,7 @@ public:
     }
     if (e.func == "array") return array_value(e, resolve);
     if (is_array_any(e)) return array_any(e, resolve);
+    if (e.func == "unnest") not_supported("unnest other than in FROM, or as an item of a SELECT without FROM,", e.pos);
     auto texty = [](SqlType t) { return holds_string(t); };
     auto exact = [](SqlType t) {
       return t.kind == SqlKind::SmallInt || t.kind == SqlKind::Integer || t.kind == SqlKind::BigInt || t.kind == SqlKind::Decimal;
@@ -6647,6 +6653,10 @@ public:
         rels.push_back(derived_relation(item, pos));
         continue;
       }
+      if (item.unnest) {
+        rels.push_back(unnest_relation(item, pos));
+        continue;
+      }
       auto seen = read;
       seen.insert(seen.end(), rels.begin(), rels.end());
       const auto* t = table(item.table, pos);
@@ -6662,6 +6672,58 @@ public:
       }
     }
     return rels;
+  }
+
+  // unnest(array) read as a relation (docs/arrays_design.md, *How each form
+  // is planned*): an instance of an unnest relation of its own, its columns
+  // named by the item, whose rows a subquery of the array gives before the
+  // plan reads any. So the array reads no column of the query.
+  auto unnest_relation(const ast::FromItem& item, std::int32_t pos) -> const Table* {
+    const auto& array = *item.unnest;
+    std::function<bool(const ast::Expr&)> reads_column = [&](const ast::Expr& e) {
+      return e.kind == ast::Expr::Kind::Column || (e.lhs && reads_column(*e.lhs)) || (e.rhs && reads_column(*e.rhs)) ||
+             std::ranges::any_of(e.args, reads_column);
+    };
+    if (reads_column(array)) not_supported("unnest of an array read from a column", item.pos);
+    constexpr auto kCasts = "You might need to add explicit type casts.";
+    if (untyped(array)) {
+      throw SqlError{"function unnest(unknown) is not unique", item.pos, kAmbiguousFunction}.with_notes(
+          "", std::string{"Could not choose a best candidate function. "} + kCasts);
+    }
+    if (item.column_aliases.size() > item.unnest_columns().size()) {
+      too_many_columns(item, item.unnest_columns().size(), pos);
+    }
+    auto joins = std::move(joins_);
+    auto scope = std::move(scope_);
+    ++depth_;
+    auto root = select(array_rows(array));
+    --depth_;
+    joins_ = std::move(joins);
+    scope_ = std::move(scope);
+    auto type = outputs_of(*root).at(0).expr.type;
+    if (type.kind != SqlKind::TextArray) {
+      throw SqlError{"function unnest(" + pg_type_name(type) + ") does not exist", item.pos, kUndefinedFunction}.with_notes(
+          "", std::string{"No function matches the given name and argument types. "} + kCasts);
+    }
+    if (unnests_ == Table::kMaxUnnests) not_supported("a statement of more than " + std::to_string(unnests_) + " unnests", pos);
+    auto id = Table::unnest_id(unnests_++, item.ordinality);
+    subqueries_.push_back({std::move(root), logical::Subquery::Kind::Unnest, type, id, {}, false});
+    resolved_.push_back(id);
+    auto copy = std::make_unique<Table>(*cat_.table(id));
+    copy->id = Table::kInstanceBase + bytecask::sql::narrow<std::uint32_t>(instances_.size());
+    copy->source = id;
+    copy->name = item.table.name;
+    const auto names = item.unnest_columns();
+    for (std::size_t i = 0; i < names.size(); ++i) copy->columns[i].name = names[i];
+    refuse_repeated_names(*copy, item, pos);
+    instances_.push_back(std::move(copy));
+    return instances_.back().get();
+  }
+
+  [[noreturn]] static void too_many_columns(const ast::FromItem& item, std::size_t available, std::int32_t pos) {
+    throw SqlError{"table \"" + item.name() + "\" has " + std::to_string(available) + " columns available but " +
+                       std::to_string(item.column_aliases.size()) + " columns specified",
+                   pos, kInvalidColumnReference};
   }
 
   // A grouped view read as a relation (ast::FromItem::derived): its query
@@ -6708,11 +6770,7 @@ public:
   // instance is the alias's own (FromItem::name differs from the table's).
   void rename_columns(const Table& read, const ast::FromItem& item, std::int32_t pos) {
     auto visible = static_cast<std::size_t>(std::ranges::count_if(read.columns, [](const Column& c) { return !c.hidden; }));
-    if (item.column_aliases.size() > visible) {
-      throw SqlError{"table \"" + item.name() + "\" has " + std::to_string(visible) + " columns available but " +
-                         std::to_string(item.column_aliases.size()) + " columns specified",
-                     pos, kInvalidColumnReference};
-    }
+    if (item.column_aliases.size() > visible) too_many_columns(item, visible, pos);
     auto owned = std::ranges::find_if(instances_, [&](const auto& i) { return i.get() == &read; });
     if (owned == instances_.end()) not_yet("renaming the columns of a table under its own name", pos);
     auto& copy = **owned;
@@ -6721,8 +6779,14 @@ public:
       if (c.hidden || next == item.column_aliases.end()) continue;
       c.name = *next++;
     }
-    if (std::ranges::any_of(copy.columns, [&](const Column& c) {
-          return !c.hidden && std::ranges::count_if(copy.columns, [&](const Column& d) { return !d.hidden && d.name == c.name; }) > 1;
+    refuse_repeated_names(copy, item, pos);
+  }
+
+  // Two columns of a FROM item under one name, which PostgreSQL takes as
+  // long as nothing names them: a column is found here by its name.
+  static void refuse_repeated_names(const Table& t, const ast::FromItem& item, std::int32_t pos) {
+    if (std::ranges::any_of(t.columns, [&](const Column& c) {
+          return !c.hidden && std::ranges::count_if(t.columns, [&](const Column& d) { return !d.hidden && d.name == c.name; }) > 1;
         })) {
       throw SqlError{"column name specified more than once in the alias of \"" + item.name() + "\"", pos, kDuplicateColumn};
     }
@@ -7102,6 +7166,7 @@ public:
     // Each relation's rows: a table's, or a derived relation's query.
     auto leaf = [&](const Table* t) {
       if (Table::derived(t->id)) return logical::node(logical::Derived{std::move(derived_.at(t->id - Table::kDerivedBase).plan), t});
+      if (s.for_update && Table::unnest(t->storage_id())) not_supported("FOR UPDATE of a query of unnest", s.pos);
       if (s.for_update && Table::system(t->id)) not_supported("FOR UPDATE of a view of information_schema", s.pos);
       // A relation an outer join NULL-extends reads no partial index: a row
       // the index lacks could still pair as NULL-extended.
@@ -8078,6 +8143,7 @@ private:
     std::uint32_t source{0};
   };
   std::vector<DerivedRelation> derived_;
+  std::uint32_t unnests_{0};  // the unnest relations taken, one per FROM item
   std::vector<std::uint32_t> resolved_;
   std::vector<ViewName> resolved_names_;
   std::vector<ParamUse> params_;
@@ -8283,7 +8349,7 @@ void stored_names(ast::Select& s, const View& v, const Catalog& cat) {
     return;
   }
   for (auto& item : s.from) {
-    if (!item.table.schema.empty()) continue;
+    if (!item.table.schema.empty() || item.unnest) continue;
     auto it = std::ranges::find(v.names, item.table.name, &ViewName::name);
     if (it == v.names.end()) {
       throw SqlError{"view " + v.name + " has no stored resolution for " + item.table.name, -1, kInternalError};
@@ -8308,7 +8374,9 @@ void path_names(ast::Select& s, const std::function<void(ast::ObjectName&)>& on_
     s.set = std::make_shared<const ast::SetOperation>(std::move(set));
     return;
   }
-  for (auto& item : s.from) on_path(item.table);
+  for (auto& item : s.from) {
+    if (!item.unnest) on_path(item.table);
+  }
   each_subquery(s, [&](std::shared_ptr<const ast::Select>& q) {
     auto copy = ast::clone(*q);
     path_names(copy, on_path);
@@ -8348,6 +8416,10 @@ auto input_column(const ast::Select& s, const std::string& name, const Catalog& 
   for (const auto& item : s.from) {
     if (item.derived) {
       if (std::ranges::contains(item.column_aliases, name)) return true;
+      continue;
+    }
+    if (item.unnest) {
+      if (std::ranges::contains(item.unnest_columns(), name)) return true;
       continue;
     }
     auto relation = lookup_name(item.table, cat);
@@ -8872,6 +8944,7 @@ private:
     }
     auto columns_of = [&](const ast::FromItem& item) -> std::vector<std::string> {
       if (item.derived) return item.column_aliases;
+      if (item.unnest) return item.unnest_columns();
       if (cat_.table(lookup_name(item.table, cat_)) == nullptr && cat_.view(lookup_name(item.table, cat_)) == nullptr) return {};
       return relation_columns(item.table);
     };
@@ -8908,7 +8981,7 @@ private:
   // A FROM item that names a view still to expand: not one already read
   // as a derived relation.
   [[nodiscard]] auto names_view(const ast::FromItem& item) const -> bool {
-    return item.derived == nullptr && cat_.view(lookup_name(item.table, cat_)) != nullptr;
+    return item.derived == nullptr && item.unnest == nullptr && cat_.view(lookup_name(item.table, cat_)) != nullptr;
   }
 
   [[nodiscard]] auto mentions(const ast::Select& s) const -> bool {
@@ -8991,6 +9064,9 @@ private:
     // Resolved against the views' columns, before they are merged away.
     if (auto resolved = group_names_resolved(s, cat_)) s.group_by = std::move(resolved->group_by);
     if (views == 0) return s;
+    if (std::ranges::any_of(s.from, [](const ast::FromItem& item) { return item.unnest != nullptr; })) {
+      not_supported("a view joined with unnest", s.from[0].pos);
+    }
     if (std::ranges::any_of(s.from, [](const ast::FromItem& item) { return !item.alias.empty(); })) {
       not_yet("a view in a query that names a table twice", s.from[0].pos);
     }
@@ -9387,7 +9463,10 @@ public:
 private:
   // The tables and views a statement names, in every FROM, subqueries' included.
   void names(const ast::Select& q) {
-    for (const auto& f : q.from) scope_.insert(lookup_name(f.table, cat_));
+    for (const auto& f : q.from) {
+      if (f.unnest) not_supported("unnest in a procedure", f.pos);
+      scope_.insert(lookup_name(f.table, cat_));
+    }
     for (const auto& e : q.targets) names(e);
     for (const auto& c : q.where) names(c);
     for (const auto& c : q.having) names(c);

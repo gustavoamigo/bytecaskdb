@@ -1,7 +1,7 @@
 /* SPDX-License-Identifier: MIT
    Copyright (c) 2026 Gustavo Amigo
 
-   bc_plan.h — the plan API of docs/plan_api_design.md (revision 29). A plan is
+   bc_plan.h — the plan API of docs/plan_api_design.md (revision 30). A plan is
    a function in a restricted subset of C that calls these functions and
    nothing else. Declarations are the document's, verbatim; bc_db, bc_catalog
    and bc_params are opaque here and built by the runtime
@@ -101,6 +101,9 @@ enum bc_sub_kind {
   BC_SUB_BOUNDS = 2,  /* param: the largest non-NULL value, param+1 the smallest (NULL for none);
                          param+2: NULL if a row was NULL, else FALSE; param+3: a BOOL, whether it emitted a row */
   BC_SUB_SET = 3,     /* the set of its non-NULL values; param and param+1 as BC_SUB_BOUNDS's +2 and +3 */
+  BC_SUB_UNNEST = 4,  /* param is no parameter but the relation, of the ids kept for unnest, whose rows are the
+                         elements of its one row's array, none for NULL; type is BC_T_TEXT_ARRAY. Until it has
+                         run, reading the relation is BC_E_HANDLE; it runs once an execution */
 };
 
 /* bc_tarr_any's operators. */
