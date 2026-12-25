@@ -163,6 +163,12 @@ PostgreSQL). This is stricter than PostgreSQL where a subquery's table is
 not in scope of the whole statement. Qualifying the column (`t.col`)
 resolves it.
 
+An `ORDER BY` that is one name reads it as PostgreSQL does, as a column the
+query returns first (a `*`'s and a set operation's included), so `FOR id, v
+IN SELECT * FROM t ORDER BY id` runs with variables of those names; a
+`GROUP BY` name no input column has, too. Any other name in either clause is
+a variable or a column as above.
+
 **A variable is its parameter's value as it is.** No conversion is built:
 a variable used as a `$n`, assigned a value, or given a column by `INTO`
 must have the same physical type and decimal scale as the other side, and
