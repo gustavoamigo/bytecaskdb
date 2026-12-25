@@ -4686,6 +4686,12 @@ TEST_CASE("embedded API: unnest reads the array each execution is given, and is 
   CHECK(refusal("SELECT * FROM unnest('{a}')").starts_with("42725 function unnest(unknown) is not unique"));
   CHECK(refusal("SELECT * FROM unnest(1)").starts_with("42883 function unnest(integer) does not exist"));
   CHECK(refusal("SELECT * FROM unnest('{a}'::text[]) u (a, b)").starts_with("42P10 table \"u\" has 1 columns available but 2 columns specified"));
+  // Two columns of one name, as for a table's alias.
+  CHECK(refusal("SELECT * FROM unnest('{a,b}'::text[]) WITH ORDINALITY AS ordinality").starts_with("42701 "));
+  CHECK(refusal("SELECT * FROM unnest('{a,b}'::text[]) WITH ORDINALITY u (x, x)").starts_with("42701 "));
+  // The name the select list's rewrite gives its item is no statement's.
+  CHECK(refusal("SELECT \"unnest()\", unnest('{a}'::text[])").starts_with("42703 "));
+  CHECK(refusal("SELECT unnest('{b,a}'::text[]) ORDER BY \"unnest()\"").starts_with("42703 "));
   std::string many = "SELECT 1";
   for (int k = 0; k <= 64; ++k) many += " UNION SELECT 1 FROM unnest('{a}'::text[])";
   CHECK(refusal(many).starts_with("0A000 "));
@@ -5125,6 +5131,36 @@ TEST_CASE("embedded API: a procedure variable's qualified type is refused at the
   (void)db->execute("CREATE SCHEMA s");
   CHECK(argument("s.int4") == std::pair<std::string, std::string>{"42704", "type s.int4 does not exist"});
   CHECK(argument("nosuch.int4").first == "3F000");
+}
+
+TEST_CASE("embedded API: unnest is filled again by a retry, and once for a cursor's every page", "[sql][api][array]") {
+  sql_test::TempDir dir{"api_unnest_again"};
+  auto db = Database::open(dir.path());
+  (void)db->execute("CREATE TABLE r (id TEXT PRIMARY KEY)");
+  const auto& insert = db->prepare("INSERT INTO r SELECT unnest($1::text[]) ON CONFLICT DO NOTHING");
+  // Another writer commits one of the rows before each of the first commits.
+  std::vector<std::string> racing{"b", "c"};
+  auto runs = 0;
+  auto inside = false;
+  db->before_commit_for_testing([&](bc_ctx*) {
+    if (inside) return;
+    ++runs;
+    if (racing.empty()) return;
+    inside = true;
+    (void)db->execute("INSERT INTO r VALUES ('" + racing.back() + "')");
+    racing.pop_back();
+    inside = false;
+  });
+  CHECK(db->execute(insert, {bytes("{a,b,c,d}")}).affected == 2);
+  CHECK(runs == 3);
+  db->before_commit_for_testing({});
+  CHECK(db->execute("SELECT count(*) FROM r").rows == Grid{{i(4)}});
+
+  auto txn = db->begin();
+  auto c = txn.open_cursor(db->prepare("SELECT n FROM unnest($1::text[]) WITH ORDINALITY u (id, n) ORDER BY n DESC"), {bytes("{x,y,z}")});
+  CHECK(c.fetch(1).rows == Grid{{i(3)}});
+  CHECK(c.fetch(1).rows == Grid{{i(2)}});
+  CHECK(c.fetch(5).rows == Grid{{i(1)}});
 }
 
 TEST_CASE("embedded API: a CALL that conflicts is run again from its arguments, as an autocommit statement is",

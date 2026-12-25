@@ -1093,3 +1093,275 @@
   teardown:
     - DROP VIEW v26
     - DROP TABLE r26
+
+- name: which of text[] and varchar[] an ARRAY, a CASE and a NULLIF are
+  features: [pg:text-array]
+  ordered: true
+  setup:
+    - CREATE TABLE r40 (k INTEGER PRIMARY KEY, t TEXT, c VARCHAR(3), a TEXT[], v VARCHAR(3)[], u VARCHAR[])
+    - INSERT INTO r40 VALUES (1, 't', 'v', '{a}', '{v}', '{u}')
+  steps:
+    - sql: SELECT k FROM r40 WHERE v = ARRAY['v'::varchar]
+      expected: [[1]]
+    - sql: SELECT k FROM r40 WHERE u = ARRAY['u'::character varying, NULL] OR v = ARRAY['v'::varchar, 'w']
+      expected: []
+    - sql: SELECT k FROM r40 WHERE v IN (ARRAY['v'::varchar], '{z}')
+      expected: [[1]]
+    - sql: SELECT k FROM r40 WHERE v = ARRAY[c, t]
+      expected: []
+    - sql: SELECT k FROM r40 WHERE v = ARRAY[t, c]
+      error: "42883"
+    - sql: SELECT ARRAY['a'::varchar] = ARRAY['a']
+      error: "42883"
+    - sql: SELECT k FROM r40 WHERE CASE WHEN k = 1 THEN a ELSE v END = v
+      expected: []
+    - sql: SELECT k FROM r40 WHERE CASE WHEN k = 1 THEN v ELSE a END = v
+      error: "42883"
+    - sql: SELECT k FROM r40 WHERE v = $1::text[]
+      params: ['{v}']
+      error: "42883"
+    - sql: SELECT k FROM r40 WHERE a = $1::varchar[]
+      params: ['{a}']
+      error: "42883"
+    - sql: UPDATE r40 SET v = $1::text[], a = $2::varchar[]
+      params: ['{w}', '{b}']
+      rowcount: 1
+    - sql: SELECT a, v FROM r40
+      expected: [["{b}", "{w}"]]
+    - sql: CREATE TABLE r41 AS SELECT nullif(v, '{q}') AS n, ARRAY[c] AS z, ARRAY[c, 'x'] AS y FROM r40
+      rowcount: 1
+    - sql: INSERT INTO r41 (n) VALUES ('{abcd}')
+      error: "22001"
+    - sql: INSERT INTO r41 (z) VALUES ('{abcd}')
+      error: "22001"
+    - sql: INSERT INTO r41 (y) VALUES ('{abcd}')
+      rowcount: 1
+  teardown:
+    - DROP TABLE r41
+    - DROP TABLE r40
+
+- name: a DEFAULT of an array cast, as pg_dump writes it
+  features: [pg:text-array]
+  ordered: true
+  setup:
+    - CREATE TABLE r42 (k INTEGER PRIMARY KEY, a TEXT[] NOT NULL DEFAULT '{}'::text[], v VARCHAR(3)[] DEFAULT '{ x ,y}'::character varying[], w VARCHAR(3)[] DEFAULT '{abcd}'::varchar(2)[])
+    - ALTER TABLE r42 ADD COLUMN d TEXT[] DEFAULT '{"q r"}'::text[]
+    - INSERT INTO r42 (k) VALUES (1)
+  steps:
+    - sql: SELECT * FROM r42
+      expected: [[1, "{}", "{x,y}", "{ab}", "{\"q r\"}"]]
+    - sql: CREATE TABLE r43 (k INTEGER, a TEXT[] DEFAULT '{x'::text[])
+      error: "22P02"
+    - sql: CREATE TABLE r43 (k INTEGER, a TEXT[] DEFAULT 'x'::text)
+      error: "42804"
+  teardown:
+    - DROP TABLE r42
+
+- name: a partial index over ANY of an array, as pg_dump writes IN
+  features: [pg:text-array]
+  ordered: true
+  setup:
+    - CREATE TABLE r44 (k INTEGER PRIMARY KEY, a TEXT, b TEXT)
+    - CREATE UNIQUE INDEX r44_b ON r44 (b) WHERE (a = ANY (ARRAY['x'::text, 'y'::text]))
+    - CREATE INDEX r44_n ON r44 (b) WHERE a <> ALL ('{x,z}') OR b IS NULL
+    - INSERT INTO r44 VALUES (1, 'x', 'one'), (2, 'z', 'one'), (3, NULL, 'one'), (4, 'y', 'two')
+  steps:
+    - sql: INSERT INTO r44 VALUES (5, 'y', 'one')
+      error: "23505"
+    - sql: UPDATE r44 SET a = 'y' WHERE k = 2
+      error: "23505"
+    - sql: INSERT INTO r44 VALUES (5, 'w', 'two')
+      rowcount: 1
+    - sql: SELECT k FROM r44 WHERE a = ANY (ARRAY['x'::text, 'y'::text]) AND b >= 'a' ORDER BY k
+      expected: [[1], [4]]
+    - sql: SELECT k FROM r44 WHERE (a <> ALL ('{x,z}') OR b IS NULL) AND b = 'two' ORDER BY k
+      expected: [[4], [5]]
+    - sql: CREATE INDEX r44_s ON r44 (b) WHERE a = ANY (SELECT a FROM r44)
+      error: "0A000"
+  teardown:
+    - DROP TABLE r44
+
+- name: array functions of a NAME, a scalar subquery and beside a jsonb
+  features: [pg:text-array]
+  ordered: true
+  setup:
+    - CREATE TABLE r50 (k INTEGER PRIMARY KEY, a TEXT[], n NAME, s TEXT, j JSONB)
+    - INSERT INTO r50 VALUES (1, '{a,b,nm}', 'nm', 'a.b', '{"a":{"b":[1,2]}}'), (2, '{}', NULL, 'a', '{"a":1}')
+  steps:
+    - sql: SELECT a || n, array_append(a, n), array_position(a, n), array_remove(a, n), array_replace(a, n, 'x') FROM r50 ORDER BY k
+      expected:
+        - ["{a,b,nm,nm}", "{a,b,nm,nm}", 3, "{a,b}", "{a,b,x}"]
+        - ["{NULL}", "{NULL}", null, "{}", "{}"]
+    - sql: SELECT array_to_string(a, n), string_to_array(s, n), string_to_array(n, 'm') FROM r50 ORDER BY k
+      expected: [[anmbnmnm, "{a.b}", "{n,\"\"}"], [null, "{a}", null]]
+    - sql: SELECT cardinality(array_append(a, current_user)) FROM r50 ORDER BY k
+      expected: [[4], [1]]
+    - sql: SELECT (SELECT a FROM r50 WHERE k = 1) @> '{a}', '{a}' <@ (SELECT x.a FROM r50 x WHERE x.k = 1), (SELECT a FROM r50 WHERE k = 2) || 'z'::text, '{q}' || (SELECT a FROM r50 WHERE k = 1)
+      expected: [[t, t, "{z}", "{q,a,b,nm}"]]
+    - sql: |-
+        SELECT j #>> string_to_array(s, '.'), j #> string_to_array($1, '.'), j #>> (array_remove(a, 'nm')), j #> coalesce(a, '{}') FROM r50 ORDER BY k
+      params: ['a.b']
+      expected: [["[1, 2]", "[1, 2]", "[1, 2]", null], [1, null, "{\"a\": 1}", "{\"a\": 1}"]]
+    - sql: |-
+        SELECT j #> (SELECT a FROM r50 WHERE k = 2), j #> CASE WHEN k = 1 THEN a ELSE '{a}' END FROM r50 ORDER BY k
+      expected: [["{\"a\": {\"b\": [1, 2]}}", null], ["{\"a\": 1}", 1]]
+    - sql: SELECT a && j FROM r50
+      error: "42883"
+    - sql: SELECT j && j FROM r50
+      error: "42883"
+    - sql: |-
+        SELECT s #> string_to_array(s, '.') FROM r50
+      error: "42883"
+  teardown:
+    - DROP TABLE r50
+
+- name: ORDER BY the name of a subscripted or cast column
+  features: [pg:text-array]
+  ordered: true
+  setup:
+    - CREATE TABLE r51 (k INTEGER PRIMARY KEY, a TEXT[], s TEXT)
+    - INSERT INTO r51 VALUES (1, '{b,z}', '10'), (2, '{a,b}', '9'), (3, '{a,a}', '2'), (4, '{c}', '1'), (5, '{b,a}', '30')
+    - CREATE VIEW v51 AS SELECT * FROM r51
+  steps:
+    - sql: SELECT a[2] FROM r51 ORDER BY a
+      expected: [[a], [a], [b], [z], [null]]
+    - sql: SELECT k, a[2] FROM v51 ORDER BY a DESC, k LIMIT 2
+      expected: [[4, null], [1, z]]
+    - sql: SELECT DISTINCT a[2] FROM r51 ORDER BY a
+      expected: [[a], [b], [z], [null]]
+    - sql: SELECT a[2], count(*) FROM r51 GROUP BY a[2] ORDER BY a
+      expected: [[a, 2], [b, 1], [z, 1], [null, 1]]
+    - sql: SELECT s::integer FROM r51 ORDER BY s
+      expected: [[1], [2], [9], [10], [30]]
+    - sql: SELECT s::integer::text, k FROM r51 ORDER BY s
+      expected: [[1, 4], [10, 1], [2, 3], [30, 5], [9, 2]]
+    - sql: SELECT a[2] FROM r51 ORDER BY r51.a
+      expected: [[a], [b], [a], [z], [null]]
+    - sql: SELECT a[1], a[2] FROM r51 ORDER BY a
+      error: "42702"
+  teardown:
+    - DROP VIEW v51
+    - DROP TABLE r51
+
+- name: a foreign key of an array references a UNIQUE array
+  features: [pg:text-array]
+  ordered: true
+  setup:
+    - CREATE TABLE r60 (id INTEGER PRIMARY KEY, a TEXT[] UNIQUE)
+    - CREATE TABLE r61 (id INTEGER PRIMARY KEY, a TEXT[] REFERENCES r60 (a) ON DELETE CASCADE)
+    - CREATE TABLE r62 (id INTEGER PRIMARY KEY, a TEXT[] REFERENCES r60 (a) ON DELETE CASCADE)
+    - CREATE INDEX r62_a ON r62 (a DESC)
+    - INSERT INTO r60 VALUES (1, '{a}'), (2, '{b}'), (3, '{a,NULL}'), (4, '{}'), (5, NULL), (6, '{"x y"}')
+  steps:
+    - sql: INSERT INTO r61 VALUES (1, '{a}'), (2, '{b}'), (3, '{b}'), (4, '{a,NULL}'), (5, NULL), (6, '{ }')
+      rowcount: 6
+    - sql: INSERT INTO r62 SELECT * FROM r61
+      rowcount: 6
+    - sql: INSERT INTO r61 VALUES (9, '{nosuch}')
+      error: "23503"
+    - sql: INSERT INTO r61 VALUES (9, '{NULL}')
+      error: "23503"
+    - sql: UPDATE r62 SET a = '{a,"NULL"}' WHERE id = 1
+      error: "23503"
+    - sql: UPDATE r62 SET a = '{"x y"}' WHERE id = 5
+      rowcount: 1
+    - sql: DELETE FROM r60 WHERE a = '{a}'
+      rowcount: 1
+    - sql: SELECT * FROM r61 ORDER BY id
+      expected: [[2, "{b}"], [3, "{b}"], [4, "{a,NULL}"], [5, null], [6, "{}"]]
+    - sql: SELECT * FROM r62 ORDER BY id
+      expected: [[2, "{b}"], [3, "{b}"], [4, "{a,NULL}"], [5, "{\"x y\"}"], [6, "{}"]]
+    - sql: DELETE FROM r60 WHERE id IN (3, 6)
+      rowcount: 2
+    - sql: SELECT * FROM r61 ORDER BY id
+      expected: [[2, "{b}"], [3, "{b}"], [5, null], [6, "{}"]]
+    - sql: SELECT * FROM r62 ORDER BY id
+      expected: [[2, "{b}"], [3, "{b}"], [6, "{}"]]
+    - sql: UPDATE r60 SET a = '{c}' WHERE id = 2
+      error: "23503"
+    - sql: UPDATE r60 SET a = '{c}' WHERE id = 5
+      rowcount: 1
+  teardown:
+    - DROP TABLE r62
+    - DROP TABLE r61
+    - DROP TABLE r60
+
+- name: a foreign key of an array references a primary key, alone and beside a column
+  features: [pg:text-array]
+  ordered: true
+  setup:
+    - CREATE TABLE r63 (a TEXT[] PRIMARY KEY)
+    - CREATE TABLE r64 (id INTEGER PRIMARY KEY, a TEXT[] REFERENCES r63)
+    - CREATE TABLE r65 (t INTEGER, a TEXT[], PRIMARY KEY (t, a))
+    - CREATE TABLE r66 (id INTEGER PRIMARY KEY, a TEXT[], t INTEGER, FOREIGN KEY (t, a) REFERENCES r65 ON DELETE CASCADE)
+    - CREATE TABLE r67 (id INTEGER PRIMARY KEY, a TEXT[], t INTEGER, FOREIGN KEY (a, t) REFERENCES r65 (a, t) ON DELETE RESTRICT)
+    - INSERT INTO r63 VALUES ('{a}'), ('{b,c}'), ('{d}')
+    - INSERT INTO r65 VALUES (1, '{a}'), (1, '{b}'), (2, '{a}'), (2, '{b}'), (3, '{q}')
+  steps:
+    - sql: INSERT INTO r64 VALUES (1, '{a}'), (2, '{b,c}')
+      rowcount: 2
+    - sql: INSERT INTO r64 VALUES (3, '{b}')
+      error: "23503"
+    - sql: DELETE FROM r63 WHERE a = '{d}'
+      rowcount: 1
+    - sql: DELETE FROM r63 WHERE a = '{a}'
+      error: "23503"
+    - sql: UPDATE r63 SET a = '{z}' WHERE a = '{b,c}'
+      error: "23503"
+    - sql: INSERT INTO r66 VALUES (1, '{a}', 1), (2, '{b}', 1), (3, '{a}', 2), (4, NULL, 9), (5, '{a}', 2)
+      rowcount: 5
+    - sql: INSERT INTO r66 VALUES (6, '{q}', 1)
+      error: "23503"
+    - sql: INSERT INTO r67 VALUES (1, '{q}', 3), (2, '{b}', 2)
+      rowcount: 2
+    - sql: DELETE FROM r65 WHERE t = 3
+      error: "23503"
+    - sql: DELETE FROM r65 WHERE t = 2 AND a = '{a}'
+      rowcount: 1
+    - sql: SELECT * FROM r66 ORDER BY id
+      expected: [[1, "{a}", 1], [2, "{b}", 1], [4, null, 9]]
+    - sql: SELECT * FROM r65 ORDER BY t, a
+      expected: [[1, "{a}"], [1, "{b}"], [2, "{b}"], [3, "{q}"]]
+  teardown:
+    - DROP TABLE r67
+    - DROP TABLE r66
+    - DROP TABLE r65
+    - DROP TABLE r64
+    - DROP TABLE r63
+
+- name: a foreign key between text[] and varchar[] is refused
+  features: [pg:text-array]
+  setup:
+    - CREATE TABLE r68 (a TEXT[] PRIMARY KEY, v VARCHAR(4)[] UNIQUE)
+  steps:
+    - sql: CREATE TABLE r69 (a VARCHAR(4)[] REFERENCES r68 (a))
+      error: "42804"
+    - sql: CREATE TABLE r69 (a TEXT[] REFERENCES r68 (v))
+      error: "42804"
+    - sql: CREATE TABLE r69 (a TEXT REFERENCES r68 (a))
+      error: "42804"
+  teardown:
+    - DROP TABLE r68
+
+- name: array_agg of a value that is NULL for every row
+  features: [pg:text-array]
+  ordered: true
+  setup:
+    - CREATE TABLE r70 (id INTEGER PRIMARY KEY, g INTEGER, s TEXT)
+    - INSERT INTO r70 VALUES (1, 1, 'a'), (2, 1, NULL), (3, 2, 'b')
+  steps:
+    - sql: SELECT array_agg($1::text) FROM r70
+      params: [null]
+      expected: [["{NULL,NULL,NULL}"]]
+    - sql: SELECT g, array_agg($1::text ORDER BY id), array_agg(DISTINCT $1::text) FROM r70 GROUP BY g ORDER BY g
+      params: [null]
+      expected: [[1, "{NULL,NULL}", "{NULL}"], [2, "{NULL}", "{NULL}"]]
+    - sql: SELECT array_agg(NULL::text), array_agg(NULL::varchar ORDER BY id), array_agg(upper(NULL::text)), array_agg(nullif('a'::text, 'a')) FROM r70
+      expected:
+        - ["{NULL,NULL,NULL}", "{NULL,NULL,NULL}", "{NULL,NULL,NULL}", "{NULL,NULL,NULL}"]
+    - sql: SELECT array_agg((SELECT s FROM r70 WHERE id = 99)), array_agg((SELECT s FROM r70 WHERE id = 2)), array_agg((SELECT s FROM r70 WHERE id = 3)) FROM r70
+      expected: [["{NULL,NULL,NULL}", "{NULL,NULL,NULL}", "{b,b,b}"]]
+    - sql: SELECT s, array_agg(('{x}'::text[])[2]) FROM r70 GROUP BY s ORDER BY s
+      expected: [[a, "{NULL}"], [b, "{NULL}"], [null, "{NULL}"]]
+  teardown:
+    - DROP TABLE r70

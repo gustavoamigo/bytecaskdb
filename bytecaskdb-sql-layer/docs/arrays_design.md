@@ -68,9 +68,14 @@ is 42883, and something other than an array on the right 42809, as in PG.
 `CHAR(n)` beside a `varchar[]`, which PG compares as `bpchar`, is 0A000.
 
 **Constructors and casts.** `ARRAY[e, …]` of text, varchar, unknown
-literals and parameters is `text[]` (`varchar[]` when every element is
-varchar); `ARRAY[]` alone is 42P18, `ARRAY[]::text[]` is `'{}'`; nested
-`ARRAY[ARRAY[…]]` is 0A000 (two dimensions). `'…'::text[]`, `$1::text[]`
+literals and parameters is an array of its first typed element's type, so
+`ARRAY[vc, tx]` is `varchar[]`, and `text[]` with none; elements all of one
+`VARCHAR(n)` keep n. `'a'::varchar` counts as varchar here, but a column
+declared `VARCHAR` with no length is a `text` one in the layer
+(`frontend_design.md`, *Known differences*), so `varchar_array = ARRAY[col]`
+over it is 42883; `ARRAY[col]::varchar[]` compares. `ARRAY[]` alone is
+42P18, `ARRAY[]::text[]` is `'{}'`; nested `ARRAY[ARRAY[…]]` (two
+dimensions) is 42601. `'…'::text[]`, `$1::text[]`
 and `CAST(… AS varchar(n)[])` read `array_in`'s text, as a column does;
 `ARRAY[1, 2]::text[]` casts each element, as PG does. `text[]` to `text`
 is `array_out`'s text. An array of longer elements assigned to a
@@ -100,6 +105,14 @@ arrays of one type: `text[]` with `varchar[]` is 42883. `||`,
 `array_remove` and `array_replace` mix the two, their result's elements
 the first typed argument's. An element of a `varchar(n)[]` is a
 `varchar(n)`. A subscript of another number type is cast to `integer`.
+
+Two limits to know. The type a client declares for `$n` is not used
+(`server_design.md`), so `a || $1` is always two arrays: with `$1` declared
+`text`, `x` is 22P02 and `{x}` appends `x`, where PostgreSQL appends the
+text itself; write `a || $1::text` or `array_append(a, $1)`. And reading
+an array's elements charges each of them to the statement's budget, so
+with the default 64 MB a function of an array of more than about 500,000
+elements is 54000, though one that long can be stored.
 
 Slices (`a[1:2]`), a second subscript, `array_position` with a start, a
 subscript of a jsonb, and a `CHAR(n)` or `NAME` element beside a
@@ -205,11 +218,13 @@ index holding an array. *Decisions for the owner*, Q2.
   which reads the elements and gives the three-valued result above.
 - **The operators and functions** are one logical expression,
   `ArrayFn`, with the function in `logical::Expr::Array`, and one call per
-  row each. The binder reduces the forms: `a <@ b` is `b @> a`, and
+  row each. A call parses each array's text, and `@>`, `<@` and `&&` sort
+  the searched side, on every row, a parameter's array too. The binder reduces the forms: `a <@ b` is `b @> a`, and
   `array_append`, `array_prepend`, `array_cat` and every `||` are the
   concatenation of two arrays, an element beside one an `ARRAY[e]`.
   `@>`, `<@` and `||` are an array's where an operand is written as an array
-  (`written_array`: a column, a cast, `ARRAY[…]`, a function giving one)
+  (`written_array`: a column, a cast, `ARRAY[…]`, a function giving one, a
+  scalar subquery of any of them)
   and none is a jsonb. A function of parameters and constants alone is
   row-independent, so `x = ANY(string_to_array($1, ','))` fills the set
   once and `unnest(string_to_array($1, ','))` works.
@@ -229,7 +244,7 @@ index holding an array. *Decisions for the owner*, Q2.
   a plan's first loop, not NULL-extended, and not sorted or grouped by text
   (#833, #834).
 - **`SELECT unnest(arr), …` without `FROM`** is rewritten by the parser to
-  `SELECT u, … FROM unnest(arr) u`, `u` a name no statement can write. The
+  `SELECT u, … FROM unnest(arr) u`, `u` a name no statement can write (it holds a NUL byte). The
   call may be cast. Two calls (PostgreSQL pads the shorter with NULLs), a
   call inside another expression, beside an aggregate or in a query with a
   `FROM` are 0A000.
@@ -257,7 +272,8 @@ A parameter in binary format of `_text` (1009) or `_varchar` (1015) is
 read as PG 17's `array_recv` reads it:
 dimensions (0 or 1; more is 0A000 until other dimensions are, as PG would
 accept them), the has-NULL flag (ignored, as PG does), the element OID
-(the array type's, else 42804, `binary data has array element type …`),
+(the array type's, else 42804, `binary data has array element type …`; an OID
+past PostgreSQL's built-in ones, which it lets through, is refused too),
 then per dimension the length and lower bound (a lower bound other than 1
 is 0A000), then each element's length and bytes, −1 for NULL. Each
 element passes `text_recv`'s UTF-8 check (22021). The value is then stored
