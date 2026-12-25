@@ -73,6 +73,7 @@ import collections
 import copy
 import dataclasses
 import decimal
+import itertools
 import math
 import os
 import random
@@ -3362,6 +3363,48 @@ def test_order_by_places_nulls_as_postgresql(dsn):
         # Only t0_ix1 leads with c1; its part is DESC.
         m.select("t0", ["c1"], [("c1", ">", "a")], [("c1", False)])
         m.check()
+    finally:
+        m.teardown()
+
+
+def test_each_value_is_a_constant_or_a_parameter_in_every_clause(dsn):
+    """Each value of a statement written as a constant and as a $n, in every
+    combination, the $n numbered as written and in reverse: whichever clause
+    names a $n, it is that parameter, never one of the constants."""
+    statements = [
+        ("SELECT k, k + {} FROM t0 WHERE s <> {} AND k < {} ORDER BY s = {} DESC, (k + {}) % 2, k", (5, "c", 4, "b", 1)),
+        ("SELECT g, count(*) FROM t0 WHERE s <> {} GROUP BY g HAVING count(*) > {} ORDER BY g", ("a", 0)),
+        ("SELECT t0.k, t1.k FROM t0 LEFT JOIN t1 ON t0.k = t1.k AND t1.s <> {} WHERE t0.s <> {} "
+         "ORDER BY t1.s = {} DESC NULLS LAST, t0.k", ("z", "b", "c")),
+        ("SELECT t0.k, t1.k FROM t0 FULL JOIN t1 ON t0.k = t1.k WHERE coalesce(t0.s, 'n') <> {} "
+         "ORDER BY coalesce(t1.s, 'n') = {} DESC, t0.k", ("b", "d")),
+        ("SELECT k FROM t0 WHERE k IN (SELECT k FROM t1 WHERE s <> {} ORDER BY s = {} DESC, k LIMIT 1) AND s <> {} "
+         "ORDER BY s = {} DESC, k", ("a", "c", "b", "c")),
+        ("SELECT k FROM t0 WHERE s <> {} ORDER BY (SELECT k FROM t1 WHERE s = {}), s = {} DESC, k", ("a", "c", "c")),
+        ("(SELECT k FROM t0 WHERE s <> {} ORDER BY s = {} DESC, k LIMIT 1) UNION ALL "
+         "(SELECT k FROM t1 WHERE s <> {} ORDER BY s = {} DESC, k LIMIT 1) ORDER BY 1", ("c", "b", "z", "d")),
+        ("INSERT INTO t2 SELECT k, s FROM t0 WHERE s <> {} ORDER BY s = {} DESC, k LIMIT 1 RETURNING k, s", ("c", "b")),
+    ]
+    m = fixed(dsn)
+    try:
+        m.both("CREATE TABLE t0 (k INTEGER PRIMARY KEY, s TEXT, g INTEGER)")
+        m.both("CREATE TABLE t1 (k INTEGER PRIMARY KEY, s TEXT)")
+        m.both("CREATE TABLE t2 (k INTEGER, s TEXT)")
+        m.both("INSERT INTO t0 VALUES (1, 'a', 1), (2, 'b', 1), (3, 'c', 2)")
+        m.both("INSERT INTO t1 VALUES (1, 'a'), (3, 'c'), (4, 'd')")
+        for sql, values in statements:
+            for as_parameter in itertools.product((False, True), repeat=len(values)):
+                count = sum(as_parameter)
+                for reverse in (False, True) if count > 1 else (False,):
+                    params, texts = [], []
+                    for value, parameter in zip(values, as_parameter):
+                        if parameter:
+                            params.append(value)
+                            texts.append(f"${count + 1 - len(params) if reverse else len(params)}")
+                        else:
+                            texts.append(str(value) if isinstance(value, int) else f"'{value}'")
+                    out = m.both(sql.format(*texts), params[::-1] if reverse else params)
+                    assert out.error is None, f"{sql.format(*texts)}: {out.error} ({out.detail})"
     finally:
         m.teardown()
 

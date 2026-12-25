@@ -82,3 +82,54 @@
       error: "22003"
   teardown:
     - DROP TABLE p_input
+
+- name: a parameter only ORDER BY names, beside constants
+  features: [pg:parameters]
+  ordered: true
+  setup:
+    - CREATE TABLE p_order (k INTEGER PRIMARY KEY, s TEXT)
+    - CREATE TABLE p_other (k INTEGER PRIMARY KEY, s TEXT)
+    - INSERT INTO p_order VALUES (1, 'a'), (2, 'b'), (3, 'c')
+    - INSERT INTO p_other VALUES (1, 'a'), (3, 'c'), (4, 'd')
+  steps:
+    - sql: SELECT k FROM p_order WHERE s <> 'c' ORDER BY s = $1 DESC, k
+      params: [a]
+      expected: [[1], [2]]
+    - sql: SELECT k FROM p_order WHERE s <> 'c' ORDER BY s = $1 DESC, k
+      params: [b]
+      expected: [[2], [1]]
+    - sql: SELECT k FROM p_order WHERE k < 3 ORDER BY s = $2 DESC, k + $1
+      params: [1, b]
+      expected: [[2], [1]]
+    - sql: SELECT k FROM p_order WHERE k > 1 AND s <> $1 ORDER BY s = $2 DESC, k
+      params: [z, c]
+      expected: [[3], [2]]
+    - sql: SELECT k FROM p_order WHERE k IN (SELECT k FROM p_other WHERE s <> 'c' ORDER BY s = $1 DESC, k LIMIT 1)
+      params: [a]
+      expected: [[1]]
+    - sql: SELECT k FROM p_order WHERE EXISTS (SELECT 1 FROM p_other WHERE s <> 'z' ORDER BY s = $1) ORDER BY k DESC
+      params: [a]
+      expected: [[3], [2], [1]]
+    - sql: SELECT a.k, b.k FROM p_order a LEFT JOIN p_other b ON a.k = b.k AND b.s <> 'z' ORDER BY b.s = $1 DESC NULLS LAST, a.k
+      params: [c]
+      expected: [[3, 3], [1, 1], [2, null]]
+    - sql: SELECT a.k, b.k FROM p_order a FULL JOIN p_other b ON a.k = b.k WHERE coalesce(a.s, 'n') <> 'z' ORDER BY coalesce(b.s, 'n') = $1 DESC, a.k
+      params: [d]
+      expected: [[null, 4], [1, 1], [2, null], [3, 3]]
+    - sql: (SELECT k FROM p_order WHERE s <> 'c' ORDER BY s = $1 DESC, k LIMIT 1) UNION ALL (SELECT k FROM p_other WHERE s <> 'z' ORDER BY s = $2 DESC, k LIMIT 1) ORDER BY 1
+      params: [b, d]
+      expected: [[2], [4]]
+    - sql: INSERT INTO p_other SELECT k + 10, s FROM p_order WHERE s <> 'c' ORDER BY s = $1 DESC, k LIMIT 1 RETURNING k, s
+      params: [b]
+      expected: [[12, b]]
+    - sql: CREATE TABLE p_made AS SELECT k FROM p_order WHERE s <> 'c' ORDER BY s = $1 DESC, k
+      params: [a]
+      rowcount: 2
+    - sql: SELECT k FROM p_made ORDER BY k
+      expected: [[1], [2]]
+    - sql: CREATE VIEW p_view AS SELECT k FROM p_order ORDER BY s = $1
+      error: "42P02"
+  teardown:
+    - DROP TABLE p_made
+    - DROP TABLE p_other
+    - DROP TABLE p_order
