@@ -52,6 +52,14 @@ struct ColumnRef {
   }
 };
 
+// A key of an aggregate's own ORDER BY, whose expression is among its args.
+struct KeyOrder {
+  bool desc{false};
+  bool nulls_first{false};
+
+  friend auto operator==(const KeyOrder&, const KeyOrder&) -> bool = default;
+};
+
 // A typed expression. Its SQL type is the binder's, by types_design.md's
 // rules: a comparison's is BOOLEAN, an aggregate's PostgreSQL's result type.
 // Truth and InSet are an uncorrelated subquery's (Subquery, below): a
@@ -71,7 +79,7 @@ struct ColumnRef {
 struct Expr {
   enum class Kind { Column, Param, Const, Add, Sub, Mul, Div, Compare, Aggregate, And, Or, Not, IsNull, Like, Truth, InSet, Case, Coalesce,
                     Concat, Substr, Random, Mod, Neg, Abs, TextFn, Extract, Cast, Jsonb, Array, ArrayAny, ArrayFn, GroupKey };
-  enum class Fn { Count, Sum, Min, Max, Avg };
+  enum class Fn { Count, Sum, Min, Max, Avg, ArrayAgg };
   // TextFn's function: PostgreSQL's of the same name, over UTF-8 text.
   enum class Text { Upper, Lower, CharLength, OctetLength, Btrim, Ltrim, Rtrim, Position };
   // Jsonb's function (docs/jsonb_design.md, stage 3): -> and ->> by key
@@ -106,8 +114,11 @@ struct Expr {
   Jsonb jsonb{Jsonb::Field};    // Jsonb
   Array array{Array::Contains};  // ArrayFn
   bool distinct{false};         // Aggregate: COUNT(DISTINCT arg)
+  std::vector<KeyOrder> order;  // Aggregate, ArrayAgg: the ORDER BY keys after its value in `args`, one each;
+                                // with `distinct`, the value itself, once at least
   bool fold{false};             // Like: ILIKE, ASCII letters matched in either case
-  std::vector<Expr> args;       // Add, Sub, Mul, Div, Compare: two; Aggregate: none (COUNT(*)) or its argument;
+  std::vector<Expr> args;       // Add, Sub, Mul, Div, Compare: two; Aggregate: none (COUNT(*)) or its argument, an
+                                // ArrayAgg's then its ORDER BY keys;
                                 // And, Or: two or more; Not: one; IsNull: its operand; Like: the text and the
                                 // pattern, any text values, and an ESCAPE parameter, which `constant` then is not; Truth: its parameter; InSet: its column;
                                 // Case: WHEN, THEN, WHEN, THEN … and an ELSE last if there is one (an odd count);
@@ -139,6 +150,10 @@ struct Expr {
 
   friend auto operator==(const Expr&, const Expr&) -> bool = default;
 };
+
+// Whether an aggregate's DISTINCT values are kept in a structure as rows are
+// read: an array_agg sorts and drops the repeated ones once it has them all.
+[[nodiscard]] auto keyed_distinct(const Expr& a) -> bool { return a.distinct && a.fn != Expr::Fn::ArrayAgg; }
 
 // An expression of `kind` and `type`, its operands to be set.
 [[nodiscard]] auto expr(Expr::Kind kind, SqlType type) -> Expr {

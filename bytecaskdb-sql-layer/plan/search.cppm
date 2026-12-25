@@ -535,11 +535,20 @@ auto least_past(std::uint64_t budget, std::uint64_t fixed, std::uint64_t per_ent
 
 // The fewest bytes a sort key part of `c` holds (plan_api_design.md, *Sort
 // keys*): its marker alone where it may be NULL, else the marker and the
-// least value, 8 bytes for an integer or a DOUBLE, 1 for a BOOLEAN, 2 for an
-// empty byte string.
+// least value, 8 bytes for an integer or a DOUBLE, 1 for a BOOLEAN, a jsonb or
+// an empty array, 2 for an empty byte string.
 auto least_part_bytes(PhysType t, bool may_be_null) -> std::uint64_t {
   if (may_be_null) return 1;
-  return 1 + (t == PhysType::Bool ? 1 : t == PhysType::Bytes ? 2 : 8);
+  switch (t) {
+    case PhysType::Bool:
+    case PhysType::Jsonb:
+    case PhysType::TextArray: return 2;
+    case PhysType::Bytes: return 3;
+    case PhysType::I64:
+    case PhysType::F64: return 9;
+    case PhysType::Num: throw std::logic_error{"search: a sort key part that is a NUMERIC"};
+  }
+  std::unreachable();
 }
 auto least_part_bytes(const ColumnRef& c, bool may_be_null) -> std::uint64_t { return least_part_bytes(c.type, may_be_null); }
 
@@ -2729,6 +2738,8 @@ private:
   // kSorterBytes where it sorts its groups; and per row, as if each started
   // a group of its own and gave each COUNT(DISTINCT) a new value:
   // - the group: its key, kGroupEntryBytes and kAggSlotBytes per slot;
+  // - per value held beside its slot (GroupLayout::beside), of which there is
+  //   one vector: kAggHeldBytes, and an array_agg's element kCollectedBytes;
   // - per held table: the row, kHashEntryBytes and the key, new to it;
   // - per COUNT(DISTINCT): the group's key and the value's part, as one key,
   //   kGroupEntryBytes and one slot;
@@ -2745,7 +2756,8 @@ private:
     key += exprs;  // an expression key may be NULL: its marker alone
     auto fixed = kAggBytes + l.slots + l.held.size() * kHashBytes + l.distinct.size() * (kAggBytes + 1) +
                  (sort != nullptr ? kSorterBytes : 0);
-    auto per = key + kGroupEntryBytes + l.slots * kAggSlotBytes;
+    if (l.beside > 0) fixed += kAllocBytes + sizeof(std::vector<Bytes>);
+    auto per = key + kGroupEntryBytes + l.slots * kAggSlotBytes + l.beside * kAggHeldBytes + l.collected * kCollectedBytes;
     for (auto t : l.held) per += least_row_bytes(q.rels[q.index_of(t)].table()) + kHashEntryBytes + key;
     // The group's key is one byte-string part of the value's key: at least
     // its marker and its bytes.
@@ -2913,7 +2925,7 @@ private:
     if (!std::ranges::all_of(columns, of_tables)) no_plan("a GROUP BY key that is not a column of its tables");
     for (const auto& a : aggs) {
       std::vector<ColumnRef> cols;
-      if (!a.args.empty()) logical::columns_of(a.args[0], cols);
+      logical::columns_of(a, cols);
       if (!std::ranges::all_of(cols, of_tables)) no_plan("an aggregate call that does not take an expression of columns of its tables");
     }
     const auto ordered = ordered_items(q, order_by);
@@ -2926,7 +2938,7 @@ private:
     for (const auto& k : keys) {
       if (!made_constant(q, k)) grouping.push_back(k);
     }
-    auto distinct = std::ranges::any_of(aggs, [](const Expr& a) { return a.distinct; });
+    auto distinct = std::ranges::any_of(aggs, logical::keyed_distinct);
     // A stream keeps its columns in locals, integers and booleans, read from
     // a row or a covering scan's entry. A COUNT(DISTINCT) keys each value
     // from its row; a structure's columns other than integers are read from
@@ -3008,9 +3020,7 @@ private:
         sorted.sort_by.clear();
         for (const auto& o : ordered) sorted.sort_by.push_back(*o.column());
         sorted.above = columns;
-        for (const auto& a : aggs) {
-          if (!a.args.empty()) logical::columns_of(a.args[0], sorted.above);
-        }
+        for (const auto& a : aggs) logical::columns_of(a, sorted.above);
         avoiding_ordered = without_hash(sorted, structured, sink_of(true, false), &rows_sort);
       }
     }

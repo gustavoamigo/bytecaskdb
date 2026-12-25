@@ -293,8 +293,11 @@ inline constexpr std::uint64_t kRowEntryBytes = 152;
 inline constexpr std::uint64_t kCursorEntryBytes = 424;
 inline constexpr std::uint64_t kGroupEntryBytes = 136;
 inline constexpr std::uint64_t kAggSlotBytes = 48;
-// Beside its bytes, each MIN or MAX of text an aggregate holds.
+// Beside its bytes, each MIN or MAX of text or of an array, and each
+// array_agg's elements, an aggregate holds.
 inline constexpr std::uint64_t kAggHeldBytes = 80;
+// The least an element of an array_agg is among them: its two lengths.
+inline constexpr std::uint64_t kCollectedBytes = 8;
 inline constexpr std::uint64_t kSortEntryBytes = 128;
 inline constexpr std::uint64_t kHashEntryBytes = 240;
 inline constexpr std::uint64_t kHashIterEntryBytes = 32;
@@ -610,6 +613,7 @@ auto plan_api_symbols() -> std::span<const ApiSymbol> {
       {"bc_key_f64", fn_addr(bc_key_f64)},
       {"bc_key_bool", fn_addr(bc_key_bool)},
       {"bc_key_bytes", fn_addr(bc_key_bytes)},
+      {"bc_key_tarr", fn_addr(bc_key_tarr)},
       {"bc_key_null", fn_addr(bc_key_null)},
       {"bc_key_param", fn_addr(bc_key_param)},
       {"bc_key_end", fn_addr(bc_key_end)},
@@ -638,6 +642,7 @@ auto plan_api_symbols() -> std::span<const ApiSymbol> {
       {"bc_key_part_f64", fn_addr(bc_key_part_f64)},
       {"bc_key_part_bool", fn_addr(bc_key_part_bool)},
       {"bc_key_part_bytes", fn_addr(bc_key_part_bytes)},
+      {"bc_key_part_tarr", fn_addr(bc_key_part_tarr)},
       {"bc_key_part_null", fn_addr(bc_key_part_null)},
       {"bc_sort_key_part_i64", fn_addr(bc_sort_key_part_i64)},
       {"bc_sort_key_part_f64", fn_addr(bc_sort_key_part_f64)},
@@ -686,6 +691,11 @@ auto plan_api_symbols() -> std::span<const ApiSymbol> {
       {"bc_agg_min_bytes", fn_addr(bc_agg_min_bytes)},
       {"bc_agg_max_bytes", fn_addr(bc_agg_max_bytes)},
       {"bc_agg_bytes", fn_addr(bc_agg_bytes)},
+      {"bc_agg_min_tarr", fn_addr(bc_agg_min_tarr)},
+      {"bc_agg_max_tarr", fn_addr(bc_agg_max_tarr)},
+      {"bc_agg_tarr", fn_addr(bc_agg_tarr)},
+      {"bc_agg_collect", fn_addr(bc_agg_collect)},
+      {"bc_agg_collected", fn_addr(bc_agg_collected)},
       {"bc_agg_count", fn_addr(bc_agg_count)},
       {"bc_agg_next", fn_addr(bc_agg_next)},
       {"bc_agg_clear", fn_addr(bc_agg_clear)},

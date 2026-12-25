@@ -1,7 +1,7 @@
 # Queries over text arrays
 
 Status: **approved by the owner on 2026-12-25, as recommended under
-*Decisions for the owner*; stages 1 to 4 built** (plan API revision 31). It
+*Decisions for the owner*; all five stages built** (plan API revision 32). It
 follows #945 (Mattermost plan phase 2f), which stores and returns
 `text[]` and `varchar(n)[]` columns and refuses everything else an array
 does (`types_design.md`, *Arrays*). This document covers what comes next:
@@ -130,8 +130,19 @@ and in a select list with no `FROM` (`SELECT unnest($1::text[])`, which
 `LATERAL`) is refused (0A000 naming `unnest`) until the function-scan leaf
 below exists.
 
-**Aggregates.** `array_agg(text)` and `MIN`/`MAX` of an array are in the
-last stage; `string_agg` exists already.
+**Aggregates.** `MIN` and `MAX` take an array and give the least or the
+greatest by the array order above, `varchar(n)[]`'s as `varchar[]`.
+`array_agg(x)` of a `text` or `varchar` value is the array of the group's
+values, NULLs included, and NULL over no rows. It takes `DISTINCT`, whose
+elements come in order with a NULL last, one NULL kept, and its own `ORDER
+BY` with `DESC` and `NULLS FIRST`, its keys any expressions but a `NUMERIC`
+without a precision, a `CHAR(n)` expression other than a column (0A000) and
+an untyped `$n` (42601); beside `DISTINCT` that
+may name the argument alone (42P10). Without either, the elements come in
+the order the plan reads the rows, which PostgreSQL leaves open too. An
+untyped literal is 42725. `array_agg` of another type, arrays included, and
+its `FILTER` are refused, and so is an `ORDER BY` inside any other
+aggregate. `string_agg` is not built.
 
 ## Storage and the plan's value
 
@@ -157,14 +168,14 @@ giving `TextArray` the new physical type changes nothing on disk. A
 The elements' bytes, in order, each tagged, then an end tag:
 
 ```
-end of array : 0x00
-element      : 0x01, its bytes, 0x00
-NULL element : 0x02
+end of array : 0x10
+element      : 0x20, its bytes, 0x00
+NULL element : 0x30
 ```
 
-- **Order.** `memcmp` order is `array_cmp`'s: the end tag (0x00) is below
-  every element, so a prefix sorts first; a NULL (0x02) is above every
-  element (0x01); within an element, its terminating 0x00 is below every
+- **Order.** `memcmp` order is `array_cmp`'s: the end tag (0x10) is below
+  every element, so a prefix sorts first; a NULL (0x30) is above every
+  element (0x20); within an element, its terminating 0x00 is below every
   continuation byte, so `a` < `ab`, and bytes compare as the `C` collation
   does. Byte equality is `array_eq`.
 - **Prefix-free.** An element holds no NUL byte (text refuses 0x00 on
@@ -172,6 +183,11 @@ NULL element : 0x02
   `BC_E_CORRUPT`), so its one 0x00 ends it and the end tag is unambiguous.
   The key concatenates with other parts and inverts for `DESC`, as every
   key part does (`types_design.md`, *Key encoding*).
+- **Room.** PG places an array of another lower bound or of more dimensions
+  just before or after the plain array of the same elements
+  (`[0:1]={a,b}` < `{a,b}` < `{{a,b}}` < `{a,b,""}`). A later build can
+  give such an array an end tag of its own, below 0x10 or between it and
+  0x20, and leave every key already stored as it is.
 - **Size.** At most twice the `array_out` text's length: an element's
   key is its bytes plus two, and its text is at least its bytes plus one
   separator or brace, two quotes for an empty element, four letters for a
@@ -183,9 +199,12 @@ NULL element : 0x02
 **As a stored key part** (primary key, `UNIQUE`, an index column), the
 part is the sort key under the usual nullable marker. It decodes back to
 the elements, so a covering read rebuilds `array_out`'s text from the key
-without the row. This is the one choice here that is costly to reverse:
+without the row (`KeyReader::read_text_array`). This is the one choice here that is costly to reverse:
 once a key is written in this encoding, changing it means rewriting every
-index holding an array. *Decisions for the owner*, Q2.
+index holding an array. *Decisions for the owner*, Q2. A table with such a
+key has a catalog record of a format of its own (`catalog_design.md`,
+*Serialization*), so a build that knows array columns but not array keys
+refuses the database.
 
 ## How each form is planned
 
@@ -239,6 +258,20 @@ index holding an array. *Decisions for the owner*, Q2.
   call may be cast. Two calls (PostgreSQL pads the shorter with NULLs), a
   call inside another expression, beside an aggregate or in a query with a
   `FROM` are 0A000.
+- **An array key part** is found, ranged over and read as any other:
+  `bc_key_tarr` writes it, `bc_key_part_tarr` reads it, and a parameter goes
+  in by `bc_key_param`. An array whose key is past the engine's key limit
+  (4,096 bytes by default, about 145 elements of 26 characters) is 54000 on
+  insert, and matches nothing in a join.
+- **`MIN` and `MAX`** hold the array's sort key in the group, so a row costs
+  one key and one `memcmp`, and decode it once, when the group is read.
+- **`array_agg`** is `logical::Fn::ArrayAgg`, its arguments the value and
+  then its `ORDER BY` keys. Each row hands the group its element and a sort
+  key of those keys (`bc_agg_collect`); the group is sorted by it when read
+  (`bc_agg_collected`), equal keys in the order read. `DISTINCT` makes the
+  value the key and keeps one element of each. A group's elements are held
+  in memory, in one buffer that at least doubles as it grows, its whole
+  capacity charged to the statement's budget (54000 past it).
 - **`unnest` of a column, lateral** is an inner loop per outer row, which
   derived relations can't be. jsonb's set-returning functions need the same
   physical leaf (`jsonb_design.md`, *jsonb set-returning functions*), so
@@ -303,8 +336,9 @@ not compared") is narrowed stage by stage.
   choice, a binary layout, makes long arrays cheaper and rewrites the
   stored format.
 - **Q2. Index key format: the array sort key above?** Recommended: yes.
-  It is the only encoding whose byte order is PG's array order and that
-  decodes back to the value. Costly to change once indexes hold it.
+  Its byte order is PG's array order and it decodes back to the value.
+  Costly to change once indexes hold it, so its tags leave room for arrays
+  of other bounds and dimensions (owner, 2026-12-25).
 - **Q3. `unnest` of a column (lateral) later, with jsonb's set-returning
   functions in one function-scan design?** Recommended: yes. `unnest($1)`
   of a parameter covers the driver patterns now.

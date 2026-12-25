@@ -1,7 +1,7 @@
 /* SPDX-License-Identifier: MIT
    Copyright (c) 2026 Gustavo Amigo
 
-   bc_plan.h — the plan API of docs/plan_api_design.md (revision 31). A plan is
+   bc_plan.h — the plan API of docs/plan_api_design.md (revision 32). A plan is
    a function in a restricted subset of C that calls these functions and
    nothing else. Declarations are the document's, verbatim; bc_db, bc_catalog
    and bc_params are opaque here and built by the runtime
@@ -182,8 +182,8 @@ typedef struct {
 /* BC_T_JSONB: a jsonb value, a bc_jsonb; a result or a jsonb column's, never a
    key's part. Read with bc_col_jsonb, set with bc_row_set_jsonb or
    bc_row_set_param, emitted as its text (jsonb_out's). */
-/* BC_T_TEXT_ARRAY: a text[] or varchar(n)[], a bc_tarr; never yet a table's
-   or an index's key part. Read with bc_col_tarr, set with bc_row_set_tarr or
+/* BC_T_TEXT_ARRAY: a text[] or varchar(n)[], a bc_tarr; a key's part is
+   its array sort key (bc_key_tarr). Read with bc_col_tarr, set with bc_row_set_tarr or
    bc_row_set_param, emitted as its array_out text. */
 enum bc_type { BC_T_I64 = 1, BC_T_F64 = 2, BC_T_BOOL = 3, BC_T_BYTES = 4, BC_T_NUM = 5, BC_T_JSONB = 6, BC_T_TEXT_ARRAY = 7 };
 
@@ -663,6 +663,7 @@ void     bc_key_i64(bc_ctx *, bc_key, int64_t);
 void     bc_key_f64(bc_ctx *, bc_key, double);
 void     bc_key_bool(bc_ctx *, bc_key, bool);
 void     bc_key_bytes(bc_ctx *, bc_key, bc_view);
+void     bc_key_tarr(bc_ctx *, bc_key, bc_tarr);      /* the array's sort key */
 void     bc_key_null(bc_ctx *, bc_key);
 void     bc_key_param(bc_ctx *, bc_key, uint32_t i);  /* parameter i as the next part, NULL included; an integer
                                                        past the part's width is BC_E_LIMIT, as in bc_key_end */
@@ -733,6 +734,7 @@ int64_t   bc_key_part_i64(bc_ctx *, uint32_t table_or_index, bc_view key, uint32
 double    bc_key_part_f64(bc_ctx *, uint32_t table_or_index, bc_view key, uint32_t part);  /* always BC_E_HANDLE: a DOUBLE part is canonicalised; read the row */
 bool      bc_key_part_bool(bc_ctx *, uint32_t table_or_index, bc_view key, uint32_t part);
 bc_view   bc_key_part_bytes(bc_ctx *, uint32_t table_or_index, bc_view key, uint32_t part);
+bc_tarr   bc_key_part_tarr(bc_ctx *, uint32_t table_or_index, bc_view key, uint32_t part);
 bool      bc_key_part_null(bc_ctx *, uint32_t table_or_index, bc_view key, uint32_t part);
 
 int64_t   bc_count_range(bc_ctx *, uint32_t table_or_index, bc_view lo, bc_view hi, int64_t limit);
@@ -824,11 +826,19 @@ void      bc_agg_min_f64(bc_ctx *, bc_group, uint32_t slot, double);
 void      bc_agg_max_f64(bc_ctx *, bc_group, uint32_t slot, double);
 void      bc_agg_min_bytes(bc_ctx *, bc_group, uint32_t slot, bc_view);  /* bytewise; the value copied and charged */
 void      bc_agg_max_bytes(bc_ctx *, bc_group, uint32_t slot, bc_view);
+void      bc_agg_min_tarr(bc_ctx *, bc_group, uint32_t slot, bc_tarr);   /* in bc_tarr_cmp's order */
+void      bc_agg_max_tarr(bc_ctx *, bc_group, uint32_t slot, bc_tarr);
+void      bc_agg_collect(bc_ctx *, bc_group, uint32_t slot, bool null, bc_view v, bc_view key);  /* array_agg: an element,
+                                                                NULL where `null`, placed by `key` (a sort key, or empty)
+                                                                after those of an equal key; copied and charged */
 void      bc_agg_count(bc_ctx *, bc_group, uint32_t slot);
 bool      bc_agg_next(bc_ctx *, bc_agg, bc_view *group_key, bc_group *g);
 int64_t   bc_agg_i64(bc_ctx *, bc_group, uint32_t slot);
 double    bc_agg_f64(bc_ctx *, bc_group, uint32_t slot);
 bc_view   bc_agg_bytes(bc_ctx *, bc_group, uint32_t slot);  /* a copy that lives until the step ends */
+bc_tarr   bc_agg_tarr(bc_ctx *, bc_group, uint32_t slot);   /* a bc_agg_min_tarr or bc_agg_max_tarr slot's; lives as bc_agg_bytes' */
+bc_tarr   bc_agg_collected(bc_ctx *, bc_group, uint32_t slot, bool distinct);  /* a bc_agg_collect slot's elements as an
+                                                                array, distinct: one per key; lives as bc_agg_bytes' */
 bool      bc_agg_null(bc_ctx *, bc_group, uint32_t slot);   /* no value folded in: SUM, MIN, MAX, AVG are NULL */
 
 /* Writes: rows, with every index entry the runtime derives from them. `partial_in` and its kin give

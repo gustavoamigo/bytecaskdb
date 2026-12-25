@@ -5,7 +5,8 @@
 // bc_param_tarr, bc_col_tarr, bc_row_set_tarr, bc_tarr_in, bc_tarr_text,
 // bc_tarr_build, bc_tarr_cmp and bc_emit_tarr; of 29, bc_tarr_any and
 // bc_sub_elements; of 30, BC_SUB_UNNEST; of 31, the array functions, from
-// bc_tarr_concat to bc_tarr_split. A call given a handle of another
+// bc_tarr_concat to bc_tarr_split; of 32, the array key parts and the
+// aggregates that give an array. A call given a handle of another
 // form is BC_E_HANDLE, a handle dies with its row's step, a damaged
 // stored value is BC_E_CORRUPT where it is read, and a budget sweep
 // gives 54000 or the whole result.
@@ -39,6 +40,8 @@ namespace {
 
 // at (k BIGINT PRIMARY KEY, a TEXT[], v VARCHAR(2)[]): its id, set by make_at.
 std::uint32_t g_at = 0;
+// Its index at_a (a DESC, k), set by make_at.
+std::uint32_t g_at_a = 0;
 constexpr std::uint32_t kKCol = 0, kACol = 1, kVCol = 2;
 constexpr std::uint32_t kUnnest = bytecask::sql::Table::unnest_id(0, true);
 constexpr std::array<PhysType, 1> kArrayRow{PhysType::TextArray};
@@ -51,7 +54,10 @@ void make_at(Fixture& f) {
                                       {col("k", {SqlKind::BigInt}, false), col("a", {SqlKind::TextArray}, true),
                                        col("v", {SqlKind::TextArray, 2}, true)},
                                       {"k"}});
-  g_at = f.cat().table({kPublicSchema, "at"})->id;
+  f.ddl(bytecask::sql::CreateIndexDdl{"at_a", {kPublicSchema, "at"}, {{"a", true}, {"k"}}});
+  const auto* t = f.cat().table({kPublicSchema, "at"});
+  g_at = t->id;
+  g_at_a = t->indexes.at(0).id;
 }
 
 auto run(Fixture& f, bc_plan_fn plan, std::vector<bc_value> p, std::span<const PhysType> result = {}, bc_budget budget = {})
@@ -77,6 +83,14 @@ void insert_at(bc_ctx* cx) {
   bc_row_set_param(cx, r, kKCol, 0);
   bc_row_set_param(cx, r, kACol, 1);
   bc_row_set_tarr(cx, r, kVCol, bc_param_tarr(cx, 1));
+  bc_insert(cx, g_at, bc_row_end(cx, r), 0);
+}
+
+// INSERT INTO at (k, a) VALUES ($1, $2).
+void insert_a(bc_ctx* cx) {
+  bc_row r = bc_row_begin(cx, g_at);
+  bc_row_set_param(cx, r, kKCol, 0);
+  bc_row_set_param(cx, r, kACol, 1);
   bc_insert(cx, g_at, bc_row_end(cx, r), 0);
 }
 
@@ -254,6 +268,87 @@ void unnest_two_arrays(bc_ctx* cx) {
   bc_sub_begin(cx, 0, BC_SUB_UNNEST, BC_T_TEXT_ARRAY, kUnnest);
   emit(cx, bc_param_tarr(cx, 0));
   emit(cx, bc_param_tarr(cx, 0));
+}
+
+// SELECT a FROM at WHERE a = $1 from at_a's entries, the key built from the
+// value; then the count under bc_key_param's key.
+void index_lookup(bc_ctx* cx) {
+  bc_key k = bc_key_begin(cx, g_at_a);
+  if (bc_param_null(cx, 0)) bc_key_null(cx, k);
+  else bc_key_tarr(cx, k, bc_param_tarr(cx, 0));
+  bc_view lo = bc_key_end(cx, k);
+  bc_cursor c = bc_scan_open(cx, g_at_a, lo, bc_key_successor(cx, lo), BC_SCAN_FORWARD);
+  while (bc_scan_next(cx, c)) {
+    bc_view key = bc_scan_key(cx, c);
+    bc_emit_begin(cx);
+    if (bc_key_part_null(cx, g_at_a, key, 0)) bc_emit_null(cx);
+    else bc_emit_tarr(cx, bc_key_part_tarr(cx, g_at_a, key, 0));
+    bc_emit_i64(cx, bc_key_part_i64(cx, g_at_a, key, 1));
+    bc_emit_end(cx);
+    bc_emit_begin(cx);
+    bc_emit_key_part(cx, g_at_a, key, 0);
+    bc_key p = bc_key_begin(cx, g_at_a);
+    bc_key_param(cx, p, 0);
+    lo = bc_key_end(cx, p);
+    bc_emit_i64(cx, bc_count_range(cx, g_at_a, lo, bc_key_successor(cx, lo), INT64_MAX));
+    bc_emit_end(cx);
+  }
+}
+// An array key part given bytes, and an integer part given an array.
+void bytes_as_key(bc_ctx* cx) { bc_key_bytes(cx, bc_key_begin(cx, g_at_a), bc_param_bytes(cx, 0)); }
+void array_as_int_key(bc_ctx* cx) { bc_key_tarr(cx, bc_key_begin(cx, g_at), bc_param_tarr(cx, 0)); }
+
+// MIN and MAX of at.a, and its v's first elements collected: as given, by k
+// descending, and the distinct ones by their value; then again after a clear.
+void aggregates(bc_ctx* cx) {
+  bc_agg a = bc_agg_open(cx, 5);
+  for (int round = 0; round < 2; ++round) {
+    bc_group g = bc_agg_group(cx, a, bc_empty(cx));
+    bc_cursor c = bc_scan_open(cx, g_at, bc_empty(cx), bc_empty(cx), BC_SCAN_FORWARD);
+    while (bc_scan_next(cx, c)) {
+      bc_view row = bc_scan_row(cx, c);
+      bc_view e = bc_empty(cx);
+      bool null = bc_col_null(cx, row, kACol);
+      if (!null) {
+        bc_tarr v = bc_col_tarr(cx, row, kACol);
+        bc_agg_min_tarr(cx, g, 0, v);
+        bc_agg_max_tarr(cx, g, 1, v);
+        null = !bc_tarr_element(cx, v, 1, &e);
+      }
+      bc_sort_key by_k = bc_sort_key_begin(cx);
+      bc_sort_key_col(cx, by_k, row, kKCol, BC_SORT_DESC, BC_SORT_NULLS_LAST);
+      bc_sort_key by_e = bc_sort_key_begin(cx);
+      if (null) bc_sort_key_null(cx, by_e, BC_SORT_ASC, BC_SORT_NULLS_LAST);
+      else bc_sort_key_bytes(cx, by_e, e, BC_SORT_ASC, BC_SORT_NULLS_LAST);
+      bc_agg_collect(cx, g, 2, null, e, bc_empty(cx));
+      bc_agg_collect(cx, g, 3, null, e, bc_sort_key_end(cx, by_k));
+      bc_agg_collect(cx, g, 4, null, e, bc_sort_key_end(cx, by_e));
+    }
+    if (round == 0) bc_agg_clear(cx, a);
+  }
+  bc_group g = bc_agg_group(cx, a, bc_empty(cx));
+  emit(cx, bc_agg_tarr(cx, g, 0));
+  emit(cx, bc_agg_tarr(cx, g, 1));
+  emit(cx, bc_agg_collected(cx, g, 2, false));
+  emit(cx, bc_agg_collected(cx, g, 3, false));
+  emit(cx, bc_agg_collected(cx, g, 4, true));
+}
+// A collected slot read as an array's, an array's as collected, and an
+// array's slot given bytes.
+void collected_as_array(bc_ctx* cx) {
+  bc_group g = bc_agg_group(cx, bc_agg_open(cx, 1), bc_empty(cx));
+  bc_agg_collect(cx, g, 0, true, bc_empty(cx), bc_empty(cx));
+  bc_agg_tarr(cx, g, 0);
+}
+void array_as_collected(bc_ctx* cx) {
+  bc_group g = bc_agg_group(cx, bc_agg_open(cx, 1), bc_empty(cx));
+  bc_agg_min_tarr(cx, g, 0, bc_param_tarr(cx, 0));
+  bc_agg_collected(cx, g, 0, false);
+}
+void bytes_into_array_slot(bc_ctx* cx) {
+  bc_group g = bc_agg_group(cx, bc_agg_open(cx, 1), bc_empty(cx));
+  bc_agg_min_tarr(cx, g, 0, bc_param_tarr(cx, 0));
+  bc_agg_min_bytes(cx, g, 0, bc_param_bytes(cx, 0));
 }
 
 // The order of a stored a and '{a}'.
@@ -502,6 +597,40 @@ TEST_CASE("plan API text arrays: the array functions, NULL elements and operands
   CHECK(parts("NULL", bytes(","), bc_value{}) == "{\"NULL\"}");
 }
 
+TEST_CASE("plan API text arrays: an array keys an index, and reads back from its entry", "[sql][algebra][array]") {
+  Fixture f;
+  make_at(f);
+  const std::vector<bc_value> arrays{bytes("{a}"), bytes("{a,NULL}"), bytes("{\"a b\",\"q\\\"\"}"), bytes("{}"), bc_value{}, bytes("{a}")};
+  for (std::size_t i = 0; i < arrays.size(); ++i) {
+    REQUIRE(run(f, insert_a, {static_cast<std::int64_t>(i), arrays[i]}) == BC_COMMITTED);
+  }
+  constexpr std::array<PhysType, 2> kRow{PhysType::TextArray, PhysType::I64};
+  for (std::size_t i = 0; i < arrays.size(); ++i) {
+    INFO(i);
+    const auto same = std::ranges::count(arrays, arrays[i]);
+    REQUIRE(run(f, index_lookup, {arrays[i]}, kRow) == BC_COMMITTED);
+    const auto rows = f.results(kRow);
+    REQUIRE(std::ssize(rows) == 2 * same);
+    for (std::size_t r = 0; r < rows.size(); ++r) {
+      CHECK(rows[r][0] == arrays[i]);
+      if (r % 2 == 1) CHECK(rows[r][1] == bc_value{std::int64_t{same}});
+    }
+  }
+}
+
+TEST_CASE("plan API text arrays: MIN, MAX and the arrays collected of a group, after a clear too", "[sql][algebra][array]") {
+  Fixture f;
+  make_at(f);
+  const std::vector<bc_value> arrays{bytes("{b,x}"), bytes("{a}"), bc_value{}, bytes("{b}"), bytes("{NULL}"), bytes("{\"\"}")};
+  for (std::size_t i = 0; i < arrays.size(); ++i) {
+    REQUIRE(run(f, insert_a, {static_cast<std::int64_t>(i), arrays[i]}) == BC_COMMITTED);
+  }
+  REQUIRE(run(f, aggregates, {}, kArrayRow) == BC_COMMITTED);
+  std::vector<std::string> got;
+  for (const auto& row : f.results(kArrayRow)) got.push_back(text(row[0]));
+  CHECK(got == std::vector<std::string>{"{\"\"}", "{NULL}", "{b,a,NULL,b,NULL,\"\"}", "{\"\",NULL,b,NULL,a,b}", "{\"\",a,b,NULL}"});
+}
+
 TEST_CASE("plan API text arrays: a handle of another form, or past its row's step, is BC_E_HANDLE", "[sql][algebra][array]") {
   Fixture f;
   make_at(f);
@@ -513,7 +642,10 @@ TEST_CASE("plan API text arrays: a handle of another form, or past its row's ste
     std::span<const PhysType> result;
   };
   for (const auto& c : {Case{array_as_bytes, {bytes("{a}")}, kBytesRow}, Case{bytes_as_array, {bytes("{a}")}, kArrayRow},
-                        Case{column_as_bytes, {}, {}}, Case{bytes_into_column, {bytes("{a}")}, {}}, Case{past_its_step, {}, kArrayRow}}) {
+                        Case{column_as_bytes, {}, {}}, Case{bytes_into_column, {bytes("{a}")}, {}}, Case{past_its_step, {}, kArrayRow},
+                        Case{bytes_as_key, {bytes("{a}")}, {}}, Case{array_as_int_key, {bytes("{a}")}, {}},
+                        Case{collected_as_array, {}, {}}, Case{array_as_collected, {bytes("{a}")}, {}},
+                        Case{bytes_into_array_slot, {bytes("{a}")}, {}}}) {
     CHECK(run(f, c.plan, c.params, c.result) == BC_FAILED);
     CHECK(bc_error(f.cx) == BC_E_HANDLE);
   }
@@ -546,7 +678,8 @@ TEST_CASE("plan API text arrays: a budget sweep gives 54000 or the whole result"
   for (int i = 0; i < 200; ++i) big += (i == 0 ? "\"" : ",\"") + std::string(40, ' ') + "\"";
   big += "}";
   constexpr std::array<PhysType, 2> kUnnestRow{PhysType::Bytes, PhysType::I64};
-  for (auto* plan : {param_cut, param_text, build, compare, any_all_ops, set_of_elements, unnest, array_functions, array_tests, join, split}) {
+  for (auto k : {1, 2, 3}) REQUIRE(run(f, insert_a, {std::int64_t{k}, bytes(k == 2 ? "{b}" : "{\"" + std::string(400, 'a') + "\"}")}) == BC_COMMITTED);
+  for (auto* plan : {param_cut, param_text, build, compare, any_all_ops, set_of_elements, unnest, array_functions, array_tests, join, split, aggregates}) {
     auto limits = 0;
     std::span<const PhysType> result = plan == param_text || plan == join ? std::span<const PhysType>{kBytesRow}
                                        : plan == unnest ? std::span<const PhysType>{kUnnestRow}

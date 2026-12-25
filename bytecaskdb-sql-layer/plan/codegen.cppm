@@ -474,12 +474,12 @@ auto key(Writer& w, std::uint32_t object, const std::vector<KeySrc>& parts, bool
       w.line("bc_key_" + key_suffix(p.type) + "(cx, " + k + ", " + p.value + ");");
     }
   }
-  // Only a string read from a row can be past every key: the search keys
+  // Only a string or an array read from a row can be past every key: the search keys
   // a join only by a column whose part holds every value of the other
   // (keyable, types_design.md, *Key encoding*), and a parameter or $n ± k
   // is checked against the column's type before the plan runs.
-  auto long_value =
-      std::ranges::any_of(parts, [](const KeySrc& p) { return !p.value.empty() && p.type == PhysType::Bytes; });
+  auto long_value = std::ranges::any_of(
+      parts, [](const KeySrc& p) { return !p.value.empty() && (p.type == PhysType::Bytes || p.type == PhysType::TextArray); });
   if (miss_if_long && long_value) w.line("if (!bc_key_fits(cx, " + k + ")) continue;");
   if (fits != nullptr && long_value) *fits = "bc_key_fits(cx, " + k + ")";
   return "bc_key_end(cx, " + k + ")";
@@ -2695,7 +2695,8 @@ private:
       case Expr::Fn::Sum: w_.line("int64_t sum = 0;"); break;
       case Expr::Fn::Min:
       case Expr::Fn::Max:
-      case Expr::Fn::Avg: break;  // a GroupAggregate's
+      case Expr::Fn::Avg:
+      case Expr::Fn::ArrayAgg: break;  // a GroupAggregate's
     }
     if (a.fn != Expr::Fn::Count) w_.line("bool seen = false;");
   }
@@ -2754,7 +2755,8 @@ private:
         return;
       case Expr::Fn::Min:
       case Expr::Fn::Max:
-      case Expr::Fn::Avg: return;  // a GroupAggregate's
+      case Expr::Fn::Avg:
+      case Expr::Fn::ArrayAgg: return;  // a GroupAggregate's
     }
   }
 
@@ -2900,16 +2902,13 @@ private:
     }
     auto j = agg_index(g, e);
     auto count = e.fn == Expr::Fn::Count;
-    if (g.op->streamed && folds_bytes(e)) {
-      // In the stream's holder (stream).
-      auto at = "(cx, " + local("hg", g, 0) + ", " + std::to_string(holder_slot(g, j)) + ")";
-      return {"bc_agg_null" + at, "bc_agg_bytes" + at};
-    }
-    if (g.op->streamed) return {count ? "" : "!" + local("xs", g, j), local("x", g, j)};
-    auto slot = std::to_string(g.layout.agg_slot[j]);
-    auto read = folds_f64(e) ? "bc_agg_f64" : folds_bytes(e) ? "bc_agg_bytes" : "bc_agg_i64";
-    return {count ? "" : "bc_agg_null(cx, " + g.handle + ", " + slot + ")",
-            std::string{read} + "(cx, " + g.handle + ", " + slot + ")"};
+    if (g.op->streamed && !physical::held_beside(e)) return {count ? "" : "!" + local("xs", g, j), local("x", g, j)};
+    // A held value of a stream is in its holder (stream).
+    auto at = g.op->streamed ? local("hg", g, 0) + ", " + std::to_string(holder_slot(g, j))
+                             : g.handle + ", " + std::to_string(g.layout.agg_slot[j]);
+    auto null = count ? "" : "bc_agg_null(cx, " + at + ")";
+    if (e.fn == Expr::Fn::ArrayAgg) return {null, "bc_agg_collected(cx, " + at + ", " + (e.distinct ? "1" : "0") + ")"};
+    return {null, "bc_agg_" + fold_suffix(e) + "(cx, " + at + ")"};
   }
 
   // Whether the group fails a HAVING conjunct, as C: NULL on either side, or
@@ -2975,10 +2974,7 @@ private:
     }
     auto [is_null, value] = group_value(e);
     auto type = e.kind == Expr::Kind::Column     ? e.col.type
-                : e.kind == Expr::Kind::GroupKey ? e.phys()
-                : folds_f64(e)                ? PhysType::F64
-                : folds_bytes(e)              ? PhysType::Bytes
-                                              : PhysType::I64;
+                                                 : e.phys();
     auto emit = "bc_emit_" + suffix(type) + "(cx, " + value + ");";
     if (is_null.empty()) {
       w_.line(emit);
@@ -3000,23 +2996,13 @@ private:
       w_.line("bc_sort_key_col(cx, " + k + ", " + b.row + ", " + w_.col(c) + ", BC_SORT_ASC, BC_SORT_NULLS_FIRST);");
       return;
     }
-    auto value = "bc_sort_key_" + key_suffix(c.type) + "(cx, " + k + ", " + read_col(c) + ", BC_SORT_ASC, BC_SORT_NULLS_FIRST);";
-    if (!c.nullable) {
-      w_.line(value);
-      return;
-    }
-    w_.open("if (" + col_null(c) + ")");
-    w_.line("bc_sort_key_null(cx, " + k + ", BC_SORT_ASC, BC_SORT_NULLS_FIRST);");
-    w_.otherwise();
-    w_.line(value);
-    w_.close();
+    put_sort_key(k, eval(logical::column(c, {})), placement(false, true));
   }
 
   // The part of sort key `sk` a key of the group in hand gives, in its
   // ORDER BY direction and NULL placement.
   void group_sort_part(const physical::SortPart& part) {
-    auto dir = std::string{part.desc ? "BC_SORT_DESC" : "BC_SORT_ASC"} + ", " +
-               (part.nulls_first ? "BC_SORT_NULLS_FIRST" : "BC_SORT_NULLS_LAST");
+    auto dir = placement(part.desc, part.nulls_first);
     // A key column, or a GroupKey or an aggregate (physical::check).
     const auto* col = std::get_if<ColumnRef>(&part.key);
     if (col != nullptr) {
@@ -3027,21 +3013,26 @@ private:
     }
     const auto e = col != nullptr ? logical::column(*col, {}) : std::get<physical::ExprTarget>(part.key).expr;
     auto [is_null, value] = group_value(e);
-    const auto type = col != nullptr                     ? col->type
-                      : e.kind == Expr::Kind::GroupKey ? e.phys()
-                      : folds_f64(e)                   ? PhysType::F64
-                      : folds_bytes(e)                 ? PhysType::Bytes
-                                                       : PhysType::I64;
-    auto put = "bc_sort_key_" + key_suffix(type) + "(cx, sk, " + value + ", " + dir + ");";
-    if (is_null.empty()) {
+    put_sort_key("sk", {is_null, value, col != nullptr ? col->type : e.phys()}, dir);
+  }
+
+  // The next part of sort key `k`: a value, or a NULL, placed as `dir` says.
+  void put_sort_key(const std::string& k, const Val& v, const std::string& dir) {
+    auto put = "bc_sort_key_" + key_suffix(v.type) + "(cx, " + k + ", " + v.value + ", " + dir + ");";
+    if (v.null.empty()) {
       w_.line(put);
       return;
     }
-    w_.open("if (" + is_null + ")");
-    w_.line("bc_sort_key_null(cx, sk, " + dir + ");");
+    w_.open("if (" + v.null + ")");
+    w_.line("bc_sort_key_null(cx, " + k + ", " + dir + ");");
     w_.otherwise();
     w_.line(put);
     w_.close();
+  }
+
+  // BC_SORT_* of a key's direction and NULL placement.
+  static auto placement(bool desc, bool nulls_first) -> std::string {
+    return std::string{desc ? "BC_SORT_DESC" : "BC_SORT_ASC"} + ", " + (nulls_first ? "BC_SORT_NULLS_FIRST" : "BC_SORT_NULLS_LAST");
   }
 
   // The group whose key is `key`, found in its structure, and the rows its
@@ -3079,18 +3070,7 @@ private:
     for (const auto& x : op.exprs) exprs.push_back(eval(x));
     w_.line("bc_sort_key " + gb + " = bc_sort_key_begin(cx);");
     for (const auto& k : op.keys) sort_key_part(gb, k);
-    for (const auto& v : exprs) {
-      auto put = "bc_sort_key_" + key_suffix(v.type) + "(cx, " + gb + ", " + v.value + ", BC_SORT_ASC, BC_SORT_NULLS_FIRST);";
-      if (v.null.empty()) {
-        w_.line(put);
-        continue;
-      }
-      w_.open("if (" + v.null + ")");
-      w_.line("bc_sort_key_null(cx, " + gb + ", BC_SORT_ASC, BC_SORT_NULLS_FIRST);");
-      w_.otherwise();
-      w_.line(put);
-      w_.close();
-    }
+    for (const auto& v : exprs) put_sort_key(gb, v, placement(false, true));
     w_.line("bc_view " + gr + " = bc_sort_key_end(cx, " + gb + ");");
     w_.line("bc_group " + gg + " = bc_agg_group(cx, a" + g.i + ", " + gr + ");");
     auto keyed = !exprs.empty() || std::ranges::any_of(g.layout.key_slot, [](const auto& s) { return s.has_value(); });
@@ -3123,7 +3103,11 @@ private:
     w_.line("bc_agg_count(cx, " + gg + ", 0);");
     for (std::size_t j = 0; j < op.aggs.size(); ++j) {
       const auto& a = op.aggs[j];
-      if (a.args.empty() || a.distinct) continue;  // COUNT(*): slot 0
+      if (a.args.empty() || logical::keyed_distinct(a)) continue;  // COUNT(*): slot 0
+      if (a.fn == Expr::Fn::ArrayAgg) {
+        collect(a, gg + ", " + std::to_string(g.layout.agg_slot[j]));
+        continue;
+      }
       auto v = agg_arg(a);
       if (!v.null.empty()) w_.open("if (" + is_not(v.null) + ")");
       for (const auto& line : structure_fold(g, j, gg, v.value)) w_.line(line);
@@ -3137,17 +3121,39 @@ private:
     return a.fn != Expr::Fn::Count && !a.args.empty() && a.args[0].phys() == PhysType::F64;
   }
 
-  // Whether the aggregate folds bytes: a MIN or MAX of text, held beside
-  // its slot (bc_agg_min_bytes), in a stream in its holder (stream).
-  static auto folds_bytes(const Expr& a) -> bool {
-    return (a.fn == Expr::Fn::Min || a.fn == Expr::Fn::Max) && !a.args.empty() && a.args[0].phys() == PhysType::Bytes;
+  // The suffix of the bc_agg_* calls that fold and read the aggregate's
+  // values: a COUNT's is its count's, an int64_t.
+  static auto fold_suffix(const Expr& a) -> std::string {
+    if (folds_f64(a)) return "f64";
+    return physical::held_beside(a) ? carry_suffix(a.args[0].phys()) : "i64";
   }
 
-  // A streamed group's holder's slot of aggregate j, which folds bytes: its
+  // The row in hand's element of an array_agg, NULL or not, given to `slot`,
+  // "group, slot", with its ORDER BY keys as one sort key: evaluated before
+  // the key's builder opens, a key that is the value itself once.
+  void collect(const Expr& a, const std::string& slot) {
+    std::vector<Val> values;
+    for (std::size_t i = 0; i < a.args.size(); ++i) values.push_back(i > 0 && a.args[i] == a.args[0] ? values[0] : eval(a.args[i]));
+    std::string key = "bc_empty(cx)";
+    if (!a.order.empty()) {
+      const auto k = "ok" + std::to_string(exprs_++);
+      w_.line("bc_sort_key " + k + " = bc_sort_key_begin(cx);");
+      for (std::size_t i = 0; i < a.order.size(); ++i) {
+        put_sort_key(k, values[i + 1], placement(a.order[i].desc, a.order[i].nulls_first));
+      }
+      key = "bc_sort_key_end(cx, " + k + ")";
+    }
+    const auto& v = values[0];
+    // Of a NULL the value is not evaluated: a parameter's fails.
+    const auto value = v.null.empty() ? v.value : "(" + v.null + " ? bc_empty(cx) : " + v.value + ")";
+    w_.line("bc_agg_collect(cx, " + slot + ", " + (v.null.empty() ? "0" : v.null) + ", " + value + ", " + key + ");");
+  }
+
+  // A streamed group's holder's slot of aggregate j, which is held_beside: its
   // place among the group's aggregates that do.
   static auto holder_slot(const Group& g, std::size_t j) -> std::size_t {
     return static_cast<std::size_t>(std::ranges::count_if(g.op->aggs.begin(), g.op->aggs.begin() + static_cast<std::ptrdiff_t>(j),
-                                                          [](const Expr& a) { return folds_bytes(a); }));
+                                                          [](const Expr& a) { return physical::held_beside(a); }));
   }
 
   // The statements folding the row in hand's argument of aggregate j, its
@@ -3157,15 +3163,15 @@ private:
     const auto& a = g.op->aggs[j];
     const auto slot = std::to_string(g.layout.agg_slot[j]);
     const auto at = "(cx, " + gg + ", " + slot + ", " + v + ");";
-    const auto f64 = folds_f64(a);
+    const auto fold = [&](const std::string& call) { return "bc_agg_" + call + "_" + fold_suffix(a) + at; };
     switch (a.fn) {
       case Expr::Fn::Count: return {"bc_agg_count(cx, " + gg + ", " + slot + ");"};
-      case Expr::Fn::Sum: return {std::string{f64 ? "bc_agg_add_f64" : "bc_agg_add_i64"} + at};
-      case Expr::Fn::Min: return {std::string{f64 ? "bc_agg_min_f64" : folds_bytes(a) ? "bc_agg_min_bytes" : "bc_agg_min_i64"} + at};
-      case Expr::Fn::Max: return {std::string{f64 ? "bc_agg_max_f64" : folds_bytes(a) ? "bc_agg_max_bytes" : "bc_agg_max_i64"} + at};
+      case Expr::Fn::Sum: return {fold("add")};
+      case Expr::Fn::Min: return {fold("min")};
+      case Expr::Fn::Max: return {fold("max")};
       case Expr::Fn::Avg:
-        return {std::string{f64 ? "bc_agg_add_f64" : "bc_agg_add_i64"} + at,
-                "bc_agg_count(cx, " + gg + ", " + std::to_string(g.layout.agg_slot[j] + 1) + ");"};
+        return {fold("add"), "bc_agg_count(cx, " + gg + ", " + std::to_string(g.layout.agg_slot[j] + 1) + ");"};
+      case Expr::Fn::ArrayAgg: throw std::logic_error{"physical plan: an array_agg folded without its NULLs"};  // collect
     }
     std::unreachable();
   }
@@ -3183,7 +3189,7 @@ private:
       auto v = eval(arg);
       std::vector<std::string> folds;
       for (std::size_t j = 0; j < op.aggs.size(); ++j) {
-        if (!op.aggs[j].distinct || op.aggs[j].args[0] != arg) continue;
+        if (!logical::keyed_distinct(op.aggs[j]) || op.aggs[j].args[0] != arg) continue;
         for (auto& line : fold_of(j, v.value)) folds.push_back(std::move(line));
       }
       if (!v.null.empty()) w_.open("if (" + is_not(v.null) + ")");
@@ -3281,20 +3287,20 @@ private:
       w_.line(c.type == PhysType::Bool ? "bool " + local("kv", g, j) + " = false;" : "int64_t " + local("kv", g, j) + " = 0;");
       if (c.nullable) w_.line("bool " + local("kn", g, j) + " = false;");
     }
-    // MIN and MAX of text are held in holder h<i>, one group under the
-    // empty key, hg<i>, cleared as each group ends: a local could not keep
-    // their bytes past the row that gave them.
-    const auto held = static_cast<std::size_t>(std::ranges::count_if(op.aggs, [](const Expr& a) { return folds_bytes(a); }));
+    // MIN and MAX of text or of an array, and array_agg, are held in holder
+    // h<i>, one group under the empty key, hg<i>, cleared as each group ends:
+    // a local could not keep their bytes past the row that gave them.
+    const auto held = static_cast<std::size_t>(std::ranges::count_if(op.aggs, [](const Expr& a) { return physical::held_beside(a); }));
     const auto h = local("h", g, 0);
     const auto hg = local("hg", g, 0);
     if (held > 0) {
-      w_.line("bc_agg " + h + " = bc_agg_open(cx, " + std::to_string(held) + ");  // MIN and MAX of text of the group in hand");
+      w_.line("bc_agg " + h + " = bc_agg_open(cx, " + std::to_string(held) + ");  // the values the group in hand holds");
       w_.line("bc_group " + hg + " = bc_agg_group(cx, " + h + ", bc_empty(cx));");
     }
     auto reset = [&](bool declare) {
       for (std::size_t j = 0; j < op.aggs.size(); ++j) {
         const auto& a = op.aggs[j];
-        if (folds_bytes(a)) continue;
+        if (physical::held_beside(a)) continue;
         w_.line((declare ? (folds_f64(a) ? "double " : "int64_t ") : "") + local("x", g, j) + " = 0;");
         if (a.fn != Expr::Fn::Count) w_.line((declare ? "bool " : "") + local("xs", g, j) + " = false;");
         if (a.fn == Expr::Fn::Avg) w_.line((declare ? "int64_t " : "") + local("xc", g, j) + " = 0;");
@@ -3369,9 +3375,9 @@ private:
   // count.
   static auto local_fold(const Group& g, std::size_t j, const std::string& v) -> std::vector<std::string> {
     const auto& a = g.op->aggs[j];
-    if (folds_bytes(a)) {
-      return {std::string{a.fn == Expr::Fn::Min ? "bc_agg_min_bytes" : "bc_agg_max_bytes"} + "(cx, " + local("hg", g, 0) + ", " +
-              std::to_string(holder_slot(g, j)) + ", " + v + ");"};
+    if (physical::held_beside(a)) {
+      return {std::string{a.fn == Expr::Fn::Min ? "bc_agg_min_" : "bc_agg_max_"} + fold_suffix(a) + "(cx, " + local("hg", g, 0) +
+              ", " + std::to_string(holder_slot(g, j)) + ", " + v + ");"};
     }
     const auto x = local("x", g, j);
     const auto xs = local("xs", g, j);
@@ -3393,6 +3399,7 @@ private:
                 xs + " = true;"};
       }
       case Expr::Fn::Avg: return {sum, xs + " = true;", "++" + local("xc", g, j) + ";"};
+      case Expr::Fn::ArrayAgg: break;  // held_beside
     }
     std::unreachable();
   }
@@ -3407,7 +3414,7 @@ private:
       return b.covering &&
              std::ranges::any_of(op.aggs, [&](const Expr& a) {
                std::vector<ColumnRef> cols;
-               if (!a.args.empty()) logical::columns_of(a.args[0], cols);
+               logical::columns_of(a, cols);
                return std::ranges::any_of(cols, [&](const ColumnRef& c) { return c.table == b.table; });
              });
     });
@@ -3421,7 +3428,11 @@ private:
         w_.line("++" + local("x", g, j) + ";");  // COUNT(*)
         continue;
       }
-      if (a.distinct) continue;
+      if (logical::keyed_distinct(a)) continue;
+      if (a.fn == Expr::Fn::ArrayAgg) {
+        collect(a, local("hg", g, 0) + ", " + std::to_string(holder_slot(g, j)));
+        continue;
+      }
       auto v = agg_arg(a);
       if (!v.null.empty()) w_.open("if (" + is_not(v.null) + ")");
       for (const auto& line : local_fold(g, j, v.value)) w_.line(line);

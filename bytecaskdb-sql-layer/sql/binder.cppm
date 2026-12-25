@@ -3374,6 +3374,9 @@ auto references_type(SqlType fk, SqlType key) -> bool {
   if (is_float(key)) return is_integer(fk) || fk.kind == SqlKind::Decimal || is_float(fk);
   if (is_string(key)) return is_string(fk);
   if (is_date(key)) return is_date(fk);
+  // text[] and varchar[] have no equality of the two; varchar(n)[] of any
+  // lengths do.
+  if (fk.kind == SqlKind::TextArray && key.kind == SqlKind::TextArray) return (fk.length == 0) == (key.length == 0);
   return fk.kind == key.kind;
 }
 
@@ -5923,6 +5926,8 @@ public:
   static auto aggregate_support(ast::Expr::Fn fn, SqlType t) -> AggregateSupport {
     using Fn = ast::Expr::Fn;
     if (fn == Fn::Count) return {true, kSyntaxError};
+    // Its result is an array of the value's type: text[] or varchar[] alone.
+    if (fn == Fn::ArrayAgg) return {t.kind == SqlKind::Text || t.kind == SqlKind::Varchar, kFeatureNotSupported};
     auto sum = fn == Fn::Sum || fn == Fn::Avg;
     switch (t.kind) {
       case SqlKind::SmallInt:
@@ -5945,7 +5950,7 @@ public:
       case SqlKind::Time: return {!sum, kSyntaxError};
       case SqlKind::Numeric: return {false, kFeatureNotSupported};  // a column's text: refuse_numeric
       case SqlKind::Jsonb: return {false, kUndefinedFunction};       // PostgreSQL has no SUM, AVG, MIN or MAX of jsonb
-      case SqlKind::TextArray: return {false, sum ? kUndefinedFunction : kFeatureNotSupported};  // MIN and MAX not yet
+      case SqlKind::TextArray: return {!sum, kUndefinedFunction};
     }
     std::unreachable();
   }
@@ -5957,8 +5962,16 @@ public:
       case ast::Expr::Fn::Min: return "MIN";
       case ast::Expr::Fn::Max: return "MAX";
       case ast::Expr::Fn::Avg: return "AVG";
+      case ast::Expr::Fn::ArrayAgg: return "ARRAY_AGG";
     }
     std::unreachable();
+  }
+
+  // Its name as PostgreSQL's functions and their result columns have it.
+  static auto aggregate_function(ast::Expr::Fn fn) -> std::string {
+    std::string name{aggregate_name(fn)};
+    std::ranges::transform(name, name.begin(), [](char ch) { return static_cast<char>(std::tolower(static_cast<unsigned char>(ch))); });
+    return name;
   }
 
   // An aggregate call's argument, bound as a select item's expression is
@@ -5967,9 +5980,9 @@ public:
   // PostgreSQL refuses it. Of DISTINCT values any expression is taken, but
   // COUNT of one of CHAR type other than a column (0A000, as GROUP BY's):
   // CHAR's equality ignores trailing spaces, which an evaluated value's key
-  // does not.
-  auto aggregate_arg(const ast::Expr& e, const Resolve& resolve) -> std::optional<logical::Expr> {
-    if (e.star) return std::nullopt;
+  // does not. An array_agg's is followed by its ORDER BY keys (array_agg_args).
+  auto aggregate_args(const ast::Expr& e, const Resolve& resolve) -> std::vector<logical::Expr> {
+    if (e.star) return {};
     const auto& a = e.args.at(0);
     std::function<const ast::Expr*(const ast::Expr&)> inner = [&](const ast::Expr& x) -> const ast::Expr* {
       if (x.kind == ast::Expr::Kind::Aggregate) return &x;
@@ -5982,7 +5995,9 @@ public:
       }
       return nullptr;
     };
-    if (const auto* nested = inner(a)) throw SqlError{"aggregate function calls cannot be nested", nested->pos, kGroupingError};
+    for (const auto& x : e.args) {
+      if (const auto* nested = inner(x)) throw SqlError{"aggregate function calls cannot be nested", nested->pos, kGroupingError};
+    }
     // A $n nothing typed, or a NULL or quoted literal not under a cast, is of
     // unknown type: PostgreSQL finds no one SUM or AVG of unknown, and no type
     // for COUNT's $n (COUNT of such a literal counts it as text does).
@@ -5993,14 +6008,14 @@ public:
       if (untyped_param && e.fn == ast::Expr::Fn::Count) {
         throw SqlError{"could not determine data type of parameter $" + std::to_string(a.param + 1), a.pos, kIndeterminateDatatype};
       }
-      if (e.fn == ast::Expr::Fn::Sum || e.fn == ast::Expr::Fn::Avg) {
-        throw SqlError{std::string{"function "} + (e.fn == ast::Expr::Fn::Sum ? "sum" : "avg") + "(unknown) is not unique", e.pos,
-                       kAmbiguousFunction};
+      if (e.fn == ast::Expr::Fn::Sum || e.fn == ast::Expr::Fn::Avg || e.fn == ast::Expr::Fn::ArrayAgg) {
+        throw SqlError{"function " + aggregate_function(e.fn) + "(unknown) is not unique", e.pos, kAmbiguousFunction};
       }
     }
+    if (e.fn == ast::Expr::Fn::ArrayAgg) return array_agg_args(e, resolve);
     auto arg = plain_output(a, resolve).expr;
     if (!e.distinct || e.fn == ast::Expr::Fn::Min || e.fn == ast::Expr::Fn::Max || arg.kind == logical::Expr::Kind::Column) {
-      return arg;
+      return {std::move(arg)};
     }
     // SUM and AVG of one are PostgreSQL's 42883, raised by aggregate().
     if (arg.type.kind == SqlKind::Char && e.fn == ast::Expr::Fn::Count) {
@@ -6017,11 +6032,37 @@ public:
     if (distinct_args_ != nullptr && !draws(arg)) {
       auto same_ref = [&](const ast::Expr& x, const ast::Expr& y) { return resolve(x) == resolve(y); };
       for (const auto& [written, bound] : *distinct_args_) {
-        if (ast::same_expr(written, a, same_ref)) return bound;
+        if (ast::same_expr(written, a, same_ref)) return {bound};
       }
       distinct_args_->emplace_back(ast::clone(a), arg);
     }
-    return arg;
+    return {std::move(arg)};
+  }
+
+  // array_agg's value and its ORDER BY keys, one per order written. The
+  // elements of DISTINCT come sorted, as PostgreSQL gives them, so with no
+  // ORDER BY the value is the key; one of other than the value is 42P10.
+  auto array_agg_args(const ast::Expr& e, const Resolve& resolve) -> std::vector<logical::Expr> {
+    auto same_ref = [&](const ast::Expr& x, const ast::Expr& y) { return resolve(x) == resolve(y); };
+    std::vector<logical::Expr> out{plain_output(e.args[0], resolve).expr};
+    for (const auto& key : std::span{e.args}.subspan(1)) {
+      if (ast::same_expr(key, e.args[0], same_ref)) {
+        out.push_back(out[0]);
+        continue;
+      }
+      if (e.distinct) {
+        throw SqlError{"in an aggregate with DISTINCT, ORDER BY expressions must appear in argument list", key.pos,
+                       kInvalidColumnReference};
+      }
+      auto k = plain_output(key, resolve).expr;
+      if (k.type.kind == SqlKind::Numeric) refuse_numeric("ARRAY_AGG ordered by a NUMERIC", key.pos);
+      if (k.type.kind == SqlKind::Char && k.kind != logical::Expr::Kind::Column) {
+        not_supported("ARRAY_AGG ordered by a CHAR expression other than a column", key.pos);
+      }
+      out.push_back(std::move(k));
+    }
+    if (e.distinct && out.size() == 1) out.push_back(out[0]);
+    return out;
   }
 
   // MIN's or MAX's type of a CHAR(n) argument: PostgreSQL's bpchar of no
@@ -6032,7 +6073,8 @@ public:
 
   // MIN's and MAX's result type: the argument's, but text for VARCHAR and
   // NAME (PostgreSQL has max(text), and none of those), and CHAR of no
-  // length for a CHAR(n), as PostgreSQL's max(bpchar).
+  // length for a CHAR(n), as PostgreSQL's max(bpchar), and varchar[] for a
+  // varchar(n)[].
   static auto min_max_type(SqlType t) -> SqlType {
     switch (t.kind) {
       case SqlKind::Varchar:
@@ -6054,8 +6096,8 @@ public:
       case SqlKind::TimeTz:
       case SqlKind::Numeric:
       case SqlKind::Jsonb:
-      case SqlKind::Enum:
-      case SqlKind::TextArray: return t;
+      case SqlKind::Enum: return t;
+      case SqlKind::TextArray: return unmodified_array(t);
     }
     std::unreachable();
   }
@@ -6074,7 +6116,7 @@ public:
   // min_max_type gives; AVG a numeric of no declared precision, its scale
   // PostgreSQL's division's (the API computes it from the plan's sum and
   // count, docs/planner_design.md, *Aggregates*).
-  static auto aggregate(std::optional<logical::Expr> arg, const ast::Expr& e) -> logical::Output {
+  static auto aggregate(std::vector<logical::Expr> args, const ast::Expr& e) -> logical::Output {
     using Fn = ast::Expr::Fn;
     auto agg = logical::expr(logical::Expr::Kind::Aggregate, SqlType{SqlKind::BigInt});
     // MIN and MAX of the distinct values are those of all of them.
@@ -6085,21 +6127,21 @@ public:
       case Fn::Min: agg.fn = logical::Expr::Fn::Min; break;
       case Fn::Max: agg.fn = logical::Expr::Fn::Max; break;
       case Fn::Avg: agg.fn = logical::Expr::Fn::Avg; break;
+      case Fn::ArrayAgg: agg.fn = logical::Expr::Fn::ArrayAgg; break;
     }
-    if (!arg) return {std::move(agg), "count"};
-    const auto t = arg->type;
+    if (args.empty()) return {std::move(agg), "count"};
+    const auto t = args[0].type;
+    const auto column = args[0].kind == logical::Expr::Kind::Column;
     if (t.kind == SqlKind::Numeric && (e.fn != Fn::Count || agg.distinct)) {
       refuse_numeric(std::string{aggregate_name(e.fn)} + (agg.distinct ? " of DISTINCT values" : "") + " of a NUMERIC", e.pos);
     }
     if (auto s = aggregate_support(e.fn, t); !s.supported) {
       if (s.sqlstate.view() == kUndefinedFunction.view()) {
         // PostgreSQL's own refusal: it has no such aggregate.
-        auto name = std::string{aggregate_name(e.fn)};
-        std::ranges::transform(name, name.begin(), [](char ch) { return static_cast<char>(std::tolower(static_cast<unsigned char>(ch))); });
-        throw SqlError{"function " + name + "(" + pg_type_name(t) + ") does not exist", e.pos, kUndefinedFunction}.with_notes(
+        throw SqlError{"function " + aggregate_function(e.fn) + "(" + pg_type_name(t) + ") does not exist", e.pos, kUndefinedFunction}.with_notes(
             "", "No function matches the given name and argument types. You might need to add explicit type casts.");
       }
-      auto of = arg->kind == logical::Expr::Kind::Column ? " column" : " value";
+      auto of = column ? " column" : " value";
       throw SqlError{std::string{aggregate_name(e.fn)} + " of a " + sql_type_name(t) + of + " is not supported", e.pos,
                      s.sqlstate};
     }
@@ -6108,10 +6150,10 @@ public:
     // (logical::display_width). A CHAR-typed expression is not taken: that
     // its value never keeps trailing spaces is not checked (#904, open
     // question 9).
-    if (t.kind == SqlKind::Char && arg->kind != logical::Expr::Kind::Column) {
+    if (t.kind == SqlKind::Char && !column) {
       not_supported(std::string{aggregate_name(e.fn)} + " of a CHAR expression other than a column", e.pos);
     }
-    agg.args.push_back(std::move(*arg));
+    agg.args = std::move(args);
     switch (e.fn) {
       case Fn::Count: return {std::move(agg), "count"};
       case Fn::Sum:
@@ -6126,6 +6168,12 @@ public:
       case Fn::Avg:
         agg.type = t.kind == SqlKind::Double ? t : SqlType{SqlKind::Numeric, 0, 0, t.scale};
         return {std::move(agg), "avg"};
+      case Fn::ArrayAgg:
+        agg.type = SqlType{SqlKind::TextArray, t.kind == SqlKind::Varchar ? kVarcharElements : 0};
+        for (const auto& o : e.order) agg.order.push_back({o.desc, o.nulls_first});
+        // DISTINCT's own order: ascending, NULLs last.
+        if (agg.order.size() + 1 < agg.args.size()) agg.order.push_back({});
+        return {std::move(agg), "array_agg"};
     }
     return {std::move(agg), ""};
   }
@@ -7410,7 +7458,7 @@ public:
     for (std::size_t i = 0; i < list.size(); ++i) {
       const auto& e = list[i];
       if (e.kind == ast::Expr::Kind::Aggregate) {
-        targets.push_back(aggregate(aggregate_arg(e, resolve), e));
+        targets.push_back(aggregate(aggregate_args(e, resolve), e));
         continue;
       }
       if (!aggregated) {
@@ -7942,11 +7990,7 @@ public:
       case K::Coalesce: return {"coalesce", 2};
       case K::NullIf: return {"nullif", 2};
       case K::Clock: return {e.column.empty() ? e.func : e.column, 2};
-      case K::Aggregate: {
-        std::string n{aggregate_name(e.fn)};
-        std::ranges::transform(n, n.begin(), [](char c) { return static_cast<char>(c - 'A' + 'a'); });
-        return {n, 2};
-      }
+      case K::Aggregate: return {aggregate_function(e.fn), 2};
       case K::Case:
         if (e.rhs) {
           if (auto r = figure_colname(*e.rhs); r.second > 1) return r;
@@ -8216,7 +8260,7 @@ public:
       -> logical::Expr {
     if (auto k = key_of(o.expr)) return std::move(*k);
     if (o.expr.kind == ast::Expr::Kind::Aggregate) {
-      auto agg = aggregate(aggregate_arg(o.expr, resolve), o.expr).expr;
+      auto agg = aggregate(aggregate_args(o.expr, resolve), o.expr).expr;
       if (agg.fn == logical::Expr::Fn::Avg) not_yet("ORDER BY AVG in a grouped or aggregated query", o.pos);
       return agg;
     }
@@ -8296,17 +8340,16 @@ public:
       arg = c;
       table_id = t->id;
     }
-    auto agg = aggregate(aggregate_arg(*lhs, resolve), *lhs);
+    auto agg = aggregate(aggregate_args(*lhs, resolve), *lhs);
     if (agg.expr.fn == logical::Expr::Fn::Avg) throw SqlError{"HAVING on AVG is not supported yet", lhs->pos};
     // MIN or MAX of text is compared as text whatever its argument (a
     // VARCHAR's, a NAME's: PostgreSQL's max(text)); of a CHAR(n) column as
     // the column is, so a parameter is refused as one compared with it.
     const auto text = agg.expr.fn != logical::Expr::Fn::Count && agg.expr.type.kind == SqlKind::Text;
-    auto phys = agg.expr.fn != logical::Expr::Fn::Count && agg.expr.args[0].type.kind == SqlKind::Double ? PhysType::F64
-                : agg.expr.fn != logical::Expr::Fn::Count && agg.expr.args[0].phys() == PhysType::Bytes ? PhysType::Bytes
-                                                                                                        : PhysType::I64;
+    const auto phys = agg.expr.phys();
     const Column* as = arg;
-    if (agg.expr.fn == logical::Expr::Fn::Count || agg.expr.fn == logical::Expr::Fn::Sum || arg == nullptr || text) {
+    if (agg.expr.fn == logical::Expr::Fn::Count || agg.expr.fn == logical::Expr::Fn::Sum ||
+        agg.expr.fn == logical::Expr::Fn::ArrayAgg || arg == nullptr || text) {
       synthetic_.push_back(Column{0, agg.name, agg.expr.type, phys, true, {}});
       as = &synthetic_.back();
     }

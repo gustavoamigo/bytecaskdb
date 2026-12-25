@@ -4447,11 +4447,11 @@ TEST_CASE("embedded API: an array column keeps array_out's text across a reopen 
     CHECK(state(*db, "INSERT INTO r (id, ids) VALUES (2, '{abcde}')") == "22001");
     CHECK(state(*db, "INSERT INTO r (id, ids) VALUES (2, '{{a}}')") == "0A000");
     CHECK(state(*db, "INSERT INTO r (id, ids) VALUES (2, '[1:1]={a}')") == "0A000");
-    CHECK(state(*db, "SELECT max(ids) FROM r") == "0A000");
     CHECK(state(*db, "SELECT ARRAY[id] FROM r") == "0A000");
     CHECK(state(*db, "SELECT ARRAY[ARRAY['a']]") == "42601");
     CHECK(state(*db, "SELECT '{1}'::integer[]") == "0A000");
-    CHECK(state(*db, "CREATE INDEX r_ids ON r (ids)") == "0A000");
+    CHECK(state(*db, "SELECT array_agg(id) FROM r") == "0A000");
+    CHECK(state(*db, "SELECT array_agg(ids) FROM r") == "0A000");
     CHECK(state(*db, "CREATE TABLE r2 (id INTEGER PRIMARY KEY, n INTEGER[])") == "0A000");
   }
   auto db = Database::open(dir.path());
@@ -4459,6 +4459,112 @@ TEST_CASE("embedded API: an array column keeps array_out's text across a reopen 
   CHECK(to_text(r.rows.at(0).at(0), r.types.at(0)) == "{a,\"b c\",NULL}");
   CHECK(to_text(r.rows.at(0).at(1), r.types.at(1)) == "{x}");
   CHECK(r.types.at(0) == SqlType{SqlKind::TextArray, 4});
+}
+
+// docs/arrays_design.md, stage 5.
+TEST_CASE("embedded API: an array keys a table, a unique index and a DESC one, across a reopen", "[sql][api][array]") {
+  sql_test::TempDir dir{"api_array_key"};
+  auto state = [](Database& d, const std::string& sql, const std::vector<Value>& params = {}) -> std::string {
+    try {
+      (void)d.execute(d.prepare(sql), params);
+    } catch (const std::exception& e) {
+      return std::string{sqlstate(e)};
+    }
+    return "ran";
+  };
+  auto column = [](Database& d, const std::string& sql, const std::vector<Value>& params = {}) {
+    std::vector<std::string> out;
+    const auto r = d.execute(d.prepare(sql), params);
+    for (const auto& row : r.rows) out.push_back(to_text(row.at(0), r.types.at(0)));
+    return out;
+  };
+  using Column = std::vector<std::string>;
+  {
+    auto db = Database::open(dir.path());
+    (void)db->execute("CREATE TABLE r (a TEXT[] PRIMARY KEY, u VARCHAR(3)[] UNIQUE, n INTEGER)");
+    (void)db->execute("INSERT INTO r VALUES ('{b}', NULL, 1), ('{a,NULL}', '{x}', 2), ('{}', '{}', 3), ('{a}', NULL, 4), "
+                      "('{\"a b\",\"q\\\"\"}', '{NULL}', 5)");
+    (void)db->execute("CREATE INDEX r_u ON r (u DESC, n)");  // over the rows there are
+    CHECK(state(*db, "INSERT INTO r VALUES ('{ a, null }', NULL, 6)") == "23505");
+    CHECK(state(*db, "INSERT INTO r VALUES ('{c}', '{x}', 6)") == "23505");
+    CHECK(state(*db, "INSERT INTO r VALUES (NULL, NULL, 6)") == "23502");
+  }
+  auto db = Database::open(dir.path());
+  CHECK(column(*db, "SELECT a FROM r ORDER BY a") == Column{"{}", "{a}", "{a,NULL}", "{\"a b\",\"q\\\"\"}", "{b}"});
+  CHECK(column(*db, "SELECT u FROM r WHERE u IS NOT NULL ORDER BY u DESC, n") == Column{"{NULL}", "{x}", "{}"});
+  CHECK(column(*db, "SELECT n FROM r WHERE a = $1", {bytes("{\"a\",NULL}")}) == Column{"2"});
+  CHECK(column(*db, "SELECT n FROM r WHERE a > $1 AND a < '{b}' ORDER BY a", {bytes("{a}")}) == Column{"2", "5"});
+  CHECK(db->execute("INSERT INTO r VALUES ('{b}', NULL, 9) ON CONFLICT (a) DO UPDATE SET n = excluded.n").affected == 1);
+  (void)db->execute("UPDATE r SET a = a || 'z'::text WHERE a = '{b}'");
+  CHECK(column(*db, "SELECT n FROM r WHERE a = '{b,z}'") == Column{"9"});
+  CHECK(column(*db, "SELECT n FROM r WHERE a = '{b}'").empty());
+  // Each read is by a key, never a scan of the rows.
+  CHECK(db->prepare("SELECT n FROM r WHERE a = $1").plan_source().find("bc_get(cx, ") != std::string::npos);
+  CHECK(db->prepare("SELECT x.n FROM r x JOIN r y ON x.a = y.a").plan_source().find("bc_key_tarr(cx, ") != std::string::npos);
+  const std::string covered = "SELECT u FROM r WHERE u > $1 UNION SELECT u FROM r WHERE u = '{}'";
+  CHECK(db->prepare(covered).plan_source().find("bc_key_part_tarr(cx, ") != std::string::npos);
+  CHECK(column(*db, covered + " ORDER BY u", {bytes("{}")}) == Column{"{}", "{x}", "{NULL}"});
+  // No key holds an array past the engine's limit: an insert fails, and a
+  // join finds no row by it.
+  (void)db->execute("CREATE TABLE big (k INTEGER PRIMARY KEY, a TEXT[])");
+  (void)db->execute("INSERT INTO big VALUES (0, '{a}')");
+  for (const std::int64_t size : {5000, 70000}) {
+    INFO(size);
+    const auto big = bytes("{" + std::string(static_cast<std::size_t>(size), 'x') + "}");
+    CHECK(state(*db, "INSERT INTO r VALUES ($1, NULL, 1)", {big}) == "54000");
+    CHECK(state(*db, "UPDATE r SET a = $1 WHERE n = 4", {big}) == "54000");
+    (void)db->execute(db->prepare("INSERT INTO big VALUES ($1, $2)"), {size, big});
+    CHECK(column(*db, "SELECT n FROM big JOIN r ON r.a = big.a") == Column{"4"});
+  }
+  // A foreign key's columns may be VARCHAR arrays of other lengths; the
+  // error shows the array.
+  (void)db->execute("CREATE TABLE p (t INTEGER, a VARCHAR(3)[], PRIMARY KEY (t, a))");
+  (void)db->execute("CREATE TABLE c (id INTEGER PRIMARY KEY, t INTEGER, a VARCHAR(5)[], FOREIGN KEY (a, t) REFERENCES p (a, t) ON DELETE CASCADE)");
+  (void)db->execute("INSERT INTO p VALUES (1, '{a,NULL}'), (1, '{b}'), (2, '{b}')");
+  (void)db->execute("INSERT INTO c VALUES (1, 1, '{a,NULL}'), (2, 1, '{b}'), (3, 2, '{b}')");
+  try {
+    (void)db->execute("INSERT INTO c VALUES (4, 2, '{a,NULL}')");
+    FAIL("a row of no parent is in");
+  } catch (const std::exception& e) {
+    CHECK(sqlstate(e) == "23503");
+    CHECK(std::string{e.what()}.find("(null") == std::string::npos);
+  }
+  (void)db->execute("DELETE FROM p WHERE t = 1 AND a = '{b}'");
+  CHECK(column(*db, "SELECT id FROM c ORDER BY id") == Column{"1", "3"});
+}
+
+TEST_CASE("embedded API: array_agg keeps NULLs, and orders by its own keys, grouped and streamed", "[sql][api][array]") {
+  sql_test::TempDir dir{"api_array_agg"};
+  auto db = Database::open(dir.path());
+  (void)db->execute("CREATE TABLE g (k INTEGER PRIMARY KEY, g INTEGER NOT NULL, t TEXT, a TEXT[])");
+  (void)db->execute("INSERT INTO g VALUES (1, 1, 'b', '{b}'), (2, 1, NULL, NULL), (3, 1, 'a', '{a,NULL}'), (4, 2, 'b', '{}'), (5, 1, 'b', '{a}')");
+  auto rows = [&](const std::string& sql) {
+    std::vector<std::string> out;
+    const auto r = db->execute(sql);
+    for (const auto& row : r.rows) {
+      std::string line;
+      for (std::size_t c = 0; c < row.size(); ++c) {
+        line += (c == 0 ? "" : "|") + (std::holds_alternative<std::monostate>(row[c]) ? "null" : to_text(row[c], r.types[c]));
+      }
+      out.push_back(line);
+    }
+    return out;
+  };
+  using Rows = std::vector<std::string>;
+  const std::string of = "array_agg(t ORDER BY k), array_agg(DISTINCT t), array_agg(DISTINCT t ORDER BY t DESC NULLS LAST), "
+                         "count(DISTINCT t), max(a), min(a)";
+  const std::string first = "{b,NULL,a,b}|{a,b,NULL}|{b,a,NULL}|2|{b}|{a}";
+  // The groups in a structure, then streamed in an index's order.
+  for (const auto* index : {"", "CREATE INDEX g_g ON g (g, k)"}) {
+    if (*index != '\0') (void)db->execute(index);
+    CHECK(rows("SELECT " + of + " FROM g GROUP BY g ORDER BY g") == Rows{first, "{b}|{b}|{b}|1|{}|{}"});
+    CHECK(rows("SELECT " + of + " FROM g WHERE g = 1") == Rows{first});
+    CHECK(rows("SELECT " + of + " FROM g WHERE g > 9") == Rows{"null|null|null|0|null|null"});
+  }
+  CHECK(rows("SELECT array_agg(t ORDER BY a DESC, k) FROM g") == Rows{"{NULL,b,a,b,b}"});
+  CHECK(rows("SELECT upper(t), array_agg(t ORDER BY k DESC) FROM g GROUP BY upper(t) ORDER BY 1") ==
+        Rows{"A|{a}", "B|{b,b,b}", "null|{NULL}"});
+  CHECK(rows("SELECT g FROM g GROUP BY g HAVING max(a) > '{a}'") == Rows{"1"});
 }
 
 // docs/arrays_design.md.

@@ -81,6 +81,7 @@ using bytecask::sql::kCursorEntryBytes;
 using bytecask::sql::kAggBytes;
 using bytecask::sql::kAggHeldBytes;
 using bytecask::sql::kAggSlotBytes;
+using bytecask::sql::kCollectedBytes;
 using bytecask::sql::kGroupEntryBytes;
 using bytecask::sql::kHashBytes;
 using bytecask::sql::kHashEntryBytes;
@@ -875,10 +876,10 @@ struct HashIter {
 };
 
 // What an aggregate's slot accumulates, fixed by its first fold.
-enum class SlotKind : std::uint8_t { None, SumI64, SumF64, MinI64, MaxI64, MinF64, MaxF64, Count, MinBytes, MaxBytes };
+enum class SlotKind : std::uint8_t { None, SumI64, SumF64, MinI64, MaxI64, MinF64, MaxF64, Count, MinBytes, MaxBytes, MinTarr, MaxTarr, Collected };
 
 struct Slot {
-  std::int64_t i{0};  // a sum, a minimum or maximum, or a count; of bytes, its index in Agg::held
+  std::int64_t i{0};  // a sum, a minimum or maximum, or a count; of a held value, its index in Agg::held
   double f{0};        // a double sum, minimum or maximum
   bool set{false};    // a value was folded in
 };
@@ -904,6 +905,7 @@ static_assert(2 * sizeof(Slot) <= kAggSlotBytes);
 // A held MIN or MAX of bytes: its block's header, and its place in the
 // aggregate's vector, at twice its size.
 static_assert(kAllocBytes + 2 * sizeof(Bytes) <= kAggHeldBytes);
+static_assert(2 * sizeof(std::uint32_t) == kCollectedBytes);
 static_assert(2 * sizeof(Sorter) <= kSorterBytes);
 static_assert(2 * sizeof(Hash) <= kHashBytes);
 static_assert(2 * sizeof(SortEntry) + kAllocBytes <= kSortEntryBytes);
@@ -1288,8 +1290,9 @@ struct bc_ctx {
     std::vector<const Bytes*> order;
     std::vector<SlotKind> kinds;  // per slot, the same in every group
     std::vector<Slot> values;
-    // The value of each MinBytes or MaxBytes slot a value reached, in the
-    // order they were first reached: the slot's `i` is its index. Made on
+    // What each slot not held in a Slot has: a MinBytes or MaxBytes one its
+    // bytes, a MinTarr or MaxTarr one its array's sort key, a Collected one
+    // its entries (append_collected). In the order values first reached them: the slot's `i` is its index. Made on
     // the first, so an aggregate of none keeps its size; charged as
     // held_value_bytes says, released by a clear or the reset.
     std::unique_ptr<std::vector<Bytes>> held;
@@ -2749,6 +2752,16 @@ auto resolve_range(bc_ctx* cx, std::uint32_t table_or_index, bc_view lo, bc_view
   return r;
 }
 
+auto text_of(BytesView b) -> std::string_view { return {reinterpret_cast<const char*>(b.data()), b.size()}; }
+
+// An array's sort key, written to the end of `out` as `part`; false and
+// BC_E_CORRUPT for a stored text that is no array's.
+auto put_tarr_key(bc_ctx* cx, BytesView array, Bytes& out, KeyPart part = {PhysType::TextArray}) -> bool {
+  auto ok = bytecask::sql::key_put_text_array(out, text_of(array), part);
+  if (!ok) cx->fail(BC_E_CORRUPT, "a stored array is not an array's text");
+  return ok;
+}
+
 // Appends parameter `i` as a key part: its value, or the null part for NULL.
 [[nodiscard]] auto put_param_part(bc_ctx* cx, Bytes& buf, const KeyLayout& kl, std::size_t p, std::uint32_t i)
     -> bool {
@@ -2783,7 +2796,7 @@ auto resolve_range(bc_ctx* cx, std::uint32_t table_or_index, bc_view lo, bc_view
     case PhysType::Bytes: bytecask::sql::key_put_bytes(buf, std::get<Bytes>(*d), part); break;
     case PhysType::Num: throw std::logic_error("a key part that is a NUMERIC");
     case PhysType::Jsonb: throw std::logic_error("a key part that is a jsonb");
-    case PhysType::TextArray: throw std::logic_error("a key part that is an array");
+    case PhysType::TextArray: return put_tarr_key(cx, std::get<Bytes>(*d), buf, part);
   }
   return true;
 }
@@ -2912,7 +2925,7 @@ void key_put_wide_i64(Bytes& out, std::int64_t v, KeyPart part) {
 }
 
 // Appends a column's value, read present, as `part`: a sort or group key's.
-void key_put_column(Bytes& out, const bytecask::sql::ColumnRead& v, KeyPart part) {
+void key_put_column(bc_ctx* cx, Bytes& out, const bytecask::sql::ColumnRead& v, KeyPart part) {
   switch (part.type) {
     case PhysType::I64: key_put_wide_i64(out, v.i64(), part); break;
     case PhysType::F64: bytecask::sql::key_put_f64(out, v.f64(), part); break;
@@ -2920,7 +2933,7 @@ void key_put_column(Bytes& out, const bytecask::sql::ColumnRead& v, KeyPart part
     case PhysType::Bytes: bytecask::sql::key_put_bytes(out, v.bytes, part); break;
     case PhysType::Num: throw std::logic_error("a sort or group key part that is a NUMERIC");
     case PhysType::Jsonb: throw std::logic_error("a sort or group key part that is a jsonb");
-    case PhysType::TextArray: throw std::logic_error("a sort or group key part that is an array");
+    case PhysType::TextArray: (void)put_tarr_key(cx, v.bytes, out, part); break;
   }
 }
 
@@ -4969,7 +4982,6 @@ namespace {
 
 namespace jsonb = bytecask::sql::jsonb;
 
-auto text_of(BytesView b) -> std::string_view { return {reinterpret_cast<const char*>(b.data()), b.size()}; }
 
 auto jsonb_memory(bc_ctx* cx) -> jsonb::Memory {
   return {cx, [](void* self, std::uint64_t n, jsonb::Site) { return static_cast<bc_ctx*>(self)->take(n); },
@@ -5071,36 +5083,22 @@ auto jsonb_text_key(bc_ctx* cx, BytesView text, Bytes& key) -> bool {
   return ok;
 }
 
-// An array's sort key, written to the end of `out`, whose bound the caller has
-// charged; false and BC_E_CORRUPT for a stored text that is no array's.
-auto put_tarr_key(bc_ctx* cx, BytesView array, Bytes& out) -> bool {
-  auto at = out.size();
-  out.resize(at + bytecask::sql::text_array_sort_key_bound(array.size()));
-  auto n = bytecask::sql::text_array_sort_key(text_of(array), std::span{out}.subspan(at));
-  out.resize(at + n.value_or(0));
-  if (!n) cx->fail(BC_E_CORRUPT, "a stored array is not an array's text");
-  return n.has_value();
-}
-
-// The next part of sort key k: an array's sort key, inverted under DESC.
-void tarr_sort_part(bc_ctx* cx, bc_sort_key k, BytesView array, std::uint32_t dir, std::uint32_t nulls) {
-  add_sort_key_part(cx, k, dir, nulls, PhysType::TextArray, array.size(), [&](Bytes& out, KeyPart part) {
-    auto at = out.size();
-    if (!put_tarr_key(cx, array, out) || !part.desc) return;
-    for (auto& b : std::span{out}.subspan(at)) b = ~b;
-  });
-}
+// `n` bytes taken of the budget, released with it.
+struct Release {
+  bc_ctx* cx;
+  std::uint64_t n;
+  Release(bc_ctx* from, std::uint64_t taken) : cx{from}, n{taken} {}
+  Release(const Release&) = delete;
+  auto operator=(const Release&) -> Release& = delete;
+  ~Release() { cx->release(n); }
+};
 
 // An array's sort key in a buffer of its own, charged while `use` reads it.
 template <typename Use>
 void with_tarr_key(bc_ctx* cx, BytesView array, Use&& use) {
   const auto held = bytecask::sql::text_array_sort_key_bound(array.size());
   if (!cx->take(held)) return;
-  struct Release {
-    bc_ctx* cx;
-    std::uint64_t n;
-    ~Release() { cx->release(n); }
-  } release{cx, held};
+  const Release release{cx, held};
   Bytes key;
   if (put_tarr_key(cx, array, key)) use(std::move(key));
 }
@@ -5110,11 +5108,7 @@ template <typename Use>
 void with_tarr_elements(bc_ctx* cx, BytesView array, Use&& use) {
   const auto held = array_temporaries(array);
   if (!cx->take(held)) return;
-  struct Release {
-    bc_ctx* cx;
-    std::uint64_t n;
-    ~Release() { cx->release(n); }
-  } release{cx, held};
+  const Release release{cx, held};
   std::vector<std::optional<std::string>> elements;
   try {
     elements = bytecask::sql::text_array_elements(text_of(array));
@@ -5349,6 +5343,8 @@ void emit_jsonb_text(bc_ctx* cx, BytesView node) {
   cx->release(out.held);
 }
 
+auto tarr_of_key(bc_ctx* cx, KeyReader reader, KeyPart part) -> bc_tarr;
+
 // The next result column from a decoded key part: BC_E_CORRUPT when the key
 // did not parse, the value when there is one, NULL otherwise, whatever the
 // type.
@@ -5370,13 +5366,13 @@ void emit_decoded(bc_ctx* cx, const std::optional<T>& v, bool corrupt, bool has_
 // ---------------------------------------------------------------- subqueries
 
 static auto group_bytes(const bc_ctx::Agg& a, std::size_t key_bytes) -> std::uint64_t;
-// What the MIN and MAX values of bytes an aggregate holds are charged.
-// The vector, once made: its block; and each value: its bytes and
-// kAggHeldBytes.
+// What the values an aggregate holds beside its slots are charged.
+// The vector, once made: its block; and each value: its buffer, which only
+// an array_agg's has more of than its bytes, and kAggHeldBytes.
 static auto held_value_bytes(const bc_ctx::Agg& a) -> std::uint64_t {
   if (!a.held) return 0;
   std::uint64_t n = kAllocBytes + sizeof(std::vector<Bytes>);
-  for (const auto& b : *a.held) n += b.size() + kAggHeldBytes;
+  for (const auto& b : *a.held) n += b.capacity() + kAggHeldBytes;
   return n;
 }
 
@@ -5952,7 +5948,16 @@ void bc_emit_key_part(bc_ctx* cx, uint32_t table_or_index, bc_view key, uint32_t
     case PhysType::Bytes: return emit(r.read_bytes(at->part));
     case PhysType::Num: throw std::logic_error("a key part that is a NUMERIC");
     case PhysType::Jsonb: throw std::logic_error("a key part that is a jsonb");
-    case PhysType::TextArray: throw std::logic_error("a key part that is an array");
+    case PhysType::TextArray: {
+      const auto array = tarr_of_key(cx, r, at->part);
+      if (!cx->ok()) return;
+      if (array.g == 0) {
+        (void)cx->emit->set_null(cx->emit_col++);
+      } else if (auto text = cx->resolve_tarr(array)) {
+        emit_value(cx, *text);
+      }
+      return;
+    }
   }
   BC_GUARD_END(cx)
 }
@@ -6532,32 +6537,40 @@ auto with_text(bc_ctx* cx, bc_view text, std::uint64_t times, Read&& read) -> bo
   if (!t || !cx->ok()) return false;
   auto charge = t->size() * times;
   if (!cx->take(charge)) return false;
-  struct Release {
-    bc_ctx* cx;
-    std::uint64_t n;
-    ~Release() { cx->release(n); }
-  } release{cx, charge};
+  const Release release{cx, charge};
   read(text_of(*t));
   return cx->ok();
 }
 
-// An array made by `make` from `held` bytes of temporaries, charged while it
-// runs: its handle, the step's, or its TextError.
+// An array made by `make` from `held` bytes of temporaries, its text one,
+// charged until the text is copied to the arena: its handle, the step's, or its TextError.
 template <typename Make>
 auto made_tarr(bc_ctx* cx, std::uint64_t held, Make&& make) -> bc_tarr {
   if (!cx->ok() || !cx->take(held)) return {};
+  const Release release{cx, held};
   std::optional<std::string> text;
   try {
     text = make();
   } catch (const sqlt::TextError& e) {
     fail_cast(cx, e, sqlt::SqlKind::TextArray, 0);
   }
-  cx->release(held);
   if (!text) return {};
   auto b = std::as_bytes(std::span{text->data(), text->size()});
   const auto* p = cx->arena_copy(cx->arena, b);
   if (p == nullptr) return {};
   return cx->make_tarr(p, b.size());
+}
+
+// The array of a key's part, the reader on it: its handle, the step's, or
+// the empty one for a NULL part.
+auto tarr_of_key(bc_ctx* cx, KeyReader reader, KeyPart part) -> bc_tarr {
+  const auto n = std::uint64_t{reader.count_text_array(part)};
+  return made_tarr(cx, 4 * std::uint64_t{reader.rest().size()} + (n + 1) * kArrayElementBytes * 2, [&]() -> std::optional<std::string> {
+    auto elements = reader.read_text_array(part);
+    if (elements) return sqlt::text_array_out(*elements);
+    if (!reader.ok()) cx->fail(BC_E_CORRUPT, "unparseable key");
+    return std::nullopt;
+  });
 }
 
 auto text_view(bc_ctx* cx, const std::string& text) -> bc_view {
@@ -7737,6 +7750,17 @@ void bc_key_bytes(bc_ctx* cx, bc_key k, bc_view v) {
   BC_GUARD_END(cx)
 }
 
+void bc_key_tarr(bc_ctx* cx, bc_key k, bc_tarr a) {
+  BC_GUARD_BEGIN
+  if (!cx->ok()) return;
+  auto array = cx->resolve_tarr(a);
+  if (!array) return;
+  auto* b = key_builder_part(cx, k, PhysType::TextArray, false);
+  if (b == nullptr) return;
+  if (put_tarr_key(cx, *array, b->buf, current_part(*b))) key_held(cx, *b);
+  BC_GUARD_END(cx)
+}
+
 void bc_key_null(bc_ctx* cx, bc_key k) {
   BC_GUARD_BEGIN
   auto* b = key_builder_part(cx, k, std::nullopt, true);
@@ -7864,7 +7888,8 @@ void bc_sort_key_tarr(bc_ctx* cx, bc_sort_key k, bc_tarr a, uint32_t dir, uint32
   if (!cx->ok()) return;
   auto array = cx->resolve_tarr(a);
   if (!array) return;
-  tarr_sort_part(cx, k, *array, dir, nulls);
+  add_sort_key_part(cx, k, dir, nulls, PhysType::TextArray, array->size(),
+                    [&](Bytes& out, KeyPart part) { (void)put_tarr_key(cx, *array, out, part); });
   BC_GUARD_END(cx)
 }
 
@@ -7890,12 +7915,8 @@ void bc_sort_key_col(bc_ctx* cx, bc_sort_key k, bc_view row, uint32_t col, uint3
     jsonb_sort_part(cx, k, *node, dir, nulls);
     return;
   }
-  if (type == PhysType::TextArray) {
-    tarr_sort_part(cx, k, v->bytes, dir, nulls);
-    return;
-  }
   add_sort_key_part(cx, k, dir, nulls, type, v->bytes.size(),
-                    [&](Bytes& out, KeyPart part) { key_put_column(out, *v, part); });
+                    [&](Bytes& out, KeyPart part) { key_put_column(cx, out, *v, part); });
   BC_GUARD_END(cx)
 }
 
@@ -8123,6 +8144,15 @@ bc_view bc_key_part_bytes(bc_ctx* cx, uint32_t table_or_index, bc_view key, uint
     return {};
   }
   return cx->arena_view(*v);
+  BC_GUARD_END(cx)
+  return {};
+}
+
+bc_tarr bc_key_part_tarr(bc_ctx* cx, uint32_t table_or_index, bc_view key, uint32_t part) {
+  BC_GUARD_BEGIN
+  auto at = key_part_at(cx, table_or_index, key, part, PhysType::TextArray);
+  if (!at) return {};
+  return tarr_of_key(cx, at->reader, at->part);
   BC_GUARD_END(cx)
   return {};
 }
@@ -8434,7 +8464,7 @@ bc_view bc_col_key(bc_ctx* cx, bc_view row, uint32_t col) {
   if (v->state == bytecask::sql::ColumnState::Absent) {
     bytecask::sql::key_put_null(key, part);
   } else {
-    key_put_column(key, *v, part);
+    key_put_column(cx, key, *v, part);
   }
   // A group key, not an engine key: no key ceiling. It is the innermost
   // step's, whichever row it was read from: an outer row's key made in an
@@ -9064,6 +9094,9 @@ auto slot_kind_name(SlotKind k) -> const char* {
     case SlotKind::Count: return "a count";
     case SlotKind::MinBytes: return "a bytes minimum";
     case SlotKind::MaxBytes: return "a bytes maximum";
+    case SlotKind::MinTarr: return "an array minimum";
+    case SlotKind::MaxTarr: return "an array maximum";
+    case SlotKind::Collected: return "collected elements";
   }
   return "a slot";
 }
@@ -9087,7 +9120,38 @@ auto fold_slot(bc_ctx* cx, bc_group g, std::uint32_t slot, SlotKind kind) -> Slo
 }
 
 // What a read of a slot takes it as.
-enum class SlotRead : std::uint8_t { Any, I64, F64, Bytes };
+enum class SlotRead : std::uint8_t { Any, I64, F64, Bytes, Tarr, Collected };
+
+auto read_as(SlotKind k) -> SlotRead {
+  switch (k) {
+    case SlotKind::None: return SlotRead::Any;
+    case SlotKind::SumI64:
+    case SlotKind::MinI64:
+    case SlotKind::MaxI64:
+    case SlotKind::Count: return SlotRead::I64;
+    case SlotKind::SumF64:
+    case SlotKind::MinF64:
+    case SlotKind::MaxF64: return SlotRead::F64;
+    case SlotKind::MinBytes:
+    case SlotKind::MaxBytes: return SlotRead::Bytes;
+    case SlotKind::MinTarr:
+    case SlotKind::MaxTarr: return SlotRead::Tarr;
+    case SlotKind::Collected: return SlotRead::Collected;
+  }
+  return SlotRead::Any;
+}
+
+auto slot_read_name(SlotRead read) -> const char* {
+  switch (read) {
+    case SlotRead::Any: return "any";
+    case SlotRead::I64: return "an integer";
+    case SlotRead::F64: return "a double";
+    case SlotRead::Bytes: return "bytes";
+    case SlotRead::Tarr: return "an array";
+    case SlotRead::Collected: return "collected elements";
+  }
+  return "any";
+}
 
 // The slot a read goes to; nullptr and BC_E_HANDLE for a slot out of range,
 // or one an earlier fold made of another type than the read's.
@@ -9099,51 +9163,21 @@ auto read_slot(bc_ctx* cx, bc_group g, std::uint32_t slot, SlotRead read) -> con
     return nullptr;
   }
   auto k = agg->kinds[slot];
-  auto is_f64 = k == SlotKind::SumF64 || k == SlotKind::MinF64 || k == SlotKind::MaxF64;
-  auto is_bytes = k == SlotKind::MinBytes || k == SlotKind::MaxBytes;
-  auto kind = is_f64 ? SlotRead::F64 : is_bytes ? SlotRead::Bytes : SlotRead::I64;
-  if (read != SlotRead::Any && k != SlotKind::None && kind != read) {
-    const char* as = read == SlotRead::F64 ? "a double" : read == SlotRead::Bytes ? "bytes" : "an integer";
-    cx->fail(BC_E_HANDLE, std::string{"slot "} + std::to_string(slot) + " is " + slot_kind_name(k) + ", read as " + as);
+  if (read != SlotRead::Any && k != SlotKind::None && read_as(k) != read) {
+    cx->fail(BC_E_HANDLE, std::string{"slot "} + std::to_string(slot) + " is " + slot_kind_name(k) + ", read as " + slot_read_name(read));
     return nullptr;
   }
   return &agg->values[std::size_t{g.i} * agg->slots + slot];
 }
 
-// Folds `v` into a MinBytes or MaxBytes slot of group g: held when it is
-// the slot's first value, or orders before (MIN) or after (MAX) the one
-// held, by bytes_cmp, the order of bc_bytes_cmp and of sort keys. The new
-// value is charged before it is copied, and the old one released after: a
-// failure (BC_E_LIMIT past the budget, BC_E_MEMORY) leaves the old value
-// held and charged.
-void fold_bytes(bc_ctx* cx, bc_group g, std::uint32_t slot, bc_view v, SlotKind kind) {
-  auto* s = fold_slot(cx, g, slot, kind);
-  if (s == nullptr) return;
-  auto& agg = *group_agg(cx, g);
-  auto b = cx->resolve(v);
-  if (!b || !cx->ok()) return;
-  if (s->set) {
-    auto& old = (*agg.held)[static_cast<std::size_t>(s->i)];
-    auto o = bytes_cmp(*b, old);
-    if (kind == SlotKind::MinBytes ? !std::is_lt(o) : !std::is_gt(o)) return;
-    if (!cx->take(b->size())) return;
-    Bytes copy;
-    try {
-      copy.assign(b->begin(), b->end());
-    } catch (...) {
-      cx->release(b->size());
-      throw;
-    }
-    cx->release(old.size());
-    old = std::move(copy);
-    return;
-  }
+// Holds `b` as the first value of slot s of `agg`, charged.
+void hold_first(bc_ctx* cx, bc_ctx::Agg& agg, Slot* s, BytesView b) {
   const auto made = agg.held ? 0 : kAllocBytes + sizeof(std::vector<Bytes>);
-  const auto charge = b->size() + kAggHeldBytes + made;
+  const auto charge = b.size() + kAggHeldBytes + made;
   if (!cx->take(charge)) return;
   try {
     if (!agg.held) agg.held = std::make_unique<std::vector<Bytes>>();
-    agg.held->emplace_back(b->begin(), b->end());
+    agg.held->emplace_back(b.begin(), b.end());
   } catch (...) {
     // A vector made empty is released whole.
     if (made != 0 && agg.held && agg.held->empty()) agg.held.reset();
@@ -9152,6 +9186,93 @@ void fold_bytes(bc_ctx* cx, bc_group g, std::uint32_t slot, bc_view v, SlotKind 
   }
   s->i = static_cast<std::int64_t>(agg.held->size() - 1);
   s->set = true;
+}
+
+// Folds `b` into a slot of group g that holds the least (`least`) or the
+// greatest value given: held when it is the slot's first value, or orders
+// before or after the one held, by bytes_cmp, the order of bc_bytes_cmp and
+// of sort keys. The new value is charged before it is copied, and the old one
+// released after: a failure (BC_E_LIMIT past the budget, BC_E_MEMORY) leaves
+// the old value held and charged.
+void fold_held(bc_ctx* cx, bc_group g, std::uint32_t slot, BytesView b, SlotKind kind, bool least) {
+  auto* s = fold_slot(cx, g, slot, kind);
+  if (s == nullptr || !cx->ok()) return;
+  auto& agg = *group_agg(cx, g);
+  if (!s->set) {
+    hold_first(cx, agg, s, b);
+    return;
+  }
+  auto& old = (*agg.held)[static_cast<std::size_t>(s->i)];
+  auto o = bytes_cmp(b, old);
+  if (least ? !std::is_lt(o) : !std::is_gt(o)) return;
+  if (!cx->take(b.size())) return;
+  Bytes copy;
+  try {
+    copy.assign(b.begin(), b.end());
+  } catch (...) {
+    cx->release(b.size());
+    throw;
+  }
+  cx->release(old.size());
+  old = std::move(copy);
+}
+
+void fold_bytes(bc_ctx* cx, bc_group g, std::uint32_t slot, bc_view v, SlotKind kind) {
+  auto b = cx->resolve(v);
+  if (b) fold_held(cx, g, slot, *b, kind, kind == SlotKind::MinBytes);
+}
+
+// An array is held as its sort key, which decodes to it.
+void fold_tarr(bc_ctx* cx, bc_group g, std::uint32_t slot, bc_tarr v, SlotKind kind) {
+  if (!cx->ok()) return;
+  auto array = cx->resolve_tarr(v);
+  if (!array) return;
+  with_tarr_key(cx, *array, [&](Bytes key) { fold_held(cx, g, slot, key, kind, kind == SlotKind::MinTarr); });
+}
+
+// An element bc_agg_collect was given, as a slot holds it: the length of its
+// key, the length of its bytes (kNullElement for a NULL), then both.
+constexpr auto kNullElement = std::numeric_limits<std::uint32_t>::max();
+
+auto collected_bytes(std::optional<BytesView> element, BytesView key) -> std::size_t {
+  return kCollectedBytes + key.size() + (element ? element->size() : 0);
+}
+
+void append_collected(Bytes& out, std::optional<BytesView> element, BytesView key) {
+  auto put = [&](std::size_t n) {
+    auto word = std::bit_cast<std::array<std::byte, sizeof(std::uint32_t)>>(static_cast<std::uint32_t>(n));
+    out.insert(out.end(), word.begin(), word.end());
+  };
+  put(key.size());
+  put(element ? element->size() : kNullElement);
+  out.insert(out.end(), key.begin(), key.end());
+  if (element) out.insert(out.end(), element->begin(), element->end());
+}
+
+struct Collected {
+  BytesView key;
+  std::optional<BytesView> element;
+};
+
+// Calls `each` with every entry of `held`, in the order given.
+template <typename Each>
+void each_collected(BytesView held, Each&& each) {
+  auto bytes = [&](std::size_t n) {
+    auto b = held.first(n);
+    held = held.subspan(n);
+    return b;
+  };
+  auto word = [&] {
+    std::array<std::byte, sizeof(std::uint32_t)> w{};
+    std::ranges::copy(bytes(w.size()), w.begin());
+    return std::bit_cast<std::uint32_t>(w);
+  };
+  while (!held.empty()) {
+    const auto key_size = word();
+    const auto element_size = word();
+    const auto key = bytes(key_size);
+    each(Collected{key, element_size == kNullElement ? std::nullopt : std::optional{bytes(element_size)}});
+  }
 }
 
 }  // namespace
@@ -9243,6 +9364,55 @@ void bc_agg_max_bytes(bc_ctx* cx, bc_group g, uint32_t slot, bc_view v) {
   fold_bytes(cx, g, slot, v, SlotKind::MaxBytes);
   BC_GUARD_END(cx)
 }
+void bc_agg_min_tarr(bc_ctx* cx, bc_group g, uint32_t slot, bc_tarr v) {
+  BC_GUARD_BEGIN
+  fold_tarr(cx, g, slot, v, SlotKind::MinTarr);
+  BC_GUARD_END(cx)
+}
+void bc_agg_max_tarr(bc_ctx* cx, bc_group g, uint32_t slot, bc_tarr v) {
+  BC_GUARD_BEGIN
+  fold_tarr(cx, g, slot, v, SlotKind::MaxTarr);
+  BC_GUARD_END(cx)
+}
+void bc_agg_collect(bc_ctx* cx, bc_group g, uint32_t slot, bool null, bc_view v, bc_view key) {
+  BC_GUARD_BEGIN
+  auto b = null ? std::optional{BytesView{}} : cx->resolve(v);
+  auto k = cx->resolve(key);
+  if (!b || !k) return;
+  auto* s = fold_slot(cx, g, slot, SlotKind::Collected);
+  if (s == nullptr || !cx->ok()) return;
+  auto element = null ? std::nullopt : b;
+  auto& agg = *group_agg(cx, g);
+  if (!s->set) {
+    const auto size = collected_bytes(element, *k);
+    if (!cx->take(size)) return;
+    const Release release{cx, size};
+    Bytes first;
+    first.reserve(size);
+    append_collected(first, element, *k);
+    hold_first(cx, agg, s, first);
+    return;
+  }
+  auto& held = (*agg.held)[static_cast<std::size_t>(s->i)];
+  const auto size = held.size() + collected_bytes(element, *k);
+  if (size > held.capacity()) {
+    // Both buffers are held while the entries move to the larger one.
+    const auto capacity = std::max(size, 2 * held.capacity());
+    if (!cx->take(capacity)) return;
+    Bytes grown;
+    try {
+      grown.reserve(capacity);
+    } catch (...) {
+      cx->release(capacity);
+      throw;
+    }
+    grown.insert(grown.end(), held.begin(), held.end());
+    cx->release(held.capacity());
+    held = std::move(grown);
+  }
+  append_collected(held, element, *k);
+  BC_GUARD_END(cx)
+}
 void bc_agg_count(bc_ctx* cx, bc_group g, uint32_t slot) {
   BC_GUARD_BEGIN
   auto* s = fold_slot(cx, g, slot, SlotKind::Count);
@@ -9295,7 +9465,45 @@ bc_view bc_agg_bytes(bc_ctx* cx, bc_group g, uint32_t slot) {
   BC_GUARD_END(cx)
   return {};
 }
-// PostgreSQL's NULL for SUM, MIN, MAX or AVG of a group no value reached.
+bc_tarr bc_agg_tarr(bc_ctx* cx, bc_group g, uint32_t slot) {
+  BC_GUARD_BEGIN
+  const auto* s = read_slot(cx, g, slot, SlotRead::Tarr);
+  if (s == nullptr || !s->set) return {};
+  const auto& key = (*group_agg(cx, g)->held)[static_cast<std::size_t>(s->i)];
+  return tarr_of_key(cx, KeyReader{key}, {PhysType::TextArray});
+  BC_GUARD_END(cx)
+  return {};
+}
+bc_tarr bc_agg_collected(bc_ctx* cx, bc_group g, uint32_t slot, bool distinct) {
+  BC_GUARD_BEGIN
+  const auto* s = read_slot(cx, g, slot, SlotRead::Collected);
+  if (s == nullptr || !s->set) return {};
+  const auto& held = (*group_agg(cx, g)->held)[static_cast<std::size_t>(s->i)];
+  std::size_t n = 0;
+  each_collected(held, [&](const Collected&) { ++n; });
+  // An entry's place in the two vectors here and in the sort's buffer, its
+  // element's copy, and the text written, which may escape every byte.
+  constexpr auto kEntryBytes = 2 * sizeof(Collected) + sizeof(std::optional<std::string>) + kAllocBytes;
+  return made_tarr(cx, n * kEntryBytes + 4 * held.size(), [&] {
+    std::vector<Collected> entries;
+    entries.reserve(n);
+    each_collected(held, [&](const Collected& e) { entries.push_back(e); });
+    std::ranges::stable_sort(entries, [](const Collected& a, const Collected& b) { return std::is_lt(bytes_cmp(a.key, b.key)); });
+    if (distinct) {
+      auto rest = std::ranges::unique(entries, [](const Collected& a, const Collected& b) { return std::ranges::equal(a.key, b.key); });
+      entries.erase(rest.begin(), rest.end());
+    }
+    std::vector<std::optional<std::string>> elements;
+    elements.reserve(entries.size());
+    for (const auto& e : entries) {
+      elements.push_back(e.element ? std::optional{std::string{text_of(*e.element)}} : std::nullopt);
+    }
+    return sqlt::text_array_out(elements);
+  });
+  BC_GUARD_END(cx)
+  return {};
+}
+// PostgreSQL's NULL for SUM, MIN, MAX, AVG or array_agg of a group no value reached.
 bool bc_agg_null(bc_ctx* cx, bc_group g, uint32_t slot) {
   BC_GUARD_BEGIN
   const auto* s = read_slot(cx, g, slot, SlotRead::Any);
@@ -9562,7 +9770,8 @@ private:
         case PhysType::F64: d = v.f64(); break;
         case PhysType::Bool: d = v.boolean(); break;
         case PhysType::Bytes:
-        case PhysType::Num: d = Bytes(v.bytes.begin(), v.bytes.end()); break;
+        case PhysType::Num:
+        case PhysType::TextArray: d = Bytes(v.bytes.begin(), v.bytes.end()); break;
         case PhysType::Jsonb: return std::nullopt;  // never a key's
       }
     }
