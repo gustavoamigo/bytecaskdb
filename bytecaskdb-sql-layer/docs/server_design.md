@@ -487,7 +487,8 @@ exposes as calls, not as statements.
 
 ### Run-time parameters
 
-The session keeps six of PostgreSQL's parameters, as PostgreSQL 17 does
+The session keeps `session_replication_role` (below) and six more of
+PostgreSQL's parameters, as PostgreSQL 17 does
 (`transaction_design.md`, *Choosing the level*): `transaction_isolation`,
 `transaction_read_only` and `transaction_deferrable`, the open block's
 modes, and `default_transaction_isolation`, `default_transaction_read_only`
@@ -529,7 +530,15 @@ column by its lower-case name.
   `SET TRANSACTION` of that mode, under its rules. Outside a block the
   value is read and nothing changes (PostgreSQL answers `SET`). `RESET` or
   `SET … TO DEFAULT` of one is `0A000` `parameter "…" cannot be reset`.
-- **`SHOW`** of the six returns one text row named by the parameter, the
+- **`session_replication_role`** takes `origin` (the default), `replica`
+  and `local`, matched in any case; anything else is `22023` with the hint
+  "Available values: origin, replica, local.". It is transactional as the
+  defaults are, `SET LOCAL` included, and `RESET ALL` resets it. Under
+  `replica` each statement runs with `ExecutionOptions::check_foreign_keys`
+  off, so no foreign key is checked and no `CASCADE` runs, as PostgreSQL
+  skips its key triggers (`foreign_keys_design.md`). PostgreSQL lets only
+  a superuser set it; every session here is the superuser (#653).
+- **`SHOW`** of the seven returns one text row named by the parameter, the
   tag `SHOW`; over the extended protocol `Describe` gives its
   `RowDescription`. In a block the three modes are the block's; outside one,
   the defaults. `SHOW client_encoding` returns the session's encoding.

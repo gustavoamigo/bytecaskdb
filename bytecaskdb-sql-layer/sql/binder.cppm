@@ -3213,9 +3213,8 @@ auto references_type(SqlType fk, SqlType key) -> bool {
 
 // PostgreSQL's checks of a FOREIGN KEY when it is created: its columns,
 // those it references, and a primary key or unique index of exactly those
-// columns, in any order, of types an equality compares. Nothing is kept:
-// the constraint is not enforced (docs/frontend_design.md, *Known
-// differences*).
+// columns, in any order, of types an equality compares; then the layer's
+// own, types whose values it compares (fk_encodings_compare).
 void check_foreign_key(const CreateTableDdl& t, const ast::ForeignKeyAst& f, const ReferencedKeys& ref) {
   auto type_of = [&](const auto& cols, const std::string& name) -> std::optional<SqlType> {
     for (const auto& [n, ty] : cols) {
@@ -3269,6 +3268,14 @@ void check_foreign_key(const CreateTableDdl& t, const ast::ForeignKeyAst& f, con
         name += "_fkey";
       }
       throw SqlError{"foreign key constraint \"" + name + "\" cannot be implemented", f.pos, kDatatypeMismatch};
+    }
+  }
+  for (std::size_t i = 0; i < refs.size(); ++i) {
+    auto fk = *type_of(own, f.columns[i]);
+    auto key = *type_of(ref.columns, refs[i]);
+    if (!fk_encodings_compare(fk, key)) {
+      throw SqlError{"a foreign key from type " + sql_type_name(fk) + " to type " + sql_type_name(key) + " is not supported yet",
+                     f.pos, kFeatureNotSupported};
     }
   }
 }
@@ -9625,9 +9632,11 @@ auto bind_statement(const ast::Statement& stmt, const Catalog& cat, std::span<co
           }
           if (s.refusal) throw *s.refusal;
           CreateTableDdl out{name, {}, s.pk, {}, {}, s.if_not_exists};
+          out.pk_name = s.pk_name;
           for (const auto& c : s.columns) {
             out.columns.push_back(column_spec(c));
             if (c.primary_key) out.pk.push_back(c.name);
+            if (!c.pk_name.empty()) out.pk_name = c.pk_name;
           }
           for (const auto& u : s.unique) out.unique.push_back({u.name, u.columns});
           if (!s.checks.empty()) {
@@ -9647,7 +9656,10 @@ auto bind_statement(const ast::Statement& stmt, const Catalog& cat, std::span<co
           for (const auto& f : s.foreign_keys) {
             // A table may reference itself, by the keys it is created with:
             // the same (schema, name), never the name alone.
-            check_foreign_key(out, f, lookup_name(f.table, cat) == name ? referenced_keys(out) : referenced_keys(*b.table(f.table, f.pos)));
+            auto parent = lookup_name(f.table, cat);
+            check_foreign_key(out, f, parent == name ? referenced_keys(out) : referenced_keys(*b.table(f.table, f.pos)));
+            out.foreign_keys.push_back({f.name, f.columns, parent, f.ref_columns, static_cast<FkAction>(f.on_delete),
+                                        static_cast<FkAction>(f.on_update)});
           }
           return {Ddl{std::move(out)}, s.pos};
         } else if constexpr (std::is_same_v<T, ast::CreateIndex>) {
