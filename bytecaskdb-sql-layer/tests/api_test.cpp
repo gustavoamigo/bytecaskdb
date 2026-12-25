@@ -2800,6 +2800,16 @@ TEST_CASE("embedded API: a $n only ORDER BY names is one of the statement's para
   (void)run("CREATE UNIQUE INDEX pk ON p (k) WHERE s <> 'z'");
   CHECK(state("INSERT INTO p VALUES (1, 'a') ON CONFLICT (k) WHERE s <> 'z' DO NOTHING") == "ran");
   CHECK(state("INSERT INTO p VALUES ($1, $2) ON CONFLICT (k) WHERE s <> $2 DO NOTHING", {i(1), text("z")}) == "42P10");
+  // A $n only it names is a parameter of the statement, typed by what it meets.
+  const auto* skipped = "INSERT INTO p VALUES ($1, $2) ON CONFLICT (k) WHERE s <> 'z' AND k <> $3 DO NOTHING";
+  CHECK(db->prepare(skipped).param_types() == std::vector<PhysType>{PhysType::I64, PhysType::Bytes, PhysType::I64});
+  CHECK(db->execute(skipped, {i(1), text("b"), i(4)}).affected == 0);
+  CHECK(db->execute(skipped, {i(2), text("b"), i(4)}).affected == 1);
+  CHECK(db->execute("INSERT INTO p VALUES ($1, $2) ON CONFLICT (k) WHERE s <> 'z' AND k <> $3 DO UPDATE SET s = $4",
+                    {i(1), text("a"), i(4), text("new")}).affected == 1);
+  CHECK(run("SELECT k, s FROM p ORDER BY k") == Grid{{i(1), text("new")}, {i(2), text("b")}});
+  CHECK(db->execute("INSERT INTO t VALUES (1, 'a') ON CONFLICT (k) WHERE s <> $1 DO NOTHING", {text("q")}).affected == 0);
+  CHECK(state("INSERT INTO t VALUES (1, 'a') ON CONFLICT (k) WHERE nosuch = 1 DO NOTHING") == "42703");
 }
 
 TEST_CASE("embedded API: CASE, COALESCE and NULLIF over columns, parameters and subqueries", "[sql][api]") {
@@ -5126,6 +5136,48 @@ TEST_CASE("embedded API: a procedure's variable is read in a statement's ORDER B
   CHECK(walked("item", "SELECT t.id FROM t ORDER BY id DESC", "id") == Grid{{i(321)}});
   CHECK(walked("arms", "SELECT t.id FROM t UNION SELECT t.id + 3 FROM t ORDER BY id DESC", "id") == Grid{{i(654321)}});
   CHECK(walked("grouped", "SELECT t.id % 2 + 1 AS g FROM t GROUP BY g ORDER BY g DESC", "id") == Grid{{i(21)}});
+  // Alone it orders nothing, of any type.
+  proc("whole", "p INTEGER, INOUT r INTEGER", "BEGIN SELECT id INTO r FROM t ORDER BY p, id DESC LIMIT 1; END");
+  CHECK(db->call("whole", {i(5), Value{}}).rows == Grid{{i(3)}});
+}
+
+TEST_CASE("embedded API: a name in a procedure's statement is a column's where a FROM item in scope has it", "[sql][api][procedure]") {
+  sql_test::TempDir dir{"api_procedure_scope"};
+  auto db = Database::open(dir.path());
+  auto text = [](std::string_view v) { return Value{sql_test::bytes(v)}; };
+  (void)db->execute("CREATE TABLE t (id INTEGER PRIMARY KEY, v INTEGER, s TEXT)");
+  (void)db->execute("INSERT INTO t VALUES (1, 30, 'a'), (2, 20, 'b'), (3, 10, 'c')");
+  (void)db->execute("CREATE TABLE u (k INTEGER PRIMARY KEY, w INTEGER)");
+  (void)db->execute("INSERT INTO u VALUES (1, 7), (2, 8)");
+  // The answer of a body, its arguments n = 20 and str = 'b', or its SQLSTATE.
+  auto answer = [&](const std::string& body) -> Value {
+    (void)db->execute("DROP PROCEDURE IF EXISTS p");
+    (void)db->execute("CREATE PROCEDURE p(n INTEGER, str TEXT, INOUT r INTEGER) LANGUAGE plpgsql AS $$ BEGIN " + body + " END $$");
+    try {
+      return db->call("p", {i(20), text("b"), Value{}}).rows.at(0).at(0);
+    } catch (const std::exception& e) {
+      return text(sqlstate(e));
+    }
+  };
+  const auto ambiguous = text("42702");
+  // A name the FROM alias's column list gives, wherever it is read.
+  CHECK(answer("SELECT x.i INTO r FROM t AS x (i, n, str) ORDER BY str DESC LIMIT 1;") == ambiguous);
+  CHECK(answer("SELECT x.i INTO r FROM t AS x (i, n, str) ORDER BY n + 0 LIMIT 1;") == ambiguous);
+  CHECK(answer("SELECT count(*) INTO r FROM t AS x (i, n) WHERE n > 15;") == ambiguous);
+  // The name it takes from the column is the variable's alone.
+  (void)db->execute("CREATE TABLE named (id INTEGER PRIMARY KEY, n INTEGER)");
+  (void)db->execute("INSERT INTO named VALUES (1, 20), (2, 40)");
+  CHECK(answer("SELECT id INTO r FROM named AS x (id, was) WHERE x.was = n;") == i(1));
+  CHECK(answer("SELECT id INTO r FROM named WHERE named.n = n;") == ambiguous);
+  // A subquery's columns are no names of the query around it; that one's are the subquery's.
+  CHECK(answer("SELECT id INTO r FROM t WHERE v = n AND id IN (SELECT named.id + 1 FROM named);") == i(2));
+  CHECK(answer("SELECT id INTO r FROM t WHERE id IN (SELECT named.id FROM named WHERE n = 20);") == ambiguous);
+  CHECK(answer("SELECT id INTO r FROM named WHERE id IN (SELECT k FROM u WHERE w > n);") == ambiguous);
+  CHECK(answer("UPDATE t SET v = n WHERE id = (SELECT named.id FROM named WHERE named.id = 1); SELECT v INTO r FROM t WHERE id = 1;") ==
+        i(20));
+  CHECK(answer("UPDATE named SET n = n WHERE id = 1;") == ambiguous);
+  // An ESCAPE takes no $n of the body's.
+  CHECK(answer("SELECT count(*) INTO r FROM t WHERE s <> str AND s LIKE 'x!2y' ESCAPE $1;") == text("42P02"));
 }
 
 TEST_CASE("embedded API: a procedure's errors are PostgreSQL's, found at CREATE or at the call", "[sql][api][procedure]") {

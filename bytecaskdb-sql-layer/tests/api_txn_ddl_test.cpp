@@ -1251,6 +1251,28 @@ TEST_CASE("schemas: messages name a missing object as s.x, and DROP SCHEMA and D
   CHECK(state([&] { (void)db->execute("SELECT a FROM t WHERE EXISTS (SELECT 1 FROM q.t WHERE q.t.a = t.a)"); }) == "ok");
 }
 
+TEST_CASE("embedded API: a view stored with a parameter in its ORDER BY is refused where it is read", "[sql][api][view]") {
+  sql_test::TempDir dir{"view_param"};
+  {
+    auto db = open(dir);
+    (void)db->execute("CREATE VIEW v AS SELECT a FROM t");
+    db->close();
+  }
+  // As a build that did not look there for one stored it.
+  {
+    auto engine = bytecask::DB::open(dir.path());
+    LiveCatalog live{engine};
+    auto view = *live.current()->view({kPublicSchema, "v"});
+    view.definition = "CREATE VIEW v AS SELECT a FROM t ORDER BY a = $1";
+    engine.put({}, view_record_key(view.id), serialize_view(view));
+    engine.close();
+  }
+  auto db = Database::open(dir.path());
+  CHECK(state([&] { (void)db->execute("SELECT a FROM v"); }) == "42P02");
+  CHECK(state([&] { (void)db->execute("SELECT a FROM t"); }) == "ok");
+  CHECK(state([&] { (void)db->execute("DROP VIEW v"); }) == "ok");
+}
+
 TEST_CASE("schemas: a view whose stored names lack one its query reads is XX000 at use, never a search",
           "[sql][api][schemas]") {
   sql_test::TempDir dir{"schemas_view_map"};

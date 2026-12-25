@@ -91,3 +91,33 @@
       expected: [[1, true], [2, false]]
   teardown:
     - DROP TABLE ex
+
+- name: EXISTS as a value of a view, of CREATE TABLE AS and of RETURNING
+  features: [E061-08]
+  setup:
+    - CREATE TABLE xr (id INTEGER PRIMARY KEY, k INTEGER)
+    - INSERT INTO xr VALUES (1, 1)
+    - INSERT INTO xr VALUES (2, 2)
+    - CREATE TABLE xr0 (kk INTEGER PRIMARY KEY)
+    - CREATE TABLE xrt AS SELECT id, EXISTS (SELECT 1 FROM xr0) FROM xr
+    - CREATE VIEW xrv AS SELECT id, NOT EXISTS (SELECT 1 FROM xr0) AS n, EXISTS (SELECT 1 FROM xr0) FROM xr
+  steps:
+    - sql: SELECT id, exists FROM xrt ORDER BY id
+      expected: [[1, f], [2, f]]
+    - sql: SELECT id, n, exists FROM xrv ORDER BY id
+      expected: [[1, t, f], [2, t, f]]
+    - sql: SELECT id FROM xrv WHERE exists ORDER BY id
+      expected: []
+    - sql: SELECT id, EXISTS (SELECT 5 FROM xr) AS e, EXISTS (SELECT 5 FROM xr WHERE id > 9) FROM xrv ORDER BY e, id
+      expected: [[1, t, f], [2, t, f]]
+    - sql: SELECT NULLIF(true, EXISTS (SELECT 5 FROM xr0)) FROM xr
+      expected: [[t], [t]]
+    - sql: UPDATE xr SET k = k RETURNING id, EXISTS (SELECT 1 FROM xr0)
+      expected: [[1, f], [2, f]]
+    - sql: DELETE FROM xr WHERE id = 2 RETURNING NOT EXISTS (SELECT 1 FROM xr0)
+      expected: [[t]]
+  teardown:
+    - DROP VIEW xrv
+    - DROP TABLE xrt
+    - DROP TABLE xr0
+    - DROP TABLE xr

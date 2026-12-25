@@ -1446,8 +1446,9 @@ statement's own (`bound::Bound::fixed`), which no client is told of or
 sends. A plan is compiled for its text, so the values are the text's; a
 recompile after a DDL folds them again, to the types they meet then.
 The statement's own are every `$n` it is written with, in any clause of any
-of its queries (`ast::each_operand`): a `$n` the count missed would read a
-constant's value, so a use of one past it is an internal error.
+of its queries (`ast::each_operand`) and in the `WHERE` of an `ON CONFLICT`
+target (`param_count`): a `$n` the count missed would read a constant's
+value, so a use of one past it is an internal error.
 
 **Typed as PostgreSQL types them.**
 - An integer literal is `integer`, or `bigint` past it. A number with a

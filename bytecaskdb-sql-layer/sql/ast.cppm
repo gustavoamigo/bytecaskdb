@@ -234,6 +234,7 @@ struct Compare {
   out.cast_typmods = e.cast_typmods;
   out.cast_schema = e.cast_schema;
   out.subquery = e.subquery;  // never changed once parsed: shared
+  out.exists = e.exists;
   for (const auto& a : e.args) out.args.push_back(clone(a));
   out.func = e.func;
   return out;
