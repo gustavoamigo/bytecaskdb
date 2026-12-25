@@ -4290,6 +4290,13 @@ public:
       if (!peer) not_yet("a parameter in " + what + " with no column among its results to give it a type", e.pos);
       known.push_back(peer->type);
     }
+    // NULLIF's unknown literal beside an array is of the array's type, as
+    // the comparison read it.
+    if (e.kind == K::NullIf && parts.back().constant && parts.back().constant->unknown) {
+      const auto& compared = bound_conds.front().args;
+      const auto array = std::ranges::find(compared, SqlKind::TextArray, [](const logical::Expr& a) { return a.type.kind; });
+      if (array != compared.end()) known.push_back(unmodified_array(array->type));
+    }
     auto type = union_type(known, what, e.pos);
     // A NULLIF is its first argument, whose length an array keeps.
     if (e.kind == K::NullIf && type.kind == SqlKind::TextArray) type = known.front();

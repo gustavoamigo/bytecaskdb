@@ -385,3 +385,19 @@
       error: "42804"
   teardown:
     - DROP TABLE r42
+
+- name: NULLIF of a literal and an array is an array
+  features: [pg:text-array]
+  ordered: true
+  setup:
+    - CREATE TABLE r45 (k INTEGER PRIMARY KEY, a TEXT[], v VARCHAR(3)[])
+    - INSERT INTO r45 VALUES (1, '{a,b}', '{x}'), (2, '{q}', NULL)
+  steps:
+    - sql: SELECT NULLIF('{ q , "b" }', a), NULLIF('{ x }', v), NULLIF('{q}', a) = ARRAY['q'] FROM r45 ORDER BY k
+      expected: [["{q,b}", null, t], ["{q,b}", "{x}", null]]
+    - sql: SELECT NULLIF('{abcd}', v) FROM r45 ORDER BY k
+      expected: [["{abcd}"], ["{abcd}"]]
+    - sql: SELECT NULLIF('{q', a) FROM r45 ORDER BY k
+      error: "22P02"
+  teardown:
+    - DROP TABLE r45

@@ -22,7 +22,7 @@ How much of each suite the layer passes, from the functional suite's conformance
 | Suite | Coverage | Tests | Checks |
 |---|---|---|---|
 | SQL:2016 Core (sqltest) | 84% | 623/743 tests | statement accepted |
-| PostgreSQL features | 95% | 560/589 cases | results |
+| PostgreSQL features | 95% | 561/590 cases | results |
 | ByteCaskDB features | 100% | 13/13 cases | results |
 | TPROC-C | 100% | 1/1 case: five transactions, then consistency conditions 1–9 | consistency conditions 1–9 |
 
@@ -117,5 +117,5 @@ CI is `.github/workflows/sql-layer.yml`, with the sanitizers (ASan, TSan, UBSan)
 | `harness/` | `sql_layer_tprocc`, the in-process TPROC-C harness |
 | `python/` | the `bytecask_sql` module the tests use |
 | `tests/` | C++ tests, golden plans, proof, server and functional suites |
-| `docs/` | design documents, one per area: `frontend_design.md`, `planner_design.md`, `plan_api_design.md`, `catalog_design.md`, `types_design.md`, `transaction_design.md`, `server_design.md`, `cursor_design.md` (design; phases 1 to 5 built), `procedures_design.md` (design; phases 1 to 3 built), `jsonb_design.md` (design; stages 0 to 4 built), `mattermost_schema_design.md` (design; 2a built), `arrays_design.md` (design; not built), `testing_design.md` |
+| `docs/` | design documents, one per area: `frontend_design.md`, `planner_design.md`, `plan_api_design.md`, `catalog_design.md`, `types_design.md`, `transaction_design.md`, `server_design.md`, `cursor_design.md` (design; phases 1 to 5 built), `procedures_design.md` (design; phases 1 to 3 built), `jsonb_design.md` (design; stages 0 to 4 built), `mattermost_schema_design.md` (design; 2a built), `arrays_design.md` (design; stage 1 built), `testing_design.md` |
 | `CONTRACT.md` | what the layer guarantees, and the test proving each row |
