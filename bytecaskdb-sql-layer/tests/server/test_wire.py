@@ -696,6 +696,21 @@ def test_text_search_values_on_the_wire(server):
     for types in ([], [3614, 3615]):
         c.send(parse(sql, types=types), bind([vector, search], formats=[1]), execute(), SYNC)
         assert data(c.until_ready()) == [["'a':1A 'b'", "'a':*B & !'c'", "f"]]
+    # The binary form is the value's own, not its text read again: PostgreSQL
+    # writes a | (b | c) without the parentheses. One format a column.
+    nested = bytes.fromhex("0000000502030203010000630001000062000100006100")
+    c.send(parse("SELECT to_tsquery('simple', $1), $1::text, to_tsquery('simple', $1)"), bind(["a | (b | c)"], results=[1, 0, 0]), execute(), SYNC)
+    assert raw_columns(c.until_ready()) == [[nested, b"a | (b | c)", b"'a' | 'b' | 'c'"]]
+    # In a transaction, and from a cursor, whose FETCH is asked in binary.
+    q(c, "CREATE TABLE tsb (k INTEGER PRIMARY KEY)")
+    q(c, "INSERT INTO tsb VALUES (1), (2), (3)")
+    q(c, "BEGIN")
+    c.send(parse("SELECT to_tsquery('simple', $1) FROM tsb"), bind(["a | (b | c)"], results=[1]), execute(), SYNC)
+    assert raw_columns(c.until_ready()) == [[nested]] * 3
+    c.send(parse("DECLARE ts CURSOR FOR SELECT to_tsquery('simple', $1)"), bind(["a | (b | c)"]), execute(),
+           parse("FETCH ALL FROM ts"), bind([], results=[1]), execute(), SYNC)
+    assert raw_columns(c.until_ready()) == [[nested]]
+    q(c, "ROLLBACK")
     # A bad text or a damaged binary form fails the statement.
     for first, formats, state in (("a:", [], "42601"), (b"", [1], "08P01"), (b"\xff\xff\xff\xff", [1], "XX000"),
                                   (vector[:-2], [1], "08P01"), (vector + b"x", [1], "22P03")):
@@ -740,6 +755,9 @@ def test_text_search_notices_reach_the_client_before_the_command_tag(server):
     assert notices(run(c, constant.replace("'the'", "$1"), ["the"])) == [stop_words]
     assert notices(q(c, "SELECT to_tsquery('english', w) FROM tsn")) == [stop_words]
     assert notices(q(c, "CALL tsn_find('the', 0)")) == [stop_words]
+    # An argument's own notice, and one the body raises again.
+    assert notices(q(c, "CALL tsn_find(to_tsquery('english', 'the')::text || 'cat', 0)")) == [stop_words]
+    assert notices(q(c, "CALL tsn_find(to_tsquery('english', 'the')::text || 'of', 0)")) == [stop_words]
     q(c, "BEGIN")
     assert notices(q(c, f"DECLARE a CURSOR FOR {constant}")) == [stop_words]
     assert notices(q(c, "FETCH ALL FROM a")) == []
@@ -2414,9 +2432,9 @@ def test_a_cancel_request_and_the_statement_timeout_end_a_text_search_as_it_is_r
 
 
 def test_a_cancel_while_binary_rows_are_written_leaves_whole_messages_and_a_true_outcome():
-    """A tsvector's binary form is made as its row is sent, after the
-    statement ran and its write was committed: a cancel then changes neither
-    the rows nor the outcome, and one before it is 57014 with nothing written."""
+    """A tsvector's binary form is made as its statement runs: a cancel then
+    is 57014 with nothing written, and one after the write was committed
+    changes neither the rows nor the outcome."""
     if not server_binary():
         pytest.skip("BYTECASK_SQL_SERVER is not set: no server to test")
     directory = tempfile.mkdtemp(prefix="bytecask_sql_wire_")
@@ -2687,6 +2705,33 @@ def test_the_transaction_timeout_ends_a_busy_transaction():
         assert 0.5 <= time.monotonic() - started < 5
         assert c.closed()
         assert keys(connect(s)) == []  # rolled back
+    finally:
+        s.stop()
+        shutil.rmtree(directory, ignore_errors=True)
+
+
+def test_the_transaction_timeout_ends_a_bind_that_reads_a_tsquery():
+    """Bind reads a search parameter's text, in time quadratic in a long
+    one's operands: past the transaction's deadline the session ends there
+    too, as it does while the statement runs."""
+    if not server_binary():
+        pytest.skip("BYTECASK_SQL_SERVER is not set: no server to test")
+    directory = tempfile.mkdtemp(prefix="bytecask_sql_wire_")
+    s = Server(directory, extra_args=["--transaction-timeout-ms", "300"])
+    try:
+        long_query = "&".join("a" * 200_000)
+        for begin in ([], [query("BEGIN")]):
+            c = connect(s)
+            for m in begin:
+                c.send(m)
+                assert status(c.until_ready()) == "T"
+            started = time.monotonic()
+            c.send(parse("SELECT $1::tsquery"), bind([long_query]), execute(), SYNC)
+            f = fatal(until_ready_or_fatal(c))
+            assert f["C"] == "25P04"
+            assert f["M"] == "terminating connection due to transaction timeout"
+            assert time.monotonic() - started < 10
+            assert c.closed()
     finally:
         s.stop()
         shutil.rmtree(directory, ignore_errors=True)

@@ -558,14 +558,6 @@ auto from_binary(std::string_view bytes, const ParamInfo& p, std::int32_t client
   throw TextError("binary format is not supported for a parameter of type " + oid_name(client), "0A000");
 }
 
-namespace {
-// tsvectorsend's or tsquerysend's bytes.
-auto sent(std::expected<std::string, tsearch::Failure> made) -> std::string {
-  if (!made) (void)search_value(std::move(made));  // throws its failure
-  return std::move(*made);
-}
-}  // namespace
-
 auto to_binary(const Value& v, SqlType t) -> std::string {
   auto integer = [&] { return static_cast<std::uint64_t>(std::get<std::int64_t>(v)); };
   switch (t.kind) {
@@ -599,9 +591,7 @@ auto to_binary(const Value& v, SqlType t) -> std::string {
     case SqlKind::TimestampTz: return big_endian(integer() - static_cast<std::uint64_t>(kPgEpochMicros), 8);
     case SqlKind::TextArray: return text_array_send(sql::to_text(v, t), t);
     case SqlKind::TsVector:
-      return sent(tsearch::vector(tsearch::VectorFrom::Text, tsearch::Config::Simple, sql::to_text(v, t), tsearch::Form::Binary));
-    case SqlKind::TsQuery:
-      return sent(tsearch::query(tsearch::QueryFrom::Text, tsearch::Config::Simple, sql::to_text(v, t), tsearch::Form::Binary));
+    case SqlKind::TsQuery: return sql::to_text(v, t);  // tsvectorsend, tsquerysend: made as the statement ran
   }
   return {};
 }

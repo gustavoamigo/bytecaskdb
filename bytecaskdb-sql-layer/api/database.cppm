@@ -639,6 +639,13 @@ struct ExecutionOptions {
   // false is PostgreSQL's session_replication_role = replica, under which a
   // write neither checks its keys nor cascades, in or out of a transaction.
   bool check_foreign_keys{true};
+  // The columns of the result a client reads in binary: format codes as the
+  // wire's Bind gives them, none for all text, one for every column, else one
+  // a column, 1 for binary. It changes a tsvector's and a tsquery's value
+  // alone, from its text to PostgreSQL's binary form, which only the running
+  // statement can give (docs/text_search_design.md, *Values and stored
+  // columns*). Borrowed for the call.
+  std::span<const std::int16_t> result_formats{};
 };
 
 class Database;
@@ -2255,6 +2262,7 @@ auto Database::acquire_context() -> bc_ctx* {
 void Database::release_context(bc_ctx* cx) noexcept {
   bc_ctx_set_isolation(cx, BC_ISOLATION_SNAPSHOT);  // a pooled context's next caller sets its own
   bc_ctx_set_foreign_keys(cx, true);
+  bc_ctx_set_result_formats(cx, {});
   std::lock_guard<std::mutex> lock{contexts_mu_};
   try {
     idle_.push_back(cx);
@@ -3193,8 +3201,8 @@ auto Database::callers_search_limits() const noexcept -> tsearch::Limits {
 
 namespace {
 // What compiling a plan reported, reported by a run of it, before its own.
-void add_notices(const GeneratedPlan& p) {
-  for (const auto& n : p.notices) tsearch::Scope::add(n);
+void add_notices(std::span<const tsearch::Notice> notices) {
+  for (const auto& n : notices) tsearch::Scope::add(n);
 }
 
 auto take_notices(tsearch::Scope& search) -> std::vector<Notice> {
@@ -3213,11 +3221,12 @@ auto Database::run_auto(bc_ctx* cx, const std::function<std::shared_ptr<const Co
   refuse_serializable_on_follower(opts.isolation, *db_);
   tsearch::Scope search{search_limits(opts)};
   auto c = plan();
-  add_notices(*c->plan);
+  add_notices(c->plan->notices);
   check_params(*c, params);
   bp = plan_params(*c, params, reading(now_us, opts.user));
   bc_ctx_set_isolation(cx, runtime_isolation(opts.isolation));
   bc_ctx_set_foreign_keys(cx, opts.check_foreign_keys);
+  bc_ctx_set_result_formats(cx, opts.result_formats);
   auto r = bc_execute(cx, c->code->fn(), &c->ref, &bp, budget, sync_commits_, kMaxRetries);
   // bc_ctx_run checks the plan against the catalog it pinned. A DDL that
   // raced the run since the plan was taken makes a plan it changed
@@ -3227,7 +3236,7 @@ auto Database::run_auto(bc_ctx* cx, const std::function<std::shared_ptr<const Co
     bc_ctx_reset(cx);
     c = plan();
     (void)search.take_notices();  // the first plan's
-    add_notices(*c->plan);
+    add_notices(c->plan->notices);
     check_params(*c, params);
     bp = plan_params(*c, params, reading(now_us, opts.user));
     r = bc_execute(cx, c->code->fn(), &c->ref, &bp, budget, sync_commits_, kMaxRetries);
@@ -3247,11 +3256,12 @@ auto Database::run_auto(bc_ctx* cx, const std::function<std::shared_ptr<const Co
 auto Database::run_txn(bc_ctx* cx, const Compiled& c, const std::vector<Value>& params, bc_txn* txn,
                        const Reading& r, const ExecutionOptions& opts, WindowRows* window, RowWindow range) -> Rows {
   tsearch::Scope search{search_limits(opts)};
-  add_notices(*c.plan);
+  add_notices(c.plan->notices);
   check_params(c, params);
   auto bp = plan_params(c, params, r);
   bc_ctx_begin_txn(cx, txn, &bp, budget_for(opts));
   bc_ctx_set_foreign_keys(cx, opts.check_foreign_keys);
+  bc_ctx_set_result_formats(cx, opts.result_formats);
   if (window != nullptr) bc_ctx_window(cx, range.skip, range.limit);
   bc_ctx_run(cx, c.code->fn(), &c.ref);
   // The plan was bound at the transaction's pin, which the runtime checks it
@@ -3276,6 +3286,7 @@ auto Database::run_pinned(bc_ctx* cx, bc_txn* txn, const CursorState& cursor, Ro
   auto bp = cursor.values;
   bc_ctx_begin_txn(cx, txn, &bp, budget_for(opts));
   bc_ctx_use_overlay(cx, cursor.overlay);
+  bc_ctx_set_result_formats(cx, opts.result_formats);
   bc_ctx_window(cx, range.skip, range.limit);
   // The transaction's pin is the one the plan was verified against at open
   // (a pin blocks a re-pin), and bc_ctx_run verifies it again.
@@ -3294,6 +3305,7 @@ auto Database::run_held(const CursorState& cursor, RowWindow range, WindowRows& 
   try {
     auto bp = cursor.values;
     bc_ctx_begin_hold(cx, cursor.hold, &bp, budget_for(opts));
+    bc_ctx_set_result_formats(cx, opts.result_formats);
     bc_ctx_window(cx, range.skip, range.limit);
     bc_ctx_run(cx, c.code->fn(), &c.ref);
     if (bc_error(cx) != BC_OK) throw_context_error(cx);
@@ -3445,6 +3457,7 @@ auto Database::run_procedure(const CompiledProcedure& p, const Procedure& def, c
                              TxnHandle& h, const ExecutionOptions& opts) -> Rows {
   const auto& gen = p.gen;
   tsearch::Scope search{search_limits(opts)};  // the whole CALL's: its statements' notices are its own
+  add_notices(gen.notices);
   if (args.size() != def.args.size()) {
     throw ParamError("procedure " + def.name + " takes " + std::to_string(def.args.size()) + " arguments, got " +
                      std::to_string(args.size()));
@@ -3488,11 +3501,12 @@ auto Database::run_procedure(const CompiledProcedure& p, const Procedure& def, c
     }
     std::vector<Value> params;
     for (auto v : gen.stmts[k].param_vars) params.push_back(px.slots.values.at(v));
-    add_notices(*c.plan);
+    add_notices(c.plan->notices);
     check_params(c, params);
     bp = plan_params(c, params, reading(h.started_us, h.user));
     bc_ctx_begin_txn(sx, h.txn, &bp, budget);
     bc_ctx_set_foreign_keys(sx, opts.check_foreign_keys);
+    bc_ctx_set_result_formats(sx, {});  // its rows are the body's
 #ifdef BYTECASK_SQL_TESTING
     if (after_txn_pin_) after_txn_pin_();
 #endif
@@ -3821,6 +3835,14 @@ auto Transaction::plan_for(const Target& t, bool describe) -> PlanRef {
   return plan_for(t, parse);
 }
 
+namespace {
+// Whether binding or compiling ended at a cancel, a deadline or a limit,
+// which no other catalog changes: a search text's constant is analyzed there.
+auto ended_early(std::string_view sqlstate) -> bool {
+  return sqlstate == "57014" || sqlstate.starts_with("53") || sqlstate.starts_with("54");
+}
+}  // namespace
+
 auto Transaction::plan_for(const Target& t, const std::shared_ptr<const ast::Statement>& parse) -> PlanRef {
   auto& h = *h_;
   // What the run fixed: its result columns, the version that fixed them,
@@ -3855,7 +3877,8 @@ auto Transaction::plan_for(const Target& t, const std::shared_ptr<const ast::Sta
     std::exception_ptr bind_error;
     try {
       plan = db_->txn_plan(h, t, tc, parse);
-    } catch (const ast::SqlError&) {
+    } catch (const ast::SqlError& e) {
+      if (ended_early(e.sqlstate())) throw;
       bind_error = std::current_exception();
     }
     // Exceptions 2 and 3: result columns other than the ones the statement fixed.
@@ -4405,7 +4428,7 @@ auto Transaction::open_locked(const Target& t, const std::vector<Value>& params,
     }
     const auto& c = plan.get();
     tsearch::Scope search{db_->callers_search_limits()};
-    add_notices(*c.plan);
+    add_notices(c.plan->notices);
     Database::check_params(c, params);
     state->notices = take_notices(search);
     state->values = Database::plan_params(c, params, db_->reading(h_->started_us, h_->user));

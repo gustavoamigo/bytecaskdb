@@ -1363,6 +1363,7 @@ struct bc_ctx {
   // off under session_replication_role = replica), and what the statement's
   // writes owe, worked when it ends, with what the queue is charged.
   bool check_foreign_keys{true};
+  std::vector<std::int16_t> result_formats;  // bc_ctx_set_result_formats
   std::vector<FkEntry> fk_queue;
   std::uint64_t fk_held{0};
 
@@ -3851,6 +3852,10 @@ void bc_ctx_set_database(bc_ctx* cx, std::string_view database) { cx->database.a
 
 void bc_ctx_set_foreign_keys(bc_ctx* cx, bool check) { cx->check_foreign_keys = check; }
 
+void bc_ctx_set_result_formats(bc_ctx* cx, std::span<const std::int16_t> formats) {
+  cx->result_formats.assign(formats.begin(), formats.end());
+}
+
 void bc_ctx_begin_frame(bc_ctx* cx, const bc_params* params, bc_budget budget) {
   BC_GUARD_BEGIN
   cx->drop_execution_state();
@@ -5196,19 +5201,19 @@ auto tsquery_from(bc_ctx* cx, tsearch::QueryFrom from, tsearch::Config config, B
   return cx->make_value<bc_tsq>(value->data(), value->size());
 }
 
-// A value's text, the step's.
-auto search_text(bc_ctx* cx, bc_tsv v) -> std::optional<BytesView> {
+// A value in the form asked for, the step's.
+auto search_form(bc_ctx* cx, bc_tsv v, tsearch::Form form) -> std::optional<BytesView> {
   auto value = cx->resolve_value(v);
   if (!value) return std::nullopt;
   return search_bytes(cx, cx->arena, [&](tsearch::Limits limits) {
-    return tsearch::vector(tsearch::VectorFrom::Value, tsearch::Config::Simple, text_of(*value), tsearch::Form::Text, limits);
+    return tsearch::vector(tsearch::VectorFrom::Value, tsearch::Config::Simple, text_of(*value), form, limits);
   });
 }
-auto search_text(bc_ctx* cx, bc_tsq q) -> std::optional<BytesView> {
+auto search_form(bc_ctx* cx, bc_tsq q, tsearch::Form form) -> std::optional<BytesView> {
   auto value = cx->resolve_value(q);
   if (!value) return std::nullopt;
   return search_bytes(cx, cx->arena, [&](tsearch::Limits limits) {
-    return tsearch::query(tsearch::QueryFrom::Value, tsearch::Config::Simple, text_of(*value), tsearch::Form::Text, limits);
+    return tsearch::query(tsearch::QueryFrom::Value, tsearch::Config::Simple, text_of(*value), form, limits);
   });
 }
 
@@ -5542,6 +5547,17 @@ auto emit_slot(bc_ctx* cx, std::optional<PhysType> type) -> bool {
 }
 
 void emit_bytes(bc_ctx* cx, BytesView b) { (void)cx->emit->set_bytes(cx->emit_col++, b); }
+
+// The value as the next column: in the form the caller asked for, a
+// subquery's as the text bc_param_tsv and bc_param_tsq read back.
+template <typename H>
+void emit_search(bc_ctx* cx, H v, PhysType type) {
+  if (!emit_slot(cx, type)) return;
+  const auto& formats = cx->result_formats;
+  const auto at = formats.size() == 1 ? 0 : cx->emit_col;
+  const auto binary = !cx->sub && at < formats.size() && formats[at] == 1;
+  if (auto b = search_form(cx, v, binary ? tsearch::Form::Binary : tsearch::Form::Text)) emit_bytes(cx, *b);
+}
 
 void emit_value(bc_ctx* cx, std::int64_t v) { (void)cx->emit->set_i64(cx->emit_col++, v); }
 void emit_value(bc_ctx* cx, double v) { (void)cx->emit->set_f64(cx->emit_col++, v); }
@@ -6045,14 +6061,14 @@ void bc_sub_arg_tarr(bc_ctx* cx, uint32_t i, bc_tarr a) {
 
 void bc_sub_arg_tsv(bc_ctx* cx, uint32_t i, bc_tsv v) {
   BC_GUARD_BEGIN
-  auto text = search_text(cx, v);
+  auto text = search_form(cx, v, tsearch::Form::Text);
   if (text) sub_arg(cx, i, Datum{Bytes(text->begin(), text->end())});
   BC_GUARD_END(cx)
 }
 
 void bc_sub_arg_tsq(bc_ctx* cx, uint32_t i, bc_tsq v) {
   BC_GUARD_BEGIN
-  auto text = search_text(cx, v);
+  auto text = search_form(cx, v, tsearch::Form::Text);
   if (text) sub_arg(cx, i, Datum{Bytes(text->begin(), text->end())});
   BC_GUARD_END(cx)
 }
@@ -6132,17 +6148,13 @@ void bc_emit_tarr(bc_ctx* cx, bc_tarr a) {
 
 void bc_emit_tsv(bc_ctx* cx, bc_tsv v) {
   BC_GUARD_BEGIN
-  if (!emit_slot(cx, PhysType::TsVector)) return;
-  auto text = search_text(cx, v);
-  if (text) emit_bytes(cx, *text);
+  emit_search(cx, v, PhysType::TsVector);
   BC_GUARD_END(cx)
 }
 
 void bc_emit_tsq(bc_ctx* cx, bc_tsq v) {
   BC_GUARD_BEGIN
-  if (!emit_slot(cx, PhysType::TsQuery)) return;
-  auto text = search_text(cx, v);
-  if (text) emit_bytes(cx, *text);
+  emit_search(cx, v, PhysType::TsQuery);
   BC_GUARD_END(cx)
 }
 
@@ -7598,7 +7610,7 @@ bc_tsq bc_tsq_in(bc_ctx* cx, bc_view text, bool carried) {
 
 bc_view bc_tsv_text(bc_ctx* cx, bc_tsv v) {
   BC_GUARD_BEGIN
-  auto text = search_text(cx, v);
+  auto text = search_form(cx, v, tsearch::Form::Text);
   return text ? cx->make_view(text->data(), text->size()) : bc_view{};
   BC_GUARD_END(cx)
   return {};
@@ -7606,7 +7618,7 @@ bc_view bc_tsv_text(bc_ctx* cx, bc_tsv v) {
 
 bc_view bc_tsq_text(bc_ctx* cx, bc_tsq q) {
   BC_GUARD_BEGIN
-  auto text = search_text(cx, q);
+  auto text = search_form(cx, q, tsearch::Form::Text);
   return text ? cx->make_view(text->data(), text->size()) : bc_view{};
   BC_GUARD_END(cx)
   return {};

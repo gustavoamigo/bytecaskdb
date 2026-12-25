@@ -184,6 +184,7 @@ struct Bound {
 struct ProcedureConstants {
   std::vector<Datum> values;
   std::vector<SqlType> types;
+  std::vector<tsearch::Notice> notices;  // of folding them
 };
 [[nodiscard]] auto bind_procedure_expr(const std::string& text, const Table& frame, const Catalog& cat,
                                        std::uint32_t first_constant, ProcedureConstants& constants,
@@ -5354,7 +5355,10 @@ public:
     auto text = jsonb_arg(e.args.back(), resolve);
     search_resolved(e.func, config, text.desc, e.pos);
     auto in = config ? config->read() : default_config();
-    if (!in) return constant_value(bound::null_constant(search_type(fn).kind, e.pos));
+    if (!in) {
+      if (text.desc.param) (void)arg_as(text, SqlKind::Text);  // typed, though NULL whatever it is
+      return constant_value(bound::null_constant(search_type(fn).kind, e.pos));
+    }
     return search_text(fn, *in, text, e.pos);
   }
 
@@ -5362,14 +5366,19 @@ public:
     auto a = jsonb_arg(e.args[0], resolve);
     auto b = jsonb_arg(e.args[1], resolve);
     auto as = match_operands(a.desc, b.desc, e.pos);
-    auto operand = [&](JsonbArg& x, SqlKind kind, SearchFn as_text) {
-      return kind == SqlKind::Text ? search_text(as_text, default_config(), x, e.pos) : arg_as(x, kind);
+    // A text is left for the operator to analyze, which does not beside a
+    // NULL: a to_tsvector of it here would be an operand, computed whatever
+    // the other is.
+    auto operand = [&](JsonbArg& x, SqlKind kind) {
+      if (kind == SqlKind::Text && x.desc.param) searched_params_.push_back(x.ast->param);
+      return arg_as(x, kind);
     };
-    auto left = operand(a, as.left, SearchFn::ToTsvector);
-    auto right = operand(b, as.right, SearchFn::PlaintoTsquery);
+    auto left = operand(a, as.left);
+    auto right = operand(b, as.right);
     if (as.left == SqlKind::TsQuery) std::swap(left, right);
     auto out = logical::binary(logical::Expr::Kind::Search, std::move(left), std::move(right), search_type(SearchFn::Match));
     out.search = SearchFn::Match;
+    out.constant = static_cast<std::int64_t>(default_config());
     return strict_null(std::move(out));
   }
 
@@ -10381,6 +10390,7 @@ void to_frame(logical::Expr& e, const Table& frame, std::uint32_t first) {
 auto bind_procedure_expr(const std::string& text, const Table& frame, const Catalog& cat, std::uint32_t first_constant,
                          ProcedureConstants& constants, const Column* target) -> logical::Expr {
   TypeScope types{cat};
+  tsearch::Scope search{tsearch::Scope::limits()};
   Binder b{cat, 0};
   auto e = b.frame_value(frame, text, target);
   if (!b.take_clocks().empty() || !b.take_subqueries().empty()) not_yet("this expression in a procedure", -1);
@@ -10390,6 +10400,7 @@ auto bind_procedure_expr(const std::string& text, const Table& frame, const Cata
     constants.values.push_back(b.fixed_values()[i]);
     constants.types.push_back(b.fixed_sql().at(i));
   }
+  std::ranges::move(search.take_notices(), std::back_inserter(constants.notices));
   return e;
 }
 

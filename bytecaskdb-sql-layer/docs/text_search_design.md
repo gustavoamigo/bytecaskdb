@@ -92,7 +92,10 @@ ORDER BY CreateAt DESC LIMIT 100
   where they lie, and PostgreSQL keeps the format from one release to the
   next. They are a little-endian host's; the analyzer does not compile on
   another. Outside a plan, as a constant, a parameter or a result, a value is
-  its output function's text, whatever form the client sent.
+  its output function's text, whatever form the client sent. A result column
+  the client reads in binary is its send function's bytes instead, made from
+  the value while the statement runs, within its memory, its deadline and its
+  cancel (`ExecutionOptions::result_formats`).
 - **A column** of either type takes a value of that type, a literal or a
   parameter. It can't be a key, `UNIQUE` or a part of an ordinary index.
   Equal values have equal bytes, so a `SELECT DISTINCT` of a whole row works.
@@ -551,16 +554,22 @@ Values and queries:
   joined by `&`, is 54001 where PostgreSQL's default of 2 MB still takes it.
 - PostgreSQL adds up the distances around a stop word it drops, so
   `to_tsquery('english', 'cat <9000> the <9000> dog')` is `'cat' <18000>
-  'dog'`, a text its own input refuses. Here such a query is 22023, the error
-  that input gives, so every value has a text that reads back.
+  'dog'`, a text its own input refuses. It prints a `!` of a `!` without
+  parentheses, and its input refuses more than 32 of them in a row. Here such
+  a query is 22023 or 54000, the error that input gives, so every value has a
+  text that reads back.
 - A document past the statement's memory budget is 54000 (*Memory*).
 - A NOTICE that many rows raise is given once, the first 64 KB of different
   ones are given, and a failed statement gives none.
 - A call whose arguments are all constants is computed as the statement is
   compiled, so its error or NOTICE comes though no row reaches it. PostgreSQL
-  computes one without a configuration, and `text @@ text`, as it runs. A
-  prepared statement gives the NOTICE at each execution, where PostgreSQL's
-  cached plan gives it once.
+  computes one without a configuration, and `text @@ text`, as it runs. It
+  also leaves out what constants decide beside a column, as in
+  `true OR body @@ to_tsquery('english', 'fox &')`; the layer does only where
+  the whole expression is constant.
+- A prepared statement gives such a NOTICE at each execution, and a procedure
+  gives those of its body's own expressions at each `CALL`, reached or not.
+  PostgreSQL's cached plan gives them once.
 - A search text that is a parameter is read when a row first needs it, so a
   malformed one is no error where none does, as in PostgreSQL's generic plan.
   Its custom plan reads it as the statement is planned.
@@ -570,7 +579,12 @@ Values and queries:
   where the statement reads another type: PostgreSQL would choose the operator
   by the declared type, and the layer does not.
 - A binary `tsvector` with a position of 0 is 42601, which PostgreSQL stores
-  and then prints as text it refuses.
+  and then prints as text it refuses. One with a lexeme written twice, which
+  no output function writes, has the two merged.
+- A `tsquery` that is a constant or a parameter, or that a sort or a subquery
+  carries, is made from its text again until PR 4. PostgreSQL's text leaves
+  out the parentheses of `a | (b | c)`, so its binary form is then that of
+  `(a | b) | c`. It matches the same rows.
 - A configuration qualified by the database's name, or given by its OID, is
   0A000.
 - A text search in a partial index's `WHERE` is 0A000: the index would hold

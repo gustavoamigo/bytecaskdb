@@ -19,6 +19,7 @@
 #include <cstdint>
 #include <expected>
 #include <fstream>
+#include <functional>
 #include <initializer_list>
 #include <new>
 #include <random>
@@ -117,6 +118,31 @@ TEST_CASE("tsearch: a document's lexemes are PostgreSQL 17's", "[sql][tsearch]")
   CHECK(document("english", "the of").empty());
 }
 
+TEST_CASE("tsearch: words are divided and stemmed where PostgreSQL 17 divides and stems them", "[sql][tsearch]") {
+  // A mark on a letter is part of its word: Hindi's vowel signs.
+  CHECK(document("simple", "हिन्दी में किताबें") == "'किताबें':3 'में':2 'हिन्दी':1");
+  CHECK(document("hindi", "हिन्दी में किताबें") == "'किताब':3 'म':2 'हिन्द':1");
+  // Of the marks, a letter written above another begins one, an accent does not.
+  CHECK(document("simple", "\u0363a x\u1DE6y \u0301a") == "'a':3 'x\u1DE6y':2 '\u0363a':1");
+  // In a tag an em space is a space, and a no-break space is none.
+  CHECK(document("simple", "<p\u00A0x> <p\u2003x> z") == "'p':1 'x':2 'z':3");
+  CHECK(document("simple", "<p\u2003x=1> <p\u00A0x=1> z") == "'1':3 'p':1 'x':2 'z':4");
+  CHECK(document("simple", "<a href\u00A0=\"b c\">x</a> y") == "'a':1 'b':3 'c':4 'href':2 'x':5 'y':6");
+  CHECK(document("simple", "<a href\u2003=\"b c\">x</a> y") == "'x':1 'y':2");
+  // A fullwidth digit is a hexadecimal digit of an entity.
+  CHECK(document("simple", "&#x\uFF21; &#xA; &#\uFF11; x&#x\uFF41b;y") == "'x':3 'x\uFF41':1 'x\uFF41b':4 'y':5 '\uFF11':2");
+  // A word of more than 1,000 bytes is kept whole.
+  const std::string longest = std::string(993, 'a') + "running", longer = "a" + longest;
+  CHECK(document("english", longest) == "'" + std::string(993, 'a') + "run':1");
+  CHECK(document("english", longer) == "'" + longer + "':1");
+  // In Russian, ASCII words and their hyphenated parts are stemmed as English.
+  CHECK(document("russian", "running-книги бегущие-dogs well-known-cats") ==
+        "'cat':10 'dog':6 'known':9 'run':2 'running-книг':1 'well':8 'well-known-cat':7 'бегущ':5 'бегущие-dogs':4 'книг':3");
+  // A path is no word: not stemmed.
+  CHECK(document("english", "http://example.com/running/dogs /usr/running/dogs") ==
+        "'/running/dogs':3 '/usr/running/dogs':4 'example.com':2 'example.com/running/dogs':1");
+}
+
 TEST_CASE("tsearch: the five functions make PostgreSQL 17's queries", "[sql][tsearch]") {
   CHECK(search(QueryFrom::To, "fat & (rats | !cat:*A) <-> mice") == "'fat' & ( 'rat' | !'cat':*A ) <-> 'mice'");
   CHECK(search(QueryFrom::Plain, "The Fat & Rats") == "'fat' & 'rat'");
@@ -209,6 +235,35 @@ TEST_CASE("tsearch: an error is PostgreSQL's, a value with its SQLSTATE", "[sql]
   }
 }
 
+TEST_CASE("tsearch: a query whose text could not be read back is an error where it is made", "[sql][tsearch]") {
+  // tsqueryin takes no more than 32 operators waiting for their operand,
+  // and tsqueryout writes no parentheses around a NOT's NOT.
+  constexpr auto kSimple = ts::Config::Simple;
+  struct Around {
+    std::string_view before, after;
+    std::size_t deepest;  // the most NOTs PostgreSQL reads back
+  };
+  for (const auto& [before, after, deepest] : {Around{"", "", 32}, {"x | ", "", 31}, {"x & ", "", 31}, {"x <-> ", "", 31},
+                                               {"x | y & z <-> ", "", 29}, {"x | (", ") & y", 31}, {"(", ") | x", 32}, {"x & (y | ", ")", 31}}) {
+    for (std::size_t n = 25; n < 40; ++n) {
+      INFO(before << n << " NOTs" << after);
+      std::string nested{before};
+      for (std::size_t i = 0; i < n; ++i) nested += "!(";
+      ((nested += 'a') += std::string(n, ')')) += after;
+      auto made = ts::query(QueryFrom::Text, kSimple, nested, Form::Value);
+      CHECK(made.has_value() == (n <= deepest));
+      if (!made) {
+        CHECK(made.error().state.view() == "54000");
+        CHECK(made.error().message == "tsquery is too complex");
+        continue;
+      }
+      auto text = ts::query(QueryFrom::Value, kSimple, *made, Form::Text);
+      REQUIRE(text.has_value());
+      CHECK(ts::query(QueryFrom::Text, kSimple, *text, Form::Value).value_or("") == *made);
+    }
+  }
+}
+
 TEST_CASE("tsearch: a query nested past its thread's stack is an error, whatever the stack's size", "[sql][tsearch]") {
   struct Nested {
     std::expected<std::string, ts::Failure> deep{}, shallow{};
@@ -237,29 +292,96 @@ TEST_CASE("tsearch: a query nested past its thread's stack is an error, whatever
   }
 }
 
-// A sanitizer's own mappings leave no address space to limit.
-#if defined(__linux__) && !__has_feature(address_sanitizer) && !__has_feature(thread_sanitizer) && !__has_feature(memory_sanitizer)
-TEST_CASE("tsearch: memory the system refuses is std::bad_alloc, not the statement's bound", "[sql][tsearch]") {
-  const std::string text(64u << 20, 'x');
+// A sanitizer's own mappings leave no address space to limit, and its malloc
+// is no other's to replace.
+#if defined(__GLIBC__) && !__has_feature(address_sanitizer) && !__has_feature(thread_sanitizer) && !__has_feature(memory_sanitizer)
+#pragma clang diagnostic push
+#pragma clang diagnostic ignored "-Wreserved-identifier"  // glibc's own name for its malloc
+extern "C" void* __libc_malloc(std::size_t);
+
+namespace {
+// TLS: scratch — the calls of malloc this thread makes before one is refused; negative: none is.
+thread_local long g_mallocs_until_refused = -1;
+}  // namespace
+
+// This binary's malloc: libpg_query's runtime allocates with it.
+extern "C" void* malloc(std::size_t size) noexcept {
+  if (g_mallocs_until_refused >= 0 && g_mallocs_until_refused-- == 0) return nullptr;
+  return __libc_malloc(size);
+}
+#pragma clang diagnostic pop
+
+namespace {
+
+// The exit status of a child process that runs `run`, or -1 for one that
+// ended in any other way.
+template <typename Run>
+auto in_a_child(Run&& run) -> int {
   const auto child = fork();
   REQUIRE(child >= 0);
   if (child == 0) {
     close(STDERR_FILENO);  // PostgreSQL's allocator writes its use there
+    _exit(run());
+  }
+  auto status = -1;
+  REQUIRE(waitpid(child, &status, 0) == child);
+  return WIFEXITED(status) ? WEXITSTATUS(status) : -1;
+}
+
+}  // namespace
+
+TEST_CASE("tsearch: memory the system refuses is std::bad_alloc, not the statement's bound", "[sql][tsearch]") {
+  const std::string text(64u << 20, 'x');
+  const auto short_of_a_copy = [&] {
     // The child's address space, and 16 MB: less than a copy of the text.
     std::size_t pages = 0;
     std::ifstream{"/proc/self/statm"} >> pages;
     const rlimit limit{.rlim_cur = pages * static_cast<std::size_t>(sysconf(_SC_PAGESIZE)) + (16u << 20), .rlim_max = RLIM_INFINITY};
-    auto status = setrlimit(RLIMIT_AS, &limit) == 0 ? 1 : 2;
+    if (setrlimit(RLIMIT_AS, &limit) != 0) return 2;
     try {
       (void)ts::vector(VectorFrom::Document, ts::Config::Simple, text, Form::Text, {.max_bytes = 1u << 30});
     } catch (const std::bad_alloc&) {
-      status = 0;
+      return 0;
     }
-    _exit(status);
+    return 3;
+  };
+  CHECK(in_a_child(short_of_a_copy) == 0);
+}
+
+TEST_CASE("tsearch: any one allocation refused is std::bad_alloc, or no matter to the result", "[sql][tsearch]") {
+  std::string words;
+  for (int i = 0; i < 20'000; ++i) words += "w" + std::to_string(i) + " ";
+  // An error quotes its text, so it is copied from one allocation to another.
+  const std::string malformed = "a " + std::string(100'000, 'x');
+  const std::function<std::string()> calls[]{
+      [&] { return ts::vector(VectorFrom::Document, config("english"), words, Form::Text).value_or("error"); },
+      [&] { return ts::vector(VectorFrom::Text, config("english"), words, Form::Binary).value_or("error"); },
+      [&] { return ts::query(QueryFrom::Web, config("english"), "fat -rats \"big dog\"", Form::Value).value_or("error"); },
+      [&] {
+        auto r = ts::query(QueryFrom::Text, config("english"), malformed, Form::Value);
+        return r ? "a query" : r.error().message;
+      },
+  };
+  for (const auto& call : calls) {
+    const auto refusing_each = [&] {
+      const auto whole = call();
+      for (long before = 0;; ++before) {
+        g_mallocs_until_refused = before;
+        std::string given;
+        auto refused = false;
+        try {
+          given = call();
+        } catch (const std::bad_alloc&) {
+          refused = true;
+        }
+        const auto none_was = g_mallocs_until_refused >= 0;
+        g_mallocs_until_refused = -1;
+        if (!refused && given != whole) return 2;
+        if (none_was) return refused || before == 0 ? 3 : 0;
+      }
+    };
+    CHECK(in_a_child(refusing_each) == 0);
   }
-  auto status = -1;
-  REQUIRE(waitpid(child, &status, 0) == child);
-  CHECK(status == 0);
 }
 #endif
 

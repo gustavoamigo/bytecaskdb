@@ -358,8 +358,8 @@ void     bc_emit_bytes(bc_ctx *, bc_view);
 void     bc_emit_num(bc_ctx *, bc_view);              /* a BC_T_NUM column: numeric text, as bc_num_quotient's */
 void     bc_emit_jsonb(bc_ctx *, bc_jsonb);           /* a BC_T_JSONB column: the value's text (jsonb_out's) */
 void     bc_emit_tarr(bc_ctx *, bc_tarr);             /* a BC_T_TEXT_ARRAY column */
-void     bc_emit_tsv(bc_ctx *, bc_tsv);               /* a BC_T_TSVECTOR column: the value's text */
-void     bc_emit_tsq(bc_ctx *, bc_tsq);               /* a BC_T_TSQUERY column: the value's text */
+void     bc_emit_tsv(bc_ctx *, bc_tsv);               /* a BC_T_TSVECTOR column: the value's text, or its binary form where the caller asked for it */
+void     bc_emit_tsq(bc_ctx *, bc_tsq);               /* a BC_T_TSQUERY column: likewise */
 void     bc_emit_null(bc_ctx *);
 void     bc_emit_col(bc_ctx *, bc_view row, uint32_t col);                /* the column, NULL as NULL; a jsonb's text */
 void     bc_emit_key_part(bc_ctx *, uint32_t table_or_index, bc_view key, uint32_t part);   /* not a DOUBLE part: BC_E_HANDLE */

@@ -114,6 +114,15 @@ void bc_ctx_set_database(bc_ctx* cx, std::string_view database);
 // *Who checks, and when*): writes queue nothing, and nothing is checked.
 void bc_ctx_set_foreign_keys(bc_ctx* cx, bool check);
 
+// The result columns of the context's statements that are asked for in
+// binary form, from its next statement until set again; none for a new
+// context. Format codes as the wire's Bind gives them: none, every column's
+// text; one, every column's; else one a column, 1 for binary. It changes a
+// BC_T_TSVECTOR's and a BC_T_TSQUERY's value alone, to tsvectorsend's or
+// tsquerysend's bytes: its text says less than the value, and reading one
+// back is slow.
+void bc_ctx_set_result_formats(bc_ctx* cx, std::span<const std::int16_t> formats);
+
 // The transaction's private plans (docs/transaction_design.md, *Mechanism:
 // plans compiled against the transaction's catalog). The API compiles them
 // against the catalog the transaction pinned, which bc_txn_pinned_catalog
@@ -232,6 +241,7 @@ export using ::bc_proc_fn;
 export using ::bc_ctx_begin_frame;
 export using ::bc_ctx_set_database;
 export using ::bc_ctx_set_foreign_keys;
+export using ::bc_ctx_set_result_formats;
 export using ::bc_ctx_affected;
 export using ::bc_txn_pinned_catalog;
 export using ::bc_txn_first_statement;

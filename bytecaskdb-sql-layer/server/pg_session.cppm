@@ -1182,15 +1182,16 @@ private:
     } catch (const SessionError& e) {
       send_fields('E', "ERROR", e.sqlstate(), e.what(), 0, {}, e.hint());
     } catch (const TextError& e) {
+      if (past_txn_deadline(e.sqlstate())) return;
       send_fields('E', "ERROR", e.sqlstate(), e.what(), 0, e.detail(), {}, e.context());
     } catch (const ProtocolError& e) {
       error("08P01", e.what());
     } catch (const ast::SqlError& e) {
-      if (past_txn_deadline(e)) return;
+      if (past_txn_deadline(sqlstate(e))) return;
       send_fields('E', "ERROR", sqlstate(e), e.what(), e.pos() < 0 ? 0 : char_position(text, e.pos()), e.detail(), e.hint(),
                   e.context());
     } catch (const std::exception& e) {
-      if (past_txn_deadline(e)) return;
+      if (past_txn_deadline(sqlstate(e))) return;
       send_fields('E', "ERROR", sqlstate(e), e.what(), 0, error_detail(e), error_hint(e), error_context(e));
     }
   }
@@ -1198,9 +1199,8 @@ private:
   // A statement stopped by its transaction's deadline ends the session, as
   // PostgreSQL's transaction_timeout does; otherwise 57014 is a cancel or
   // the statement timeout, and the session goes on.
-  template <typename E>
-  auto past_txn_deadline(const E& e) -> bool {
-    if (sqlstate(e) != "57014" || !txn_deadline_passed()) return false;
+  auto past_txn_deadline(std::string_view state) -> bool {
+    if (state != "57014" || !txn_deadline_passed()) return false;
     fatal("25P04", "terminating connection due to transaction timeout");
     return true;
   }
@@ -1249,7 +1249,8 @@ private:
                           .cancel = &cancel_,
                           .user = user_,
                           .isolation = api_isolation(defaults_.isolation.value()),
-                          .check_foreign_keys = defaults_.replication_role.value() != "replica"};
+                          .check_foreign_keys = defaults_.replication_role.value() != "replica",
+                          .result_formats = result_formats_};
     txn_deadline_ = {};
     if (cfg_.statement_timeout.count() > 0) opts.deadline = now + cfg_.statement_timeout;
     if (cfg_.transaction_timeout.count() > 0) {
@@ -1325,9 +1326,6 @@ private:
 
   void data_rows(const Rows& r) {
     if (!r.rows.empty()) (void)result_format(0, r.types.size());  // the count, checked before any output
-    // The statement has run, and a write is committed: neither a cancel nor
-    // its memory budget stops the text search code that writes a value out.
-    const sql::tsearch::Scope unbounded{{}};
     std::vector<std::optional<std::string>> values;
     for (const auto& row : r.rows) {
       values.clear();
@@ -2583,7 +2581,9 @@ private:
       throw ast::SqlError{"procedure " + name.written() + "() does not exist", c.call->pos, kUndefinedFunction}.with_notes(
           "", "No procedure matches the given name and argument types. You might need to add explicit type casts.");
     }
+    tsearch::Scope folding{tsearch::Scope::limits()};
     auto args = bound::call_arguments(*c.call, *def);
+    const auto folded = folding.take_notices();
     auto opts = run_options();
     auto at = QualifiedName{def->schema, def->name};
     Rows rows;
@@ -2601,6 +2601,11 @@ private:
     if (!rows.columns.empty()) {
       row_description(result_columns(rows));
       data_rows(rows);
+    }
+    for (const auto& n : folded) {
+      if (std::ranges::none_of(rows.notices, [&](const Notice& r) { return r.message == n.message; })) {
+        send_fields('N', "NOTICE", n.sqlstate, n.message, 0, n.detail);
+      }
     }
     notices(rows);
     complete("CALL");

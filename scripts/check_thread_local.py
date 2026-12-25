@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
-"""Fails on any thread_local in engine or binding code without a TLS tag.
+"""Fails on any thread_local (C's _Thread_local too) in engine or binding code
+without a TLS tag.
 
 A thread_local outlives every DB the thread touches, so one that keeps a
 DB's state, or recognises a DB by address, leaks across instances: a closed
@@ -26,7 +27,8 @@ import sys
 
 KINDS = ("scratch", "process", "per-DB")
 TAG = re.compile(r"TLS:\s*(\S+)")
-SOURCES = {".cpp", ".cppm", ".cc", ".h", ".hpp"}
+SOURCES = {".c", ".cpp", ".cppm", ".cc", ".h", ".hpp"}
+THREAD_LOCAL = re.compile(r"\b(thread_local|_Thread_local)\b")
 # Tests, benchmarks and vendored code own no engine state across instances.
 SKIP = {"third_party", "tests", "benchmarks", "build", ".xmake", ".git",
         "node_modules"}
@@ -58,7 +60,7 @@ def check(path: pathlib.Path) -> list[str]:
     errors = []
     lines = path.read_text(encoding="utf-8").splitlines()
     for i, line in enumerate(lines):
-        if not re.search(r"\bthread_local\b", code_part(line)):
+        if not THREAD_LOCAL.search(code_part(line)):
             continue
         if "#define" in line:
             continue
@@ -81,7 +83,7 @@ def main() -> int:
         if path.suffix not in SOURCES or SKIP & set(rel.parts):
             continue
         errors += check(path)
-        count += sum(bool(re.search(r"\bthread_local\b", code_part(l)))
+        count += sum(bool(THREAD_LOCAL.search(code_part(l)))
                      for l in path.read_text(encoding="utf-8").splitlines())
     for e in errors:
         print(f"::error::{e}" if "GITHUB_ACTIONS" in os.environ else e)

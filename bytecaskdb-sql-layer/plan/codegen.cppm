@@ -2282,7 +2282,15 @@ private:
       case S::WebsearchToTsquery: return query("BC_TS_WEB");
       case S::Match: {
         auto q = eval(e.args[1]);
-        return guarded("bool", "0", either(x.null, q.null), "bc_ts_match(cx, " + x.value + ", " + q.value + ")", PhysType::Bool);
+        const auto null = either(x.null, q.null);
+        // A text is analyzed only where neither operand is NULL.
+        if (x.type == PhysType::Bytes) {
+          x = guarded("bc_tsv", "", null, "bc_tsv_of(cx, " + config + ", " + x.value + ")", PhysType::TsVector);
+        }
+        if (q.type == PhysType::Bytes) {
+          q = guarded("bc_tsq", "", null, "bc_tsq_of(cx, BC_TS_PLAIN, " + config + ", " + q.value + ")", PhysType::TsQuery);
+        }
+        return guarded("bool", "0", null, "bc_ts_match(cx, " + x.value + ", " + q.value + ")", PhysType::Bool);
       }
     }
     throw std::logic_error{"physical plan: a text search function codegen does not print"};

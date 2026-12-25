@@ -37,7 +37,7 @@
 
 #include "libstemmer/header.h"
 
-#ifdef WORDS_BIGENDIAN
+#if __BYTE_ORDER__ != __ORDER_LITTLE_ENDIAN__
 #error "a tsvector's value is stored in the host's byte order, which must be little-endian"
 #endif
 
@@ -201,6 +201,27 @@ static void keep_notice(ErrorData* e) {
   e->output_to_server = false;
 }
 
+// The error raised, as the call's result. Copying it allocates, and it may
+// quote a text of any size: one the memory for that is refused is
+// PG_TS_NO_MEMORY.
+static void keep_error(void) {
+  PG_TRY();
+  {
+    MemoryContextSwitchTo(call.result.memory);
+    ErrorData* e = CopyErrorData();
+    if (call.result.outcome == PG_TS_DONE) call.result.outcome = PG_TS_FAILED;
+    write_sqlstate(e->sqlerrcode, call.result.sqlstate);
+    call.result.message = e->message;
+    call.result.detail = e->detail;
+    call.result.hint = e->hint;
+  }
+  PG_CATCH();
+  {
+    if (call.result.outcome == PG_TS_DONE) call.result.outcome = PG_TS_NO_MEMORY;
+  }
+  PG_END_TRY();
+}
+
 typedef void (*Work)(const void* arg);
 
 // Runs `work` in a memory context of its own, which the result keeps; an
@@ -231,16 +252,10 @@ static struct pg_ts_result run(struct pg_ts_limits limits, Work work, const void
   {
     call.result.data = NULL;
     call.result.size = 0;
-    if (geterrcode() == ERRCODE_OUT_OF_MEMORY) {
-      if (call.result.outcome == PG_TS_DONE) call.result.outcome = PG_TS_NO_MEMORY;  // copying the error would allocate
-    } else {
-      MemoryContextSwitchTo(call.result.memory);
-      ErrorData* e = CopyErrorData();
-      if (call.result.outcome == PG_TS_DONE) call.result.outcome = PG_TS_FAILED;
-      write_sqlstate(e->sqlerrcode, call.result.sqlstate);
-      call.result.message = e->message;
-      call.result.detail = e->detail;
-      call.result.hint = e->hint;
+    if (geterrcode() != ERRCODE_OUT_OF_MEMORY) {
+      keep_error();
+    } else if (call.result.outcome == PG_TS_DONE) {
+      call.result.outcome = PG_TS_NO_MEMORY;
     }
     FlushErrorState();
   }
@@ -355,24 +370,52 @@ static void make_vector(const void* arg) {
   give(vector_of(s), s->as, tsvectorout, tsvectorsend);
 }
 
-// PostgreSQL adds up the distances on both sides of a stop word it drops,
-// past the most its own input takes, or past an int16: a query whose text
-// reads back as none. The layer keeps values as their text between plans, so
-// here it is the error that input gives.
-static void check_distances(TSQuery query) {
+// Where an operand is in the text tsqueryout writes, as tsqueryin comes to it.
+struct Place {
+  uint8 waiting;       // the operators before it, back to a parenthesis, that wait for their right operand
+  uint8 last;          // the priority of the last of them
+  uint8 around;        // the priority of the operator it is an operand of
+  bool right_of_phrase;
+};
+
+// The layer keeps values as their text between plans, and PostgreSQL makes
+// two kinds of query whose text its own input refuses. Here each is the
+// error that input gives:
+// - It adds up the distances on both sides of a stop word it drops, past the
+//   most the input takes, or past an int16.
+// - It writes !(!(x)) as !!x, and tsqueryin lets 32 operators wait for their
+//   right operand (tsquery.c's STACKDEPTH). Where parentheses go is infix's
+//   rule there, and which operators wait is cleanOpStack's.
+static void check_reads_back(TSQuery query) {
+  enum { kMaxWaiting = 32 };
+  if (query->size == 0) return;
   const QueryItem* items = GETQUERY(query);
-  for (int32 i = 0; i < query->size; ++i) {
-    if (items[i].type != QI_OPR || items[i].qoperator.oper != OP_PHRASE) continue;
-    if (items[i].qoperator.distance >= 0 && items[i].qoperator.distance <= MAXENTRYPOS) continue;
-    ereport(ERROR, (errcode(ERRCODE_INVALID_PARAMETER_VALUE),
-                    errmsg("distance in phrase operator must be an integer value between zero and %d inclusive", MAXENTRYPOS)));
+  struct Place* places = palloc0(sizeof *places * (Size)query->size);
+  for (int32 i = 0; i < query->size; ++i) {  // an operator is before its operands
+    if (items[i].type != QI_OPR) continue;
+    const QueryOperator* op = &items[i].qoperator;
+    const uint8 priority = (uint8)QO_PRIORITY(op);
+    const bool phrase = op->oper == OP_PHRASE;
+    if (phrase && (op->distance < 0 || op->distance > MAXENTRYPOS)) {
+      ereport(ERROR, (errcode(ERRCODE_INVALID_PARAMETER_VALUE),
+                      errmsg("distance in phrase operator must be an integer value between zero and %d inclusive", MAXENTRYPOS)));
+    }
+    struct Place at = places[i];
+    if (priority < at.around || (phrase && at.right_of_phrase)) at = (struct Place){0};  // in parentheses
+    uint8 waiting = at.waiting;
+    if (op->oper != OP_NOT) {
+      if (at.last == priority) --waiting;  // a | b | c is (a | b) | c
+      places[i + (int32)op->left] = (struct Place){.waiting = at.waiting, .last = at.last, .around = priority};
+    }
+    if (waiting == kMaxWaiting) ereport(ERROR, (errcode(ERRCODE_PROGRAM_LIMIT_EXCEEDED), errmsg("tsquery is too complex")));
+    places[i + 1] = (struct Place){.waiting = (uint8)(waiting + 1), .last = priority, .around = priority, .right_of_phrase = phrase};
   }
 }
 
 static void make_query(const void* arg) {
   const struct Source* s = arg;
   Datum query = query_of(s);
-  if (s->from != PG_TS_QUERY_VALUE) check_distances(DatumGetTSQuery(query));
+  if (s->from != PG_TS_QUERY_VALUE) check_reads_back(DatumGetTSQuery(query));
   give(query, s->as, tsqueryout, tsquerysend);
 }
 

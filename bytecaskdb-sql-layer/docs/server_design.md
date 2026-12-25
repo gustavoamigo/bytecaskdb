@@ -576,9 +576,11 @@ statement the session runs at `Execute`.
   query reads the block's writes.
 - Results: `RowDescription` (for a row-returning statement), one `DataRow`
   per row, then `CommandComplete`. A row's values are converted before its
-  `DataRow` begins, and with no cancel or deadline: the statement has run and
-  its writes are committed, so sending them can no longer fail it. The tag comes from the statement's
-  command (*What it uses from the embedded API*, 3):
+  `DataRow` begins, by conversions no value makes fail: the statement's
+  writes are committed by then. One that could, a text search value's binary form,
+  is made while the statement runs: the session names the columns the client
+  reads in binary (`ExecutionOptions::result_formats`). The tag comes
+  from the statement's command (*What it uses from the embedded API*, 3):
   - `SELECT n`, where n is the row count;
   - `INSERT 0 n`, `UPDATE n` and `DELETE n`, where n is `Rows::affected`;
   - for DDL, its command words: `CREATE TABLE`, `CREATE INDEX`,
@@ -998,7 +1000,9 @@ function writes it:
 | `text[]`, `varchar(n)[]` | `array_send`: dimensions, has-NULL flag and element OID, then each element's length and bytes (`types_design.md`, *Arrays*) |
 
 Each is computed from the value's text output, or from the integer the layer
-already holds, so a binary result can never disagree with the text one.
+already holds, so a binary result can never disagree with the text one. A
+`tsvector`'s and a `tsquery`'s is made from the value itself, as the statement
+runs.
 
 **Parameters.** A binary parameter is decoded to the text of its value and
 then read by the parameter type's input function, exactly as the same value

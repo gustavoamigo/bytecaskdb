@@ -890,6 +890,7 @@ void    bc_sub_arg_tsq(bc_ctx *, uint32_t i, bc_tsq);
 | `bc_tsv_in`, `bc_tsq_in` | Text read as `tsvectorin` and `tsqueryin` read it. `carried`: the text of a value the plan made before and carried through a sorter or a subquery, so read with no NOTICE. |
 | `bc_tsv_text`, `bc_tsq_text` | Its text, as `tsvectorout` and `tsqueryout` write it. |
 | `bc_ts_match` | `tsvector @@ tsquery`. |
+| `bc_emit_tsv`, `bc_emit_tsq` | The value as the next result column: its text, or `tsvectorsend`'s or `tsquerysend`'s bytes in a column the caller reads in binary (`bc_ctx_set_result_formats`). A subquery's is its text. |
 | `bc_param_tsv`, `bc_param_tsq` | Parameter i's text, read once per execution, with no NOTICE: `Database` read it as it bound the parameter. |
 
 - **A query is made once.** The context keeps the last eight texts it made a

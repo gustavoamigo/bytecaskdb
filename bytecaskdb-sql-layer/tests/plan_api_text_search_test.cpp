@@ -268,6 +268,23 @@ TEST_CASE("plan API text search: a scan's memory is what one row's texts take, w
   CHECK(std::get<std::int64_t>(f.results(kIntRow).at(0).at(0)) == 64);
 }
 
+TEST_CASE("plan API text search: what analyzing a text takes counts as it runs, however small the value", "[sql][algebra][tsearch]") {
+  Fixture f;
+  make_d(f);
+  std::string same;  // 100,000 words, one lexeme
+  for (int i = 0; i < 100'000; ++i) same += "a ";
+  REQUIRE(run(f, to_tsv, {bytes(same)}, kVectorRow, {.max_bytes = 64u << 20}) == BC_COMMITTED);
+  CHECK(run(f, to_tsv, {bytes(same)}, kVectorRow, {.max_bytes = 1u << 20}) == BC_FAILED);
+  CHECK(bc_error(f.cx) == BC_E_LIMIT);
+  // And no longer than it runs.
+  auto often = [](bc_ctx* cx) {
+    std::int64_t n = 0;
+    for (; n < 50; ++n) (void)bc_tsv_of(cx, g_english, bc_param_bytes(cx, 0));
+    row(cx, [&] { bc_emit_i64(cx, n); });
+  };
+  CHECK(run(f, often, {bytes(same.substr(0, 20'000))}, kIntRow, {.max_bytes = 4u << 20}) == BC_COMMITTED);
+}
+
 TEST_CASE("plan API text search: an empty query's NOTICE comes from reading a text, not a value carried as one",
           "[sql][algebra][tsearch]") {
   Fixture f;

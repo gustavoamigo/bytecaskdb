@@ -1176,10 +1176,9 @@ private:
     using S = Expr::Search;
     auto n = e.args.size();
     auto is = [&](std::size_t i, PhysType t) { return n > i && e.args[i].phys() == t; };
-    auto of_text = [&](PhysType result) {
-      return n == 1 && is(0, PhysType::Bytes) && e.phys() == result && std::in_range<std::uint8_t>(e.constant) &&
-             !tsearch::config_name(static_cast<tsearch::Config>(e.constant)).empty();
-    };
+    const auto configured =
+        std::in_range<std::uint8_t>(e.constant) && !tsearch::config_name(static_cast<tsearch::Config>(e.constant)).empty();
+    auto of_text = [&](PhysType result) { return n == 1 && is(0, PhysType::Bytes) && e.phys() == result && configured; };
     auto ok = false;
     switch (e.search) {
       case S::ToTsvector: ok = of_text(PhysType::TsVector); break;
@@ -1187,7 +1186,10 @@ private:
       case S::PlaintoTsquery:
       case S::PhrasetoTsquery:
       case S::WebsearchToTsquery: ok = of_text(PhysType::TsQuery); break;
-      case S::Match: ok = n == 2 && is(0, PhysType::TsVector) && is(1, PhysType::TsQuery) && e.phys() == PhysType::Bool; break;
+      case S::Match:
+        ok = n == 2 && (is(0, PhysType::TsVector) || is(0, PhysType::Bytes)) && (is(1, PhysType::TsQuery) || is(1, PhysType::Bytes)) &&
+             e.phys() == PhysType::Bool && configured;
+        break;
     }
     if (!ok) broken("a text search function of other operands than its own, or of no known configuration");
   }

@@ -101,7 +101,7 @@ struct Expr {
   // array_remove, array_replace, array_to_string and string_to_array.
   enum class Array { Contains, Overlaps, Concat, Element, Length, Cardinality, Position, Remove, Replace, Join, Split };
   // Search's function (docs/text_search_design.md): PostgreSQL's of the
-  // same name, of a text and a configuration, or tsvector @@ tsquery (Match).
+  // same name, of a text and a configuration, or @@ (Match).
   enum class Search { ToTsvector, ToTsquery, PlaintoTsquery, PhrasetoTsquery, WebsearchToTsquery, Match };
   Kind kind{Kind::Param};
   SqlType type{};
@@ -110,7 +110,7 @@ struct Expr {
   std::int64_t constant{0};     // Const: in its type's representation, a DECIMAL's scaled; a BOOLEAN's 0 or 1;
                                 // Like: the escape's code point, -1 for none; InSet: its subquery;
                                 // Extract: the field, a DateField (bc_plan.h's bc_date_field);
-                                // Search: the configuration, a tsearch::Config; Match has none;
+                                // Search: the configuration, a tsearch::Config, of its texts;
                                 // GroupKey: the index of its key in Aggregate::group_by
   Op op{Op::Eq};                // Compare
   Fn fn{Fn::Count};             // Aggregate
@@ -149,7 +149,8 @@ struct Expr {
                                 // text[], `constant` the operator, an ast::ValueCompare, BOOLEAN; ArrayFn:
                                 // the function's arguments in PostgreSQL's order, Join's and Split's
                                 // null_string always given, a NULL one for none; Search: a text, or
-                                // Match's tsvector and tsquery;
+                                // Match's tsvector and tsquery, or the text of a document and of a plain
+                                // search in place of either, analyzed where neither operand is NULL;
                                 // GroupKey: none
 
   [[nodiscard]] auto phys() const -> PhysType { return phys_type(type); }

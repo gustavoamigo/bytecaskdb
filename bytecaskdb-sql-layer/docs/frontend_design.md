@@ -1341,14 +1341,17 @@ text)`, `to_tsquery`, `plainto_tsquery`, `phraseto_tsquery` and
 string to and from `tsvector` and `tsquery`, of columns, `$n` and constants,
 wherever an expression goes; `@@` is a boolean, taken in a `WHERE` or `ON`
 under `NOT`, `AND` and `OR` too. Constants are folded as the statement is
-compiled, their notices given at each run. An operand of `AND` or `OR` the
-others decide, and a branch of `CASE` or `COALESCE` not taken, raises neither
-its error nor its notice.
+compiled, their notices given at each run. Where a whole expression is
+constant, an operand of `AND` or `OR` the others decide, and a branch of
+`CASE` or `COALESCE` not taken, raises neither its error nor its notice.
+Beside a column it raises both, as any constant there raises its error
+(`true OR 1/0 = id`).
 
 - **`@@` resolves as PostgreSQL's operators do.** `tsvector @@ tsquery`
   either way round; a `text` on the left is a document, read as
   `to_tsvector(text)`, and a `text` against a `text` a search, read as
-  `plainto_tsquery(text)`. An unknown literal or `$n` beside a `tsvector` is a
+  `plainto_tsquery(text)`. A text beside a NULL is not read: no error, notice
+  or work comes of it. An unknown literal or `$n` beside a `tsvector` is a
   `tsquery`; before a `tsquery` it is a `text`, after one a `tsvector`; beside
   another it is a `text`. Any other pair is 42883.
 - **The configuration** is an unknown literal, or one cast to `regconfig`,

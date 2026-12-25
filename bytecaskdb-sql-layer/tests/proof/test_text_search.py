@@ -126,6 +126,11 @@ def test_a_configuration_agrees_with_postgresql(sides, config):
     for query in docs[:12]:
         for f in FUNCTIONS[1:]:
             sides.search(f"SELECT id FROM d WHERE to_tsvector('{config}', doc) @@ {f}('{config}', $1) ORDER BY id", (query,))
+        # to_tsquery's operators, and its words quoted.
+        operators = iter(rng.choices(["&", "|", "<->", "& !"], k=100))
+        query = "".join(f" {next(operators)} {quoted(w)}" if n else quoted(w) for n, w in enumerate(query.split()))
+        sides.search(f"SELECT to_tsquery('{config}', $1)", (query,))
+        sides.search(f"SELECT id FROM d WHERE to_tsvector('{config}', doc) @@ to_tsquery('{config}', $1) ORDER BY id", (query,))
 
 
 def test_random_documents_and_queries_agree_with_postgresql(sides):
@@ -177,7 +182,7 @@ def test_random_searches_of_a_table_agree_with_postgresql(sides):
                                   "to_tsvector('{c}', title) @@ {q} OR to_tsvector('{c}', translate(body, './-', '   ')) @@ {q}",
                                   "to_tsvector('{c}', coalesce(title, '') || ' ' || coalesce(body, '')) @@ {q} AND id > 20",
                                   "(n < 2 OR to_tsvector('{c}', body) @@ {q}) AND title IS NOT NULL",
-                                  "body @@ {q}"]),
+                                  "body @@ title OR body @@ {q}"]),
            tail=st.sampled_from([" ORDER BY id", " ORDER BY n DESC, id LIMIT 5"]))
     def agree(config, f, query, where, tail):
         sql = f"SELECT id FROM d WHERE {where.format(c=config, q=f"{f}('{config}', $1)")}"

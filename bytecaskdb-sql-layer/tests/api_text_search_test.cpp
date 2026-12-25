@@ -105,6 +105,131 @@ TEST_CASE("embedded API: a tsvector and a tsquery are results and parameters as 
   }
 }
 
+TEST_CASE("embedded API: @@ reads no text beside a NULL", "[sql][api][tsearch]") {
+  sql_test::TempDir dir{"api_tsearch_null"};
+  // Row 1's document is more than the statement may analyze, row 2's query
+  // is a NOTICE.
+  std::string words;
+  for (int n = 0; n < 20'000; ++n) words += "w" + std::to_string(n) + " ";
+  {
+    auto db = Database::open(dir.path());
+    (void)db->execute("CREATE TABLE d (id INTEGER PRIMARY KEY, doc TEXT, q TEXT)");
+    (void)db->execute("INSERT INTO d VALUES (1, $1, NULL), (2, NULL, 'the')", {bytes(words)});
+  }
+  auto db = Database::open(dir.path(), {.statement_memory_bytes = 256u << 10});
+  struct Case {
+    std::string_view match;
+    std::string text, null;  // how the statement ends with $1 a text, and NULL
+  };
+  for (const auto& [match, text, null] : {
+           Case{"doc @@ q", "ran", "ran"},
+           Case{"doc @@ $1", "54000", "ran"},
+           Case{"doc @@ to_tsquery('english', $1)", "54000", "ran"},
+           Case{"doc @@ plainto_tsquery('english', NULL)", "ran", "ran"},
+           Case{"doc @@ NULL", "ran", "ran"},
+           Case{"doc @@ NULL::tsquery", "ran", "ran"},
+           Case{"$1 @@ q", "ran", "ran"},
+           Case{"to_tsvector('english', $1) @@ to_tsquery('english', NULL)", "ran", "ran"},
+           // A function reads its text whatever is beside it.
+           Case{"to_tsvector('english', doc) @@ q::tsquery", "54000", "54000"},
+           Case{"to_tsvector('english', doc) @@ to_tsquery('english', $1)", "54000", "54000"},
+       }) {
+    INFO(match);
+    const auto sql = "SELECT id, " + std::string{match} + " FROM d WHERE id = 1";
+    const auto takes = sql.contains('$') ? 1u : 0u;
+    CHECK(state_of([&] { (void)db->execute(sql, std::vector<Value>(takes, bytes("cat"))); }) == text);
+    CHECK(state_of([&] { (void)db->execute(sql, std::vector<Value>(takes, Value{})); }) == null);
+    if (text != "ran" && null != "ran") continue;
+    auto r = db->execute(sql, std::vector<Value>(takes, Value{}));
+    CHECK(r.types.at(1) == SqlType{SqlKind::Boolean});
+    CHECK(r.rows == std::vector<std::vector<Value>>{{i(1), Value{}}});
+  }
+  // Nor gives its NOTICE.
+  for (auto unread : {"doc @@ q", "doc @@ 'the'", "doc @@ to_tsquery(NULL)", "NULL::text @@ q"}) {
+    INFO(unread);
+    auto r = db->execute("SELECT " + std::string{unread} + " FROM d WHERE id = 2");
+    CHECK(r.rows == std::vector<std::vector<Value>>{{Value{}}});
+    CHECK(messages(r).empty());
+  }
+  CHECK(messages(db->execute("SELECT 'cat' @@ q FROM d WHERE id = 2")) == Messages{kStopWords});
+}
+
+TEST_CASE("embedded API: one text is another query to each function and configuration", "[sql][api][tsearch]") {
+  sql_test::TempDir dir{"api_tsearch_one_text"};
+  auto db = Database::open(dir.path());
+  auto r = db->execute(
+      "SELECT plainto_tsquery('english', $1), plainto_tsquery('simple', $1), phraseto_tsquery('english', $1), websearch_to_tsquery('english', $1), "
+      "plainto_tsquery('english', $1)",
+      {bytes("the fat rats")});
+  std::vector<std::string> queries;
+  for (std::size_t n = 0; n < r.types.size(); ++n) queries.push_back(to_text(r.rows.at(0).at(n), r.types[n]));
+  CHECK(queries == std::vector<std::string>{"'fat' & 'rat'", "'the' & 'fat' & 'rats'", "'fat' <-> 'rat'", "'fat' & 'rat'", "'fat' & 'rat'"});
+}
+
+TEST_CASE("embedded API: a parameter beside a NULL argument is a text", "[sql][api][tsearch]") {
+  sql_test::TempDir dir{"api_tsearch_null_argument"};
+  auto db = Database::open(dir.path());
+  for (auto function : {"to_tsvector", "to_tsquery", "plainto_tsquery", "phraseto_tsquery", "websearch_to_tsquery"}) {
+    for (auto name : {"NULL", "NULL::regconfig"}) {
+      const auto sql = "SELECT " + std::string{function} + "(" + name + ", $1)";
+      INFO(sql);
+      const auto& s = db->prepare(sql);
+      CHECK(s.params().at(0).type == SqlType{SqlKind::Text});
+      CHECK(s.columns().at(0).type.kind == (std::string_view{function} == "to_tsvector" ? SqlKind::TsVector : SqlKind::TsQuery));
+      CHECK(db->execute(s, {bytes("the")}).rows == std::vector<std::vector<Value>>{{Value{}}});
+      CHECK(messages(db->execute(s, {bytes("the")})).empty());
+    }
+  }
+}
+
+TEST_CASE("embedded API: a search value asked for in binary is the value's own form, from every way of running a statement",
+          "[sql][api][tsearch]") {
+  sql_test::TempDir dir{"api_tsearch_binary"};
+  auto db = documents(dir);
+  using namespace std::string_view_literals;
+  // tsquerysend's of a | (b | c), whose text reads back as (a | b) | c, and
+  // tsvectorsend's of a:1A b.
+  const auto search = bytes("\0\0\0\5\2\3\2\3\1\0\0c\0\1\0\0b\0\1\0\0a\0"sv);
+  const auto vector = bytes("\0\0\0\2a\0\0\1\xc0\1b\0\0\0"sv);
+  constexpr std::int16_t kBinary[]{1}, kMixed[]{0, 1, 0, 1};
+  const ExecutionOptions binary{.result_formats = kBinary}, mixed{.result_formats = kMixed};
+  using Values = std::vector<std::vector<Value>>;
+
+  constexpr auto kBoth = "SELECT 'b a:1A'::tsvector, 'b a:1A'::tsvector, to_tsquery('simple', $1), to_tsquery('simple', $1)";
+  const std::vector<Value> param{bytes("a | (b | c)")};
+  const auto vector_text = bytes("'a':1A 'b'"), search_text = bytes("'a' | 'b' | 'c'");
+  CHECK(db->execute(kBoth, param, binary).rows == Values{{vector, vector, search, search}});
+  CHECK(db->execute(kBoth, param, mixed).rows == Values{{vector_text, vector, search_text, search}});
+  // A run's formats are its own.
+  CHECK(db->execute(kBoth, param).rows == Values{{vector_text, vector_text, search_text, search_text}});
+
+  constexpr auto kRow = "SELECT id, to_tsquery('simple', $1) FROM d WHERE id < 3";
+  CHECK(db->execute(kRow, param, binary).rows == Values{{i(1), search}, {i(2), search}});
+  CHECK(db->execute("INSERT INTO d VALUES (9, 'x', 'y') RETURNING id, to_tsquery('simple', $1)", param, binary).rows == Values{{i(9), search}});
+  // A value with no binary form a client could send back is refused before
+  // the write is committed.
+  const std::vector<Value> deep{bytes([] {
+    std::string s;
+    for (int n = 0; n < 33; ++n) s += "!(";
+    return s + "a" + std::string(33, ')');
+  }())};
+  CHECK(state_of([&] { (void)db->execute("INSERT INTO d VALUES (10, 'x', 'y') RETURNING to_tsquery('simple', $1)", deep, binary); }) == "54000");
+  CHECK(db->execute("SELECT count(*) FROM d WHERE id = 10").rows == Values{{i(0)}});
+  // A subquery's value is the statement's, not the client's.
+  CHECK(db->execute("SELECT 'c'::tsvector @@ (SELECT 'a | (b | c)'::tsquery), (SELECT 'a:1A b'::tsvector)", {}, binary).rows ==
+        Values{{true, vector}});
+  auto t = db->begin();
+  CHECK(t.execute(kRow, param, binary).rows == Values{{i(1), search}, {i(2), search}});
+  const auto& s = db->prepare(kRow);
+  auto cursor = t.open_cursor(s, param);
+  CHECK(cursor.fetch(1, binary).rows == Values{{i(1), search}});
+  CHECK(cursor.fetch(1).rows == Values{{i(2), search_text}});
+  auto held = t.open_cursor(s, param, Holdability::Hold);
+  CHECK(t.commit() == CommitOutcome::Committed);
+  CHECK(held.fetch(1, binary).rows == Values{{i(1), search}});
+  CHECK(held.fetch(1).rows == Values{{i(2), search_text}});
+}
+
 TEST_CASE("embedded API: a constant search text's error is raised as PostgreSQL's, as the statement is planned",
           "[sql][api][tsearch]") {
   sql_test::TempDir dir{"api_tsearch_folded"};
@@ -187,6 +312,17 @@ END $$)");
   auto called = db->call("find", {bytes("the"), i(0)});
   CHECK(messages(called) == Messages{kStopWords});
   CHECK(called.rows == std::vector<std::vector<Value>>{{i(0)}});
+  // The constants of a body's own expressions are read as it compiles: their
+  // notices come with every CALL.
+  (void)db->execute(R"(CREATE PROCEDURE never(INOUT n BIGINT) LANGUAGE plpgsql AS $$
+BEGIN
+  IF to_tsvector('english', 'cats') @@ to_tsquery('english', 'the') THEN n := 1; END IF;
+END $$)");
+  for (int run = 0; run < 2; ++run) {
+    called = db->call("never", {i(7)});
+    CHECK(messages(called) == Messages{kStopWords});
+    CHECK(called.rows == std::vector<std::vector<Value>>{{i(7)}});
+  }
   auto made = db->execute("CREATE TABLE q AS SELECT id, to_tsquery('english', q)::text AS q FROM d");
   CHECK(made.affected == 4);
   CHECK(messages(made) == Messages{kStopWords, kNoLexemes});
@@ -232,6 +368,18 @@ TEST_CASE("embedded API: a slow text search ends at its cancel flag and its dead
   CHECK(state_of([&] { (void)db->execute(kAsParam, {bytes(slow)}, {.cancel = &flag}); }) == "57014");
 }
 
+TEST_CASE("embedded API: a slow constant ends at its deadline in a transaction DDL has passed too", "[sql][api][tsearch]") {
+  sql_test::TempDir dir{"api_tsearch_cancel_ddl"};
+  auto db = documents(dir);
+  auto t = db->begin();
+  CHECK(t.execute("SELECT id FROM d WHERE id = 1").rows.size() == 1);  // pinned
+  (void)db->execute("CREATE TABLE other (id INTEGER PRIMARY KEY)");
+  CHECK(state_of([&] {
+          (void)t.execute("SELECT to_tsvector('english', '" + slow_document() + "') FROM d", {},
+                          {.deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds{50}});
+        }) == "57014");
+}
+
 TEST_CASE("embedded API: a text search counts towards its statement's memory", "[sql][api][tsearch]") {
   sql_test::TempDir dir{"api_tsearch_memory"};
   auto db = documents(dir, {.statement_memory_bytes = 256u << 10});
@@ -249,13 +397,17 @@ TEST_CASE("embedded API: what a text search is refused in, until its stage lands
   auto state = [&](std::string_view sql) { return state_of([&] { (void)db->execute(std::string{sql}); }); };
   CHECK(state("CREATE TABLE v (id INTEGER PRIMARY KEY, v tsvector)") == "0A000");
   CHECK(state("CREATE TABLE v AS SELECT id, to_tsvector('english', doc) AS v FROM d") == "0A000");
-  // An index of a search, or of the rows one keeps, a constant's included.
+  // An index of a search, or of the rows one keeps, a constant's included,
+  // of a table without rows too, where a predicate is otherwise taken.
+  CHECK(state("CREATE TABLE empty (id INTEGER PRIMARY KEY, doc TEXT, q TEXT)") == "ran");
+  CHECK(state("CREATE INDEX e_id ON empty (id) WHERE id > 0") == "ran");
   for (auto index : {"USING gin (to_tsvector('english', doc))", "USING gist (to_tsvector('english', doc))",
                      "(to_tsvector('english', doc))", "(id) WHERE to_tsvector('english', doc) @@ 'cat'::tsquery",
                      "(id) WHERE to_tsvector('cats') @@ 'cat'::tsquery", "(id) WHERE id > 0 AND doc @@ 'cat'",
                      "(id) WHERE 'cats' @@ 'cat'"}) {
     INFO(index);
     CHECK(state("CREATE INDEX d_doc ON d " + std::string{index}) == "0A000");
+    CHECK(state("CREATE INDEX e_doc ON empty " + std::string{index}) == "0A000");
   }
   for (auto absent : {"'a'::tsquery && 'b'::tsquery", "to_tsquery(q) && 'b'", "'a'::tsquery || 'b'::tsquery", "'a'::tsquery @> 'b'::tsquery",
                       "to_tsquery(q) <@ 'b'", "!! to_tsquery(q)", "to_tsquery(q) <-> to_tsquery(q)", "'a b'::tsvector || 'c'::tsvector",
