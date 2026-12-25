@@ -29,7 +29,7 @@ The layer is close to this already:
 | 08007 needs a failing disk. | Also when the leader dies, or stays out of reach, with a commit in flight. |
 | A commit can skip its `fdatasync` (`SyncMode`). | Every commit is synced on the leader and on its own node. `open` refuses the other modes. |
 | A new snapshot sees every commit that returned. | It sees every commit of its own connection. Another connection, on this node or another, may be behind. |
-| There is no leader to lose. | With none to reach, reads go on, except at SERIALIZABLE. A commit that writes is refused, with nothing written. |
+| There is no leader to lose. | With none to reach, reads go on. A commit that writes is refused, with nothing written. |
 | After 08007 and a reopen, a read shows whether the commit happened. | A read on the same connection shows it, with no reopen. On another connection it may not yet. |
 
 ## Opening a database on a node
@@ -175,9 +175,9 @@ A stored counter was rejected again, for the reasons in `catalog_design.md`
 (*Tables without a primary key*), and one more: reserving ids would be a commit
 to the leader in the middle of a statement.
 
-## SERIALIZABLE on every node
+## SERIALIZABLE on a node that does not lead
 
-It works on every node of a cluster (owner's decision, 2026-12-25).
+Not decided: see *Open questions*. This section describes how it would work.
 
 It is this layer's level, not the engine's. The engine has no serializable mode,
 and neither does the package. This layer records what a transaction read and puts
@@ -185,10 +185,10 @@ it in the plan as guards. The leader checks them as it checks any guard, without
 knowing the level. So nothing is added to the engine or the package for it.
 
 Today the layer refuses it on a follower with 0A000 (`transaction_design.md`,
-*Followers*), because a follower's snapshot may miss a commit that has already
-returned. A `Node` removes the reason. Every execution at that level calls
-`catch_up()` just before its snapshot is pinned, and is refused as one with no
-leader to reach when the call fails. Then:
+*Followers*; owner's decision of 2026-11-20), because a follower's snapshot may
+miss a commit that has already returned. A `Node` could remove the reason. Every
+execution at that level would call `catch_up()` just before its snapshot is
+pinned, and be refused as one with no leader to reach when the call fails. Then:
 
 - a transaction that writes is checked at the leader on everything it read, as
   on one node;
@@ -214,8 +214,8 @@ Each is named in the pull request that builds it:
   has not yet received the commit that took it.
 - **FOR UPDATE on a follower fails at commit.** Narrowed to a follower that cannot
   commit.
-- **SERIALIZABLE on a follower is 0A000.** Narrowed to a follower opened without a
-  node. On a node it is strict serializable, as on one database.
+- **SERIALIZABLE on a follower is 0A000.** Unchanged, unless the open question is
+  answered with yes. Then narrowed to a follower opened without a node.
 - **`SyncMode`.** On a node, only `AtEveryCommit`.
 - **The 1 GiB batch limit** of a statement's writes, a backfill and
   `CREATE TABLE AS`. Narrowed on a node to the largest plan it takes. An
@@ -244,7 +244,13 @@ Two and three databases in one process, over the package's in-process transport:
 - two statements that load another node's catalog version at once, one of them in
   a transaction that then runs DDL;
 - `close()` during a commit that is waiting;
-- a SERIALIZABLE read on one node that starts after a commit on another returned:
-  it sees the commit, also when a `Parse` pins the snapshot;
 - the SQL isolation check (`scripts/sql_isolation_check.py`) with clients on
-  every node, its serializable run included.
+  every node.
+
+## Open questions
+
+- **SERIALIZABLE on a node that does not lead.** Keep today's 0A000, so that a
+  client that needs the level connects to a leader that runs SQL? Or allow it on
+  every node as described above, for one round trip to the leader at the start of
+  each such transaction? Allowing it is recommended. If it is allowed, a test
+  reads on one node after a commit on another returned, and must see it.
