@@ -89,6 +89,10 @@ TEST_CASE("header API: a moved-from Snapshot throws instead of reading a "
   CHECK_THROWS_AS((void)snap.contains_key({}, bytes("k")), std::logic_error);
   CHECK_THROWS_AS((void)snap.count_keys(bytes("a"), bytes("z"), 10),
                   std::logic_error);
+  CHECK_THROWS_AS((void)snap.iter_from({}, bytes("")), std::logic_error);
+  CHECK_THROWS_AS((void)snap.keys_from({}, bytes("")), std::logic_error);
+  CHECK_THROWS_AS((void)snap.riter_from({}, bytes("")), std::logic_error);
+  CHECK_THROWS_AS((void)snap.rkeys_from({}, bytes("")), std::logic_error);
   CHECK_THROWS_AS((void)db.changes_since(snap, 0), std::logic_error);
 
   // The snapshot it moved into still reads.
