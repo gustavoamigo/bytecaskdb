@@ -865,6 +865,9 @@ auto is_array_any(const ast::Expr& e) -> bool {
   return e.kind == ast::Expr::Kind::Func && (e.func == "any" || e.func == "all");
 }
 
+auto is_constant(const ast::Expr& e) -> bool;
+auto fold(const ast::Expr& e) -> Constant;
+
 // Whether e is an array as it is written; `leaf` answers for a column, a $n
 // or a scalar subquery.
 template <typename Leaf>
@@ -881,7 +884,7 @@ auto written_array(const ast::Expr& e, const Leaf& leaf) -> bool {
       return e.func == "array" || e.func == "string_to_array" || e.func == "array_append" || e.func == "array_prepend" ||
              e.func == "array_cat" || e.func == "array_remove" || e.func == "array_replace";
     case K::Coalesce: return std::ranges::any_of(e.args, array);
-    case K::NullIf: return array(*e.lhs);
+    case K::NullIf: return array(*e.lhs) || (is_constant(*e.lhs) && fold(*e.lhs).unknown && array(*e.rhs));
     case K::Case:
       for (std::size_t i = 1; i < e.args.size(); i += 2) {
         if (array(e.args[i])) return true;
@@ -1596,8 +1599,6 @@ auto cast_constant(const ast::Expr& e, const Constant& arg) -> Constant {
     literal_input_error(arg, err);
   }
 }
-
-auto fold(const ast::Expr& e) -> Constant;
 
 // A conditional's branch, folded. A runtime error (SQLSTATE class 22) is
 // kept, not thrown: PostgreSQL raises it only if the branch is evaluated,
@@ -4691,6 +4692,13 @@ public:
     if (std::ranges::any_of(results, [](const ast::Expr* r) { return r->kind == K::Param; })) {
       if (!peer) not_yet("a parameter in " + what + " with no column among its results to give it a type", e.pos);
       known.push_back(peer->type);
+    }
+    // NULLIF's unknown literal beside an array is of the array's type, as
+    // the comparison read it.
+    if (e.kind == K::NullIf && parts.back().constant && parts.back().constant->unknown) {
+      const auto& compared = bound_conds.front().args;
+      const auto array = std::ranges::find(compared, SqlKind::TextArray, [](const logical::Expr& a) { return a.type.kind; });
+      if (array != compared.end()) known.push_back(unmodified_array(array->type));
     }
     auto type = union_type(known, what, e.pos);
     // A NULLIF is its first argument, whose length an array keeps.
