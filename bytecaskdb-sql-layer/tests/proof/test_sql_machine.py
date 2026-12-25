@@ -2377,7 +2377,8 @@ def test_text_array_comparison_order_and_groups_agree_with_postgresql_on_both_ta
     parameters and literals drawn from a seeded generator, in PostgreSQL 17's
     array order in a C database (by element, NULL last, a prefix first); and,
     stage 2, ANY and ALL of a parameter's array and of a row's; and, stage 3,
-    unnest of a parameter, alone and joined with a table. Each
+    unnest of a parameter, alone and joined with a table; and, stage 4, the
+    array operators and functions of columns and parameters. Each
     result and each SQLSTATE is PostgreSQL 17's, embedded and over the wire."""
     import random
 
@@ -2414,6 +2415,13 @@ def test_text_array_comparison_order_and_groups_agree_with_postgresql_on_both_ta
                 ("SELECT n, k FROM unnest($1::text[]) WITH ORDINALITY u (e, n) LEFT JOIN a1 ON s = e ORDER BY n, k", [a]),
                 ("SELECT k FROM a1 WHERE s NOT IN (SELECT unnest($1::text[])) ORDER BY k", [a]),
                 ("SELECT x, count(*) FROM unnest($1::text[]) x JOIN unnest($2::text[]) y ON x < y GROUP BY x ORDER BY x", [a, b]),
+                ("SELECT k, v @> $1, v <@ $1, v && $1, $1 || v, v || w, v || s, s || v FROM a1 ORDER BY k", [a]),
+                ("SELECT k FROM a1 WHERE v && $1 AND NOT w @> $2 ORDER BY k", [a, b]),
+                ("SELECT k, v[$1], c[$1], cardinality(v), array_length(v, 1), array_position(v, s) FROM a1 ORDER BY k", [rng.randint(-1, 4)]),
+                ("SELECT k, array_remove(v, $1), array_replace(v, $1, s), array_replace(v, s, $1) FROM a1 ORDER BY k",
+                 [rng.choice(["a", "ab", "", "NULL", None])]),
+                ("SELECT k, array_to_string(v, $1), array_to_string(v, $1, s), string_to_array(array_to_string(v, $1), $1, $2) FROM a1 ORDER BY k",
+                 [rng.choice([",", "", "a", " ", None]), rng.choice(["a", "", None])]),
                 *((f"SELECT k, s {op} ANY (v), $1 {op} ALL (c), s {op} ALL ($2) FROM a1 ORDER BY k", ["b", b]) for op in ops),
             ]:
                 m.both(sql, ps)

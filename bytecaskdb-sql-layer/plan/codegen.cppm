@@ -922,6 +922,7 @@ private:
       case Expr::Kind::Jsonb:
       case Expr::Kind::Array:
       case Expr::Kind::ArrayAny:
+      case Expr::Kind::ArrayFn:
       case Expr::Kind::GroupKey:
       case Expr::Kind::Mod:
       case Expr::Kind::Neg:
@@ -974,6 +975,7 @@ private:
       case Expr::Kind::Jsonb:
       case Expr::Kind::Array:
       case Expr::Kind::ArrayAny:
+      case Expr::Kind::ArrayFn:
       case Expr::Kind::GroupKey:
       case Expr::Kind::Mod:
       case Expr::Kind::Neg:
@@ -1764,6 +1766,7 @@ private:
       case Expr::Kind::Jsonb: return eval_jsonb(e);
       case Expr::Kind::Array: return eval_array(e);
       case Expr::Kind::ArrayAny: return eval_array_any(e);
+      case Expr::Kind::ArrayFn: return eval_array_function(e);
       case Expr::Kind::Random: {
         auto lo = eval(e.args[0]);
         auto hi = eval(e.args[1]);
@@ -1872,6 +1875,7 @@ private:
       case Expr::Kind::Jsonb:
       case Expr::Kind::Array:
       case Expr::Kind::ArrayAny:
+      case Expr::Kind::ArrayFn:
       case Expr::Kind::GroupKey:
       case Expr::Kind::Random:
       case Expr::Kind::Mod:
@@ -2146,6 +2150,79 @@ private:
     }
     if (!a.null.empty()) w_.close();
     return {"(" + id + " < 0)", "(" + id + " > 0)", PhysType::Bool};
+  }
+
+  // An array function: a strict call guarded by its operands' NULL tests,
+  // but for the operands whose NULL the call reads, given with a flag.
+  auto eval_array_function(const Expr& e) -> Val {
+    using A = Expr::Array;
+    std::vector<Val> xs;
+    for (const auto& a : e.args) xs.push_back(eval(a));
+    auto flag = [](const Val& v) { return v.null.empty() ? std::string{"0"} : "(" + v.null + ")"; };
+    // Operand i and its flag, its value not read where it is NULL: a NULL parameter has none.
+    auto nullable = [&](std::size_t i) {
+      const auto& v = xs[i];
+      if (v.null.empty()) return "0, " + v.value;
+      auto id = "u" + std::to_string(exprs_++);
+      w_.line("bc_view " + id + " = bc_empty(cx);");
+      w_.line("if (" + is_not(v.null) + ") " + id + " = " + v.value + ";");
+      return flag(v) + ", " + id;
+    };
+    auto pair = [&] { return either(xs[0].null, xs[1].null); };
+    auto two = [&](const char* fn) { return std::string{fn} + "(cx, " + xs[0].value + ", " + xs[1].value + ")"; };
+    switch (e.array) {
+      case A::Contains: return guarded("bool", "0", pair(), two("bc_tarr_contains"), PhysType::Bool);
+      case A::Overlaps: return guarded("bool", "0", pair(), two("bc_tarr_overlaps"), PhysType::Bool);
+      case A::Concat: return eval_array_concat(xs[0], xs[1]);
+      case A::Element: {
+        auto id = std::to_string(exprs_++);
+        w_.line("bc_view v" + id + " = bc_empty(cx);");
+        w_.line("bool n" + id + " = " + (pair().empty() ? "0" : pair()) + ";");
+        w_.line("if (!n" + id + ") n" + id + " = !bc_tarr_element(cx, " + xs[0].value + ", " + xs[1].value + ", &v" + id + ");");
+        return {"n" + id, "v" + id, PhysType::Bytes};
+      }
+      case A::Cardinality: return guarded("int64_t", "0", xs[0].null, "bc_tarr_length(cx, " + xs[0].value + ")", PhysType::I64);
+      case A::Length: {  // of its one dimension; NULL for another, or for an empty array, which has none
+        auto n = guarded("int64_t", "0", pair(), "((" + xs[1].value + ") == 1 ? bc_tarr_length(cx, " + xs[0].value + ") : 0)", PhysType::I64);
+        return {"(" + n.value + " == 0)", n.value, PhysType::I64};
+      }
+      case A::Position: {
+        auto n = guarded("int64_t", "0", xs[0].null, "bc_tarr_position(cx, " + xs[0].value + ", " + nullable(1) + ")", PhysType::I64);
+        return {"(" + n.value + " == 0)", n.value, PhysType::I64};
+      }
+      case A::Remove:
+        return guarded("bc_tarr", "", xs[0].null, "bc_tarr_remove(cx, " + xs[0].value + ", " + nullable(1) + ")", PhysType::TextArray);
+      case A::Replace: {
+        auto from = nullable(1);
+        return guarded("bc_tarr", "", xs[0].null, "bc_tarr_replace(cx, " + xs[0].value + ", " + from + ", " + nullable(2) + ")",
+                       PhysType::TextArray);
+      }
+      case A::Join:
+        return guarded("bc_view", "bc_empty(cx)", pair(), "bc_tarr_join(cx, " + xs[0].value + ", " + xs[1].value + ", " + nullable(2) + ")",
+                       PhysType::Bytes);
+      case A::Split: {
+        auto separator = nullable(1);
+        return guarded("bc_tarr", "", xs[0].null, "bc_tarr_split(cx, " + xs[0].value + ", " + separator + ", " + nullable(2) + ")",
+                       PhysType::TextArray);
+      }
+    }
+    throw std::logic_error{"physical plan: an array function codegen does not print"};
+  }
+
+  // a || b of arrays: a NULL one is the other, and two are NULL.
+  auto eval_array_concat(const Val& a, const Val& b) -> Val {
+    if (a.null.empty() && b.null.empty()) {
+      return guarded("bc_tarr", "", "", "bc_tarr_concat(cx, " + a.value + ", " + b.value + ")", PhysType::TextArray);
+    }
+    auto id = std::to_string(exprs_++);
+    auto an = a.null.empty() ? std::string{"0"} : a.null;
+    auto bn = b.null.empty() ? std::string{"0"} : b.null;
+    w_.line(declared(PhysType::TextArray, "v" + id));
+    w_.line("bool ln" + id + " = " + an + ", rn" + id + " = " + bn + ", n" + id + " = ln" + id + " && rn" + id + ";");
+    w_.line("if (!ln" + id + " && !rn" + id + ") v" + id + " = bc_tarr_concat(cx, " + a.value + ", " + b.value + ");");
+    w_.line("else if (!ln" + id + ") v" + id + " = " + a.value + ";");
+    w_.line("else if (!rn" + id + ") v" + id + " = " + b.value + ";");
+    return {"n" + id, "v" + id, PhysType::TextArray};
   }
 
   static auto any_op(ast::ValueCompare op) -> std::string {

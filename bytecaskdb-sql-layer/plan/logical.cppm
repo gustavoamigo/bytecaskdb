@@ -70,7 +70,7 @@ struct ColumnRef {
 // expressions) only.
 struct Expr {
   enum class Kind { Column, Param, Const, Add, Sub, Mul, Div, Compare, Aggregate, And, Or, Not, IsNull, Like, Truth, InSet, Case, Coalesce,
-                    Concat, Substr, Random, Mod, Neg, Abs, TextFn, Extract, Cast, Jsonb, Array, ArrayAny, GroupKey };
+                    Concat, Substr, Random, Mod, Neg, Abs, TextFn, Extract, Cast, Jsonb, Array, ArrayAny, ArrayFn, GroupKey };
   enum class Fn { Count, Sum, Min, Max, Avg };
   // TextFn's function: PostgreSQL's of the same name, over UTF-8 text.
   enum class Text { Upper, Lower, CharLength, OctetLength, Btrim, Ltrim, Rtrim, Position };
@@ -87,6 +87,11 @@ struct Expr {
   enum class Jsonb { Field, FieldText, Element, ElementText, Path, PathText, Typeof, ArrayLength, PathIn, PathArray,
                      Contains, Exists, ExistsAny, ExistsAll, Concat, DeleteKey, DeleteIndex, DeleteKeys, DeletePath, Set,
                      SetLax, Insert, StripNulls, Pretty, ToJsonb, BuildArray, BuildObject };
+  // ArrayFn's function (docs/arrays_design.md, *Semantics matched*): @> (<@
+  // its operands swapped), &&, || of two arrays (an element beside one is an
+  // Array of it), a[i], array_length, cardinality, array_position,
+  // array_remove, array_replace, array_to_string and string_to_array.
+  enum class Array { Contains, Overlaps, Concat, Element, Length, Cardinality, Position, Remove, Replace, Join, Split };
   Kind kind{Kind::Param};
   SqlType type{};
   ColumnRef col{};              // Column
@@ -99,6 +104,7 @@ struct Expr {
   Fn fn{Fn::Count};             // Aggregate
   Text text{Text::Upper};       // TextFn
   Jsonb jsonb{Jsonb::Field};    // Jsonb
+  Array array{Array::Contains};  // ArrayFn
   bool distinct{false};         // Aggregate: COUNT(DISTINCT arg)
   bool fold{false};             // Like: ILIKE, ASCII letters matched in either case
   std::vector<Expr> args;       // Add, Sub, Mul, Div, Compare: two; Aggregate: none (COUNT(*)) or its argument;
@@ -124,7 +130,9 @@ struct Expr {
                                 // CHAR(n); BuildArray, BuildObject: up to 100 such values, keys and values
                                 // alternating for BuildObject; Array (ARRAY[…]): its elements, one or more
                                 // text values; ArrayAny (x op ANY (array)): x, a text value, and the
-                                // text[], `constant` the operator, an ast::ValueCompare, BOOLEAN;
+                                // text[], `constant` the operator, an ast::ValueCompare, BOOLEAN; ArrayFn:
+                                // the function's arguments in PostgreSQL's order, Join's and Split's
+                                // null_string always given, a NULL one for none;
                                 // GroupKey: none
 
   [[nodiscard]] auto phys() const -> PhysType { return phys_type(type); }

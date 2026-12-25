@@ -4448,7 +4448,6 @@ TEST_CASE("embedded API: an array column keeps array_out's text across a reopen 
     CHECK(state(*db, "INSERT INTO r (id, ids) VALUES (2, '{{a}}')") == "0A000");
     CHECK(state(*db, "INSERT INTO r (id, ids) VALUES (2, '[1:1]={a}')") == "0A000");
     CHECK(state(*db, "SELECT max(ids) FROM r") == "0A000");
-    CHECK(state(*db, "SELECT ids || t FROM r") == "0A000");
     CHECK(state(*db, "SELECT ARRAY[id] FROM r") == "0A000");
     CHECK(state(*db, "SELECT ARRAY[ARRAY['a']]") == "42601");
     CHECK(state(*db, "SELECT '{1}'::integer[]") == "0A000");
@@ -4516,6 +4515,50 @@ TEST_CASE("embedded API: a procedure's statements and conditions test ANY of an 
   CHECK(db->call("p", {bytes("p"), i(0)}).rows == Grid{{i(1)}});
   CHECK(db->call("p", {bytes("w"), i(0)}).rows == Grid{{i(0)}});
   CHECK(ids(db->execute("SELECT id FROM r WHERE s = 'z'")) == std::vector<std::int64_t>{1});
+}
+
+// docs/arrays_design.md, stage 4.
+TEST_CASE("embedded API: array functions are typed and named as PostgreSQL's, and refused where not built", "[sql][api][array]") {
+  sql_test::TempDir dir{"api_array_functions"};
+  auto db = Database::open(dir.path());
+  (void)db->execute("CREATE TABLE r (id INTEGER PRIMARY KEY, a TEXT[], v VARCHAR(3)[], c CHAR(2), j JSONB)");
+  (void)db->execute("INSERT INTO r VALUES (1, '{a,b}', '{x}', 'q', '{\"a\":1}')");
+  auto described = db->execute("SELECT a[1], v[1], (array_append(v, 'y'))[2], v || 'z'::text, cardinality(a), a && a, array_to_string(v, '') FROM r");
+  CHECK(described.columns == std::vector<std::string>{"a", "v", "array_append", "?column?", "cardinality", "?column?", "array_to_string"});
+  CHECK(described.types == std::vector<SqlType>{{SqlKind::Text}, {SqlKind::Varchar, 3}, {SqlKind::Text},
+                                                {SqlKind::TextArray, bytecask::sql::kVarcharElements}, {SqlKind::Integer},
+                                                {SqlKind::Boolean}, {SqlKind::Text}});
+  const auto& append = db->prepare("UPDATE r SET a = array_append(a, $1) WHERE id = 1");
+  (void)db->execute(append, {bytes("c")});
+  (void)db->execute(append, {Value{}});
+  CHECK(db->execute("SELECT a FROM r").rows == Grid{{bytes("{a,b,c,NULL}")}});
+  (void)db->execute(R"(CREATE PROCEDURE p(k TEXT, INOUT n INTEGER) LANGUAGE plpgsql AS $$
+    BEGIN
+      IF array_length(string_to_array(k, ','), 1) = 2 THEN n := cardinality(string_to_array(k, ',')); END IF;
+      UPDATE r SET a = array_remove(a, k);
+    END $$)");
+  CHECK(db->call("p", {bytes("a,b"), i(0)}).rows == Grid{{i(2)}});
+  CHECK(db->call("p", {bytes("a"), i(0)}).rows == Grid{{i(0)}});
+  CHECK(db->execute("SELECT a FROM r").rows == Grid{{bytes("{b,c,NULL}")}});
+  // A view keeps its column's name under a subscript.
+  (void)db->execute("CREATE VIEW w AS SELECT array_prepend('p', a) AS q FROM r");
+  CHECK(db->execute("SELECT q[1] FROM w").columns == std::vector<std::string>{"q"});
+  auto refusal = [&](const std::string& sql) -> std::string {
+    try {
+      (void)db->execute(sql);
+    } catch (const std::exception& e) {
+      return std::string{sqlstate(e)} + " " + e.what();
+    }
+    return "ran";
+  };
+  for (const auto* sql : {"SELECT a[1:2] FROM r", "SELECT a[1][1] FROM r", "SELECT j['a'] FROM r", "SELECT array_position(a, 'a', 2) FROM r",
+                          "SELECT v || c FROM r", "SELECT array_append(v, c) FROM r", "SELECT c || a FROM r"}) {
+    INFO(sql);
+    CHECK(refusal(sql).starts_with("0A000 "));
+  }
+  CHECK(refusal("SELECT a || id FROM r").starts_with("42883 operator does not exist: text[] || integer"));
+  CHECK(refusal("SELECT j || a FROM r").starts_with("42883 operator does not exist: jsonb || text[]"));
+  CHECK(refusal("SELECT array_length(id, 1) FROM r").starts_with("42883 function array_length(integer, integer) does not exist"));
 }
 
 // docs/arrays_design.md, stage 3.

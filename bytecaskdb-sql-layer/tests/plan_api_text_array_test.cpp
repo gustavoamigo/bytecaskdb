@@ -4,9 +4,10 @@
 // The text array calls (docs/arrays_design.md): of plan API revision 28,
 // bc_param_tarr, bc_col_tarr, bc_row_set_tarr, bc_tarr_in, bc_tarr_text,
 // bc_tarr_build, bc_tarr_cmp and bc_emit_tarr; of 29, bc_tarr_any and
-// bc_sub_elements; of 30, BC_SUB_UNNEST. A call given a handle of another
+// bc_sub_elements; of 30, BC_SUB_UNNEST; of 31, the array functions, from
+// bc_tarr_concat to bc_tarr_split. A call given a handle of another
 // form is BC_E_HANDLE, a handle dies with its row's step, a damaged
-// stored value is BC_E_CORRUPT where it is compared, and a budget sweep
+// stored value is BC_E_CORRUPT where it is read, and a budget sweep
 // gives 54000 or the whole result.
 
 #include <catch2/catch_test_macros.hpp>
@@ -17,6 +18,7 @@
 #include <iterator>
 #include <span>
 #include <string>
+#include <string_view>
 #include <variant>
 #include <vector>
 
@@ -125,6 +127,53 @@ void any_all_ops(bc_ctx* cx) {
 }
 void any_unknown_op(bc_ctx* cx) { (void)bc_tarr_any(cx, 6, false, bc_param_bytes(cx, 0), bc_param_tarr(cx, 1)); }
 
+// The functions giving an array, of $1 and $2 with $3 and $4 their text
+// operands, NULL as they are.
+void array_functions(bc_ctx* cx) {
+  bc_tarr a = bc_param_tarr(cx, 0);
+  bool en = bc_param_null(cx, 2), tn = bc_param_null(cx, 3);
+  bc_view e = en ? bc_empty(cx) : bc_param_bytes(cx, 2);
+  bc_view t = tn ? bc_empty(cx) : bc_param_bytes(cx, 3);
+  emit(cx, bc_tarr_concat(cx, a, bc_param_tarr(cx, 1)));
+  emit(cx, bc_tarr_remove(cx, a, en, e));
+  emit(cx, bc_tarr_replace(cx, a, en, e, tn, t));
+}
+// The ones giving an integer or a boolean, of the same operands.
+void array_tests(bc_ctx* cx) {
+  bc_tarr a = bc_param_tarr(cx, 0), b = bc_param_tarr(cx, 1);
+  bool en = bc_param_null(cx, 2);
+  bc_view e = en ? bc_empty(cx) : bc_param_bytes(cx, 2);
+  for (auto v : {std::int64_t{bc_tarr_contains(cx, a, b)}, std::int64_t{bc_tarr_overlaps(cx, a, b)}, bc_tarr_length(cx, a),
+                 bc_tarr_position(cx, a, en, e)}) {
+    bc_emit_begin(cx);
+    bc_emit_i64(cx, v);
+    bc_emit_end(cx);
+  }
+}
+// $1[$2], a row where it is no NULL.
+void element(bc_ctx* cx) {
+  bc_view v = bc_empty(cx);
+  if (!bc_tarr_element(cx, bc_param_tarr(cx, 0), bc_param_i64(cx, 1), &v)) return;
+  bc_emit_begin(cx);
+  bc_emit_bytes(cx, v);
+  bc_emit_end(cx);
+}
+// array_to_string($1, $2, $3), and string_to_array($1, $2, $3).
+void join(bc_ctx* cx) {
+  bool null = bc_param_null(cx, 2);
+  bc_view v = null ? bc_empty(cx) : bc_param_bytes(cx, 2);
+  bc_view out = bc_tarr_join(cx, bc_param_tarr(cx, 0), bc_param_bytes(cx, 1), null, v);
+  bc_emit_begin(cx);
+  bc_emit_bytes(cx, out);
+  bc_emit_end(cx);
+}
+void split(bc_ctx* cx) {
+  bool sn = bc_param_null(cx, 1), null = bc_param_null(cx, 2);
+  bc_view sep = sn ? bc_empty(cx) : bc_param_bytes(cx, 1);
+  bc_view v = null ? bc_empty(cx) : bc_param_bytes(cx, 2);
+  emit(cx, bc_tarr_split(cx, bc_param_bytes(cx, 0), sn, sep, null, v));
+}
+
 // $1 IN and $1 = the largest and the smallest of $2's elements, its flags in
 // parameters 2 on.
 void set_of_elements(bc_ctx* cx) {
@@ -217,6 +266,29 @@ void any_of_stored(bc_ctx* cx) {
   bc_cursor c = bc_scan_open(cx, g_at, bc_empty(cx), bc_empty(cx), BC_SCAN_FORWARD);
   while (bc_scan_next(cx, c)) (void)bc_tarr_any(cx, BC_ANY_EQ, false, bc_param_bytes(cx, 0), bc_col_tarr(cx, bc_scan_row(cx, c), kACol));
 }
+
+// A function of each stored a, one for each call that reads elements.
+template <int kCall>
+void function_of_stored(bc_ctx* cx) {
+  bc_tarr p = bc_param_tarr(cx, 0);
+  bc_view x = bc_empty(cx);
+  bc_cursor c = bc_scan_open(cx, g_at, bc_empty(cx), bc_empty(cx), BC_SCAN_FORWARD);
+  while (bc_scan_next(cx, c)) {
+    bc_tarr a = bc_col_tarr(cx, bc_scan_row(cx, c), kACol);
+    if constexpr (kCall == 0) (void)bc_tarr_concat(cx, a, p);
+    if constexpr (kCall == 1) (void)bc_tarr_contains(cx, p, a);
+    if constexpr (kCall == 2) (void)bc_tarr_overlaps(cx, a, p);
+    if constexpr (kCall == 3) (void)bc_tarr_element(cx, a, 1, &x);
+    if constexpr (kCall == 4) (void)bc_tarr_length(cx, a);
+    if constexpr (kCall == 5) (void)bc_tarr_position(cx, a, false, x);
+    if constexpr (kCall == 6) (void)bc_tarr_remove(cx, a, false, x);
+    if constexpr (kCall == 7) (void)bc_tarr_replace(cx, a, false, x, true, x);
+    if constexpr (kCall == 8) (void)bc_tarr_join(cx, a, x, false, x);
+  }
+}
+constexpr std::array<bc_plan_fn, 9> kFunctionsOfStored{function_of_stored<0>, function_of_stored<1>, function_of_stored<2>,
+                                                      function_of_stored<3>, function_of_stored<4>, function_of_stored<5>,
+                                                      function_of_stored<6>, function_of_stored<7>, function_of_stored<8>};
 
 // Forged handles, and calls of another type's on an array column.
 void array_as_bytes(bc_ctx* cx) {
@@ -371,6 +443,65 @@ TEST_CASE("plan API text arrays: an unnest relation holds an array's elements fo
   CHECK(bc_error(f.cx) == BC_E_CARDINALITY);
 }
 
+TEST_CASE("plan API text arrays: the array functions, NULL elements and operands among them", "[sql][algebra][array]") {
+  Fixture f;
+  using S = std::vector<std::string>;
+  using V = std::vector<std::int64_t>;
+  auto arrays = [&](const char* a, const char* b, bc_value e, bc_value t) {
+    REQUIRE(run(f, array_functions, {bytes(a), bytes(b), std::move(e), std::move(t)}, kArrayRow) == BC_COMMITTED);
+    S out;
+    for (const auto& r : f.results(kArrayRow)) out.push_back(text(r[0]));
+    return out;
+  };
+  CHECK(arrays("{a,NULL,\"x y\",a}", "{b,\"\"}", bytes("a"), bytes("NULL")) ==
+        S{"{a,NULL,\"x y\",a,b,\"\"}", "{NULL,\"x y\"}", "{\"NULL\",NULL,\"x y\",\"NULL\"}"});
+  CHECK(arrays("{a,NULL}", "{}", bc_value{}, bytes("n")) == S{"{a,NULL}", "{a}", "{a,n}"});
+  CHECK(arrays("{}", "{a}", bytes("a"), bc_value{}) == S{"{a}", "{}", "{}"});
+  CHECK(arrays("{a}", "{}", bytes("a"), bc_value{}) == S{"{a}", "{}", "{NULL}"});
+
+  // Contains, overlaps, the length, the position.
+  auto tests = [&](const char* a, const char* b, bc_value e) {
+    REQUIRE(run(f, array_tests, {bytes(a), bytes(b), std::move(e)}, kIntRow) == BC_COMMITTED);
+    V out;
+    for (const auto& r : f.results(kIntRow)) out.push_back(std::get<std::int64_t>(r[0]));
+    return out;
+  };
+  CHECK(tests("{a,NULL,b}", "{b,a,b}", bytes("b")) == V{1, 1, 3, 3});
+  CHECK(tests("{a,NULL,b}", "{NULL}", bc_value{}) == V{0, 0, 3, 2});
+  CHECK(tests("{a}", "{a,c}", bytes("c")) == V{0, 1, 1, 0});
+  CHECK(tests("{}", "{}", bc_value{}) == V{1, 0, 0, 0});
+  CHECK(tests("{\"NULL\"}", "{NULL}", bc_value{}) == V{0, 0, 1, 0});
+
+  auto at = [&](const char* a, std::int64_t i) -> std::string {
+    REQUIRE(run(f, element, {bytes(a), i}, kBytesRow) == BC_COMMITTED);
+    auto rows = f.results(kBytesRow);
+    return rows.empty() ? "no element" : text(rows[0][0]);
+  };
+  CHECK(at("{a,\"\",NULL}", 1) == "a");
+  CHECK(at("{a,\"\",NULL}", 2).empty());
+  for (auto i : {std::int64_t{3}, std::int64_t{4}, std::int64_t{0}, std::int64_t{-1}, INT64_MAX, INT64_MIN}) CHECK(at("{a,\"\",NULL}", i) == "no element");
+
+  auto joined = [&](const char* a, const char* sep, bc_value null) {
+    REQUIRE(run(f, join, {bytes(a), bytes(sep), std::move(null)}, kBytesRow) == BC_COMMITTED);
+    return text(f.results(kBytesRow)[0][0]);
+  };
+  CHECK(joined("{NULL,a,NULL,b}", ", ", bc_value{}) == "a, b");
+  CHECK(joined("{NULL,a,NULL,b}", ", ", bytes("*")) == "*, a, *, b");
+  CHECK(joined("{\"\",\"\"}", "-", bc_value{}) == "-");
+  CHECK(joined("{}", "-", bytes("*")).empty());
+
+  auto parts = [&](const char* s, bc_value sep, bc_value null) {
+    REQUIRE(run(f, split, {bytes(s), std::move(sep), std::move(null)}, kArrayRow) == BC_COMMITTED);
+    return text(f.results(kArrayRow)[0][0]);
+  };
+  CHECK(parts("a--b---", bytes("--"), bc_value{}) == "{a,b,-}");
+  CHECK(parts("a,,b,", bytes(","), bytes("")) == "{a,NULL,b,NULL}");
+  CHECK(parts("a\xc3\xa9" "b", bc_value{}, bytes("b")) == "{a,\xc3\xa9,NULL}");
+  CHECK(parts("a,b", bytes(""), bc_value{}) == "{\"a,b\"}");
+  CHECK(parts("", bytes(","), bytes("")) == "{}");
+  CHECK(parts("NULL", bytes(","), bc_value{}) == "{\"NULL\"}");
+}
+
 TEST_CASE("plan API text arrays: a handle of another form, or past its row's step, is BC_E_HANDLE", "[sql][algebra][array]") {
   Fixture f;
   make_at(f);
@@ -388,7 +519,7 @@ TEST_CASE("plan API text arrays: a handle of another form, or past its row's ste
   }
 }
 
-TEST_CASE("plan API text arrays: a stored value that is no array_out text is BC_E_CORRUPT where it is compared",
+TEST_CASE("plan API text arrays: a stored value that is no array_out text is BC_E_CORRUPT where it is read",
           "[sql][algebra][array]") {
   Fixture f;
   make_at(f);
@@ -399,6 +530,12 @@ TEST_CASE("plan API text arrays: a stored value that is no array_out text is BC_
     CHECK(bc_error(f.cx) == BC_E_CORRUPT);
     CHECK(run(f, any_of_stored, {bytes("a")}) == BC_FAILED);
     CHECK(bc_error(f.cx) == BC_E_CORRUPT);
+    for (auto* function : kFunctionsOfStored) {
+      // Concat joins the two texts between their braces, not reading the elements.
+      if (function == kFunctionsOfStored[0] && std::string_view{damaged} == "{\"a}") continue;
+      CHECK(run(f, function, {bytes("{a}")}) == BC_FAILED);
+      CHECK(bc_error(f.cx) == BC_E_CORRUPT);
+    }
   }
 }
 
@@ -409,11 +546,11 @@ TEST_CASE("plan API text arrays: a budget sweep gives 54000 or the whole result"
   for (int i = 0; i < 200; ++i) big += (i == 0 ? "\"" : ",\"") + std::string(40, ' ') + "\"";
   big += "}";
   constexpr std::array<PhysType, 2> kUnnestRow{PhysType::Bytes, PhysType::I64};
-  for (auto* plan : {param_cut, param_text, build, compare, any_all_ops, set_of_elements, unnest}) {
+  for (auto* plan : {param_cut, param_text, build, compare, any_all_ops, set_of_elements, unnest, array_functions, array_tests, join, split}) {
     auto limits = 0;
-    std::span<const PhysType> result = plan == param_text ? std::span<const PhysType>{kBytesRow}
+    std::span<const PhysType> result = plan == param_text || plan == join ? std::span<const PhysType>{kBytesRow}
                                        : plan == unnest ? std::span<const PhysType>{kUnnestRow}
-                                       : plan == compare || plan == any_all_ops || plan == set_of_elements ? std::span<const PhysType>{kIntRow}
+                                       : plan == compare || plan == any_all_ops || plan == set_of_elements || plan == array_tests ? std::span<const PhysType>{kIntRow}
                                                           : std::span<const PhysType>{kArrayRow};
     for (std::uint64_t max = 1;; max += 509) {  // 0 is no budget
       bc_budget budget{};

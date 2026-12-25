@@ -2747,8 +2747,11 @@ keys stay columns, so nothing below the binder changed.
 - An unaliased item's output name is PG 17's FigureColname
   (`Binder::figure_colname`): `SELECT count(*) … GROUP BY count` is 42803,
   `SELECT upper(b) … GROUP BY upper` 42601 until G1, as PG names them; a
-  scalar subquery item is named by its column. `ORDER BY` still matches
-  only an `AS` name or an unaliased column (unchanged here).
+  scalar subquery item is named by its column. `ORDER BY` matches an `AS`
+  name or the name of an unaliased column, cast or subscripted too
+  (`SELECT s::int … ORDER BY s` orders by the integer, `SELECT a[2] … ORDER
+  BY a` by the element, as PG); a function's or an aggregate's name is not
+  matched (42703, #917).
 - Two items of a name, an unqualified column and a qualified one, are one
   item only where PG 17's two references are one column
   (`unqualified_is`, `sql/parser.cppm`): a `USING` column is the merged
@@ -3945,10 +3948,10 @@ implemented (`functional_testing_design.md`).
 - **Arrays are partial.** A column of `text[]` or `varchar(n)[]` is
   written and returned as PostgreSQL's array text (`types_design.md`,
   *Arrays*). Refused (0A000): arrays of other types or of more than one
-  dimension, dimension decoration, a key part, `MIN` and `MAX` of one, and
-  `||`, and `unnest` of an array read from a column, of several arrays, in
-  a view or in a procedure. The other array functions are not built. They
-  follow in stages (`arrays_design.md`).
+  dimension, dimension decoration, a key part, `MIN` and `MAX` of one,
+  slices, and `unnest` of an array read from a column, of several arrays, in
+  a view or in a procedure. `ARRAY_AGG` and the functions of an array's
+  bounds are not built (`arrays_design.md`, *Semantics matched*).
 - **`TIME WITH TIME ZONE` is partial.** The type, its order, keys,
   `CURRENT_TIME` and the casts of constants are built (`types_design.md`,
   *TIME WITH TIME ZONE*). Refused: a precision under 6

@@ -301,6 +301,7 @@ auto use_of(const Expr& c, const Tables& here, const Tables& other) -> Use {
     case Expr::Kind::Jsonb:
     case Expr::Kind::Array:
     case Expr::Kind::ArrayAny:
+    case Expr::Kind::ArrayFn:
     case Expr::Kind::GroupKey:
     case Expr::Kind::Mod:
     case Expr::Kind::Neg:
@@ -2401,6 +2402,7 @@ private:
         case Expr::Kind::Jsonb:
         case Expr::Kind::Array:
         case Expr::Kind::ArrayAny:
+        case Expr::Kind::ArrayFn:
         case Expr::Kind::GroupKey:
         case Expr::Kind::Mod:
         case Expr::Kind::Neg:

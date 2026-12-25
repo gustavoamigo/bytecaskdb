@@ -10,6 +10,7 @@
 
 module;
 #include <algorithm>
+#include <array>
 #include <cstdint>
 #include <limits>
 #include <memory>
@@ -27,6 +28,11 @@ export import bytecask.sql.sqlstate;
 export import bytecask.sql.names;
 
 export namespace bytecask::sql::ast {
+
+// The functions over arrays, each a Func of its name.
+inline constexpr std::array<std::string_view, 10> kArrayFunctions{
+    "array_append", "array_prepend", "array_cat",   "array_position",  "array_remove",
+    "array_replace", "array_length", "cardinality", "array_to_string", "string_to_array"};
 
 // A relation's, procedure's or type's name as written: its schema, "" when
 // unqualified, and its name, each folded as PostgreSQL folds them. The
