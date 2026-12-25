@@ -1,0 +1,529 @@
+# Text search
+
+Status: **design, approved by the owner on 2026-12-25** (#933). Nothing is
+built. *Stages* says which PR builds what.
+
+PostgreSQL 17's full-text search in the SQL layer: `to_tsvector`, the
+`tsquery` functions and `@@`, with PostgreSQL's results, and one kind of
+search index behind `CREATE INDEX … USING gin`. Two decisions of the owner
+frame it:
+
+- **PostgreSQL decides the semantics** (2026-12-07): its parser, stemmer
+  and `tsquery` code are used, not another engine's.
+- **One index design, built once** (2026-12-25): no first version to be
+  replaced later. The layout below was chosen among five: three measured on
+  the engine with 10 million chat posts, one refused for the conflicts it
+  caused in a smaller test, one ruled out (*Why this layout*).
+
+## What applications use
+
+Mattermost (#889) is the application that needs it. Its `master` on
+2026-12-25 uses one predicate, over posts, files and channels. Posts and
+files search so:
+
+```sql
+WHERE to_tsvector('english', Message) @@ to_tsquery('english', $1)
+ORDER BY CreateAt DESC LIMIT 100
+```
+
+- The primary keys are random 26-character ids, so row-key order says
+  nothing about age.
+- File search joins three such predicates with `OR`.
+- Channel search joins it to a `LIKE '%…%'` with `OR`, or takes the `UNION`
+  of the two, and orders by name. The `OR` scans the table, with an index or
+  without.
+- An excluded phrase, `-"bar baz"`, becomes `& !(bar <-> baz)`.
+- It stores no `tsvector` column, ranks nothing and uses no weights.
+- Its GIN indexes are over expressions: `name || ' ' || displayname || …`
+  and `translate(name, '.,-', '   ')`, besides plain columns. Two more are
+  `jsonb_path_ops` indexes, which are out of scope here.
+
+## Types, functions and operators
+
+| Built | Form |
+|---|---|
+| Types | `tsvector` (OID 3614) and `tsquery` (OID 3615), as the type of an expression, a parameter and a result, in text and binary form |
+| Functions | `to_tsvector`, `to_tsquery`, `plainto_tsquery`, `phraseto_tsquery`, `websearch_to_tsquery`, each `([config,] text)` |
+| Operators | `tsvector @@ tsquery`, `tsquery @@ tsvector`, `text @@ tsquery`, `text @@ text` |
+| Casts | `text` to and from both types, with PostgreSQL's input grammar |
+| In a `tsquery` | `& \| !`, `<->`, `<N>`, `:*`, weights `:A` to `:D`, parentheses |
+| Configurations | `english` and `simple`, named by a constant, qualified by `pg_catalog` or not, with or without a cast to `regconfig` |
+| For file search | `translate(text, text, text)`, which the layer lacks |
+
+- The form without a configuration uses `default_text_search_config`,
+  which is `pg_catalog.english` and read-only (`server_design.md`).
+- A configuration PostgreSQL has and the layer does not (`french`) is
+  0A000. One PostgreSQL lacks is 42704, as there. A configuration that is
+  not a constant is 0A000.
+- The errors are PostgreSQL's: 42601 for a malformed `tsquery`, 22023 for a
+  phrase distance over 16,384, 54000 for a query or a word past its size
+  limits or a document over 1 MB of lexemes. Its NOTICEs (a
+  query of only stop words, a word too long to be indexed) are reported
+  through the result's notices.
+
+**Refused, 0A000, until an application needs it:** a stored `tsvector` or
+`tsquery` column; `ts_rank`, `ts_headline`, `ts_rewrite`, `setweight` and
+the other functions and operators of the two types; `to_tsvector` of
+`jsonb`; other dictionaries. None needs a change to the index.
+
+## The analyzer: PostgreSQL's own code
+
+The analyzer is the code that turns text into lexemes. It is PostgreSQL
+17's C files, compiled unmodified:
+
+| Files | What |
+|---|---|
+| `tsearch/wparser_def.c`, `ts_parse.c`, `to_tsany.c`, `ts_utils.c`, `ts_locale.c` | the parser, and the functions over it |
+| `utils/adt/tsvector.c`, `tsvector_parser.c`, `tsvector_op.c` | `tsvector`, `@@` |
+| `utils/adt/tsquery.c`, `tsquery_util.c`, `tsquery_cleanup.c` | `tsquery` |
+| `utils/hash/pg_crc.c`, `port/qsort_arg.c` | what those call |
+| `snowball/libstemmer/stem_UTF_8_english.c`, `api.c`, `utilities.c`, `snowball/stopwords/english.stop` | the English stemmer (BSD-3-Clause) and stop words |
+| `common/unicode_category.c`, `unicode_case.c`, and the width tables of `common/wchar.c` | character classes, case and width |
+
+- **Fetched, not vendored,** as libpg_query is: an xmake package pinned to
+  the 17.12 release and its checksum. All but the stemmer is under the
+  PostgreSQL licence.
+- **The version is the proof machine's PostgreSQL, to the minor:** 17.7
+  drops a 2,047-byte word that 17.12 keeps. CI runs the floating image
+  `postgres:17` today; it is pinned to 17.12, and the two are raised
+  together.
+- **The runtime is libpg_query's.** It already carries `palloc`, `ereport`
+  and most encoding functions. About 200 lines of C of ours supply the rest:
+  calling one function from another, `text` values, four encoding functions,
+  and the two dictionaries and configurations, which PostgreSQL reads from
+  its catalog, as fixed tables and functions.
+- **One module, `sql/tsearch.cppm`,** is the only importer of it. An error
+  raised inside comes out as a value holding its SQLSTATE and message; no
+  `longjmp` crosses a C++ frame.
+
+A trial build compared about 100,000 inputs with PostgreSQL 17.12 and
+found no difference. It showed what a real version must add:
+
+- **A stack check that works.** libpg_query's `check_stack_depth` never
+  fires, and 50,000 nested parentheses crash. The files are compiled with a
+  check of ours: 54001, PostgreSQL's code.
+- **Cancellation.** The parser is quadratic on some inputs, in PostgreSQL
+  too: 16,000 characters of repeated `a_` take about 2 s. It asks for
+  interrupts as it goes (`CHECK_FOR_INTERRUPTS`), which libpg_query
+  ignores; ours asks the running statement whether it was cancelled.
+- **Memory.** What the analyzer allocates counts towards the statement's
+  budget.
+
+### Characters: `C.UTF-8`
+
+The parser classifies and lowers characters by the database's locale. Text
+search behaves as a PostgreSQL database with `LC_CTYPE = C.UTF-8`; nothing
+else in the layer changes.
+
+| Text | `C` | `C.UTF-8` |
+|---|---|---|
+| `“quoted” words` | `'“quoted”' 'word'` | `'quot' 'word'` |
+| `it’s Bob’s` | `'it’' 'bob’'` | `'bob'` |
+| `CAFÉ` | `'cafÉ'` | `'café'` |
+
+Phones type curly quotes by default, so under `C` a search for `bob` would
+miss the second text. The classes and case mappings are PostgreSQL's own
+Unicode 15.1 tables, compiled in, with glibc's rule that a decimal digit
+outside ASCII is a letter (without it, numbers in Arabic or Devanagari
+digits give no lexeme), and a list of the 37 other characters where glibc's
+`C.UTF-8` differs. **The operating system's locale is never asked:**
+the same text gives the same lexemes on every host, which the index
+depends on.
+
+### The analyzer version
+
+A `u32` constant, raised by any change that gives some text other lexemes, or
+other documents that can't be indexed: a new PostgreSQL release, new Unicode
+tables, a fix, another limit. An index built by another
+version is rebuilt (*Building*).
+
+## Search indexes: what is stored
+
+`CREATE INDEX name ON t USING gin (to_tsvector('config', expr))` makes a
+**search index**. It holds a set of *entries*, one per item and row: here an
+item is a lexeme of the row's document. The row is the truth; the index only
+says where to look.
+
+### The catalog record
+
+A search index's entry in its table's record has no parts. After its
+predicate, which may then be empty, it holds:
+
+```
+u8 access_method            ; 1: search index
+u16 n { blob expression, u8 operator_class }   ; n = 1; class 1: tsvector_ops
+```
+
+The expression is its text, configuration included, bound again by each
+statement, as a predicate or a `CHECK` is (`catalog_design.md`, *Partial
+indexes*). A build from before it refuses the record.
+
+In memory a table keeps its search indexes in a list of their own. Code that
+walks `Table::indexes` derives entries and access paths from an index's
+parts, and one without parts would write the primary key as its entry. Names,
+`DROP` and row maintenance look at both lists. A search index takes no bit
+of the partial-index mask: its predicate is the item function's to evaluate.
+
+### Keys and values
+
+Under the index's prefix, `03 <index_id>`:
+
+| Key | Value |
+|---|---|
+| `00 <id:8>` | A **pending record**: `u8` format 1, row key, then the items whose entries may have changed |
+| `01 <level:1> <entry>` | A **page**: `u8` format 1, then sorted entries from `<entry>` on |
+| `02` | The **state record**: `u8` format 1, `u8` state (building or ready), `u32` analyzer version, and while building the next row key to read and the last. None means building, from the start |
+
+- An **entry** is the item, encoded as a text key part (`types_design.md`,
+  *Key encoding*), then the row's primary-key parts as its row key has them.
+  Entries therefore sort by item, then in the table's key order.
+- A **page** holds about 64 KB of entries. Each is `varint shared, varint
+  (rest << 1 | present), rest`: the bytes it shares with the entry before
+  it, and whether it is present or **removed**.
+- **Levels.** Pages sit in levels 1 to 8. In one level they cover disjoint
+  ranges. Level 8, the bottom, holds the bulk and no removed entry. Where two
+  levels hold the same entry, the lower number is newer and wins.
+- All lengths in values are varints. Page size, the ratio between levels and
+  every other number in *The background pass* are policy, written in no byte.
+
+**The rule everything rests on:** for an entry that no pending record names,
+the newest level that holds it says whether it is present, and it is absent
+if none does. For one a pending record names, the row says.
+
+## Writing a row
+
+`bc_insert`, the upserts, `bc_update`, `bc_delete`, `bc_del_range` and a
+foreign key's cascade add, per search index, **one pending record** to the
+row's own batch, next to the ordinary index entries they already write. It
+names the items the old row has and the new one lacks, and the reverse.
+
+- **It never says added or removed.** Two transactions may commit their
+  pending records in the opposite order of their ids, so an order taken from
+  the ids would be wrong. The record says only "ask the row".
+- **Ids** come from an in-memory counter per index. It is seeded from the
+  greatest stored one when the database opens, before the pass can delete a
+  record; at the first insert, as `LiveCatalog::next_row_id` is, would be too
+  late, and an id that an open snapshot still holds would be used again. The
+  put is guarded absent. No two transactions write the same key, so an index
+  write never causes a 40001.
+- **An update that changes no item writes nothing.** One that changes no
+  column the expression or predicate reads, nor the key, does not compute
+  the items. One that moves the primary key writes two records: every item
+  under the old key, every item under the new.
+- **A new row that can't be indexed is refused here:** a document past
+  PostgreSQL's limit or an entry that would not fit in an engine key
+  (54000), or an error in the expression. **An old one counts as having no
+  items**, since no page can hold any, so it can be deleted or repaired.
+- **At `SERIALIZABLE`** a transaction whose other writes cancel out (a row
+  inserted and deleted again) drops its pending records and their guards with
+  them, and stays a reader.
+
+**Who computes the items.** The runtime computes a `lower(col)` index part
+itself. Any other expression takes generated code, but deletes and cascades
+run in the runtime, with no plan at hand. So each search index has an **item
+function**: C generated from its expression and predicate, which takes a row
+and returns its items, none for a row outside the predicate. Writes, the
+background pass, a build and a search's pending rows all call that one
+function, so they can't disagree.
+
+- **It runs on a context of its own**, not the caller's: a `DELETE … WHERE id
+  = $1` declares neither the indexed column nor the expression's constants,
+  and a cascade's child table is not in the plan at all. Its arena is reset
+  after each row. Its cancel flag and deadline are the caller's.
+- **It has a memory limit of its own for one row**, the same for writers,
+  folds and builds, and outside the caller's budget. A row that passes it
+  can't be indexed. With the caller's budget, a row that one writer could
+  insert would stop every fold with a smaller one.
+- **It tells three outcomes apart:** items, a row that can't be indexed and
+  why, and any other failure (a cancel, no memory left). The SQLSTATE does
+  not: 54000 is both an over-long document and a spent budget.
+- **`Database` compiles it on first use**, reached through a hook beside the
+  live catalog, and keeps it on the `Catalog` object, a transaction's private
+  one included. It is never looked up by version number, which two open
+  transactions may share.
+- **It evaluates only what PostgreSQL calls immutable:** `to_tsvector`
+  without a configuration is 42P17 in an index, as there.
+
+## The background pass
+
+One thread, owned by `Database` as the `AtInterval` flusher is, turns pending
+records into pages. It starts with the first search index, and nothing else
+writes pages, so its batches never conflict with each other. A search is
+right whenever it runs; only its speed depends on it.
+
+1. **Fold.** Take the catalog and a snapshot together (`LiveCatalog::pin`)
+   and read up to 20,000 pending records or 8 MB of them. For each, run the
+   item function on the row as the snapshot has it: an item it has is
+   present, one it lacks, or a missing row, is removed. Merge the sorted
+   entries into the topmost level that holds a page, or into the wanted top
+   if that is higher. Never below an existing page: older entries would win.
+2. **Delete the pending records read**, after the last page batch.
+3. **Settle.** A level over its size moves pages down, one at a time, round
+   robin. Only the lower pages a moved entry falls in are rewritten. Removed
+   entries are dropped at the bottom.
+
+**Levels wanted, and their sizes.** A bottom of 64 pages or fewer is the only
+level. Level 7 is added above that, level 6 above 512, and so on by eights. A
+level no longer wanted is emptied. A level holds at most an eighth of the
+pages of the next, but the topmost may hold 64, or an eighth of the bottom if
+that is less.
+
+**When.** At 5,000 pending records or 2 MB of them, or 30 s after the oldest
+was seen. At open it runs once for every search index, to finish a *Settle*
+that was cut short.
+
+**Bounds.** A batch is cut at about 1 MB, and what is left of a source page
+is put back under its new first entry in the same batch. A page under a
+quarter full is joined with its neighbour. The upper levels are small, so
+dead entries are a bounded share of the index, and one whose rows are all
+deleted shrinks to its state record.
+
+**Conflicts.** Every batch guards the table's catalog record unchanged, so a
+DDL of the table makes it take a new catalog and start again. A user's
+transaction never guards a key the pass writes, at `SERIALIZABLE` either
+(*Searching*), and writes no page, nor any state record but that of an index
+it creates, which the pass can't know yet. So the pass never makes one retry.
+
+**Crashes.** The batches are not synced. The data file keeps a prefix of
+them, and pending records are deleted last, so a crash loses at most work
+that the pass repeats with the same result. There is no recovery step.
+
+**Pending records are deleted one by one,** not by range. A range delete
+would save 33 bytes a record, but in the trial 10,000 of them made
+reopening the database take 20 to 48 s instead of under 1 s.
+
+**Vacuum.** Rewritten pages are dead bytes that vacuum reclaims, about 9 KB
+per post in the trial. An embedded host that never calls
+`Database::vacuum` grows by that much; the Python module gains the call.
+
+**Overload.** If writes outrun the pass, pending records pile up and every
+search reads them all. Writers are never slowed or blocked. The numbers are
+in *Limits*.
+
+**Failures.** An error is logged, and the pass goes on to the next index and
+tries again after 30 s, so one index does not stop the others. The thread
+ends on a degraded engine, as the flusher does.
+
+**Stopping.** `close()` sets a flag that the pass reads before each row and
+each batch, and that the analyzer's interrupt check reads inside one. A
+step that has not committed is abandoned. On a follower the pass does not
+run: the leader's pages arrive as any other write.
+
+## Building
+
+`CREATE INDEX` commits the index's catalog record and a state record
+*building* in one batch, at once, whatever the table's size. The commit
+conflicts with open writers of the table as any DDL does, so every later
+writer adds pending records. Then the pass:
+
+1. deletes the index's pages;
+2. reads the table in row-key order, a step at a time, each at a fresh
+   snapshot, and folds its rows as above. Each step saves the next row key in
+   the state record, so a crash resumes there. The scan ends at the greatest
+   row key of its first snapshot, saved too: any later row has a pending
+   record, and inserts at the end of the table could keep a scan from
+   catching up;
+3. writes the state *ready*.
+
+Between steps it folds pending records as usual. A row changed behind the
+scan has one, so no write is lost and none waits. A step is bounded as a
+fold is.
+
+- **In autocommit** the statement returns when the index is ready. If it is
+  cancelled, or its build fails or meets a row that can't be indexed, it
+  drops the index with a DDL of its own, by id, and reports the error. A DDL
+  is refused while another is in progress, so the drop is tried again until
+  the index is gone. The wait also ends, with an error, when another session
+  drops the index or its table, and when `close()` begins or the engine is
+  degraded; in those two the index stays, still building.
+- **In a transaction block** the build starts after `COMMIT`, which doesn't
+  wait.
+- **A row that can't be indexed**, met by a build no statement waits for,
+  is logged and the build waits there: it tries that row again every 30 s,
+  and goes on once the row is changed or deleted. Nothing is dropped behind
+  the user's back.
+- **On an empty table** the index is *ready* at once, in the DDL's batch,
+  which then guards the table's row range unchanged, as a backfill does
+  today. Without the guard, a row committed since the DDL's snapshot would be
+  in no page and no pending record.
+- **Until it is ready, searches scan the table**, with the same rows. No plan
+  is recompiled when it becomes ready.
+- **A different analyzer version** in the state record means that the index is
+  rebuilt. At open, before it takes a write, `Database` replaces the record
+  with *building*, its own version and no next key, so that an older build
+  opened later never reads the old *ready* over a half-rebuilt index. A
+  follower, which can't write, scans the table instead. The version is not in
+  the catalog, so a rebuild is no DDL and conflicts with nobody. Step 1 is
+  what removes the old version's entries, which no pending record would name.
+
+**DROP INDEX, DROP TABLE** remove the catalog record and leave the entries,
+since a range delete in the DDL's batch would conflict with the pass. The
+pass deletes the ranges of dropped search indexes afterwards. At open,
+`Database` looks for index ids under `03` that the catalog lacks, one seek
+per index, and starts the pass for them. The catalog and the snapshot are
+taken together, or an index just created could pass for a dropped one. Ids
+are never reused, so nothing reads what is left.
+
+**Not taken,** all 0A000: `CONCURRENTLY` (42601 today; the build already lets
+writers through), `UNIQUE`, as in PostgreSQL, more than one column, and
+`USING gin` over anything but `to_tsvector`.
+
+## Searching
+
+`bc_search` opens a cursor over the rows of a search index that may satisfy
+a `tsquery`, in row-key order or its reverse. With each row it says whether
+the plan must **recheck** the predicate on it.
+
+- **One item:** a range of entries in each level, merged, the newest level
+  winning per entry. Nothing is held in memory.
+- **`a & b`** walks the rarer side and seeks in the other; **`a | b`** merges.
+- **Yes, no or maybe.** Phrases and weights need positions, which the index
+  does not store. As in PostgreSQL's GIN, a phrase or a weighted item that
+  the index can't rule out is *maybe*, NOT *maybe* is *maybe*, and a *maybe*
+  row is returned to be rechecked. Only a certain *yes* is subtracted:
+  `foo & !(bar <-> baz)` keeps a row that holds all three apart.
+- **`foo:*`** is a range of items. Levels are compared per entry, not per row:
+  a row may have lost `foobar` in a new level and still hold `foobaz` in an
+  old one. Its rows are collected and sorted.
+- **Pending records** are read first, all of them, through the transaction's
+  view. A row whose record names an item of the query is asked by the item
+  function, and the levels' answer for it is ignored. So a transaction finds
+  its own uncommitted writes. A record that names none costs only its read:
+  about 0.35 µs cached and 2.4 µs not, for a chat post.
+- **The table is scanned instead**, every row rechecked, when the index is
+  not ready, when the query can match a row with none of its items (`!a`),
+  or when the rows that the statement's searches hold, for prefixes and
+  pending records together, would take more than half its memory budget. The
+  runtime decides, before it returns a row, since queries are
+  parameters. So an index never makes a statement fail that a scan would
+  not.
+
+**`SERIALIZABLE`.** A search records the table's row range as read, as a
+table scan does, and none of the index's keys: the pass rewrites those, and
+would otherwise make the transaction retry though no row changed.
+
+### In the planner
+
+`expr @@ query` can use a search index when its left side is the index's
+expression, compared after binding, and `query` does not depend on the row.
+An index with a predicate is used only where a partial index would be: the
+statement's own conjuncts contain it, and no outer join NULL-extends the
+table (`planner_design.md`, *A partial index*). `OR` of several such
+predicates on one table reads each index and merges.
+
+Every matching row is read from the table, and that is the cost that
+matters: about 0.2 ms each when it is not cached. For `ORDER BY CreateAt DESC
+LIMIT 100` there are two plans, and which is better depends on the word:
+
+- **search, then sort:** reads one row per match. Best for rare words.
+- **walk the `CreateAt` index from the newest**, testing each row, and stop
+  at 100. Best for common words.
+
+The plan holds both and picks one when it runs, as it does for ranges
+(`planner_design.md`, *Choosing at run time*): the count comes from the
+index's pages, exact to a page, at one or two page reads per level.
+
+## Why this layout
+
+Three layouts were loaded with 10 million posts, each two of 2.1 million
+real chat messages, on the engine itself: 124 million entries, 26-character
+keys. Times do not include reading the posts. The lists kept by the writer
+were tested for conflicts only.
+
+| | One key per entry | Lists per word, kept by the writer | **Pages in levels** | Pending records, packed lists per word |
+|---|---|---|---|---|
+| Process memory after opening | 2.3 GB | not measured | **50 MB** | 150 MB |
+| Disk | 10.9 GB | not measured | **5.6 GB** | 6.5 GB |
+| Word in 10,000 posts, uncached / cached | 2,070 / 17 ms | not measured | **7 / 1.7 ms** | 3 / 0.9 ms |
+| Commits refused with 40001, 8 writers | 0% | 25 to 59% | **0%** | none by design |
+| Reopening the database | 14 to 20 s | not measured | **0.8 to 0.9 s** | 4 s |
+
+- The engine keeps 14 to 19 bytes in memory per key and reads a record per
+  key on a scan, so one key per entry pays for each entry twice.
+- Lists the writers update make every two posts with a common word conflict.
+- Packed lists per word are as fast, but need a key per distinct word and
+  never give back all the space of deleted rows.
+- Files outside the engine are ruled out by the repository's rule that the
+  data file is the only record.
+
+With `bigint` keys the same index takes 1 GB.
+
+**Later needs, checked against the layout.** Other item functions serve
+`jsonb`, `text[]` and trigrams for `LIKE '%x%'`. Several columns take a column
+byte before the item. Results sorted by date inside the index take the date
+before the row key. None changes an existing index's bytes. Positions stored
+in the index would be a page format 2, beside format 1.
+
+## Limits
+
+| Limit | Figure |
+|---|---|
+| Sustained inserts | The pass folded 15,000 posts a second without analyzing them; about 12,000 with it is an estimate. Past that, searches slow down: a median of 35 ms and a worst of 89 ms while 147,000 records piled up |
+| Common words sorted by date | Worst at 10 million posts for a word in about 30,000: roughly 6 s uncached, under 1 s cached (estimate) |
+| Write latency, 8 writers at 960 commits a second | Median 0.06 ms, 99th percentile 0.5 to 0.7 ms, slowest 28 to 58 ms over two runs, unsynced, searches and vacuum running |
+| 100 million posts | About 700,000 pages and 15 MB of key directory, by calculation; not tested |
+
+## Differences from PostgreSQL
+
+- `CREATE INDEX` in a block returns before the index is built. A row that
+  can't be indexed is then reported in the log, not to the client.
+- A character added to Unicode after 15.1 may be classified differently from
+  a PostgreSQL on a newer glibc.
+
+## Tests
+
+- **Lexemes and matches:** the proof machine compares `to_tsvector`, the
+  `tsquery` functions and `@@` with a PostgreSQL 17.12 whose database is
+  `C.UTF-8`. Functional cases are recorded from it. Fuzz targets cover the
+  document and query parsers.
+- **The index against its rows:** random writes, folds cut short at every
+  batch, builds, drops and rebuilds, on small pages so that every level is
+  reached; at each step, searches are compared with a scan of the rows at
+  the same snapshot. A second test runs them with concurrent writers. The
+  trial's version of both, without builds, drops or prefixes, found no
+  difference in 210,000 comparisons, and a broken fold failed the
+  concurrent one at once.
+- **Queries:** random `tsquery` trees over random rows, with `!` above
+  phrases, weights and prefixes, give the same rows with and without the
+  index, and as a transaction's own writes.
+- **Emptying:** an index whose rows are all deleted holds no key but its
+  state record.
+- **Structure:** the random test counts page splits, joins, moves down, new
+  levels and emptied levels, and requires each to have happened next to a
+  crash.
+- **Mutations.** Each of these is a patch that a named test must fail on:
+  the greatest pending id wins; a prefix is merged per row; removed entries
+  are dropped above the bottom; a fold writes below an existing level; ids
+  are seeded at the first insert; an old *ready* record outlives the open; the
+  empty table's guard is left out; a phrase under NOT is subtracted; the
+  cleanup's catalog is older than its snapshot.
+- **Waits:** `CREATE INDEX` returns when the database is closed, the engine
+  degrades or the index is dropped during its build.
+- **Conflicts:** the pass running throughout, no user transaction gets a 40001
+  at any isolation level that it would not get if its searches scanned the
+  table.
+
+## Guarantees
+
+`CONTRACT.md` changes with the PR that proves each row:
+
+| Change | Row | Stage |
+|---|---|---|
+| Added | `to_tsvector`, the `tsquery` functions and `@@` give PostgreSQL 17's results and errors in a `C.UTF-8` database | 2 |
+| Added | A statement returns the same rows with a search index as without it, in a transaction that wrote some of them too | 3 |
+| Added | A search index adds no write conflict: keeping one never fails a transaction | 3 |
+| Widened | Index expressions: `USING gin (to_tsvector('config', …))` is taken | 3 |
+| Widened | A search index adds no write conflict: building or emptying one never fails a transaction either | 4 |
+| Widened | An index with a `WHERE` on a table with rows: a search index is built there | 4 |
+| Narrowed | Each DDL is atomic: a search index is created in one commit and filled after it, and a dropped one's entries are removed later; no search can tell. A `CREATE INDEX` that fails after its commit drops the index with a second one, and one ended by `close()`, a crash or a degraded engine leaves it, still building | 4 |
+| Narrowed | A write racing a DDL's backfill is a conflict: not during the build of a search index, only at the commit that creates it, and the one that drops it if its build fails | 4 |
+
+## Stages
+
+| PR | Contents |
+|---|---|
+| 1 | This document |
+| 2 | The analyzer package, the types, functions and `@@`, over a table scan, `translate`, and the pinned PostgreSQL in CI. Mattermost's text search predicates run |
+| 3 | The catalog record, item functions, pending records, the pass, `bc_search` and the plan that uses it for one predicate, for an index created on an empty table |
+| 4 | Building on a table with rows, drops, rebuilds, vacuum in the Python module |
+| 5 | The planner: `OR` of search indexes, the run-time choice for `ORDER BY … LIMIT`, and a benchmark at 10 million posts |
