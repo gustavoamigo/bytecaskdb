@@ -168,8 +168,8 @@ history of the same seed keeps showing its exposures):
 
 | Mutation | What the guarded history reports |
 |---|---|
-| skip the "deleted since the snapshot" pass of `range_changed` | reads of a state the order has already left: a delete went unseen |
-| skip the "changed or inserted" pass | reads of a state the order has left, and scans that miss a key the order has live in the range |
+| take a key the head no longer holds for unchanged in `range_changed` | reads of a state the order has already left: a delete went unseen |
+| take a key the head holds with another sequence, or the snapshot lacks, for unchanged | reads of a state the order has left, and scans that miss a key the order has live in the range |
 | treat a write above the snapshot's sequence as unchanged, as validating against the published state does | both: scans that miss live keys, and reads of replaced versions |
 
 The last is the effect of validating against the published state rather than
