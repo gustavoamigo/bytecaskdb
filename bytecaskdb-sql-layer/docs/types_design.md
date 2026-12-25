@@ -223,26 +223,30 @@ variable, `to_jsonb` of an enum, `LIKE` or a text function of one, and
 A column may be a one-dimensional array of `TEXT` or `VARCHAR(n)`
 (`text[]`, `varchar(n)[]`), as Mattermost's `retentionidsfordeletion.ids`
 is (#889 phase 2f). `SqlKind::TextArray`; the type's `length` is the
-elements' n, 0 for `TEXT`.
+elements' n, 0 for `TEXT`, `kVarcharElements` for a `VARCHAR` without one.
 
 - **Its value is its text.** A value is read as PostgreSQL 17's `array_in`
   reads it, written back as `array_out` writes it, and stored so
-  (`PhysType::Bytes`, `text_array_in`): `'{ a , "b c", NULL }'` is stored
+  (`text_array_in`): `'{ a , "b c", NULL }'` is stored
   and returned as `{a,"b c",NULL}`. A malformed literal is 22P02, an element
   past a `VARCHAR(n)`'s length 22001, as PostgreSQL reports them. A
-  string constant, `DEFAULT`, or parameter in text format takes it; a
-  parameter in binary format is 0A000.
+  string constant, `DEFAULT`, or parameter takes it, a parameter in
+  binary format as `array_recv` reads it (`arrays_design.md`, *Binary
+  format*).
 - **On the wire** its OID is `_text` (1009) or `_varchar` (1015, with the
   elements' typmod), and its text is `array_out`'s. A result asked for in
   binary is `array_send`'s: no dimension for an empty array, else one with
   lower bound 1, the has-NULL flag, the element OID (`text` or `varchar`),
   then each element's length and bytes, -1 for a NULL.
-- **Not yet.** More than one dimension, dimension decoration
-  (`'[1:2]={a,b}'`) and arrays of other types are 0A000. An array is not
-  compared, ordered, grouped, aggregated, cast, computed with or keyed
-  (0A000): its text's byte order is not PostgreSQL's array order, and its
-  functions and operators (`ANY`, `unnest`, `array_length`, `ARRAY[…]`) are
-  not built.
+- **In a plan** it is `PhysType::TextArray`, a `bc_tarr`, which no text
+  call takes: its text's byte order is not PostgreSQL's array order. It
+  compares, orders, groups and joins by its array sort key, is cast to and
+  from text, is built by `ARRAY[…]`, is searched by `ANY` and `ALL`, is taken by the array
+  operators, subscripts and functions, and is read as
+  rows by `unnest` (`arrays_design.md`, *Semantics matched*). An array where a jsonb path goes is read as one.
+- **Not yet** (`arrays_design.md`, *Stages*). More than one dimension,
+  dimension decoration (`'[1:2]={a,b}'`) and arrays of other types are
+  0A000, and so are slices and `unnest` of an array read from a column.
 
 ## CHAR(n)
 
@@ -546,8 +550,8 @@ Excluded: `UPPER`, `LOWER`, `TRIM`, `POSITION`, `LIKE` beyond a
 prefix, regular expressions (all need character semantics or a collation);
 `ROUND`, `TRUNC`, `FLOOR`, `CEIL` on doubles (arithmetic on doubles stays
 plain); `RANDOM`, sequences and `gen_random_uuid` (a plan is pure); text
-formatting and parsing functions; window functions; `ARRAY_AGG` and
-`STRING_AGG`. Each is an addition to the library, none changes a type.
+formatting and parsing functions; window functions; `ARRAY_AGG` of other
+than text (`arrays_design.md`) and `STRING_AGG`. Each is an addition to the library, none changes a type.
 
 ## Key encoding
 
@@ -563,6 +567,7 @@ namespaces are `0x01` catalog, `0x02` table rows, `0x03` index entries.
 | `f64` | The IEEE 754 bits, big-endian; a positive value (sign clear) has its sign bit flipped, a negative value every bit flipped. Before encoding `−0.0` becomes `0.0` and every NaN becomes the one quiet NaN `0x7FF8000000000000`, so equal values make equal bytes and NaN sorts above `+∞`, as *Comparison* orders it. Decoding returns those canonical values. A `REAL` part is its `float` rounding's 32 bits by the same transform, its NaN `0x7FC00000`. |
 | `bool` | One byte, `0x00` false, `0x01` true. |
 | `bytes` | Every `0x00` byte becomes `0x00 0xFF`; the part ends with `0x00 0x00`. Self-delimiting: a decoder reads to the first `0x00` not followed by `0xFF`. A string sorts before every string it is a prefix of, and the two-byte terminator keeps that true whatever the next part's first byte is: `0x00 0x00` is below `0x00 0xFF`, which is the smallest thing a longer string can continue with. |
+| `array` | Each element is `0x20`, its bytes and `0x00`, a NULL one `0x30`; the part ends with `0x10`. An element holds no NUL byte, so the part delimits itself (`arrays_design.md`, *The array sort key*). |
 | `DESC` part | The part's bytes as above, marker included, with every bit inverted. Decoding inverts byte by byte before interpreting, so the part stays self-delimiting. Nulls sort last. |
 
 Integer SQL types of every width, decimals, timestamps, dates and times

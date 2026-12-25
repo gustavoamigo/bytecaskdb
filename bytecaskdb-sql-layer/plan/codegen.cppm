@@ -180,13 +180,15 @@ auto suffix(PhysType t) -> std::string {
     case PhysType::Bytes: return "bytes";
     case PhysType::Num: return "num";
     case PhysType::Jsonb: return "jsonb";
+    case PhysType::TextArray: return "tarr";
   }
   return "i64";
 }
 
 // The suffix of a sort key's or a set's call for a value of type t: a
 // NUMERIC is carried and emitted, never ordered, compared or deduplicated;
-// a jsonb is by its jsonb sort key (bc_sort_key_jsonb, bc_sub_has_jsonb).
+// a jsonb is by its jsonb sort key (bc_sort_key_jsonb, bc_sub_has_jsonb), an
+// array by its array sort key.
 auto key_suffix(PhysType t) -> std::string {
   if (!sortable(t)) throw std::logic_error{"physical plan: a NUMERIC in a sort key or a set"};
   return suffix(t);
@@ -202,7 +204,8 @@ auto carry_suffix(PhysType t) -> std::string {
     case PhysType::F64:
     case PhysType::Bool:
     case PhysType::Bytes:
-    case PhysType::Jsonb: return suffix(t);
+    case PhysType::Jsonb:
+    case PhysType::TextArray: return suffix(t);
   }
   return suffix(t);
 }
@@ -375,7 +378,8 @@ auto zero(PhysType t) -> std::string {
     case PhysType::Bool: return "false";
     case PhysType::Bytes:
     case PhysType::Num: return "bc_empty(cx)";
-    case PhysType::Jsonb: throw std::logic_error{"physical plan: a jsonb has no zero expression: declared()"};
+    case PhysType::Jsonb:
+    case PhysType::TextArray: throw std::logic_error{"physical plan: a jsonb or an array has no zero expression: declared()"};
   }
   return "INT64_C(0)";
 }
@@ -389,15 +393,28 @@ auto c_type(PhysType t) -> std::string {
     case PhysType::Bytes:
     case PhysType::Num: return "bc_view";
     case PhysType::Jsonb: return "bc_jsonb";
+    case PhysType::TextArray: return "bc_tarr";
   }
   return "int64_t";
 }
 
-// A local of type t named `name`, declared at its zero: a jsonb's handle
-// field by field, since a struct initializer compiles to a memset call that a
+// Whether a value of type t is a handle of its own, with no empty value.
+auto is_handle(PhysType t) -> bool { return t == PhysType::Jsonb || t == PhysType::TextArray; }
+
+// A handle's value `v` as its text, a bc_view, which a structure or a
+// sorter's row holds, and the value read back from it: the same value.
+auto handle_text(PhysType t, const std::string& v) -> std::string {
+  return (t == PhysType::Jsonb ? "bc_jsonb_text(cx, " : "bc_tarr_text(cx, ") + v + ")";
+}
+auto handle_of_text(PhysType t, const std::string& text) -> std::string {
+  return t == PhysType::Jsonb ? "bc_jsonb_in(cx, " + text + ")" : "bc_tarr_in(cx, " + text + ", 0)";
+}
+
+// A local of type t named `name`, declared at its zero: a jsonb's or an array's
+// handle field by field, since a struct initializer compiles to a memset call that a
 // plan cannot link.
 auto declared(PhysType t, const std::string& name) -> std::string {
-  if (t == PhysType::Jsonb) return "bc_jsonb " + name + "; " + name + ".i = 0; " + name + ".g = 0;";
+  if (is_handle(t)) return c_type(t) + " " + name + "; " + name + ".i = 0; " + name + ".g = 0;";
   return c_type(t) + " " + name + " = " + zero(t) + ";";
 }
 
@@ -457,12 +474,12 @@ auto key(Writer& w, std::uint32_t object, const std::vector<KeySrc>& parts, bool
       w.line("bc_key_" + key_suffix(p.type) + "(cx, " + k + ", " + p.value + ");");
     }
   }
-  // Only a string read from a row can be past every key: the search keys
+  // Only a string or an array read from a row can be past every key: the search keys
   // a join only by a column whose part holds every value of the other
   // (keyable, types_design.md, *Key encoding*), and a parameter or $n ± k
   // is checked against the column's type before the plan runs.
-  auto long_value =
-      std::ranges::any_of(parts, [](const KeySrc& p) { return !p.value.empty() && p.type == PhysType::Bytes; });
+  auto long_value = std::ranges::any_of(
+      parts, [](const KeySrc& p) { return !p.value.empty() && (p.type == PhysType::Bytes || p.type == PhysType::TextArray); });
   if (miss_if_long && long_value) w.line("if (!bc_key_fits(cx, " + k + ")) continue;");
   if (fits != nullptr && long_value) *fits = "bc_key_fits(cx, " + k + ")";
   return "bc_key_end(cx, " + k + ")";
@@ -506,8 +523,8 @@ auto op_text(Op op) -> std::string {
 // or an integer with a float: text and bytes compare as bytes (COLLATE "C"),
 // a float in PostgreSQL's float8 order (-0.0 equal to 0.0, NaN equal to NaN
 // and above every other value), an integer beside one cast to double as
-// PostgreSQL casts it to float8, a jsonb by its sort key (bc_jsonb_cmp), the
-// rest as C compares them.
+// PostgreSQL casts it to float8, a jsonb or an array by its sort key
+// (bc_jsonb_cmp, bc_tarr_cmp), the rest as C compares them.
 auto compare_text(SqlType at, SqlType bt, Op op, const std::string& a, const std::string& b) -> std::string {
   auto x = phys_type(at);
   auto y = phys_type(bt);
@@ -519,6 +536,7 @@ auto compare_text(SqlType at, SqlType bt, Op op, const std::string& a, const std
     case PhysType::Bytes: return "bc_bytes_cmp(cx, " + a + ", " + b + ") " + op_text(op) + " 0";
     case PhysType::Num: throw std::logic_error{"physical plan: a comparison of a NUMERIC"};
     case PhysType::Jsonb: return "bc_jsonb_cmp(cx, " + a + ", " + b + ") " + op_text(op) + " 0";
+    case PhysType::TextArray: return "bc_tarr_cmp(cx, " + a + ", " + b + ") " + op_text(op) + " 0";
     case PhysType::F64:
     case PhysType::I64:
     case PhysType::Bool: break;
@@ -579,6 +597,7 @@ public:
     const auto& s = w_.p().subs[i];
     w_.line("bc_sub_begin(cx, " + std::to_string(i) + ", " + sub_kind(s.kind) + ", " + type_code(s) + ", " +
             std::to_string(s.param) + ");");
+    if (s.elements) w_.line("bc_sub_elements(cx);");
     w_.line(w_.sub(i) + "(cx);");
     w_.line("bc_sub_end(cx);");
   }
@@ -674,6 +693,7 @@ public:
       case logical::Subquery::Kind::Exists: return "BC_SUB_EXISTS";
       case logical::Subquery::Kind::Bounds: return "BC_SUB_BOUNDS";
       case logical::Subquery::Kind::Set: return "BC_SUB_SET";
+      case logical::Subquery::Kind::Unnest: return "BC_SUB_UNNEST";
     }
     return "BC_SUB_VALUE";
   }
@@ -688,6 +708,7 @@ public:
       case PhysType::Bytes: return "BC_T_BYTES";
       case PhysType::Num: return "BC_T_NUM";
       case PhysType::Jsonb: return "BC_T_JSONB";
+      case PhysType::TextArray: return "BC_T_TEXT_ARRAY";
     }
     return "BC_T_I64";
   }
@@ -899,6 +920,9 @@ private:
       case Expr::Kind::Extract:
       case Expr::Kind::Cast:
       case Expr::Kind::Jsonb:
+      case Expr::Kind::Array:
+      case Expr::Kind::ArrayAny:
+      case Expr::Kind::ArrayFn:
       case Expr::Kind::GroupKey:
       case Expr::Kind::Mod:
       case Expr::Kind::Neg:
@@ -949,6 +973,9 @@ private:
       case Expr::Kind::Extract:
       case Expr::Kind::Cast:
       case Expr::Kind::Jsonb:
+      case Expr::Kind::Array:
+      case Expr::Kind::ArrayAny:
+      case Expr::Kind::ArrayFn:
       case Expr::Kind::GroupKey:
       case Expr::Kind::Mod:
       case Expr::Kind::Neg:
@@ -1737,6 +1764,9 @@ private:
       case Expr::Kind::Extract: return eval_extract(e);
       case Expr::Kind::Cast: return eval_cast(e);
       case Expr::Kind::Jsonb: return eval_jsonb(e);
+      case Expr::Kind::Array: return eval_array(e);
+      case Expr::Kind::ArrayAny: return eval_array_any(e);
+      case Expr::Kind::ArrayFn: return eval_array_function(e);
       case Expr::Kind::Random: {
         auto lo = eval(e.args[0]);
         auto hi = eval(e.args[1]);
@@ -1843,6 +1873,9 @@ private:
       case Expr::Kind::Extract:
       case Expr::Kind::Cast:
       case Expr::Kind::Jsonb:
+      case Expr::Kind::Array:
+      case Expr::Kind::ArrayAny:
+      case Expr::Kind::ArrayFn:
       case Expr::Kind::GroupKey:
       case Expr::Kind::Random:
       case Expr::Kind::Mod:
@@ -1981,6 +2014,7 @@ private:
         case PhysType::Bool: return guarded("bool", "0", null, call, type);
         case PhysType::Bytes: return guarded("bc_view", "bc_empty(cx)", null, call, type);
         case PhysType::Jsonb:
+        case PhysType::TextArray:
         case PhysType::I64:
         case PhysType::F64:
         case PhysType::Num: break;
@@ -2057,22 +2091,150 @@ private:
       return {"", "v" + id, PhysType::Jsonb};
     }
     auto count = std::to_string(n);
-    w_.line("bc_jsonb a" + id + "[" + count + "]; bool z" + id + "[" + count + "];");
-    if (object) w_.line("bool c" + id + "[" + count + "];");
+    w_.line("bc_jsonb ea" + id + "[" + count + "]; bool ez" + id + "[" + count + "];");
+    if (object) w_.line("bool ec" + id + "[" + count + "];");
     for (std::size_t i = 0; i < n; ++i) {
       const auto& a = e.args[i];
       auto x = eval(a);
       auto at = "[" + std::to_string(i) + "]";
       auto key = object && i % 2 == 0;
-      w_.line("a" + id + at + ".i = 0; a" + id + at + ".g = 0;");
-      if (object) w_.line("c" + id + at + " = " + (key && a.type.kind == SqlKind::Jsonb ? "1" : "0") + ";");
-      w_.line("z" + id + at + " = " + (x.null.empty() ? std::string{"0"} : "(" + x.null + ")") + ";");
-      auto conv = "a" + id + at + " = " + jsonb_of(x, a.type, key) + ";";
-      w_.line(x.null.empty() ? conv : "if (!z" + id + at + ") " + conv);
+      w_.line("ea" + id + at + ".i = 0; ea" + id + at + ".g = 0;");
+      if (object) w_.line("ec" + id + at + " = " + (key && a.type.kind == SqlKind::Jsonb ? "1" : "0") + ";");
+      w_.line("ez" + id + at + " = " + (x.null.empty() ? std::string{"0"} : "(" + x.null + ")") + ";");
+      auto conv = "ea" + id + at + " = " + jsonb_of(x, a.type, key) + ";";
+      w_.line(x.null.empty() ? conv : "if (!ez" + id + at + ") " + conv);
     }
-    w_.line("v" + id + " = " + (object ? "bc_jsonb_build_object(cx, " + count + ", a" + id + ", z" + id + ", c" + id + ");"
-                                       : "bc_jsonb_build_array(cx, " + count + ", a" + id + ", z" + id + ");"));
+    w_.line("v" + id + " = " + (object ? "bc_jsonb_build_object(cx, " + count + ", ea" + id + ", ez" + id + ", ec" + id + ");"
+                                       : "bc_jsonb_build_array(cx, " + count + ", ea" + id + ", ez" + id + ");"));
     return {"", "v" + id, PhysType::Jsonb};
+  }
+
+  // ARRAY[…]: its elements' texts and their NULL marks, in arrays the call
+  // reads (bc_tarr_build). Never NULL itself.
+  auto eval_array(const Expr& e) -> Val {
+    auto id = std::to_string(exprs_++);
+    auto count = std::to_string(e.args.size());
+    w_.line(declared(PhysType::TextArray, "v" + id));
+    w_.line("bc_view ea" + id + "[" + count + "]; bool ez" + id + "[" + count + "];");
+    for (std::size_t i = 0; i < e.args.size(); ++i) {
+      auto x = eval(e.args[i]);
+      auto at = "[" + std::to_string(i) + "]";
+      w_.line("ea" + id + at + " = bc_empty(cx);");
+      w_.line("ez" + id + at + " = " + (x.null.empty() ? std::string{"0"} : "(" + x.null + ")") + ";");
+      auto set = "ea" + id + at + " = " + x.value + ";";
+      w_.line(x.null.empty() ? set : "if (!ez" + id + at + ") " + set);
+    }
+    w_.line("v" + id + " = bc_tarr_build(cx, " + count + ", ea" + id + ", ez" + id + ");");
+    return {"", "v" + id, PhysType::TextArray};
+  }
+
+  // x op ANY (array): bc_tarr_any's three values, -1 for NULL. A NULL array
+  // is NULL; a NULL x is false of an empty array, so the call takes it.
+  auto eval_array_any(const Expr& e) -> Val {
+    auto x = eval(e.args[0]);
+    auto a = eval(e.args[1]);
+    auto id = "v" + std::to_string(exprs_++);
+    auto call = [&](const std::string& null, const std::string& value) {
+      w_.line(id + " = bc_tarr_any(cx, " + any_op(static_cast<ast::ValueCompare>(e.constant)) + ", " + null + ", " + value + ", " + a.value + ");");
+    };
+    w_.line("int32_t " + id + " = -1;");
+    if (!a.null.empty()) w_.open("if (" + is_not(a.null) + ")");
+    if (x.null.empty()) {
+      call("0", x.value);
+    } else {
+      w_.open("if (" + x.null + ")");
+      call("1", "bc_empty(cx)");
+      w_.otherwise();
+      call("0", x.value);
+      w_.close();
+    }
+    if (!a.null.empty()) w_.close();
+    return {"(" + id + " < 0)", "(" + id + " > 0)", PhysType::Bool};
+  }
+
+  // An array function: a strict call guarded by its operands' NULL tests,
+  // but for the operands whose NULL the call reads, given with a flag.
+  auto eval_array_function(const Expr& e) -> Val {
+    using A = Expr::Array;
+    std::vector<Val> xs;
+    for (const auto& a : e.args) xs.push_back(eval(a));
+    auto flag = [](const Val& v) { return v.null.empty() ? std::string{"0"} : "(" + v.null + ")"; };
+    // Operand i and its flag, its value not read where it is NULL: a NULL parameter has none.
+    auto nullable = [&](std::size_t i) {
+      const auto& v = xs[i];
+      if (v.null.empty()) return "0, " + v.value;
+      auto id = "u" + std::to_string(exprs_++);
+      w_.line("bc_view " + id + " = bc_empty(cx);");
+      w_.line("if (" + is_not(v.null) + ") " + id + " = " + v.value + ";");
+      return flag(v) + ", " + id;
+    };
+    auto pair = [&] { return either(xs[0].null, xs[1].null); };
+    auto two = [&](const char* fn) { return std::string{fn} + "(cx, " + xs[0].value + ", " + xs[1].value + ")"; };
+    switch (e.array) {
+      case A::Contains: return guarded("bool", "0", pair(), two("bc_tarr_contains"), PhysType::Bool);
+      case A::Overlaps: return guarded("bool", "0", pair(), two("bc_tarr_overlaps"), PhysType::Bool);
+      case A::Concat: return eval_array_concat(xs[0], xs[1]);
+      case A::Element: {
+        auto id = std::to_string(exprs_++);
+        w_.line("bc_view v" + id + " = bc_empty(cx);");
+        w_.line("bool n" + id + " = " + (pair().empty() ? "0" : pair()) + ";");
+        w_.line("if (!n" + id + ") n" + id + " = !bc_tarr_element(cx, " + xs[0].value + ", " + xs[1].value + ", &v" + id + ");");
+        return {"n" + id, "v" + id, PhysType::Bytes};
+      }
+      case A::Cardinality: return guarded("int64_t", "0", xs[0].null, "bc_tarr_length(cx, " + xs[0].value + ")", PhysType::I64);
+      case A::Length: {  // of its one dimension; NULL for another, or for an empty array, which has none
+        auto n = guarded("int64_t", "0", pair(), "((" + xs[1].value + ") == 1 ? bc_tarr_length(cx, " + xs[0].value + ") : 0)", PhysType::I64);
+        return {"(" + n.value + " == 0)", n.value, PhysType::I64};
+      }
+      case A::Position: {
+        auto n = guarded("int64_t", "0", xs[0].null, "bc_tarr_position(cx, " + xs[0].value + ", " + nullable(1) + ")", PhysType::I64);
+        return {"(" + n.value + " == 0)", n.value, PhysType::I64};
+      }
+      case A::Remove:
+        return guarded("bc_tarr", "", xs[0].null, "bc_tarr_remove(cx, " + xs[0].value + ", " + nullable(1) + ")", PhysType::TextArray);
+      case A::Replace: {
+        auto from = nullable(1);
+        return guarded("bc_tarr", "", xs[0].null, "bc_tarr_replace(cx, " + xs[0].value + ", " + from + ", " + nullable(2) + ")",
+                       PhysType::TextArray);
+      }
+      case A::Join:
+        return guarded("bc_view", "bc_empty(cx)", pair(), "bc_tarr_join(cx, " + xs[0].value + ", " + xs[1].value + ", " + nullable(2) + ")",
+                       PhysType::Bytes);
+      case A::Split: {
+        auto separator = nullable(1);
+        return guarded("bc_tarr", "", xs[0].null, "bc_tarr_split(cx, " + xs[0].value + ", " + separator + ", " + nullable(2) + ")",
+                       PhysType::TextArray);
+      }
+    }
+    throw std::logic_error{"physical plan: an array function codegen does not print"};
+  }
+
+  // a || b of arrays: a NULL one is the other, and two are NULL.
+  auto eval_array_concat(const Val& a, const Val& b) -> Val {
+    if (a.null.empty() && b.null.empty()) {
+      return guarded("bc_tarr", "", "", "bc_tarr_concat(cx, " + a.value + ", " + b.value + ")", PhysType::TextArray);
+    }
+    auto id = std::to_string(exprs_++);
+    auto an = a.null.empty() ? std::string{"0"} : a.null;
+    auto bn = b.null.empty() ? std::string{"0"} : b.null;
+    w_.line(declared(PhysType::TextArray, "v" + id));
+    w_.line("bool ln" + id + " = " + an + ", rn" + id + " = " + bn + ", n" + id + " = ln" + id + " && rn" + id + ";");
+    w_.line("if (!ln" + id + " && !rn" + id + ") v" + id + " = bc_tarr_concat(cx, " + a.value + ", " + b.value + ");");
+    w_.line("else if (!ln" + id + ") v" + id + " = " + a.value + ";");
+    w_.line("else if (!rn" + id + ") v" + id + " = " + b.value + ";");
+    return {"n" + id, "v" + id, PhysType::TextArray};
+  }
+
+  static auto any_op(ast::ValueCompare op) -> std::string {
+    switch (op) {
+      case ast::ValueCompare::Eq: return "BC_ANY_EQ";
+      case ast::ValueCompare::Ne: return "BC_ANY_NE";
+      case ast::ValueCompare::Lt: return "BC_ANY_LT";
+      case ast::ValueCompare::Le: return "BC_ANY_LE";
+      case ast::ValueCompare::Gt: return "BC_ANY_GT";
+      case ast::ValueCompare::Ge: return "BC_ANY_GE";
+    }
+    return "BC_ANY_EQ";
   }
 
   // EXTRACT(field FROM x): the plan API's bc_extract, its field the
@@ -2164,7 +2326,7 @@ private:
       case SqlKind::Name: return "BC_TYPE_NAME";
       case SqlKind::TimeTz: return "BC_TYPE_TIMETZ";
       case SqlKind::Jsonb: return "BC_TYPE_JSONB";
-      // An enum's labels are the binder's, and an array is its text: no plan converts one.
+      // An enum's labels are the binder's, and an array has calls of its own.
       case SqlKind::Enum:
       case SqlKind::TextArray: break;
     }
@@ -2210,6 +2372,15 @@ private:
       if (is_float(to.kind)) return f64("bc_jsonb_to_f64(cx, " + v.value + ", " + (to.kind == K::Real ? "1" : "0") + ")");
       if (to.kind == K::Numeric) return view("bc_jsonb_to_num(cx, " + v.value + ")");
       throw std::logic_error{"physical plan: a jsonb cast codegen does not print"};
+    }
+    // An array's text in and out (array_in, array_out), and to varchar(n)[].
+    if (to.kind == K::TextArray) {
+      auto text = from.kind == K::TextArray ? "bc_tarr_text(cx, " + v.value + ")" : v.value;
+      return guarded("bc_tarr", "", v.null, "bc_tarr_in(cx, " + text + ", " + n(to.length) + ")", PhysType::TextArray);
+    }
+    if (from.kind == K::TextArray) {
+      auto text = "bc_tarr_text(cx, " + v.value + ")";
+      return view(to.kind == K::Name ? "bc_text_in_bytes(cx, " + text + ", BC_TYPE_NAME)" : text);
     }
     // To a string type: a CHAR(n)'s value without its trailing spaces, a
     // NAME's cut; any other type's output function.
@@ -2336,7 +2507,7 @@ private:
   auto guarded(const std::string& ctype, const std::string& fallback, const std::string& null, const std::string& value,
                PhysType type) -> Val {
     auto id = std::to_string(exprs_++);
-    w_.line(type == PhysType::Jsonb ? declared(type, "v" + id) : ctype + " v" + id + " = " + fallback + ";");
+    w_.line(is_handle(type) ? declared(type, "v" + id) : ctype + " v" + id + " = " + fallback + ";");
     if (null.empty()) {
       w_.line("v" + id + " = " + value + ";");
       return {"", "v" + id, type};
@@ -2393,7 +2564,8 @@ private:
       case PhysType::Bool: w_.line("bool v" + id + " = 0;"); break;
       case PhysType::Bytes:
       case PhysType::Num: w_.line("bc_view v" + id + "; v" + id + ".i = 0; v" + id + ".g = 0;"); break;
-      case PhysType::Jsonb: w_.line("bc_jsonb v" + id + "; v" + id + ".i = 0; v" + id + ".g = 0;"); break;
+      case PhysType::Jsonb:
+      case PhysType::TextArray: w_.line(declared(e.phys(), "v" + id)); break;
     }
     w_.line("bool n" + id + " = 1;");
     return id;
@@ -2523,7 +2695,8 @@ private:
       case Expr::Fn::Sum: w_.line("int64_t sum = 0;"); break;
       case Expr::Fn::Min:
       case Expr::Fn::Max:
-      case Expr::Fn::Avg: break;  // a GroupAggregate's
+      case Expr::Fn::Avg:
+      case Expr::Fn::ArrayAgg: break;  // a GroupAggregate's
     }
     if (a.fn != Expr::Fn::Count) w_.line("bool seen = false;");
   }
@@ -2554,9 +2727,9 @@ private:
       w_.line("++n;");  // COUNT(*)
       return;
     }
-    // A jsonb column's stored bytes are no key (1 and 1.0 differ): it is
-    // keyed by its sort key, as an expression is.
-    if (a.distinct && a.args[0].kind == Expr::Kind::Column && a.args[0].col.type != PhysType::Jsonb) {
+    // A jsonb column's stored bytes are no key (1 and 1.0 differ), nor an
+    // array's: each is keyed by its sort key, as an expression is.
+    if (a.distinct && a.args[0].kind == Expr::Kind::Column && !is_handle(a.args[0].col.type)) {
       const auto& arg = a.args[0].col;
       auto group = "bc_agg_group(cx, groups, bc_col_key(cx, " + row_of(arg) + ", " + w_.col(arg) + "));";
       w_.line(arg.nullable ? "if (!" + arg_of_row(arg).first + ") " + group : group);
@@ -2582,7 +2755,8 @@ private:
         return;
       case Expr::Fn::Min:
       case Expr::Fn::Max:
-      case Expr::Fn::Avg: return;  // a GroupAggregate's
+      case Expr::Fn::Avg:
+      case Expr::Fn::ArrayAgg: return;  // a GroupAggregate's
     }
   }
 
@@ -2703,13 +2877,13 @@ private:
       auto slot = std::to_string(g.layout.expr_slot.at(static_cast<std::size_t>(e.constant)));
       auto at = "(cx, " + g.handle + ", " + slot + ")";
       auto value = std::string{e.phys() == PhysType::F64                                       ? "bc_agg_f64"
-                               : e.phys() == PhysType::Bytes || e.phys() == PhysType::Jsonb ? "bc_agg_bytes"
+                               : e.phys() == PhysType::Bytes || is_handle(e.phys()) ? "bc_agg_bytes"
                                                                                             : "bc_agg_i64"} +
                    at;
       if (e.phys() == PhysType::Bool) value = "(" + value + " != 0)";
-      // A jsonb key is held as its first row's text, read back by jsonb_in:
-      // that value, its scale kept (fold_into_structure).
-      if (e.phys() == PhysType::Jsonb) value = "bc_jsonb_in(cx, " + value + ")";
+      // A jsonb's or an array's key is held as its first row's text, read
+      // back: that value, a jsonb's scale kept (fold_into_structure).
+      if (is_handle(e.phys())) value = handle_of_text(e.phys(), value);
       return {"bc_agg_null" + at, value};
     }
     if (e.kind == Expr::Kind::Column) {
@@ -2728,16 +2902,13 @@ private:
     }
     auto j = agg_index(g, e);
     auto count = e.fn == Expr::Fn::Count;
-    if (g.op->streamed && folds_bytes(e)) {
-      // In the stream's holder (stream).
-      auto at = "(cx, " + local("hg", g, 0) + ", " + std::to_string(holder_slot(g, j)) + ")";
-      return {"bc_agg_null" + at, "bc_agg_bytes" + at};
-    }
-    if (g.op->streamed) return {count ? "" : "!" + local("xs", g, j), local("x", g, j)};
-    auto slot = std::to_string(g.layout.agg_slot[j]);
-    auto read = folds_f64(e) ? "bc_agg_f64" : folds_bytes(e) ? "bc_agg_bytes" : "bc_agg_i64";
-    return {count ? "" : "bc_agg_null(cx, " + g.handle + ", " + slot + ")",
-            std::string{read} + "(cx, " + g.handle + ", " + slot + ")"};
+    if (g.op->streamed && !physical::held_beside(e)) return {count ? "" : "!" + local("xs", g, j), local("x", g, j)};
+    // A held value of a stream is in its holder (stream).
+    auto at = g.op->streamed ? local("hg", g, 0) + ", " + std::to_string(holder_slot(g, j))
+                             : g.handle + ", " + std::to_string(g.layout.agg_slot[j]);
+    auto null = count ? "" : "bc_agg_null(cx, " + at + ")";
+    if (e.fn == Expr::Fn::ArrayAgg) return {null, "bc_agg_collected(cx, " + at + ", " + (e.distinct ? "1" : "0") + ")"};
+    return {null, "bc_agg_" + fold_suffix(e) + "(cx, " + at + ")"};
   }
 
   // Whether the group fails a HAVING conjunct, as C: NULL on either side, or
@@ -2803,10 +2974,7 @@ private:
     }
     auto [is_null, value] = group_value(e);
     auto type = e.kind == Expr::Kind::Column     ? e.col.type
-                : e.kind == Expr::Kind::GroupKey ? e.phys()
-                : folds_f64(e)                ? PhysType::F64
-                : folds_bytes(e)              ? PhysType::Bytes
-                                              : PhysType::I64;
+                                                 : e.phys();
     auto emit = "bc_emit_" + suffix(type) + "(cx, " + value + ");";
     if (is_null.empty()) {
       w_.line(emit);
@@ -2828,23 +2996,13 @@ private:
       w_.line("bc_sort_key_col(cx, " + k + ", " + b.row + ", " + w_.col(c) + ", BC_SORT_ASC, BC_SORT_NULLS_FIRST);");
       return;
     }
-    auto value = "bc_sort_key_" + key_suffix(c.type) + "(cx, " + k + ", " + read_col(c) + ", BC_SORT_ASC, BC_SORT_NULLS_FIRST);";
-    if (!c.nullable) {
-      w_.line(value);
-      return;
-    }
-    w_.open("if (" + col_null(c) + ")");
-    w_.line("bc_sort_key_null(cx, " + k + ", BC_SORT_ASC, BC_SORT_NULLS_FIRST);");
-    w_.otherwise();
-    w_.line(value);
-    w_.close();
+    put_sort_key(k, eval(logical::column(c, {})), placement(false, true));
   }
 
   // The part of sort key `sk` a key of the group in hand gives, in its
   // ORDER BY direction and NULL placement.
   void group_sort_part(const physical::SortPart& part) {
-    auto dir = std::string{part.desc ? "BC_SORT_DESC" : "BC_SORT_ASC"} + ", " +
-               (part.nulls_first ? "BC_SORT_NULLS_FIRST" : "BC_SORT_NULLS_LAST");
+    auto dir = placement(part.desc, part.nulls_first);
     // A key column, or a GroupKey or an aggregate (physical::check).
     const auto* col = std::get_if<ColumnRef>(&part.key);
     if (col != nullptr) {
@@ -2855,21 +3013,26 @@ private:
     }
     const auto e = col != nullptr ? logical::column(*col, {}) : std::get<physical::ExprTarget>(part.key).expr;
     auto [is_null, value] = group_value(e);
-    const auto type = col != nullptr                     ? col->type
-                      : e.kind == Expr::Kind::GroupKey ? e.phys()
-                      : folds_f64(e)                   ? PhysType::F64
-                      : folds_bytes(e)                 ? PhysType::Bytes
-                                                       : PhysType::I64;
-    auto put = "bc_sort_key_" + key_suffix(type) + "(cx, sk, " + value + ", " + dir + ");";
-    if (is_null.empty()) {
+    put_sort_key("sk", {is_null, value, col != nullptr ? col->type : e.phys()}, dir);
+  }
+
+  // The next part of sort key `k`: a value, or a NULL, placed as `dir` says.
+  void put_sort_key(const std::string& k, const Val& v, const std::string& dir) {
+    auto put = "bc_sort_key_" + key_suffix(v.type) + "(cx, " + k + ", " + v.value + ", " + dir + ");";
+    if (v.null.empty()) {
       w_.line(put);
       return;
     }
-    w_.open("if (" + is_null + ")");
-    w_.line("bc_sort_key_null(cx, sk, " + dir + ");");
+    w_.open("if (" + v.null + ")");
+    w_.line("bc_sort_key_null(cx, " + k + ", " + dir + ");");
     w_.otherwise();
     w_.line(put);
     w_.close();
+  }
+
+  // BC_SORT_* of a key's direction and NULL placement.
+  static auto placement(bool desc, bool nulls_first) -> std::string {
+    return std::string{desc ? "BC_SORT_DESC" : "BC_SORT_ASC"} + ", " + (nulls_first ? "BC_SORT_NULLS_FIRST" : "BC_SORT_NULLS_LAST");
   }
 
   // The group whose key is `key`, found in its structure, and the rows its
@@ -2907,18 +3070,7 @@ private:
     for (const auto& x : op.exprs) exprs.push_back(eval(x));
     w_.line("bc_sort_key " + gb + " = bc_sort_key_begin(cx);");
     for (const auto& k : op.keys) sort_key_part(gb, k);
-    for (const auto& v : exprs) {
-      auto put = "bc_sort_key_" + key_suffix(v.type) + "(cx, " + gb + ", " + v.value + ", BC_SORT_ASC, BC_SORT_NULLS_FIRST);";
-      if (v.null.empty()) {
-        w_.line(put);
-        continue;
-      }
-      w_.open("if (" + v.null + ")");
-      w_.line("bc_sort_key_null(cx, " + gb + ", BC_SORT_ASC, BC_SORT_NULLS_FIRST);");
-      w_.otherwise();
-      w_.line(put);
-      w_.close();
-    }
+    for (const auto& v : exprs) put_sort_key(gb, v, placement(false, true));
     w_.line("bc_view " + gr + " = bc_sort_key_end(cx, " + gb + ");");
     w_.line("bc_group " + gg + " = bc_agg_group(cx, a" + g.i + ", " + gr + ");");
     auto keyed = !exprs.empty() || std::ranges::any_of(g.layout.key_slot, [](const auto& s) { return s.has_value(); });
@@ -2940,9 +3092,9 @@ private:
       // one rebuilt from the sort key, which has lost the scale.
       for (std::size_t j = 0; j < exprs.size(); ++j) {
         const auto& v = exprs[j];
-        auto jsonb = v.type == PhysType::Jsonb;
-        auto fold = v.type == PhysType::F64 ? "bc_agg_min_f64" : v.type == PhysType::Bytes || jsonb ? "bc_agg_min_bytes" : "bc_agg_min_i64";
-        auto value = jsonb ? "bc_jsonb_text(cx, " + v.value + ")" : v.value;
+        auto handle = is_handle(v.type);
+        auto fold = v.type == PhysType::F64 ? "bc_agg_min_f64" : v.type == PhysType::Bytes || handle ? "bc_agg_min_bytes" : "bc_agg_min_i64";
+        auto value = handle ? handle_text(v.type, v.value) : v.value;
         auto put = std::string{fold} + "(cx, " + gg + ", " + std::to_string(g.layout.expr_slot[j]) + ", " + value + ");";
         w_.line(v.null.empty() ? put : "if (" + is_not(v.null) + ") " + put);
       }
@@ -2951,7 +3103,11 @@ private:
     w_.line("bc_agg_count(cx, " + gg + ", 0);");
     for (std::size_t j = 0; j < op.aggs.size(); ++j) {
       const auto& a = op.aggs[j];
-      if (a.args.empty() || a.distinct) continue;  // COUNT(*): slot 0
+      if (a.args.empty() || logical::keyed_distinct(a)) continue;  // COUNT(*): slot 0
+      if (a.fn == Expr::Fn::ArrayAgg) {
+        collect(a, gg + ", " + std::to_string(g.layout.agg_slot[j]));
+        continue;
+      }
       auto v = agg_arg(a);
       if (!v.null.empty()) w_.open("if (" + is_not(v.null) + ")");
       for (const auto& line : structure_fold(g, j, gg, v.value)) w_.line(line);
@@ -2965,17 +3121,39 @@ private:
     return a.fn != Expr::Fn::Count && !a.args.empty() && a.args[0].phys() == PhysType::F64;
   }
 
-  // Whether the aggregate folds bytes: a MIN or MAX of text, held beside
-  // its slot (bc_agg_min_bytes), in a stream in its holder (stream).
-  static auto folds_bytes(const Expr& a) -> bool {
-    return (a.fn == Expr::Fn::Min || a.fn == Expr::Fn::Max) && !a.args.empty() && a.args[0].phys() == PhysType::Bytes;
+  // The suffix of the bc_agg_* calls that fold and read the aggregate's
+  // values: a COUNT's is its count's, an int64_t.
+  static auto fold_suffix(const Expr& a) -> std::string {
+    if (folds_f64(a)) return "f64";
+    return physical::held_beside(a) ? carry_suffix(a.args[0].phys()) : "i64";
   }
 
-  // A streamed group's holder's slot of aggregate j, which folds bytes: its
+  // The row in hand's element of an array_agg, NULL or not, given to `slot`,
+  // "group, slot", with its ORDER BY keys as one sort key: evaluated before
+  // the key's builder opens, a key that is the value itself once.
+  void collect(const Expr& a, const std::string& slot) {
+    std::vector<Val> values;
+    for (std::size_t i = 0; i < a.args.size(); ++i) values.push_back(i > 0 && a.args[i] == a.args[0] ? values[0] : eval(a.args[i]));
+    std::string key = "bc_empty(cx)";
+    if (!a.order.empty()) {
+      const auto k = "ok" + std::to_string(exprs_++);
+      w_.line("bc_sort_key " + k + " = bc_sort_key_begin(cx);");
+      for (std::size_t i = 0; i < a.order.size(); ++i) {
+        put_sort_key(k, values[i + 1], placement(a.order[i].desc, a.order[i].nulls_first));
+      }
+      key = "bc_sort_key_end(cx, " + k + ")";
+    }
+    const auto& v = values[0];
+    // Of a NULL the value is not evaluated: a parameter's fails.
+    const auto value = v.null.empty() ? v.value : "(" + v.null + " ? bc_empty(cx) : " + v.value + ")";
+    w_.line("bc_agg_collect(cx, " + slot + ", " + (v.null.empty() ? "0" : v.null) + ", " + value + ", " + key + ");");
+  }
+
+  // A streamed group's holder's slot of aggregate j, which is held_beside: its
   // place among the group's aggregates that do.
   static auto holder_slot(const Group& g, std::size_t j) -> std::size_t {
     return static_cast<std::size_t>(std::ranges::count_if(g.op->aggs.begin(), g.op->aggs.begin() + static_cast<std::ptrdiff_t>(j),
-                                                          [](const Expr& a) { return folds_bytes(a); }));
+                                                          [](const Expr& a) { return physical::held_beside(a); }));
   }
 
   // The statements folding the row in hand's argument of aggregate j, its
@@ -2985,15 +3163,15 @@ private:
     const auto& a = g.op->aggs[j];
     const auto slot = std::to_string(g.layout.agg_slot[j]);
     const auto at = "(cx, " + gg + ", " + slot + ", " + v + ");";
-    const auto f64 = folds_f64(a);
+    const auto fold = [&](const std::string& call) { return "bc_agg_" + call + "_" + fold_suffix(a) + at; };
     switch (a.fn) {
       case Expr::Fn::Count: return {"bc_agg_count(cx, " + gg + ", " + slot + ");"};
-      case Expr::Fn::Sum: return {std::string{f64 ? "bc_agg_add_f64" : "bc_agg_add_i64"} + at};
-      case Expr::Fn::Min: return {std::string{f64 ? "bc_agg_min_f64" : folds_bytes(a) ? "bc_agg_min_bytes" : "bc_agg_min_i64"} + at};
-      case Expr::Fn::Max: return {std::string{f64 ? "bc_agg_max_f64" : folds_bytes(a) ? "bc_agg_max_bytes" : "bc_agg_max_i64"} + at};
+      case Expr::Fn::Sum: return {fold("add")};
+      case Expr::Fn::Min: return {fold("min")};
+      case Expr::Fn::Max: return {fold("max")};
       case Expr::Fn::Avg:
-        return {std::string{f64 ? "bc_agg_add_f64" : "bc_agg_add_i64"} + at,
-                "bc_agg_count(cx, " + gg + ", " + std::to_string(g.layout.agg_slot[j] + 1) + ");"};
+        return {fold("add"), "bc_agg_count(cx, " + gg + ", " + std::to_string(g.layout.agg_slot[j] + 1) + ");"};
+      case Expr::Fn::ArrayAgg: throw std::logic_error{"physical plan: an array_agg folded without its NULLs"};  // collect
     }
     std::unreachable();
   }
@@ -3011,7 +3189,7 @@ private:
       auto v = eval(arg);
       std::vector<std::string> folds;
       for (std::size_t j = 0; j < op.aggs.size(); ++j) {
-        if (!op.aggs[j].distinct || op.aggs[j].args[0] != arg) continue;
+        if (!logical::keyed_distinct(op.aggs[j]) || op.aggs[j].args[0] != arg) continue;
         for (auto& line : fold_of(j, v.value)) folds.push_back(std::move(line));
       }
       if (!v.null.empty()) w_.open("if (" + is_not(v.null) + ")");
@@ -3109,20 +3287,20 @@ private:
       w_.line(c.type == PhysType::Bool ? "bool " + local("kv", g, j) + " = false;" : "int64_t " + local("kv", g, j) + " = 0;");
       if (c.nullable) w_.line("bool " + local("kn", g, j) + " = false;");
     }
-    // MIN and MAX of text are held in holder h<i>, one group under the
-    // empty key, hg<i>, cleared as each group ends: a local could not keep
-    // their bytes past the row that gave them.
-    const auto held = static_cast<std::size_t>(std::ranges::count_if(op.aggs, [](const Expr& a) { return folds_bytes(a); }));
+    // MIN and MAX of text or of an array, and array_agg, are held in holder
+    // h<i>, one group under the empty key, hg<i>, cleared as each group ends:
+    // a local could not keep their bytes past the row that gave them.
+    const auto held = static_cast<std::size_t>(std::ranges::count_if(op.aggs, [](const Expr& a) { return physical::held_beside(a); }));
     const auto h = local("h", g, 0);
     const auto hg = local("hg", g, 0);
     if (held > 0) {
-      w_.line("bc_agg " + h + " = bc_agg_open(cx, " + std::to_string(held) + ");  // MIN and MAX of text of the group in hand");
+      w_.line("bc_agg " + h + " = bc_agg_open(cx, " + std::to_string(held) + ");  // the values the group in hand holds");
       w_.line("bc_group " + hg + " = bc_agg_group(cx, " + h + ", bc_empty(cx));");
     }
     auto reset = [&](bool declare) {
       for (std::size_t j = 0; j < op.aggs.size(); ++j) {
         const auto& a = op.aggs[j];
-        if (folds_bytes(a)) continue;
+        if (physical::held_beside(a)) continue;
         w_.line((declare ? (folds_f64(a) ? "double " : "int64_t ") : "") + local("x", g, j) + " = 0;");
         if (a.fn != Expr::Fn::Count) w_.line((declare ? "bool " : "") + local("xs", g, j) + " = false;");
         if (a.fn == Expr::Fn::Avg) w_.line((declare ? "int64_t " : "") + local("xc", g, j) + " = 0;");
@@ -3197,9 +3375,9 @@ private:
   // count.
   static auto local_fold(const Group& g, std::size_t j, const std::string& v) -> std::vector<std::string> {
     const auto& a = g.op->aggs[j];
-    if (folds_bytes(a)) {
-      return {std::string{a.fn == Expr::Fn::Min ? "bc_agg_min_bytes" : "bc_agg_max_bytes"} + "(cx, " + local("hg", g, 0) + ", " +
-              std::to_string(holder_slot(g, j)) + ", " + v + ");"};
+    if (physical::held_beside(a)) {
+      return {std::string{a.fn == Expr::Fn::Min ? "bc_agg_min_" : "bc_agg_max_"} + fold_suffix(a) + "(cx, " + local("hg", g, 0) +
+              ", " + std::to_string(holder_slot(g, j)) + ", " + v + ");"};
     }
     const auto x = local("x", g, j);
     const auto xs = local("xs", g, j);
@@ -3221,6 +3399,7 @@ private:
                 xs + " = true;"};
       }
       case Expr::Fn::Avg: return {sum, xs + " = true;", "++" + local("xc", g, j) + ";"};
+      case Expr::Fn::ArrayAgg: break;  // held_beside
     }
     std::unreachable();
   }
@@ -3235,7 +3414,7 @@ private:
       return b.covering &&
              std::ranges::any_of(op.aggs, [&](const Expr& a) {
                std::vector<ColumnRef> cols;
-               if (!a.args.empty()) logical::columns_of(a.args[0], cols);
+               logical::columns_of(a, cols);
                return std::ranges::any_of(cols, [&](const ColumnRef& c) { return c.table == b.table; });
              });
     });
@@ -3249,7 +3428,11 @@ private:
         w_.line("++" + local("x", g, j) + ";");  // COUNT(*)
         continue;
       }
-      if (a.distinct) continue;
+      if (logical::keyed_distinct(a)) continue;
+      if (a.fn == Expr::Fn::ArrayAgg) {
+        collect(a, local("hg", g, 0) + ", " + std::to_string(holder_slot(g, j)));
+        continue;
+      }
       auto v = agg_arg(a);
       if (!v.null.empty()) w_.open("if (" + is_not(v.null) + ")");
       for (const auto& line : local_fold(g, j, v.value)) w_.line(line);
@@ -3723,9 +3906,9 @@ private:
       const auto at = std::to_string(part++);
       w_.line("bool " + n + " = bc_sort_key_part_null(cx, " + held + ", " + at + ");");
       w_.line(declared(type, x));
-      // A jsonb rides as its text and is read back by jsonb_in: the same value.
-      if (type == PhysType::Jsonb) {
-        w_.line("if (!" + n + ") " + x + " = bc_jsonb_in(cx, bc_sort_key_part_bytes(cx, " + held + ", " + at + "));");
+      // A jsonb or an array rides as its text and is read back: the same value.
+      if (is_handle(type)) {
+        w_.line("if (!" + n + ") " + x + " = " + handle_of_text(type, "bc_sort_key_part_bytes(cx, " + held + ", " + at + ")") + ";");
       } else {
         w_.line("if (!" + n + ") " + x + " = bc_sort_key_part_" + carry_suffix(type) + "(cx, " + held + ", " + at + ");");
       }
@@ -3763,8 +3946,8 @@ private:
     const auto d = fresh("k");
     w.line("bc_sort_key " + d + " = bc_sort_key_begin(cx);");
     for (const auto& v : row) {
-      if (v.type == PhysType::Jsonb) {
-        part(d, Val{v.null, "bc_jsonb_text(cx, " + v.value + ")", PhysType::Bytes}, "BC_SORT_ASC, BC_SORT_NULLS_LAST", "bytes");
+      if (is_handle(v.type)) {
+        part(d, Val{v.null, handle_text(v.type, v.value), PhysType::Bytes}, "BC_SORT_ASC, BC_SORT_NULLS_LAST", "bytes");
       } else {
         part(d, v, "BC_SORT_ASC, BC_SORT_NULLS_LAST", carry_suffix(v.type));
       }
@@ -4129,7 +4312,7 @@ void attach_subqueries(physical::Plan& p, bound::Bound& b, const Catalog& cat, c
     for (const auto& c : sp.constants) {
       if (std::ranges::none_of(p.constants, [&](const auto& d) { return d.name == c.name; })) p.constants.push_back(c);
     }
-    p.subs.push_back({std::make_shared<const physical::Plan>(std::move(sp)), s.kind, s.type, s.param, s.args});
+    p.subs.push_back({std::make_shared<const physical::Plan>(std::move(sp)), s.kind, s.type, s.param, s.args, s.elements});
   }
 }
 
@@ -4180,6 +4363,7 @@ private:
         case PhysType::Bytes: return "bc_var_set_bytes(px, " + slot + ", " + v.value + ");";
         case PhysType::Num: throw std::logic_error{"procedure: a variable set to a NUMERIC"};
         case PhysType::Jsonb: throw std::logic_error{"procedure: a variable set to a jsonb"};
+        case PhysType::TextArray: throw std::logic_error{"procedure: a variable set to an array"};
       }
       return {};
     }();

@@ -1,6 +1,15 @@
 # Plan API: a physical algebra for generated plans
 
-Status: **built**, revision 27 (revision 27 with partial indexes: the
+Status: **built**, revision 32 (revision 32 with arrays as key parts and in
+aggregates, `bc_key_tarr`, `bc_key_part_tarr`, `bc_agg_min_tarr`,
+`bc_agg_max_tarr`, `bc_agg_tarr`, `bc_agg_collect` and `bc_agg_collected`
+(*Keys*, *Reads* and *Ephemeral structures* below); revision 31 with the array operators and
+functions, `bc_tarr_concat` to `bc_tarr_split` (*Text arrays in the plan
+API* below); revision 30 with `BC_SUB_UNNEST`, the rows
+of `unnest` (*Text arrays in the plan API* below); revision 29 with
+`bc_tarr_any` and `bc_sub_elements`, `ANY` and `ALL` of an array (*Text
+arrays in the plan API* below); revision 28 with text arrays, `bc_tarr` and
+its calls (*Text arrays in the plan API* below); revision 27 with partial indexes: the
 membership masks of `bc_insert`, `bc_insert_on_conflict`,
 `bc_insert_or_existing` and `bc_update` (*Partial indexes* below);
 revision 26 with jsonb's comparison and
@@ -793,6 +802,60 @@ be declared too (`BC_E_LAYOUT` with `BC_L_PLAN` otherwise), and an index
 cursor hands out its table's rows only when the table is declared. Every
 run has a reference: `bc_ctx_run` without one is `BC_E_HANDLE`.
 
+### Text arrays in the plan API
+
+A `text[]` or `varchar(n)[]` value is a `bc_tarr`, a handle of its own over
+a view of its `array_out` text (`arrays_design.md`, *Storage and the plan's
+value*): a `bc_view` given where an array is taken, or the reverse, is
+`BC_E_HANDLE`. It lives as long as the row, parameter or text it was read
+from.
+
+```c
+bc_tarr bc_param_tarr(bc_ctx *, uint32_t i);
+bc_tarr bc_col_tarr(bc_ctx *, bc_view row, uint32_t col);
+bc_tarr bc_tarr_in(bc_ctx *, bc_view text, uint32_t length);
+bc_view bc_tarr_text(bc_ctx *, bc_tarr);
+bc_tarr bc_tarr_build(bc_ctx *, uint32_t n, const bc_view *elements, const bool *nulls);
+int     bc_tarr_cmp(bc_ctx *, bc_tarr a, bc_tarr b);
+int32_t bc_tarr_any(bc_ctx *, int32_t op, bool x_null, bc_view x, bc_tarr a);
+bc_tarr bc_tarr_concat(bc_ctx *, bc_tarr a, bc_tarr b);
+bool    bc_tarr_contains(bc_ctx *, bc_tarr a, bc_tarr b);
+bool    bc_tarr_overlaps(bc_ctx *, bc_tarr a, bc_tarr b);
+bool    bc_tarr_element(bc_ctx *, bc_tarr a, int64_t i, bc_view *out);
+int64_t bc_tarr_length(bc_ctx *, bc_tarr a);
+int64_t bc_tarr_position(bc_ctx *, bc_tarr a, bool e_null, bc_view e);
+bc_tarr bc_tarr_remove(bc_ctx *, bc_tarr a, bool e_null, bc_view e);
+bc_tarr bc_tarr_replace(bc_ctx *, bc_tarr a, bool e_null, bc_view e, bool to_null, bc_view to);
+bc_view bc_tarr_join(bc_ctx *, bc_tarr a, bc_view separator, bool null_null, bc_view null_text);
+bc_tarr bc_tarr_split(bc_ctx *, bc_view s, bool separator_null, bc_view separator, bool null_null, bc_view null_text);
+void    bc_sub_elements(bc_ctx *);
+void    bc_sort_key_tarr(bc_ctx *, bc_sort_key, bc_tarr, uint32_t dir, uint32_t nulls);
+void    bc_row_set_tarr(bc_ctx *, bc_row, uint32_t col, bc_tarr);
+void    bc_emit_tarr(bc_ctx *, bc_tarr);
+void    bc_sub_arg_tarr(bc_ctx *, uint32_t i, bc_tarr);
+bool    bc_sub_has_tarr(bc_ctx *, uint32_t sub, bc_tarr);
+```
+
+| Call | What it does |
+|---|---|
+| `bc_param_tarr` | Parameter i, whose text is `array_out`'s: the API rewrites any other form before the plan runs. |
+| `bc_tarr_in` | Text read as `array_in` reads it, each element cut to `length` characters (0: none cut), as a cast to `varchar(length)[]` cuts it. Its errors are `BC_E_DATA`: 22P02 with the DETAIL, 0A000 for a second dimension. |
+| `bc_tarr_text` | Its text. |
+| `bc_tarr_build` | `ARRAY[…]`: n elements, `nulls[i]` a NULL one. |
+| `bc_tarr_cmp` | -1, 0 or 1, `memcmp` of the two array sort keys, which `bc_sort_key_tarr` writes, so `ORDER BY`, `GROUP BY` and `=` agree. A stored value that is no `array_out` text is `BC_E_CORRUPT`. |
+| `bc_tarr_any` | `x op ANY (a)`, `op` a `bc_any_op`, `x` NULL where `x_null`: 1 where an element makes it true, else -1 (NULL) where an element is NULL, or `x` is and `a` is not empty, else 0. Elements compare bytewise. |
+| `bc_tarr_concat` | `a \|\| b`: the elements of a, then b's. |
+| `bc_tarr_contains`, `bc_tarr_overlaps` | `a @> b` and `a && b`. A NULL element matches none, so `a @> b` is false for a `b` with one. The searched array's elements are sorted, so a call costs (n + m) log n. |
+| `bc_tarr_element` | `a[i]`, `i` from 1: false for NULL, outside the array or of a NULL element, and `out` is then not written. |
+| `bc_tarr_length`, `bc_tarr_position` | How many elements; the first position, from 1, of `e`, 0 for none. |
+| `bc_tarr_remove`, `bc_tarr_replace` | The array without each element equal to `e`, or with `to` in its place. |
+| `bc_tarr_join`, `bc_tarr_split` | `array_to_string` and `string_to_array`. |
+| An operand beside a flag (`x_null`, `e_null`, …) | It is NULL, and not read, where the flag is true. A NULL `e` equals a NULL element. |
+| `bc_sub_elements` | Right after `bc_sub_begin` of a `BC_SUB_SET` or `BC_SUB_BOUNDS` of `BC_T_BYTES`: each row emitted is an array, and its elements are what is folded, a NULL array as one NULL. Anywhere else it is `BC_E_HANDLE`. |
+| `bc_sub_begin` of `BC_SUB_UNNEST` | `unnest`: its `param` is no parameter but the id of an unnest relation (`arrays_design.md`, *How each form is planned*), its type `BC_T_TEXT_ARRAY`. The one row emitted is the array, and `bc_sub_end` makes its elements the relation's rows, none for NULL or no row, a second row `BC_E_CARDINALITY`. They are charged and live until reset. Reading the relation before, filling it twice, or another id or type is `BC_E_HANDLE`. |
+| `bc_row_set_tarr` | A row's array column; an element past a `varchar(n)[]`'s n is `BC_C_RANGE`. |
+| `bc_sub_arg_tarr`, `bc_sub_has_tarr` | A correlated subquery's argument, and membership of a set of arrays, by sort key. |
+
 ## Function reference
 
 Cost is counted in record reads, the engine's unit of work: a key directory
@@ -1034,6 +1097,7 @@ void     bc_key_i64(bc_ctx *, bc_key, int64_t);
 void     bc_key_f64(bc_ctx *, bc_key, double);
 void     bc_key_bool(bc_ctx *, bc_key, bool);
 void     bc_key_bytes(bc_ctx *, bc_key, bc_view);
+void     bc_key_tarr(bc_ctx *, bc_key, bc_tarr);      /* the array's sort key */
 void     bc_key_null(bc_ctx *, bc_key);
 void     bc_key_param(bc_ctx *, bc_key, uint32_t i);  /* parameter i as the next part, NULL included */
 bc_view  bc_key_end(bc_ctx *, bc_key);
@@ -1045,7 +1109,7 @@ bc_view  bc_key_successor(bc_ctx *, bc_view key);     /* smallest key greater th
 | Function | What it does |
 |---|---|
 | `bc_key_begin` | Starts a key for a table (its primary key) or an index. Writes the namespace byte and the 4-byte id. Returns a builder handle. |
-| `bc_key_i64`, `bc_key_f64`, `bc_key_bool`, `bc_key_bytes`, `bc_key_null` | Appends one part. Nullability and direction come from the catalog entry for `table_or_index`, so the builder knows whether to write a null marker and whether to invert the bytes. A part of the wrong type, or more parts than the key has, is `BC_E_HANDLE`. |
+| `bc_key_i64`, `bc_key_f64`, `bc_key_bool`, `bc_key_bytes`, `bc_key_tarr`, `bc_key_null` | Appends one part. Nullability and direction come from the catalog entry for `table_or_index`, so the builder knows whether to write a null marker and whether to invert the bytes. A part of the wrong type, or more parts than the key has, is `BC_E_HANDLE`. |
 | `bc_key_param` | Appends parameter `i` as the next part: its value, or the null part when it is NULL. A type that is not the part's, or a NULL for a part that is not nullable, is `BC_E_HANDLE`. A `REAL` part is keyed as its float rounding. Whether the value is inside the column's type is checked before the plan runs, by the embedded API: every compared parameter has one SQL type, and a parameter compared with columns of two is refused at bind (`docs/types_design.md`). |
 | `bc_key_end` | Finalizes and returns the key. A partial key (fewer parts than the index has) is legal and is a prefix the compiler uses as a scan bound. A key over the engine's hard ceiling (65,535 bytes) is `BC_E_LIMIT`, and so is one given an integer its part's width does not hold (`types_design.md`, *Key encoding*). |
 | `bc_key_fits` | Whether the key built so far is within the engine's key ceiling, and each integer part within its width. A key past either names no row, so a join asks before `bc_key_end` and skips an outer row whose long value would make the inner key one: PostgreSQL finds no inner row there, where `bc_key_end` would fail the statement. |
@@ -1120,6 +1184,7 @@ int64_t   bc_key_part_i64(bc_ctx *, uint32_t table_or_index, bc_view key, uint32
 double    bc_key_part_f64(bc_ctx *, uint32_t table_or_index, bc_view key, uint32_t part);  /* always BC_E_HANDLE: a DOUBLE part is canonicalised; read the row */
 bool      bc_key_part_bool(bc_ctx *, uint32_t table_or_index, bc_view key, uint32_t part);
 bc_view   bc_key_part_bytes(bc_ctx *, uint32_t table_or_index, bc_view key, uint32_t part);
+bc_tarr   bc_key_part_tarr(bc_ctx *, uint32_t table_or_index, bc_view key, uint32_t part);
 bool      bc_key_part_null(bc_ctx *, uint32_t table_or_index, bc_view key, uint32_t part);
 
 int64_t   bc_count_range(bc_ctx *, uint32_t table_or_index, bc_view lo, bc_view hi, int64_t limit);
@@ -1134,7 +1199,7 @@ int64_t   bc_count_range(bc_ctx *, uint32_t table_or_index, bc_view lo, bc_view 
 | `bc_scan_key` | The current entry's full encoded key. | View valid until the cursor steps or closes. | 0 |
 | `bc_scan_row` | The current entry's row, a stored row of the cursor's table. On a table scan it is the entry's value. On a secondary index the runtime builds the row key from the entry's primary-key suffix and reads it, once per entry however often it is asked: the fetch of a non-covering read. An index entry whose row is missing is `BC_E_CORRUPT`, never skipped: the runtime keeps every entry paired with its row, so a missing one is damage. | View valid until the cursor steps or closes. | 0 on a table, 1 record read on an index |
 | `bc_empty` | The empty view. | The zero handle, valid always. | 0 |
-| `bc_key_part_*` | Decodes one part of an encoded key, by position in the key's catalog layout. On a secondary index the index columns come first, then the primary key's parts. `bc_key_part_null` reports a null part; the typed decoders return zero or empty for one. A part number or type that disagrees with the layout is `BC_E_HANDLE`, and so is `bc_key_part_f64` on any part: the key canonicalises a `DOUBLE` (`-0.0` is `0.0`, every NaN one NaN), so it is read from the row. A key that does not parse is `BC_E_CORRUPT`. | Values; a bytes part is unescaped into the arena, the step's, charged. | 0 |
+| `bc_key_part_*` | Decodes one part of an encoded key, by position in the key's catalog layout. On a secondary index the index columns come first, then the primary key's parts. `bc_key_part_null` reports a null part; the typed decoders return zero or empty for one. A part number or type that disagrees with the layout is `BC_E_HANDLE`, and so is `bc_key_part_f64` on any part: the key canonicalises a `DOUBLE` (`-0.0` is `0.0`, every NaN one NaN), so it is read from the row. A key that does not parse is `BC_E_CORRUPT`. | Values; a bytes part is unescaped, and an array's text written, into the arena, the step's, charged. | 0 |
 | `bc_count_range` | Counts the live entries in `[lo, hi)` without walking them, stopping at `limit`. Compiles to `Snapshot::count_keys`. The planner's cardinality source and `COUNT(*)` over a key range. | `min(count, limit)`. | at most 2 record reads, whatever the range holds |
 
 A range scan on a secondary index with a fetch of each row costs one read
@@ -1232,11 +1297,16 @@ void      bc_agg_min_f64(bc_ctx *, bc_group, uint32_t slot, double);
 void      bc_agg_max_f64(bc_ctx *, bc_group, uint32_t slot, double);
 void      bc_agg_min_bytes(bc_ctx *, bc_group, uint32_t slot, bc_view);
 void      bc_agg_max_bytes(bc_ctx *, bc_group, uint32_t slot, bc_view);
+void      bc_agg_min_tarr(bc_ctx *, bc_group, uint32_t slot, bc_tarr);
+void      bc_agg_max_tarr(bc_ctx *, bc_group, uint32_t slot, bc_tarr);
+void      bc_agg_collect(bc_ctx *, bc_group, uint32_t slot, bool null, bc_view v, bc_view key);
 void      bc_agg_count(bc_ctx *, bc_group, uint32_t slot);
 bool      bc_agg_next(bc_ctx *, bc_agg, bc_view *group_key, bc_group *g);
 int64_t   bc_agg_i64(bc_ctx *, bc_group, uint32_t slot);
 double    bc_agg_f64(bc_ctx *, bc_group, uint32_t slot);
 bc_view   bc_agg_bytes(bc_ctx *, bc_group, uint32_t slot);
+bc_tarr   bc_agg_tarr(bc_ctx *, bc_group, uint32_t slot);
+bc_tarr   bc_agg_collected(bc_ctx *, bc_group, uint32_t slot, bool distinct);
 bool      bc_agg_null(bc_ctx *, bc_group, uint32_t slot);
 ```
 
@@ -1254,9 +1324,12 @@ bool      bc_agg_null(bc_ctx *, bc_group, uint32_t slot);
 | `bc_agg_add_*`, `bc_agg_min_*`, `bc_agg_max_*`, `bc_agg_count` | Folds a value into a slot: `SUM`, `MIN`, `MAX`, `COUNT`; `AVG` is a sum slot and a count slot divided at emit. A slot's first fold fixes its kind, the same for every group; a fold of another kind, or a slot past `slots`, is `BC_E_HANDLE`. An integer sum, or a count, that overflows is `BC_E_ARITH` ("bigint out of range"); a double sum that overflows from finite values is `BC_E_ARITH` ("value out of range: overflow"), as PostgreSQL's `float8` sum, and an infinite or NaN input carries through. |
 | `bc_agg_min_bytes`, `bc_agg_max_bytes` | `MIN` and `MAX` of text (#904): the slot keeps a copy of the least or greatest value folded, bytewise (`bytes_cmp`, the order of `bc_bytes_cmp` and sort keys), beside the slot. The first value in an aggregate makes its vector of held values, charged its block (`kAllocBytes` and its size); each value held is charged its bytes and `kAggHeldBytes`. A replacement takes the new value's size before it copies and releases the old one's after: past the budget it is `BC_E_LIMIT` (54000), and a failed take or copy leaves the old value held and charged. |
 | `bc_agg_bytes` | A bytes slot's value, as a copy in the step's arena, so it outlives a later fold that replaces the held value; the empty view when none was folded (`bc_agg_null`). Of another kind's slot, `BC_E_HANDLE`. |
+| `bc_agg_min_tarr`, `bc_agg_max_tarr`, `bc_agg_tarr` | `MIN` and `MAX` of an array: the slot holds the least or greatest array's sort key as `bc_agg_min_bytes` holds a text, charged alike, and `bc_agg_tarr` decodes it. |
+| `bc_agg_collect` | `array_agg`: adds an element to the slot, NULL where `null` (`v` is then not read), with the sort key that places it, the empty view for none. The key and the element are copied into the slot's one buffer, which at least doubles as it grows; its capacity is charged, and both buffers while the elements move. |
+| `bc_agg_collected` | A `bc_agg_collect` slot's elements as an array, in the order of their keys, equal keys in the order added; `distinct` keeps the first of each key. The group is left as it was, and the array is the step's, charged with the working memory that sorts it. |
 | `bc_agg_next` | Iterates groups in first-appearance order, one unit each. |
 | `bc_agg_clear` | Drops every group and releases what each was charged, its key, `kGroupEntryBytes` and its slots, and every held bytes value; the slots keep their kinds. The groups' indices start again at 0, under a new generation of the aggregate's groups, so a handle of a dropped group is stale (`BC_E_HANDLE`), never another group's, and the limit of 2^32 groups (`BC_E_LIMIT`) counts the groups held, not every group ever made. A streamed `COUNT(DISTINCT)` clears its values' aggregate as each group ends, so it holds only the current group's (`planner_design.md`, *Aggregates*). Once `bc_agg_next` has started on it, `BC_E_HANDLE`. |
-| `bc_agg_i64`, `bc_agg_f64` | Reads a slot: `bc_agg_f64` a double sum, minimum or maximum, `bc_agg_i64` any other but a bytes one. A slot read as another type is `BC_E_HANDLE`; one never folded reads zero either way. |
+| `bc_agg_i64`, `bc_agg_f64` | Reads a slot: `bc_agg_f64` a double sum, minimum or maximum, `bc_agg_i64` any other but a bytes, array or collected one. A slot read as another type is `BC_E_HANDLE`; one never folded reads zero either way. |
 | `bc_agg_null` | True when no value was folded into the slot in this group, of any kind; a slot past `slots` is `BC_E_HANDLE`. |
 
 **PostgreSQL's NULLs are the plan's.** The slots hold numbers, never
@@ -1388,8 +1461,9 @@ first in parameters of its own (`bc_sub_arg_*`): a correlated subquery,
 one run per outer row (`planner_design.md`, *Subqueries*):
 
 ```c
-enum bc_sub_kind { BC_SUB_VALUE = 0, BC_SUB_EXISTS = 1, BC_SUB_BOUNDS = 2, BC_SUB_SET = 3 };
+enum bc_sub_kind { BC_SUB_VALUE = 0, BC_SUB_EXISTS = 1, BC_SUB_BOUNDS = 2, BC_SUB_SET = 3, BC_SUB_UNNEST = 4 };
 void bc_sub_begin(bc_ctx *, uint32_t sub, int32_t kind, int32_t type, uint32_t param);  /* type: a bc_type */
+void bc_sub_elements(bc_ctx *);  /* text arrays, above */
 void bc_sub_end(bc_ctx *);
 bool bc_sub_has_i64(bc_ctx *, uint32_t sub, int64_t);
 bool bc_sub_has_f64(bc_ctx *, uint32_t sub, double);
@@ -1406,7 +1480,7 @@ void bc_sub_arg_jsonb(bc_ctx *, uint32_t i, bc_jsonb);  /* as its text (revision
 | Function | What it does |
 |---|---|
 | `bc_sub_begin` | Starts subquery `sub`: until `bc_sub_end`, each row emitted is one column of `type`, folded as `kind` says, or, for `BC_SUB_EXISTS`, a row of any columns, counted. One at a time. Its parameters, from `param` on, must be ones the caller passed as NULL, so `bc_sub_end` never overwrites a value the caller gave; one that is not is `BC_E_HANDLE`, before the run starts. An id run before runs again: its set starts empty and what the last run's set was charged is released. |
-| `bc_sub_end` | Sets its parameters, which every `bc_param_*` reads from then on until reset. `BC_SUB_VALUE`: its row's value, NULL for none; a second row fails the plan with `BC_E_CARDINALITY`. `BC_SUB_EXISTS`: a BOOL, whether a row came. `BC_SUB_BOUNDS`: the largest non-NULL value, then the smallest (NULL for none), then NULL if a row was NULL else FALSE, then whether a row came. `BC_SUB_SET`: the last two. Then it releases what the run made, as the end of a loop's step does: the handles (views, keys, rows, cursors, probes) and copies made since `bc_sub_begin`, and the sorters, hash tables and aggregates opened since, with their charge; a handle of one is stale. A subquery that sorts, hashes or groups therefore holds one run's worth however often it runs. A loop outside the subquery that moved on inside it is `BC_E_HANDLE`. |
+| `bc_sub_end` | Sets its parameters, which every `bc_param_*` reads from then on until reset. `BC_SUB_VALUE`: its row's value, NULL for none; a second row fails the plan with `BC_E_CARDINALITY`. `BC_SUB_EXISTS`: a BOOL, whether a row came. `BC_SUB_BOUNDS`: the largest non-NULL value, then the smallest (NULL for none), then NULL if a row was NULL else FALSE, then whether a row came. `BC_SUB_SET`: the last two. `BC_SUB_UNNEST`: none, but the relation's rows. Then it releases what the run made, as the end of a loop's step does: the handles (views, keys, rows, cursors, probes) and copies made since `bc_sub_begin`, and the sorters, hash tables and aggregates opened since, with their charge; a handle of one is stale. A subquery that sorts, hashes or groups therefore holds one run's worth however often it runs. A loop outside the subquery that moved on inside it is `BC_E_HANDLE`. |
 | `bc_sub_has_*` | Whether a `BC_SUB_SET` subquery's non-NULL values hold the value, as PostgreSQL's `=` compares: bytes bytewise, a DOUBLE's -0.0 equal to 0.0 and NaN to NaN. The set is charged and lives until reset or until `sub` runs again; a `sub` not run is `BC_E_HANDLE`. |
 | `bc_sub_arg_*` | Sets parameter `i` to the value, for the subquery's next run to read with `bc_param_*`, until it is set again. `i` must be a parameter the caller passed as NULL: a value the caller gave is never overwritten, and another `i` is `BC_E_HANDLE`. Bytes are copied and charged; a jsonb is set as its text (`jsonb_out`'s), which `bc_param_jsonb` parses back (revision 26); the parameter is charged its current value only, so setting it again releases the old one. Each write of a parameter, by `bc_sub_arg_*` or by `bc_sub_end`, makes a `bc_param_bytes` view of its old value stale: reading it is `BC_E_HANDLE`, never a dangling read. |
 

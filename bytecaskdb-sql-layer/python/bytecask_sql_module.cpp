@@ -9,7 +9,7 @@
 //
 // Values cross as Python values by the column's SQL type: integers as int,
 // DOUBLE PRECISION and REAL as float, BOOLEAN as bool, BYTEA as bytes, TEXT
-// and VARCHAR as str, DECIMAL and NUMERIC as decimal.Decimal; the date and time types
+// and VARCHAR as str, JSONB and TEXT[] as their text, a str, DECIMAL and NUMERIC as decimal.Decimal; the date and time types
 // as their stored integer. Parameters are a list or a tuple, and go by
 // Python type: None, bool, int (within BIGINT), float, str (as UTF-8, so
 // not one with a lone surrogate), bytes, and decimal.Decimal as its text,
@@ -159,9 +159,9 @@ auto to_python(const sql::Value& v, sql::SqlType t) -> nb::object {
   if (const auto* b = std::get_if<sql::Bytes>(&v)) {
     // A NUMERIC: its text (sql::Rows).
     if (t.kind == sql::SqlKind::Numeric) return nb::borrow(decimal_type)(nb::str(bytes_view(*b).data(), b->size()));
-    // A jsonb: its text, at every edge (sql::Rows).
+    // A jsonb or an array: its text, at every edge (sql::Rows).
     if (t.kind == sql::SqlKind::Text || t.kind == sql::SqlKind::Varchar || t.kind == sql::SqlKind::Char ||
-        t.kind == sql::SqlKind::Name || t.kind == sql::SqlKind::Jsonb) {
+        t.kind == sql::SqlKind::Name || t.kind == sql::SqlKind::Jsonb || t.kind == sql::SqlKind::TextArray) {
       auto s = bytes_view(*b);
       auto* o = PyUnicode_DecodeUTF8(s.data(), std::ssize(s), "strict");
       if (o == nullptr) throw nb::python_error();  // stored bytes that are not UTF-8: UnicodeDecodeError

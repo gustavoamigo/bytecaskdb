@@ -42,8 +42,11 @@ enum class Step : std::uint8_t {
   Shorter,     // a replacement shorter than it
   Read,        // bc_agg_bytes, a copy in the arena
   AfterClear,  // the first value after a clear, as a stream's next group: the vector made again
+  Grow,        // array_slots alone: an element longer than the collected buffer
+  Double,      // a short element past its capacity
+  ReadElements,  // bc_agg_collected, sorted and each value once
 };
-constexpr std::size_t kSteps = 6;
+constexpr std::size_t kSteps = 9;
 
 // What text_slots saw, for the test to read: the step an error ended, and
 // whether the statement's charge was then what it was before the call; the
@@ -57,25 +60,29 @@ struct Trace {
 };
 Trace g_trace;  // the tests run one plan at a time
 
+// Runs `call` as step s of a plan, and records what it did in g_trace.
+template <typename Call>
+void in_step(bc_ctx* cx, Step s, const Call& call) {
+  if (bc_error(cx) != BC_OK) return;
+  const auto before = bc_ctx_held_for_testing(cx);
+  call();
+  const auto after = bc_ctx_held_for_testing(cx);
+  if (bc_error(cx) != BC_OK) {
+    g_trace.ended = s;
+    // A read's copy is the arena's, charged and held until the step ends,
+    // whatever the call then fails on.
+    g_trace.kept_charge = s == Step::Read || s == Step::ReadElements || after == before;
+    return;
+  }
+  g_trace.delta.at(static_cast<std::size_t>(s)) = static_cast<std::int64_t>(after) - static_cast<std::int64_t>(before);
+}
+
 // One group of two slots, MIN in 0 and MAX in 1, over $1 = "m", $2 = 40
 // a's and $3 = "A": MIN m, then the longer a's, then the shorter A; MAX m,
 // and A, which changes nothing. The two read and emitted; a clear; MAX of
 // the a's, read and emitted with MIN NULL.
 void text_slots(bc_ctx* cx) {
-  auto step = [cx](Step s, const auto& call) {
-    if (bc_error(cx) != BC_OK) return;
-    const auto before = bc_ctx_held_for_testing(cx);
-    call();
-    const auto after = bc_ctx_held_for_testing(cx);
-    if (bc_error(cx) != BC_OK) {
-      g_trace.ended = s;
-      // A read's copy is the arena's, charged and held until the step ends,
-      // whatever the call then fails on.
-      g_trace.kept_charge = s == Step::Read || after == before;
-      return;
-    }
-    g_trace.delta.at(static_cast<std::size_t>(s)) = static_cast<std::int64_t>(after) - static_cast<std::int64_t>(before);
-  };
+  auto step = [cx](Step s, const auto& call) { in_step(cx, s, call); };
   // The values' views first, so a step's charge is the aggregate's alone.
   const bc_view m = bc_param_bytes(cx, 0);
   const bc_view as = bc_param_bytes(cx, 1);
@@ -108,16 +115,135 @@ void text_slots(bc_ctx* cx) {
   bc_emit_end(cx);
 }
 
+// One group of two slots, MIN of arrays in 0 and elements collected in 1,
+// each its own key: {m}, then the lesser but longer {a…}, then {A}; m
+// collected, a… longer than its buffer, a NULL that doubles it, and m again
+// in what that left.
+// Both read; a clear; and an array folded again.
+void array_slots(bc_ctx* cx) {
+  auto step = [cx](Step s, const auto& call) { in_step(cx, s, call); };
+  const bc_view m = bc_param_bytes(cx, 0);
+  const bc_view as = bc_param_bytes(cx, 1);
+  const bc_tarr array_m = bc_param_tarr(cx, 2);
+  const bc_tarr array_as = bc_param_tarr(cx, 3);
+  const bc_tarr array_upper_a = bc_param_tarr(cx, 4);
+  bc_agg a = bc_agg_open(cx, 2);
+  bc_group g = bc_agg_group(cx, a, bc_empty(cx));
+  step(Step::First, [&] { bc_agg_min_tarr(cx, g, 0, array_m); });
+  step(Step::Second, [&] { bc_agg_collect(cx, g, 1, false, m, m); });
+  step(Step::Longer, [&] { bc_agg_min_tarr(cx, g, 0, array_as); });
+  step(Step::Shorter, [&] { bc_agg_min_tarr(cx, g, 0, array_upper_a); });
+  step(Step::Grow, [&] { bc_agg_collect(cx, g, 1, false, as, as); });
+  step(Step::Double, [&] { bc_agg_collect(cx, g, 1, true, bc_empty(cx), bc_empty(cx)); });
+  bc_agg_collect(cx, g, 1, false, m, m);
+  bc_tarr least{};
+  bc_tarr elements{};
+  step(Step::Read, [&] { least = bc_agg_tarr(cx, g, 0); });
+  step(Step::ReadElements, [&] { elements = bc_agg_collected(cx, g, 1, true); });
+  bc_emit_begin(cx);
+  bc_emit_tarr(cx, least);
+  bc_emit_tarr(cx, elements);
+  bc_emit_end(cx);
+  bc_agg_clear(cx, a);
+  g = bc_agg_group(cx, a, bc_empty(cx));
+  step(Step::AfterClear, [&] { bc_agg_min_tarr(cx, g, 0, array_m); });
+}
+
 constexpr std::string_view kLong = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";  // 40
 constexpr std::array kTwo{PhysType::Bytes, PhysType::Bytes};
 
-auto run_slots(Fixture& f, bc_budget budget = {}) -> int {
-  g_trace = {};
-  auto ps = params({bytes("m"), bytes(std::string{kLong}), bytes("A")});
-  SchemaRef sr{all_objects(f.cat()), all_tables(f.cat()), all_cols(f.cat()), type_codes(kTwo), f.cat().version()};
-  auto ref = sr.get();
-  return bc_execute(f.cx, text_slots, &ref, &ps, budget, false, 0);
+constexpr std::array kTwoArrays{PhysType::TextArray, PhysType::TextArray};
+
+// A plan whose steps in_step records, its parameters and its result.
+struct SlotPlan {
+  bc_plan_fn plan;
+  std::vector<bc_value> values;
+  std::span<const PhysType> types;
+};
+auto text_plan() -> SlotPlan { return {text_slots, {bytes("m"), bytes(std::string{kLong}), bytes("A")}, kTwo}; }
+auto array_plan() -> SlotPlan {
+  const std::string as{kLong};
+  return {array_slots, {bytes("m"), bytes(as), bytes("{m}"), bytes("{" + as + "}"), bytes("{A}")}, kTwoArrays};
 }
+
+auto run_slots(Fixture& f, const SlotPlan& slots, bc_budget budget = {}) -> int {
+  g_trace = {};
+  auto ps = params(slots.values);
+  SchemaRef sr{all_objects(f.cat()), all_tables(f.cat()), all_cols(f.cat()), type_codes(slots.types), f.cat().version()};
+  auto ref = sr.get();
+  return bc_execute(f.cx, slots.plan, &ref, &ps, budget, false, 0);
+}
+
+// The steps that a budget below the one that suffices ends, every budget
+// tried: each fails with BC_E_LIMIT, the call it ends leaving the charge as
+// it was, the old value held.
+auto ended_by_budgets(Fixture& f, const SlotPlan& slots) -> std::set<Step> {
+  std::set<Step> ended;
+  for (std::uint64_t budget = 1;; ++budget) {
+    REQUIRE(budget < 100000);
+    INFO("budget " << budget);
+    auto r = run_slots(f, slots, {.max_reads = 0, .max_bytes = budget, .deadline_ns = 0, .cancel = nullptr});
+    if (r == BC_COMMITTED) break;
+    CHECK(bc_error(f.cx) == BC_E_LIMIT);
+    if (g_trace.ended) {
+      ended.insert(*g_trace.ended);
+      CHECK(g_trace.kept_charge);
+    }
+    bc_ctx_reset(f.cx);
+    CHECK(bc_ctx_held_for_testing(f.cx) == 0);
+  }
+  return ended;
+}
+
+#ifndef BYTECASK_NO_ALLOC_FAULTS
+// The steps that a failed allocation ends, each allocation of the plan
+// failed in turn: BC_E_MEMORY, with the charge as it was.
+auto ended_by_alloc_failures(Fixture& f, const SlotPlan& slots) -> std::set<Step> {
+  // The sweep must reach every transition: each must be the call an
+  // injected failure ended (tests/CLAUDE.md, *Fault sweeps must reach every
+  // structural transition*).
+  std::set<Step> ended;
+  for (long nth = 1;; ++nth) {
+    REQUIRE(nth < 100000);
+    INFO("allocation " << nth);
+    g_trace = {};
+    auto ps = params(slots.values);
+    SchemaRef sr{all_objects(f.cat()), all_tables(f.cat()), all_cols(f.cat()), type_codes(slots.types), f.cat().version()};
+    auto ref = sr.get();
+    // A context of its own, so each run makes the same allocations: a
+    // reset context keeps its vectors' capacity.
+    auto* cx = bc_ctx_new(&f.bdb, &f.bcat);
+    bc_ctx_begin(cx, &ps, {});
+    auto threw = false;
+    bytecask::testing::AllocFaultReport report;
+    {
+      bytecask::testing::ScopedAllocFaults faults{nth, false};
+      try {
+        bc_ctx_run(cx, slots.plan, &ref);
+      } catch (...) {
+        threw = true;
+      }
+      report = faults.report();
+    }
+    CHECK_FALSE(threw);
+    const auto error = bc_error(cx);
+    if (!report.fired) {
+      CHECK(error == BC_OK);
+      bc_ctx_free(cx);
+      break;
+    }
+    CHECK((error == BC_E_MEMORY || error == BC_OK));
+    if (g_trace.ended) {
+      ended.insert(*g_trace.ended);
+      CHECK(g_trace.kept_charge);
+    }
+    bc_ctx_reset(cx);
+    CHECK(bc_ctx_held_for_testing(cx) == 0);
+    bc_ctx_free(cx);
+  }
+  return ended;
+}
+#endif
 
 // Bytewise, as bc_bytes_cmp and sort keys order: é (0xC3 0xA9) after z,
 // a after B; the empty string before all.
@@ -201,7 +327,7 @@ TEST_CASE("plan API: MIN and MAX of bytes fold bytewise, NULL until a value, a r
   CHECK(f.results(kTwo) == std::vector<R>{R{bytes("a"), bytes("b")}});
   REQUIRE(run_plan(f, read_then_replace, {bytes("b"), bytes("a")}, kTwo) == BC_COMMITTED);
   CHECK(f.results(kTwo) == std::vector<R>{R{bytes("b"), bytes("a")}});
-  REQUIRE(run_slots(f) == BC_COMMITTED);
+  REQUIRE(run_slots(f, text_plan()) == BC_COMMITTED);
   CHECK(f.results(kTwo) == std::vector<R>{R{bytes("A"), bytes("m")}, R{bc_value{}, bytes(std::string{kLong})}});
 
   for (auto plan : {bytes_read_as_integer, integer_read_as_bytes, integer_then_bytes, min_then_max, cleared_group}) {
@@ -214,7 +340,7 @@ TEST_CASE("plan API: a held MIN or MAX of bytes is charged its bytes, released b
           "keeping the value held and charged",
           "[sql][algebra][memory]") {
   Fixture f;
-  REQUIRE(run_slots(f) == BC_COMMITTED);
+  REQUIRE(run_slots(f, text_plan()) == BC_COMMITTED);
   const auto made = static_cast<std::int64_t>(kAllocBytes + sizeof(std::vector<Bytes>));
   const auto held = static_cast<std::int64_t>(kAggHeldBytes);
   const auto n = static_cast<std::int64_t>(kLong.size());
@@ -230,27 +356,11 @@ TEST_CASE("plan API: a held MIN or MAX of bytes is charged its bytes, released b
   bc_ctx_reset(f.cx);
   CHECK(bc_ctx_held_for_testing(f.cx) == 0);
 
-  // Every budget below the one that suffices fails with BC_E_LIMIT, the
-  // call it ends leaving the charge as it was: the old value held.
-  std::set<Step> ended;
-  for (std::uint64_t budget = 1;; ++budget) {
-    REQUIRE(budget < 100000);
-    INFO("budget " << budget);
-    auto r = run_slots(f, {.max_reads = 0, .max_bytes = budget, .deadline_ns = 0, .cancel = nullptr});
-    if (r == BC_COMMITTED) break;
-    CHECK(bc_error(f.cx) == BC_E_LIMIT);
-    if (g_trace.ended) {
-      ended.insert(*g_trace.ended);
-      CHECK(g_trace.kept_charge);
-    }
-    bc_ctx_reset(f.cx);
-    CHECK(bc_ctx_held_for_testing(f.cx) == 0);
-  }
   // The budget's edge passes through each transition that raises the
   // statement's peak. A shorter replacement's peak, the held value and the
   // new one, is below the longer one's before it: the allocation sweep
   // below reaches it.
-  CHECK(ended == std::set<Step>{Step::First, Step::Second, Step::Longer, Step::Read});
+  CHECK(ended_by_budgets(f, text_plan()) == std::set<Step>{Step::First, Step::Second, Step::Longer, Step::Read});
 }
 
 TEST_CASE("plan API: an allocation failure in each transition of a held MIN or MAX of bytes is BC_E_MEMORY, with "
@@ -260,48 +370,44 @@ TEST_CASE("plan API: an allocation failure in each transition of a held MIN or M
   SKIP("the allocation-fault seam is absent under this sanitizer");
 #else
   Fixture f;
-  // The sweep must reach every transition: each must be the call an
-  // injected failure ended (tests/CLAUDE.md, *Fault sweeps must reach every
-  // structural transition*).
-  std::set<Step> ended;
-  for (long nth = 1;; ++nth) {
-    REQUIRE(nth < 100000);
-    INFO("allocation " << nth);
-    g_trace = {};
-    auto ps = params({bytes("m"), bytes(std::string{kLong}), bytes("A")});
-    SchemaRef sr{all_objects(f.cat()), all_tables(f.cat()), all_cols(f.cat()), type_codes(kTwo), f.cat().version()};
-    auto ref = sr.get();
-    // A context of its own, so each run makes the same allocations: a
-    // reset context keeps its vectors' capacity.
-    auto* cx = bc_ctx_new(&f.bdb, &f.bcat);
-    bc_ctx_begin(cx, &ps, {});
-    auto threw = false;
-    bytecask::testing::AllocFaultReport report;
-    {
-      bytecask::testing::ScopedAllocFaults faults{nth, false};
-      try {
-        bc_ctx_run(cx, text_slots, &ref);
-      } catch (...) {
-        threw = true;
-      }
-      report = faults.report();
-    }
-    CHECK_FALSE(threw);
-    const auto error = bc_error(cx);
-    if (!report.fired) {
-      CHECK(error == BC_OK);
-      bc_ctx_free(cx);
-      break;
-    }
-    CHECK((error == BC_E_MEMORY || error == BC_OK));
-    if (g_trace.ended) {
-      ended.insert(*g_trace.ended);
-      CHECK(g_trace.kept_charge);
-    }
-    bc_ctx_reset(cx);
-    CHECK(bc_ctx_held_for_testing(cx) == 0);
-    bc_ctx_free(cx);
-  }
-  CHECK(ended == std::set<Step>{Step::First, Step::Second, Step::Longer, Step::Shorter, Step::Read, Step::AfterClear});
+  CHECK(ended_by_alloc_failures(f, text_plan()) == std::set<Step>{Step::First, Step::Second, Step::Longer, Step::Shorter, Step::Read, Step::AfterClear});
+#endif
+}
+
+TEST_CASE("plan API: a held MIN of arrays and collected elements are charged what they hold, and past the budget fail "
+          "keeping it held and charged",
+          "[sql][algebra][memory][array]") {
+  Fixture f;
+  REQUIRE(run_slots(f, array_plan()) == BC_COMMITTED);
+  CHECK(f.results(kTwoArrays) ==
+        std::vector<std::vector<bc_value>>{{bytes("{A}"), bytes("{NULL," + std::string{kLong} + ",m}")}});
+  const auto made = static_cast<std::int64_t>(kAllocBytes + sizeof(std::vector<Bytes>));
+  const auto held = static_cast<std::int64_t>(kAggHeldBytes);
+  const auto n = static_cast<std::int64_t>(kLong.size());
+  auto at = [](Step s) { return g_trace.delta.at(static_cast<std::size_t>(s)); };
+  // An array's sort key: each element's tag, bytes and end, then the array's.
+  CHECK(at(Step::First) == made + held + 4);
+  CHECK(at(Step::Longer) == n - 1);
+  CHECK(at(Step::Shorter) == 1 - n);
+  // An element: two lengths, its key and its bytes, in a buffer charged whole.
+  CHECK(at(Step::Second) == held + 10);
+  CHECK(at(Step::Grow) == 8 + 2 * n);
+  CHECK(at(Step::Double) == 8 + 10 + 2 * n);
+  CHECK(at(Step::AfterClear) == made + held + 4);
+  bc_ctx_reset(f.cx);
+  CHECK(bc_ctx_held_for_testing(f.cx) == 0);
+  // Grow's peak is below that of Longer, which holds the array's key twice.
+  CHECK(ended_by_budgets(f, array_plan()) ==
+        std::set<Step>{Step::First, Step::Second, Step::Longer, Step::Double, Step::Read, Step::ReadElements});
+}
+
+TEST_CASE("plan API: an allocation failure in each transition of a held MIN of arrays and of collected elements is "
+          "BC_E_MEMORY, with the charge as it was",
+          "[sql][algebra][alloc][array]") {
+#ifdef BYTECASK_NO_ALLOC_FAULTS
+  SKIP("the allocation-fault seam is absent under this sanitizer");
+#else
+  Fixture f;
+  CHECK(ended_by_alloc_failures(f, array_plan()) == std::set<Step>{Step::First, Step::Second, Step::Longer, Step::Shorter, Step::Read, Step::AfterClear, Step::Grow, Step::Double, Step::ReadElements});
 #endif
 }

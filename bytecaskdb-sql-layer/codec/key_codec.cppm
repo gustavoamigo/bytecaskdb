@@ -10,6 +10,7 @@
 // part that is never inverted, so its NULL placement is its own.
 
 module;
+#include <algorithm>
 #include <bit>
 #include <cmath>
 #include <cstddef>
@@ -18,6 +19,8 @@ module;
 #include <optional>
 #include <span>
 #include <stdexcept>
+#include <string>
+#include <string_view>
 #include <utility>
 #include <vector>
 
@@ -40,8 +43,10 @@ inline constexpr std::size_t kMaxKeyBytes = 65535;
 // a value a plan carries and emits, never a key's part nor compared. Jsonb
 // is a jsonb value in its binary layout (docs/jsonb_design.md), held in a
 // row's variable region: never a key's part, and in a plan a bc_jsonb, a
-// handle of its own.
-enum class PhysType : std::uint8_t { I64 = 1, F64 = 2, Bool = 3, Bytes = 4, Num = 5, Jsonb = 6 };
+// handle of its own. TextArray is a text[] or varchar(n)[] as its array_out
+// text (docs/arrays_design.md), in a plan a bc_tarr: a key's part, a sort
+// key's, a table's or an index's, by its array sort key.
+enum class PhysType : std::uint8_t { I64 = 1, F64 = 2, Bool = 3, Bytes = 4, Num = 5, Jsonb = 6, TextArray = 7 };
 
 // Whether a column of this type lives in a row's fixed region. Every
 // predicate on PhysType is an exhaustive switch, so a new type cannot fall
@@ -53,7 +58,8 @@ enum class PhysType : std::uint8_t { I64 = 1, F64 = 2, Bool = 3, Bytes = 4, Num 
     case PhysType::Bool: return true;
     case PhysType::Bytes:
     case PhysType::Num:
-    case PhysType::Jsonb: return false;
+    case PhysType::Jsonb:
+    case PhysType::TextArray: return false;
   }
   return false;
 }
@@ -65,7 +71,8 @@ enum class PhysType : std::uint8_t { I64 = 1, F64 = 2, Bool = 3, Bytes = 4, Num 
     case PhysType::I64:
     case PhysType::F64:
     case PhysType::Bool:
-    case PhysType::Bytes: return true;
+    case PhysType::Bytes:
+    case PhysType::TextArray: return true;
     case PhysType::Num:
     case PhysType::Jsonb: return false;
   }
@@ -82,7 +89,8 @@ enum class PhysType : std::uint8_t { I64 = 1, F64 = 2, Bool = 3, Bytes = 4, Num 
     case PhysType::F64:
     case PhysType::Bool:
     case PhysType::Bytes:
-    case PhysType::Jsonb: return true;
+    case PhysType::Jsonb:
+    case PhysType::TextArray: return true;
     case PhysType::Num: return false;
   }
   return false;
@@ -111,7 +119,8 @@ struct KeyPart {
     case PhysType::Bool: return width == 1;
     case PhysType::Bytes:
     case PhysType::Num:
-    case PhysType::Jsonb: return false;
+    case PhysType::Jsonb:
+    case PhysType::TextArray: return false;
   }
   return false;
 }
@@ -139,6 +148,16 @@ void key_put_prefix(Bytes& out, std::uint8_t ns, std::uint32_t id);
 void key_put_f64(Bytes& out, double v, KeyPart part);
 void key_put_bool(Bytes& out, bool v, KeyPart part);
 void key_put_bytes(Bytes& out, BytesView v, KeyPart part);
+// The array sort key (docs/arrays_design.md) of an array_out text, written to
+// `out`: each element 0x20, its bytes, 0x00, a NULL one 0x30, then 0x10. Its
+// memcmp order is array_cmp's and its byte equality array_eq's. The bytes
+// written, at most text_array_sort_key_bound's; nullopt for text array_out
+// does not write, or an element holding a NUL. It allocates nothing.
+[[nodiscard]] auto text_array_sort_key(std::string_view text, std::span<std::byte> out) -> std::optional<std::size_t>;
+[[nodiscard]] constexpr auto text_array_sort_key_bound(std::size_t text_length) -> std::size_t { return 2 * text_length; }
+// An array_out text as its array sort key. False, and nothing written, for
+// text array_out does not write.
+[[nodiscard]] auto key_put_text_array(Bytes& out, std::string_view text, KeyPart part) -> bool;
 // A null part: the marker alone. Only a nullable part can be null.
 void key_put_null(Bytes& out, KeyPart part);
 
@@ -160,6 +179,11 @@ public:
   [[nodiscard]] auto read_f64(KeyPart part) -> std::optional<double>;
   [[nodiscard]] auto read_bool(KeyPart part) -> std::optional<bool>;
   [[nodiscard]] auto read_bytes(KeyPart part) -> std::optional<Bytes>;
+  // An array part's elements, a NULL one as nullopt.
+  [[nodiscard]] auto read_text_array(KeyPart part) -> std::optional<std::vector<std::optional<std::string>>>;
+  // How many elements read_text_array would give, reading none into memory:
+  // those before the damage for a key it does not parse.
+  [[nodiscard]] auto count_text_array(KeyPart part) const -> std::size_t;
   // Skips one part, null or not; false if the key is malformed.
   [[nodiscard]] auto skip(KeyPart part) -> bool;
 
@@ -196,6 +220,14 @@ constexpr std::byte kPresentMarker{0x01};
 constexpr std::byte kSortNullLast{0x02};
 constexpr std::byte kEscape{0xFF};
 constexpr std::byte kInvert{0xFF};
+// The array sort key's: its end, below what starts an element, and a NULL
+// element above every other, as array_cmp orders them. The values between
+// them are left for arrays of other bounds and dimensions, which array_cmp
+// places just before or after the array of the same elements
+// (docs/arrays_design.md, *The array sort key*).
+constexpr std::byte kArrayEnd{0x10};
+constexpr std::byte kArrayElement{0x20};
+constexpr std::byte kArrayNull{0x30};
 constexpr auto kSignBit = std::uint64_t{1} << 63;
 constexpr auto kCanonicalNaN = std::uint64_t{0x7FF8'0000'0000'0000};
 
@@ -317,6 +349,59 @@ void key_put_bytes(Bytes& out, BytesView v, KeyPart part) {
   if (part.desc) invert_from(out, start);
 }
 
+auto text_array_sort_key(std::string_view text, std::span<std::byte> out) -> std::optional<std::size_t> {
+  std::size_t n = 0;
+  // False once `out` is full: a text shorter than its key's bound is no
+  // array_out text, and fails here rather than write past the end.
+  auto put = [&](std::byte b) {
+    if (n == out.size()) return false;
+    out[n++] = b;
+    return true;
+  };
+  auto element_byte = [&](char c) { return c != '\0' && put(static_cast<std::byte>(c)); };
+  if (text.size() < 2 || text.front() != '{' || text.back() != '}') return std::nullopt;
+  auto rest = text.substr(1, text.size() - 2);
+  for (auto more = !rest.empty(); more;) {
+    if (rest.starts_with('"')) {
+      if (!put(kArrayElement)) return std::nullopt;
+      std::size_t i = 1;
+      for (; i < rest.size() && rest[i] != '"'; ++i) {
+        if (rest[i] == '\\' && ++i == rest.size()) return std::nullopt;
+        if (!element_byte(rest[i])) return std::nullopt;
+      }
+      if (i >= rest.size() || !put(std::byte{0})) return std::nullopt;
+      rest.remove_prefix(i + 1);
+    } else {
+      const auto word = rest.substr(0, rest.find(','));
+      if (word.empty() || word.find_first_of("{}\"\\") != std::string_view::npos) return std::nullopt;
+      if (word == "NULL") {
+        if (!put(kArrayNull)) return std::nullopt;
+      } else {
+        if (!put(kArrayElement) || !std::ranges::all_of(word, element_byte) || !put(std::byte{0})) return std::nullopt;
+      }
+      rest.remove_prefix(word.size());
+    }
+    more = !rest.empty();
+    if (!more) break;
+    if (rest.front() != ',') return std::nullopt;
+    rest.remove_prefix(1);
+    if (rest.empty()) return std::nullopt;
+  }
+  if (!put(kArrayEnd)) return std::nullopt;
+  return n;
+}
+
+auto key_put_text_array(Bytes& out, std::string_view text, KeyPart part) -> bool {
+  const auto start = out.size();
+  put_marker(out, part);
+  const auto at = out.size();
+  out.resize(at + text_array_sort_key_bound(text.size()));
+  const auto n = text_array_sort_key(text, std::span{out}.subspan(at));
+  out.resize(n ? at + *n : start);
+  if (n && part.desc) invert_from(out, start);
+  return n.has_value();
+}
+
 void key_put_null(Bytes& out, KeyPart part) {
   out.push_back(part.desc ? kNullMarker ^ kInvert : kNullMarker);
 }
@@ -419,6 +504,38 @@ auto KeyReader::read_bytes(KeyPart part) -> std::optional<Bytes> {
   return std::nullopt;
 }
 
+auto KeyReader::read_text_array(KeyPart part) -> std::optional<std::vector<std::optional<std::string>>> {
+  if (!read_marker(part)) return std::nullopt;
+  std::vector<std::optional<std::string>> elements;
+  while (auto b = next_byte(part.desc)) {
+    if (*b == kArrayEnd) return elements;
+    if (*b == kArrayNull) {
+      elements.emplace_back(std::nullopt);
+      continue;
+    }
+    if (*b != kArrayElement) break;
+    auto& element = elements.emplace_back(std::in_place).value();
+    for (auto c = next_byte(part.desc); c != std::byte{0}; c = next_byte(part.desc)) {
+      if (!c) return std::nullopt;  // the key ends inside the element: next_byte failed it
+      element.push_back(std::to_integer<char>(*c));
+    }
+  }
+  ok_ = false;
+  return std::nullopt;
+}
+
+auto KeyReader::count_text_array(KeyPart part) const -> std::size_t {
+  auto r = *this;
+  std::size_t n = 0;
+  if (!r.read_marker(part)) return n;
+  for (auto b = r.next_byte(part.desc); b == kArrayNull || b == kArrayElement; b = r.next_byte(part.desc)) {
+    ++n;
+    if (b == kArrayNull) continue;
+    for (auto c = r.next_byte(part.desc); c && c != std::byte{0};) c = r.next_byte(part.desc);
+  }
+  return n;
+}
+
 auto KeyReader::skip(KeyPart part) -> bool {
   switch (part.type) {
     case PhysType::I64: (void)read_i64(part); break;
@@ -427,6 +544,7 @@ auto KeyReader::skip(KeyPart part) -> bool {
     case PhysType::Bytes: (void)read_bytes(part); break;
     case PhysType::Num: throw std::logic_error("a key part that is a NUMERIC");
     case PhysType::Jsonb: throw std::logic_error("a key part that is a jsonb");
+    case PhysType::TextArray: (void)read_text_array(part); break;
   }
   return ok_;
 }

@@ -103,6 +103,17 @@ private:
 // the length check. array_send's elements (server/pg_text.cppm).
 [[nodiscard]] auto text_array_elements(std::string_view text) -> std::vector<std::optional<std::string>>;
 
+// The elements as array_out writes them: the text a TextArray value is.
+[[nodiscard]] auto text_array_out(std::span<const std::optional<std::string>> elements) -> std::string;
+
+// An array cast to varchar(n)[]: each element cut to n characters, as
+// PostgreSQL's explicit cast cuts it.
+[[nodiscard]] auto text_array_cut(std::string_view text, std::uint32_t element_length) -> std::string;
+
+// Why an array does not fit a varchar(n)[] column: 22001's message for an
+// element past n characters, else nullopt.
+[[nodiscard]] auto text_array_too_long(std::string_view text, std::uint32_t element_length) -> std::optional<std::string>;
+
 // Text as PostgreSQL 17's jsonb_in reads it, written back as jsonb_out
 // writes it: the canonical text a jsonb constant or parameter is folded to
 // (docs/jsonb_design.md, *One form for a jsonb value at each boundary*).
@@ -1246,7 +1257,8 @@ auto from_text(std::string_view text, SqlType t, bool assigned_only) -> Datum {
     case SqlKind::Numeric: return text_bytes(numeric_in(text));  // its numeric_out text
     case SqlKind::Jsonb: return text_bytes(jsonb_in(text));       // its canonical text
     case SqlKind::Enum: return enum_position(text, t);
-    case SqlKind::TextArray: return text_bytes(text_array_in(text, t.length));  // its array_out text
+    // Its array_out text; compared, varchar(n)[] is an array of any elements.
+    case SqlKind::TextArray: return text_bytes(text_array_in(text, assigned_only ? t.length : 0));
   }
   return text_bytes(text);
 }
@@ -1463,28 +1475,44 @@ auto text_array_elements(std::string_view text) -> std::vector<std::optional<std
   return out;
 }
 
-auto text_array_in(std::string_view text, std::uint32_t element_length) -> std::string {
-  const auto elements = text_array_elements(text);
-  std::string out = "{";
-  for (std::size_t k = 0; k < elements.size(); ++k) {
-    if (k > 0) out.push_back(',');
-    if (!elements[k]) {
+namespace {
+
+// The bytes of value's first n characters; its size where it has no more.
+auto characters_end(std::string_view value, std::uint32_t n) -> std::size_t {
+  std::size_t points = 0;
+  for (std::size_t i = 0; i < value.size(); ++i) {
+    if ((static_cast<unsigned char>(value[i]) & 0xC0u) != 0x80u && points++ == n) return i;
+  }
+  return value.size();
+}
+
+auto too_long(std::span<const std::optional<std::string>> elements, std::uint32_t n) -> std::optional<std::string> {
+  if (n == 0) return std::nullopt;
+  if (std::ranges::none_of(elements, [&](const auto& e) { return e && characters_end(*e, n) != e->size(); })) return std::nullopt;
+  return "value too long for type character varying(" + std::to_string(n) + ")";
+}
+
+}  // namespace
+
+auto text_array_out(std::span<const std::optional<std::string>> elements) -> std::string {
+  std::size_t bytes = 2;
+  for (const auto& e : elements) {
+    bytes += 1 + (e ? 2 + e->size() + static_cast<std::size_t>(std::ranges::count_if(*e, [](char ch) { return ch == '"' || ch == '\\'; })) : 4);
+  }
+  std::string out;
+  out.reserve(bytes);
+  out.push_back('{');
+  for (const auto& e : elements) {
+    if (out.size() > 1) out.push_back(',');
+    if (!e) {
       out += "NULL";
       continue;
     }
-    const auto& value = *elements[k];
-    if (element_length != 0) {
-      std::size_t points = 0;
-      for (auto ch : value) points += (static_cast<unsigned char>(ch) & 0xC0u) != 0x80u ? 1 : 0;
-      if (points > element_length) {
-        throw TextError("value too long for type character varying(" + std::to_string(element_length) + ")", "22001");
-      }
-    }
+    const auto& value = *e;
     // array_out quotes an empty element, NULL in any case, and one holding
     // a brace, a comma, a quote, a backslash or whitespace.
-    auto upper = value;
-    for (auto& ch : upper) ch = static_cast<char>(std::toupper(static_cast<unsigned char>(ch)));
-    auto quote = value.empty() || upper == "NULL" ||
+    auto null = std::ranges::equal(value, std::string_view{"NULL"}, {}, [](char ch) { return std::toupper(static_cast<unsigned char>(ch)); });
+    auto quote = value.empty() || null ||
                  std::ranges::any_of(value, [](char ch) { return ch == '{' || ch == '}' || ch == ',' || ch == '"' || ch == '\\' || array_isspace(ch); });
     if (!quote) {
       out += value;
@@ -1499,6 +1527,27 @@ auto text_array_in(std::string_view text, std::uint32_t element_length) -> std::
   }
   out.push_back('}');
   return out;
+}
+
+auto text_array_in(std::string_view text, std::uint32_t element_length) -> std::string {
+  const auto elements = text_array_elements(text);
+  if (auto why = too_long(elements, element_length)) throw TextError(*why, "22001");
+  return text_array_out(elements);
+}
+
+auto text_array_too_long(std::string_view text, std::uint32_t element_length) -> std::optional<std::string> {
+  if (element_length == 0 || element_length == kVarcharElements) return std::nullopt;  // not read
+  return too_long(text_array_elements(text), element_length);
+}
+
+auto text_array_cut(std::string_view text, std::uint32_t element_length) -> std::string {
+  auto elements = text_array_elements(text);
+  if (element_length != 0) {
+    for (auto& e : elements) {
+      if (e) e->resize(characters_end(*e, element_length));
+    }
+  }
+  return text_array_out(elements);
 }
 
 auto numeric_in(std::string_view text) -> std::string {
@@ -1648,6 +1697,9 @@ auto cast_kind(SqlType from, SqlType to) -> CastKind {
     case K::Bytea:
     case K::Jsonb:
     case K::Enum: return CastKind::None;  // an enum's casts are text's, above
+    // Between arrays: to one of no length the value, to varchar(n)[] each
+    // element cut.
+    case K::TextArray: return f != K::TextArray ? CastKind::None : to == unmodified_array(to) ? CastKind::Relabel : CastKind::Function;
     case K::Text:
     case K::Varchar:
     case K::Char:
@@ -1678,6 +1730,12 @@ auto decimal_overflow_detail(SqlType to) -> std::string {
 }
 
 auto cast_from_text(std::string_view text, SqlType to) -> Datum {
+  // PostgreSQL reads the literal as varchar[], then cuts the elements.
+  if (to.kind == SqlKind::TextArray) {
+    Datum d = text_bytes(text_array_cut(text, to.length));
+    if (auto why = out_of_range(to, d)) throw TextError(*why, "22021");
+    return d;
+  }
   Datum d;
   try {
     d = from_text(text, to, true);

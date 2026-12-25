@@ -467,6 +467,15 @@ struct Table {
   static constexpr std::uint32_t kSystemBase = kDerivedEnd;
   static constexpr std::uint32_t kSystemEnd = kSystemBase + 256;
   [[nodiscard]] static constexpr auto system(std::uint32_t id) -> bool { return id >= kSystemBase && id < kSystemEnd; }
+  // An unnest(array) of a statement's FROM (docs/arrays_design.md): a system
+  // relation no name finds, whose rows the statement fills from its array
+  // before it reads any. One id per unnest, the upper half WITH ORDINALITY.
+  static constexpr std::uint32_t kUnnestBase = kSystemBase + 128;
+  static constexpr std::uint32_t kMaxUnnests = (kSystemEnd - kUnnestBase) / 2;
+  [[nodiscard]] static constexpr auto unnest(std::uint32_t id) -> bool { return id >= kUnnestBase && id < kSystemEnd; }
+  [[nodiscard]] static constexpr auto unnest_id(std::uint32_t n, bool ordinality) -> std::uint32_t {
+    return kUnnestBase + n + (ordinality ? kMaxUnnests : 0);
+  }
 
   // The table whose rows this one reads: its own, or its source's.
   [[nodiscard]] auto storage_id() const -> std::uint32_t;
@@ -925,8 +934,12 @@ public:
   // they are refused, so no row or key of theirs is decoded as this one.
   // 8: format 7, then the table's schema (docs/catalog_design.md, *Schema
   // catalog record and name entry keys*). A format-7 record still reads, as
-  // a table of public; this build writes only format 8.
+  // a table of public; this build writes format 8 or 9.
+  // 9: format 8 of a table whose primary key or an index has an array part,
+  // written for such a table alone: an earlier build that knows an array
+  // column writes its key part as bytes, and refuses the format.
   static constexpr std::uint16_t kRecordFormat = 8;
+  static constexpr std::uint16_t kArrayKeyRecordFormat = 9;
   static constexpr std::uint16_t kPublicRecordFormat = 7;
 
   // The constants a plan on this table needs, named from ids alone so that
@@ -1230,6 +1243,9 @@ struct ParsedAcl {
 inline constexpr std::uint32_t kInformationSchemaTables = Table::kSystemBase;
 inline constexpr std::uint32_t kInformationSchemaColumns = Table::kSystemBase + 1;
 [[nodiscard]] auto system_tables() -> const std::map<std::uint32_t, Table>&;
+// The relations of Table::unnest's ids: unnest, a text, then ordinality, a
+// bigint, for one WITH ORDINALITY.
+[[nodiscard]] auto unnest_tables() -> const std::map<std::uint32_t, Table>&;
 [[nodiscard]] auto system_key_layout(std::uint32_t id) -> const KeyLayout*;
 // Encodes the index entry of row: kNsIndex, the index id, the parts, the
 // primary key. `prefix_len`, if given, receives the length of the index-part
@@ -1493,6 +1509,8 @@ auto put_part_from_row(const Table& t, std::uint32_t col_id, KeyPart part, Bytes
     case PhysType::Bytes: key_put_bytes(out, v.bytes, part); return true;
     case PhysType::Num: throw std::logic_error("a key part that is a NUMERIC");
     case PhysType::Jsonb: throw std::logic_error("a key part that is a jsonb");
+    case PhysType::TextArray:
+      return key_put_text_array(out, std::string_view{reinterpret_cast<const char*>(v.bytes.data()), v.bytes.size()}, part);
   }
   return false;
 }
@@ -1757,7 +1775,6 @@ auto sql_type_valid(SqlType t) -> bool {
     case SqlKind::Jsonb: return t.length == 0 && t.precision == 0 && t.scale == 0;
     // Its type's id; whether that names an enum type is the catalog's check.
     case SqlKind::Enum: return t.length != 0 && t.precision == 0 && t.scale == 0;
-    // Its elements' VARCHAR(n): n, or 0 for TEXT.
     case SqlKind::TextArray: return t.precision == 0 && t.scale == 0;
   }
   return false;  // a kind no build knows
@@ -1788,7 +1805,8 @@ auto sql_type_name(SqlType t) -> std::string {
     case SqlKind::Numeric: return "numeric";
     case SqlKind::Jsonb: return "jsonb";
     case SqlKind::Enum: return t.enum_type != nullptr ? t.enum_type->name : "enum";
-    case SqlKind::TextArray: return t.length == 0 ? "text[]" : "varchar(" + std::to_string(t.length) + ")[]";
+    case SqlKind::TextArray:
+      return t.length == 0 ? "text[]" : t.length == kVarcharElements ? "varchar[]" : "varchar(" + std::to_string(t.length) + ")[]";
   }
   return "?";
 }
@@ -1852,8 +1870,8 @@ auto compared_type(SqlType t) -> ComparedType {
     case SqlKind::TimeTz:
     case SqlKind::Numeric:
     case SqlKind::Jsonb:
-    case SqlKind::Enum:
-    case SqlKind::TextArray: return same(t);
+    case SqlKind::Enum: return same(t);
+    case SqlKind::TextArray: return same(unmodified_array(t));
   }
   return same(t);
 }
@@ -1995,7 +2013,8 @@ auto datum_fits(const Datum& d, PhysType t) -> bool {
     case PhysType::Bool: return std::holds_alternative<std::monostate>(d) || std::holds_alternative<bool>(d);
     case PhysType::Bytes:
     case PhysType::Num:
-    case PhysType::Jsonb: return std::holds_alternative<std::monostate>(d) || std::holds_alternative<Bytes>(d);
+    case PhysType::Jsonb:
+    case PhysType::TextArray: return std::holds_alternative<std::monostate>(d) || std::holds_alternative<Bytes>(d);
   }
   return false;
 }
@@ -2119,11 +2138,6 @@ void refuse_key_type(const Column& c) {
     throw DdlRefused("jsonb column \"" + c.name + "\" as a primary key, unique or index column is not supported yet",
                      kFeatureNotSupported);
   }
-  // An array is held as its text, whose byte order is not PostgreSQL's array order.
-  if (c.sql.kind == SqlKind::TextArray) {
-    throw DdlRefused("array column \"" + c.name + "\" as a primary key, unique or index column is not supported yet",
-                     kFeatureNotSupported);
-  }
 }
 
 void write_layout(RecordWriter& w, std::uint32_t layout_id, const RowLayout& l) {
@@ -2203,9 +2217,24 @@ auto loaded_jsonb_default(const Datum& d, const std::string& column) -> Datum {
 
 }  // namespace
 
+namespace {
+
+// Whether an array is a part of t's primary key or of an index of it.
+auto has_array_key(const Table& t) -> bool {
+  auto array = [&](std::uint32_t id) {
+    const auto* c = t.column(id);
+    return c != nullptr && c->type == PhysType::TextArray;
+  };
+  return std::ranges::any_of(t.pk_col_ids, array) || std::ranges::any_of(t.indexes, [&](const Index& ix) {
+           return std::ranges::any_of(ix.parts, array, &IndexPart::col_id);
+         });
+}
+
+}  // namespace
+
 auto serialize_table(const Table& t) -> Bytes {
   RecordWriter w;
-  w.u16(Catalog::kRecordFormat);
+  w.u16(has_array_key(t) ? Catalog::kArrayKeyRecordFormat : Catalog::kRecordFormat);
   w.u32(t.id);
   w.str(t.name);
   w.u32(t.version);
@@ -2614,7 +2643,7 @@ auto parse_procedure(BytesView in) -> Procedure {
 auto parse_table(BytesView in) -> Table {
   RecordReader r{in};
   auto format = r.u16();
-  if (format != Catalog::kRecordFormat && format != Catalog::kPublicRecordFormat) {
+  if (format != Catalog::kRecordFormat && format != Catalog::kPublicRecordFormat && format != Catalog::kArrayKeyRecordFormat) {
     throw std::runtime_error(
         "catalog record format " + std::to_string(format) + " is not " + std::to_string(Catalog::kRecordFormat) +
         (format < Catalog::kPublicRecordFormat
@@ -2720,8 +2749,8 @@ auto parse_table(BytesView in) -> Table {
     }
     t.checks.push_back(std::move(c));
   }
-  if (format == Catalog::kRecordFormat) t.schema = r.u32();
-  if (format == Catalog::kRecordFormat && !r.at_end()) {
+  if (format != Catalog::kPublicRecordFormat) t.schema = r.u32();
+  if (format != Catalog::kPublicRecordFormat && !r.at_end()) {
     auto nfks = r.u16();
     for (std::uint32_t i = 0; i < nfks; ++i) {
       RecordReader e{r.blob()};
@@ -2764,6 +2793,9 @@ auto parse_table(BytesView in) -> Table {
   };
   if (t.pk_col_ids.empty() || !std::ranges::all_of(t.pk_col_ids, known) || !std::ranges::all_of(t.indexes, index_ok)) {
     corrupt("record of table " + t.name + " names a key column it does not have");
+  }
+  if (has_array_key(t) != (format == Catalog::kArrayKeyRecordFormat)) {
+    corrupt("record of table " + t.name + " is of format " + std::to_string(format) + ", which is not its keys'");
   }
   if (std::ranges::any_of(t.pk_col_ids, [&](std::uint32_t id) { return t.column(id)->nullable; })) {
     corrupt("table " + t.name + " has a nullable primary key column");
@@ -3242,8 +3274,9 @@ auto Catalog::table(const QualifiedName& name) const -> const Table* {
 
 auto Catalog::table(std::uint32_t id) const -> const Table* {
   if (Table::system(id)) {
-    auto s = system_tables().find(id);
-    return s == system_tables().end() ? nullptr : &s->second;
+    const auto& tables = Table::unnest(id) ? unnest_tables() : system_tables();
+    auto s = tables.find(id);
+    return s == tables.end() ? nullptr : &s->second;
   }
   auto it = tables_.find(id);
   return it == tables_.end() ? nullptr : &it->second;
@@ -3304,14 +3337,34 @@ auto system_tables() -> const std::map<std::uint32_t, Table>& {
   return tables;
 }
 
+auto unnest_tables() -> const std::map<std::uint32_t, Table>& {
+  // Built once and kept for the process: the destructor at exit is harmless.
+#pragma clang diagnostic push
+#pragma clang diagnostic ignored "-Wexit-time-destructors"
+  static const auto tables = [] {
+    std::map<std::uint32_t, Table> out;
+    for (std::uint32_t n = 0; n < Table::kMaxUnnests; ++n) {
+      for (auto ordinality : {false, true}) {
+        std::vector<std::pair<std::string, SqlType>> cols{{"unnest", {SqlKind::Text}}};
+        if (ordinality) cols.emplace_back("ordinality", SqlType{SqlKind::BigInt});
+        auto id = Table::unnest_id(n, ordinality);
+        out.emplace(id, system_table(id, "unnest", std::move(cols)));
+      }
+    }
+    return out;
+  }();
+#pragma clang diagnostic pop
+  return tables;
+}
+
 auto system_key_layout(std::uint32_t id) -> const KeyLayout* {
   // Built once and kept for the process: the destructor at exit is harmless.
 #pragma clang diagnostic push
 #pragma clang diagnostic ignored "-Wexit-time-destructors"
   static const auto layouts = [] {
     std::map<std::uint32_t, KeyLayout> out;
-    for (const auto& [tid, t] : system_tables()) {
-      out.emplace(tid, KeyLayout{kNsRow, &t, nullptr, {key_part(*t.row_id())}, 0});
+    for (const auto* tables : {&system_tables(), &unnest_tables()}) {
+      for (const auto& [tid, t] : *tables) out.emplace(tid, KeyLayout{kNsRow, &t, nullptr, {key_part(*t.row_id())}, 0});
     }
     return out;
   }();
@@ -4073,6 +4126,7 @@ auto Catalog::next_version(const Ddl& ddl, const RowSource& rows, std::vector<Dd
     std::ranges::sort(v.depends_on);
     v.depends_on.erase(std::unique(v.depends_on.begin(), v.depends_on.end()), v.depends_on.end());
     for (auto dep : v.depends_on) {
+      if (Table::unnest(dep)) throw DdlRefused("unnest in a view is not supported yet", kFeatureNotSupported);
       if (Table::system(dep)) throw DdlRefused("a view of information_schema's views is not supported yet", kFeatureNotSupported);
       if (table(dep) == nullptr && view(dep) == nullptr) {
         throw DdlRefused("a relation view \"" + v.name + "\" reads does not exist", kUndefinedTable);
@@ -4838,6 +4892,11 @@ auto put_key_from(const KeyLayout& kl, std::size_t n, const std::vector<std::uin
       case PhysType::F64: key_put_f64(out, v.f64(), part); break;
       case PhysType::Bool: key_put_bool(out, v.boolean(), part); break;
       case PhysType::Bytes: key_put_bytes(out, v.bytes, part); break;
+      case PhysType::TextArray:
+        if (!key_put_text_array(out, std::string_view{reinterpret_cast<const char*>(v.bytes.data()), v.bytes.size()}, part)) {
+          return KeyState::Malformed;
+        }
+        break;
       case PhysType::Num:
       case PhysType::Jsonb: return KeyState::Malformed;  // never a key's
     }

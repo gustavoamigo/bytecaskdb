@@ -764,25 +764,31 @@ void DB::commit_wait(EngineSlot &slot) {
 // it rests on what readers already see, and a conflict there is one a
 // retry can see. This is the common case of a del that finds no key while
 // other writes are in flight.
+//
+// It asks again at each publication rather than waiting for rests_on itself:
+// a deleted key has no entry, so its conflict rests on the head's latest,
+// which can be a flush later than the delete that won.
 void DB::settle_unappended(const EngineSlot &slot) const {
   if (slot.rests_on == 0) return;
-  const auto published = load_state();
-  if (published->next_seq > slot.rests_on) return;
-  // TooOld here means the published state can no longer tell (more deletes
-  // since dropped the ones the head read): that is no confirmation, so the
-  // slot waits like on any disagreement. Returning instead would answer from
-  // a write whose flush may still fail.
-  const auto verdict =
-      published->transient().validate_preconditions(slot.plan, deletes_);
-  const auto same =
-      slot.result ? verdict == TransientEngineState::Verdict::Holds
-                  : verdict == TransientEngineState::Verdict::Conflict;
-  if (same) return;
-  wait_published(slot.rests_on);
-  const auto after = load_state();
-  if (after->next_seq > slot.rests_on) return;
-  if (after->closed) throw DbClosed{};
-  throw DbDegraded{degraded_reason()};
+  for (std::uint64_t asked = 0;;) {
+    const auto published = load_state();
+    if (published->next_seq > slot.rests_on) return;
+    if (published->closed) throw DbClosed{};
+    // The wait ended with nothing published: the flush failed.
+    if (published->next_seq == asked) throw DbDegraded{degraded_reason()};
+    // TooOld here means the published state can no longer tell (more deletes
+    // since dropped the ones the head read): that is no confirmation, so the
+    // slot waits like on any disagreement. Returning instead would answer
+    // from a write whose flush may still fail.
+    const auto verdict =
+        published->transient().validate_preconditions(slot.plan, deletes_);
+    const auto same =
+        slot.result ? verdict == TransientEngineState::Verdict::Holds
+                    : verdict == TransientEngineState::Verdict::Conflict;
+    if (same) return;
+    asked = published->next_seq;
+    wait_published(asked);
+  }
 }
 
 void DB::wait_published(std::uint64_t sequence) const {

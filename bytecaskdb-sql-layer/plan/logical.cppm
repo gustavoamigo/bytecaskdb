@@ -52,6 +52,14 @@ struct ColumnRef {
   }
 };
 
+// A key of an aggregate's own ORDER BY, whose expression is among its args.
+struct KeyOrder {
+  bool desc{false};
+  bool nulls_first{false};
+
+  friend auto operator==(const KeyOrder&, const KeyOrder&) -> bool = default;
+};
+
 // A typed expression. Its SQL type is the binder's, by types_design.md's
 // rules: a comparison's is BOOLEAN, an aggregate's PostgreSQL's result type.
 // Truth and InSet are an uncorrelated subquery's (Subquery, below): a
@@ -70,8 +78,8 @@ struct ColumnRef {
 // expressions) only.
 struct Expr {
   enum class Kind { Column, Param, Const, Add, Sub, Mul, Div, Compare, Aggregate, And, Or, Not, IsNull, Like, Truth, InSet, Case, Coalesce,
-                    Concat, Substr, Random, Mod, Neg, Abs, TextFn, Extract, Cast, Jsonb, GroupKey };
-  enum class Fn { Count, Sum, Min, Max, Avg };
+                    Concat, Substr, Random, Mod, Neg, Abs, TextFn, Extract, Cast, Jsonb, Array, ArrayAny, ArrayFn, GroupKey };
+  enum class Fn { Count, Sum, Min, Max, Avg, ArrayAgg };
   // TextFn's function: PostgreSQL's of the same name, over UTF-8 text.
   enum class Text { Upper, Lower, CharLength, OctetLength, Btrim, Ltrim, Rtrim, Position };
   // Jsonb's function (docs/jsonb_design.md, stage 3): -> and ->> by key
@@ -87,6 +95,11 @@ struct Expr {
   enum class Jsonb { Field, FieldText, Element, ElementText, Path, PathText, Typeof, ArrayLength, PathIn, PathArray,
                      Contains, Exists, ExistsAny, ExistsAll, Concat, DeleteKey, DeleteIndex, DeleteKeys, DeletePath, Set,
                      SetLax, Insert, StripNulls, Pretty, ToJsonb, BuildArray, BuildObject };
+  // ArrayFn's function (docs/arrays_design.md, *Semantics matched*): @> (<@
+  // its operands swapped), &&, || of two arrays (an element beside one is an
+  // Array of it), a[i], array_length, cardinality, array_position,
+  // array_remove, array_replace, array_to_string and string_to_array.
+  enum class Array { Contains, Overlaps, Concat, Element, Length, Cardinality, Position, Remove, Replace, Join, Split };
   Kind kind{Kind::Param};
   SqlType type{};
   ColumnRef col{};              // Column
@@ -99,9 +112,13 @@ struct Expr {
   Fn fn{Fn::Count};             // Aggregate
   Text text{Text::Upper};       // TextFn
   Jsonb jsonb{Jsonb::Field};    // Jsonb
+  Array array{Array::Contains};  // ArrayFn
   bool distinct{false};         // Aggregate: COUNT(DISTINCT arg)
+  std::vector<KeyOrder> order;  // Aggregate, ArrayAgg: the ORDER BY keys after its value in `args`, one each;
+                                // with `distinct`, the value itself, once at least
   bool fold{false};             // Like: ILIKE, ASCII letters matched in either case
-  std::vector<Expr> args;       // Add, Sub, Mul, Div, Compare: two; Aggregate: none (COUNT(*)) or its argument;
+  std::vector<Expr> args;       // Add, Sub, Mul, Div, Compare: two; Aggregate: none (COUNT(*)) or its argument, an
+                                // ArrayAgg's then its ORDER BY keys;
                                 // And, Or: two or more; Not: one; IsNull: its operand; Like: the text and the
                                 // pattern, any text values, and an ESCAPE parameter, which `constant` then is not; Truth: its parameter; InSet: its column;
                                 // Case: WHEN, THEN, WHEN, THEN … and an ELSE last if there is one (an odd count);
@@ -122,12 +139,21 @@ struct Expr {
                                 // if given, create_if_missing (insert_after), a BOOLEAN; SetLax: those four
                                 // and null_value_treatment, a text; ToJsonb: one value of any type but
                                 // CHAR(n); BuildArray, BuildObject: up to 100 such values, keys and values
-                                // alternating for BuildObject; GroupKey: none
+                                // alternating for BuildObject; Array (ARRAY[…]): its elements, one or more
+                                // text values; ArrayAny (x op ANY (array)): x, a text value, and the
+                                // text[], `constant` the operator, an ast::ValueCompare, BOOLEAN; ArrayFn:
+                                // the function's arguments in PostgreSQL's order, Join's and Split's
+                                // null_string always given, a NULL one for none;
+                                // GroupKey: none
 
   [[nodiscard]] auto phys() const -> PhysType { return phys_type(type); }
 
   friend auto operator==(const Expr&, const Expr&) -> bool = default;
 };
+
+// Whether an aggregate's DISTINCT values are kept in a structure as rows are
+// read: an array_agg sorts and drops the repeated ones once it has them all.
+[[nodiscard]] auto keyed_distinct(const Expr& a) -> bool { return a.distinct && a.fn != Expr::Fn::ArrayAgg; }
 
 // An expression of `kind` and `type`, its operands to be set.
 [[nodiscard]] auto expr(Expr::Kind kind, SqlType type) -> Expr {
@@ -442,13 +468,18 @@ template <typename T>
 // a BOOLEAN. Bounds: its largest and smallest non-NULL values, then two
 // BOOLEANs, NULL if a row was NULL else FALSE, and whether it gave a row.
 // Set: its non-NULL values, which InSet tests, then those two BOOLEANs.
+// Unnest: its one row's array gives the rows of the unnest relation whose id
+// is `param` (Table::unnest), and it sets no parameter.
 // Uncorrelated (no `args`), it runs once, before the statement's own plan,
 // on its snapshot. Correlated, it reads columns of the outer query's one
 // table, each a hidden parameter of its own (an Arg): it runs again for
 // each outer row that reaches the conjunct testing it, those parameters
 // set from that row first (docs/planner_design.md, *Subqueries*).
+// `elements`: its rows are text[]s and what is folded is their elements, a
+// NULL array as one NULL, `type` the elements': x op ANY (array) of an
+// array the same for every row (docs/arrays_design.md).
 struct Subquery {
-  enum class Kind { Value, Exists, Bounds, Set };
+  enum class Kind { Value, Exists, Bounds, Set, Unnest };
   struct Arg {
     ColumnRef col;  // the outer row's column
     std::uint32_t param{0};
@@ -458,9 +489,19 @@ struct Subquery {
   SqlType type{};  // its column's; Exists: none it reads
   std::uint32_t param{0};
   std::vector<Arg> args;
+  bool elements{false};
   [[nodiscard]] auto correlated() const -> bool { return !args.empty(); }
   // How many hidden parameters it sets from `param` on.
-  [[nodiscard]] static auto params(Kind k) -> std::uint32_t { return k == Kind::Bounds ? 4u : k == Kind::Set ? 2u : 1u; }
+  [[nodiscard]] static auto params(Kind k) -> std::uint32_t {
+    switch (k) {
+      case Kind::Value:
+      case Kind::Exists: return 1;
+      case Kind::Bounds: return 4;
+      case Kind::Set: return 2;
+      case Kind::Unnest: return 0;
+    }
+    return 0;
+  }
 };
 
 // The operator below n, or null for a leaf (Get, Empty, OneRow, Insert,

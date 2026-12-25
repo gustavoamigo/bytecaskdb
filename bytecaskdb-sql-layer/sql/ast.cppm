@@ -10,6 +10,7 @@
 
 module;
 #include <algorithm>
+#include <array>
 #include <cstdint>
 #include <limits>
 #include <memory>
@@ -27,6 +28,11 @@ export import bytecask.sql.sqlstate;
 export import bytecask.sql.names;
 
 export namespace bytecask::sql::ast {
+
+// The functions over arrays, each a Func of its name.
+inline constexpr std::array<std::string_view, 10> kArrayFunctions{
+    "array_append", "array_prepend", "array_cat",   "array_position",  "array_remove",
+    "array_replace", "array_length", "cardinality", "array_to_string", "string_to_array"};
 
 // A relation's, procedure's or type's name as written: its schema, "" when
 // unqualified, and its name, each folded as PostgreSQL folds them. The
@@ -120,13 +126,21 @@ enum class ValueCompare { Eq, Ne, Lt, Le, Gt, Ge };
 // difference, product or quotient of two, unary + or - of one, a comparison of two, IS [NOT]
 // NULL of one, AND, OR or NOT of boolean expressions, a cast of
 // one (DATE '…' and '…'::date alike), an aggregate: COUNT(*), or
-// COUNT, SUM, MIN, MAX or AVG of an expression, [DISTINCT]; or a scalar
+// COUNT, SUM, MIN, MAX, AVG or array_agg of an expression, [DISTINCT],
+// array_agg's with an ORDER BY; or a scalar
 // subquery, (SELECT …), the value of its one row; CASE (searched, or simple
 // on `lhs`), COALESCE and NULLIF; a string function or ||; or, in a select list only,
 // * or `table`.*, which the binder expands to columns.
 struct Expr {
   enum class Kind { Column, Param, Const, Literal, Add, Sub, Mul, Div, Star, Plus, Neg, Compare, IsNull, Not, And, Or, Cast, Aggregate, Subquery, Case, Coalesce, NullIf, Func, Clock, Default };
-  enum class Fn { Count, Sum, Min, Max, Avg };
+  enum class Fn { Count, Sum, Min, Max, Avg, ArrayAgg };
+  // A key of an aggregate's own ORDER BY.
+  struct KeyOrder {
+    bool desc{false};
+    bool nulls_first{false};
+
+    friend auto operator==(const KeyOrder&, const KeyOrder&) -> bool = default;
+  };
   Kind kind;
   std::string column;       // Column
   std::uint32_t param{0};   // Param: zero-based ($1 is 0)
@@ -139,6 +153,7 @@ struct Expr {
   std::int64_t constant{0};   // Const: an integer literal (Add and Sub's right operand only)
   Fn fn{Fn::Count};           // Aggregate
   bool distinct{false};       // Aggregate: of DISTINCT values
+  std::vector<KeyOrder> order;  // Aggregate, ArrayAgg: its ORDER BY keys, whose expressions follow its value in `args`
   bool star{false};           // Aggregate: COUNT(*), no argument; any other has its one in `args`
   bool negated{false};        // IsNull: IS NOT NULL
   Literal literal{};          // Literal
@@ -210,6 +225,7 @@ struct Compare {
   out.constant = e.constant;
   out.fn = e.fn;
   out.distinct = e.distinct;
+  out.order = e.order;
   out.star = e.star;
   out.negated = e.negated;
   out.literal = e.literal;
@@ -265,7 +281,7 @@ template <typename SameColumn>
     return x == nullptr ? y == nullptr : y != nullptr && alike(*x, *y);
   };
   return a.kind == b.kind && a.column == b.column && a.param == b.param && a.table == b.table && a.schema == b.schema &&
-         a.constant == b.constant && a.fn == b.fn && a.distinct == b.distinct && a.star == b.star && a.negated == b.negated &&
+         a.constant == b.constant && a.fn == b.fn && a.distinct == b.distinct && a.order == b.order && a.star == b.star && a.negated == b.negated &&
          a.literal.kind == b.literal.kind && a.literal.text == b.literal.text && a.literal.b == b.literal.b &&
          a.cmp == b.cmp && a.cast_type == b.cast_type && a.cast_schema == b.cast_schema && a.cast_typmods == b.cast_typmods && a.subquery == b.subquery &&
          a.func == b.func && both(a.lhs, b.lhs) && both(a.rhs, b.rhs) &&
@@ -490,12 +506,27 @@ struct FromItem {
   // query resolved (a view's dependencies, docs/catalog_design.md, *Views
   // resolve against what they were created against*).
   bool of_view{false};
+  // unnest(array): the array, whose elements the item's rows are, and
+  // whether WITH ORDINALITY numbers them. `table` is then the item's name,
+  // of no relation, and `alias` empty. Null for any other item.
+  std::shared_ptr<const Expr> unnest;
+  bool ordinality{false};
 
+  // An unnest's column names, as its alias gives them: the elements' its
+  // alias's own where it lists none.
+  [[nodiscard]] auto unnest_columns() const -> std::vector<std::string>;
   // What a column of the item is qualified by.
   [[nodiscard]] auto name() const -> const std::string&;
 };
 
 auto FromItem::name() const -> const std::string& { return alias.empty() ? table.name : alias; }
+
+auto FromItem::unnest_columns() const -> std::vector<std::string> {
+  std::vector<std::string> out{table.name};
+  if (ordinality) out.emplace_back("ordinality");
+  std::copy_n(column_aliases.begin(), std::min(column_aliases.size(), out.size()), out.begin());
+  return out;
+}
 
 struct Select {
   std::vector<Expr> targets;
@@ -575,8 +606,9 @@ struct SetOperation {
 
 // Calls `f` with each Expr and Compare `s` itself is written with, for a
 // walk that must miss no clause: its select list, GROUP BY, WHERE (every ON
-// in it), HAVING and ORDER BY. A set operation's arms, and the subqueries,
-// are the caller's to enter.
+// in it), HAVING and ORDER BY. What FROM holds (a derived relation, the
+// array of an unnest), a set operation's arms and the subqueries are the
+// caller's to enter.
 template <typename S, typename F>
 void each_operand(S& s, F&& f) {
   for (auto& e : s.targets) f(e);
