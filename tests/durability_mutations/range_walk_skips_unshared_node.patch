@@ -1,0 +1,19 @@
+A range guard's walk passes over an inner node because the leaf under it is
+shared, though the snapshot and the head hold different inner nodes: a
+change in a later leaf of the head's is not seen, and the plan commits over
+it.
+Guarded-by: "range conflicts match a model of a range that spans many tree nodes"
+
+diff --git a/bytecaskdb/blind_btree.cppm b/bytecaskdb/blind_btree.cppm
+index a798bd3..cc42b34 100644
+--- a/bytecaskdb/blind_btree.cppm
++++ b/bytecaskdb/blind_btree.cppm
+@@ -994,7 +994,7 @@ public:
+     while (shared < stack_.size() && shared < o.stack_.size()) {
+       const auto &f = stack_[stack_.size() - 1 - shared];
+       const auto &g = o.stack_[o.stack_.size() - 1 - shared];
+-      if (f.node != g.node || f.idx != g.idx)
++      if (f.idx != g.idx || (shared == 0 && f.node != g.node))
+         break;
+       ++shared;
+     }

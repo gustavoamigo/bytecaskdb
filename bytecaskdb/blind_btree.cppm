@@ -22,6 +22,7 @@ module;
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
+#include <functional>
 #include <iterator>
 #include <limits>
 #include <optional>
@@ -970,6 +971,37 @@ public:
                                  std::size_t limit) const -> std::size_t {
     return btree_detail::count_entries(stack_, end.stack_, limit);
   }
+  // Whether this position comes before `o`'s, an iterator over the same
+  // version. Reads no key.
+  [[nodiscard]] auto before(const BlindBTreeIterator &o) const noexcept
+      -> bool {
+    if (stack_.empty() || o.stack_.empty())
+      return !stack_.empty();
+    // One version's frames start at one root, and part at the first index
+    // that differs.
+    return std::ranges::lexicographical_compare(
+        stack_, o.stack_, std::ranges::less{}, &Frame::idx, &Frame::idx);
+  }
+  // `o` is over another version. Where both stand at the same place in a
+  // node the versions share, moves both past the rest of the largest such
+  // node: neither version changed an entry there, since a published node is
+  // immutable and both versions hold it. False, and nothing moves, when
+  // their leaves are different nodes. Reads no key.
+  auto skip_shared(BlindBTreeIterator &o) -> bool {
+    std::size_t shared = 0;
+    while (shared < stack_.size() && shared < o.stack_.size()) {
+      const auto &f = stack_[stack_.size() - 1 - shared];
+      const auto &g = o.stack_[o.stack_.size() - 1 - shared];
+      if (f.node != g.node || f.idx != g.idx)
+        break;
+      ++shared;
+    }
+    if (shared == 0)
+      return false;
+    leave(shared);
+    o.leave(shared);
+    return true;
+  }
   // Same position; iterators over different versions never compare equal
   // unless both are at the end.
   auto operator==(const BlindBTreeIterator &o) const noexcept -> bool {
@@ -1052,7 +1084,13 @@ private:
       return;
     if (++stack_.back().idx < stack_.back().node->count)
       return;
-    stack_.pop_back();
+    leave(1);
+  }
+
+  // Drops the lowest `frames` frames, and stops at the first entry after
+  // the topmost of their nodes.
+  void leave(std::size_t frames) {
+    stack_.resize(stack_.size() - frames);
     while (!stack_.empty()) {
       auto &f = stack_.back();
       if (f.idx < f.node->count) {

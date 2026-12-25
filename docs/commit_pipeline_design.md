@@ -233,7 +233,11 @@ entry it rests on — the entry it lost to, or the latest entry its guards
 read — and throws `DbDegraded` if the engine refuses writes before
 that entry is published. When the published state gives the same outcome
 (a `del` of a key neither holds), the plan rests on what readers already
-see and returns at once.
+see and returns at once. The published state is asked again at each
+publication, not only at the start. A deleted key has no entry to name the
+write that won, so its conflict rests on the head's latest entry, which may
+belong to the flush after; asking again ends the wait at the flush that
+publishes the delete.
 
 ### Failure: the fdatasync returns an error
 
