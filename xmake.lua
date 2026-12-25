@@ -1007,6 +1007,9 @@ target("wasm_tests")
     -- The counted fault sweep interposes libc with the linker's --wrap,
     -- which wasm-ld has no equivalent for (see bytecask_tests).
     remove_files("tests/syscall_faults.cpp", "tests/fault_sweep_test.cpp")
+    -- The C++20 header API is for native out-of-tree callers (the MariaDB
+    -- plugin); its implementation, bytecask_hpp.cpp, is not in this build.
+    remove_files("tests/bytecask_hpp_test.cpp")
     add_files("bytecaskdb-node/wasm/catch2_stringmakers.cpp")
     add_includedirs("bytecaskdb", "tests")
     add_defines("BYTECASK_TESTING")
