@@ -70,6 +70,21 @@ test('a closed DB, snapshot or consumed snapshot reports BC_CLOSED', async ({ tm
   db.close()
 })
 
+// A retry must not reach the engine with an empty plan: that commits nothing
+// and reports success.
+test('a plan whose applyBatch threw is consumed and reports BC_CLOSED', async ({ tmpDir, wasmBackend }) => {
+  const db = wasmBackend.open(join(tmpDir, 'consumed-by-throw'), { initialMode: 'follower' })
+  const plan = new wasmBackend.WritePlan()
+  plan.put('a', '1')
+  expectCode(() => db.applyBatch(plan), 'BC_FOLLOWER_MODE')
+  db.setMode('leader')
+  expectCode(() => db.applyBatch(plan), 'BC_CLOSED')
+  expectCode(() => plan.put('b', '2'), 'BC_CLOSED')
+  plan.close()
+  expect(db.get('a')).toBeNull()
+  db.close()
+})
+
 test('a closed iterator is done, not an error', async ({ db }) => {
   db.put('a', '1')
   const it = db.entries('')

@@ -694,8 +694,10 @@ auto NapiDB::ApplyBatch(const Napi::CallbackInfo& info) -> Napi::Value {
   auto* plan_wrap = NapiWritePlan::Unwrap(info[0].As<Napi::Object>());
   plan_wrap->Check();
   auto wo = extract_write_options(opt_arg(info, 1));
-  auto result = Db().apply_batch(wo, std::move(*plan_wrap->plan));
+  // Consumed before the call: it stays consumed when apply_batch throws.
+  auto plan = std::move(*plan_wrap->plan);
   plan_wrap->plan.reset();
+  auto result = Db().apply_batch(wo, std::move(plan));
   if (!result) return env.Null();
   return commit_result_to_js(env, *result);
 }
