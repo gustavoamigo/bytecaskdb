@@ -4841,7 +4841,8 @@ auto put_key_from(const KeyLayout& kl, std::size_t n, const std::vector<std::uin
       case PhysType::Bool: key_put_bool(out, v.boolean(), part); break;
       case PhysType::Bytes: key_put_bytes(out, v.bytes, part); break;
       case PhysType::Num:
-      case PhysType::Jsonb: return KeyState::Malformed;  // never a key's
+      case PhysType::Jsonb:
+      case PhysType::TextArray: return KeyState::Malformed;  // never a key's
     }
   }
   if (wide.empty()) return KeyState::Value;

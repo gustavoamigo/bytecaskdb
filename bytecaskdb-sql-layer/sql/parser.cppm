@@ -995,7 +995,7 @@ auto column_def(const PgQuery__ColumnDef* cd, int& primary_keys, std::string_vie
       } else if (d->node_case == PG_QUERY__NODE__NODE_TYPE_CAST && d->type_cast->arg != nullptr &&
                  d->type_cast->arg->node_case == PG_QUERY__NODE__NODE_A_CONST) {
         // c::T: the constant, and the type the binder reads it as.
-        auto type = type_ast(d->type_cast->type_name, "", d->type_cast->location);
+        auto type = type_ast(d->type_cast->type_name, "", d->type_cast->location, TypeNameUse::Cast);
         col.default_value = literal(d->type_cast->arg);
         col.default_cast = std::move(type.type);
         col.default_cast_typmods = std::move(type.typmods);

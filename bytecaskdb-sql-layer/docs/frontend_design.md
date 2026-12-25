@@ -62,12 +62,12 @@ kind the transformer doesn't take is refused with its position.
   A column's `DEFAULT` is a constant, the clock, a session function, or a
   constant cast to a type, as `pg_dump` writes every string default
   (`''::character varying`, `NULL::character varying`, `'0'::bigint`,
-  `'{}'::jsonb`): the constant is read as the cast's type by its input
+  `'{}'::jsonb`, `'{}'::text[]`): the constant is read as the cast's type by its input
   function, so `''::bigint` is 22P02 at the DDL as in PostgreSQL, then
   assigned to the column, checked as a plain constant `DEFAULT` is (*Known
   differences*, a `DEFAULT` outside its column's type). The cast is taken
   where it keeps the value's class: a string type to a string type, an
-  integer type to an integer type, a type to itself, jsonb to jsonb. A
+  integer type to an integer type, a type to itself, jsonb to jsonb, an array to an array. A
   string cast for a column outside the strings is PostgreSQL's 42804; any
   other pair PostgreSQL assigns (`1::bigint` for a text column,
   `'1.5'::numeric(3,1)` for an integer one) is refused (0A000), not built
@@ -3789,7 +3789,9 @@ fail on them.
   same type in both uses runs.
 - **`VARCHAR` without a length is `TEXT`, and described as `text` (OID
   25).** PostgreSQL describes it as `varchar` (OID 1043). The values and
-  their comparisons are the same; only the type a client is told differs:
+  their comparisons are the same, but for an `ARRAY[…]` of such a column,
+  which is a `text[]` and does not compare with a `varchar[]`
+  (`arrays_design.md`, *Semantics matched*); the type a client is told differs:
   a column declared `VARCHAR`, a constant cast to it (`'a'::varchar`), and
   a parameter cast to it (`SELECT $1::varchar`, the parameter and the
   column both 25). A `VARCHAR(n)` is described as PostgreSQL describes it.

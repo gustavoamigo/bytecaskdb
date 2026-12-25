@@ -65,9 +65,14 @@ or parameter on the right is typed as an array of `x`'s type, so
 `x = ANY(arr)` with `x` not text is 42883, as in PG.
 
 **Constructors and casts.** `ARRAY[e, …]` of text, varchar, unknown
-literals and parameters is `text[]` (`varchar[]` when every element is
-varchar); `ARRAY[]` alone is 42P18, `ARRAY[]::text[]` is `'{}'`; nested
-`ARRAY[ARRAY[…]]` is 0A000 (two dimensions). `'…'::text[]`, `$1::text[]`
+literals and parameters is an array of its first typed element's type, so
+`ARRAY[vc, tx]` is `varchar[]`, and `text[]` with none; elements all of one
+`VARCHAR(n)` keep n. `'a'::varchar` counts as varchar here, but a column
+declared `VARCHAR` with no length is a `text` one in the layer
+(`frontend_design.md`, *Known differences*), so `varchar_array = ARRAY[col]`
+over it is 42883; `ARRAY[col]::varchar[]` compares. `ARRAY[]` alone is
+42P18, `ARRAY[]::text[]` is `'{}'`; nested `ARRAY[ARRAY[…]]` (two
+dimensions) is 42601. `'…'::text[]`, `$1::text[]`
 and `CAST(… AS varchar(n)[])` read `array_in`'s text, as a column does;
 `ARRAY[1, 2]::text[]` casts each element, as PG does. `text[]` to `text`
 is `array_out`'s text. An array of longer elements assigned to a
@@ -192,7 +197,8 @@ A parameter in binary format of `_text` (1009) or `_varchar` (1015) is
 read as PG 17's `array_recv` reads it:
 dimensions (0 or 1; more is 0A000 until other dimensions are, as PG would
 accept them), the has-NULL flag (ignored, as PG does), the element OID
-(the array type's, else 42804, `binary data has array element type …`),
+(the array type's, else 42804, `binary data has array element type …`; an OID
+past PostgreSQL's built-in ones, which it lets through, is refused too),
 then per dimension the length and lower bound (a lower bound other than 1
 is 0A000), then each element's length and bytes, −1 for NULL. Each
 element passes `text_recv`'s UTF-8 check (22021). The value is then stored

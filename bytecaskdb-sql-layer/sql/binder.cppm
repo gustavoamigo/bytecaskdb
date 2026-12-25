@@ -2584,18 +2584,46 @@ auto array_element(SqlType t) -> bool { return t.kind == SqlKind::Text || t.kind
   not_supported("an ARRAY of " + pg_type_name(t) + " values", pos);
 }
 
-// ARRAY[…] of constants, a text[]: a string literal or NULL an element as it
-// is written.
+// The type of ARRAY[…]: PostgreSQL's array of its first typed element's
+// type, varchar[] or text[], and of the elements' length where all have one
+// VARCHAR(n). A cast to varchar of no length, which is a TEXT otherwise, is
+// a varchar here, since text[] and varchar[] do not compare.
+class ArrayTyping {
+ public:
+  void add(const ast::Expr& e, SqlType type, bool untyped) {
+    if (untyped) {
+      one_length_ = false;
+      return;
+    }
+    const auto varchar = type.kind == SqlKind::Varchar || (e.kind == ast::Expr::Kind::Cast && e.cast_type == "varchar");
+    const auto length = !varchar ? 0 : type.kind == SqlKind::Varchar && type.length > 0 ? type.length : kVarcharElements;
+    if (!first_) first_ = length;
+    one_length_ = one_length_ && *first_ == length;
+  }
+  [[nodiscard]] auto type() const -> SqlType {
+    const SqlType t{SqlKind::TextArray, first_.value_or(0)};
+    return one_length_ ? t : unmodified_array(t);
+  }
+
+ private:
+  std::optional<std::uint32_t> first_;  // a TextArray's length for the first typed element
+  bool one_length_{true};
+};
+
+// ARRAY[…] of constants: a string literal or NULL an element as it is
+// written.
 auto fold_array(const ast::Expr& e) -> Constant {
   if (e.args.empty()) empty_array(e.pos);
   refuse_nested_array(e);
   std::vector<std::optional<std::string>> elements;
+  ArrayTyping typing;
   for (const auto& a : e.args) {
     auto c = fold(a);
     if (!c.unknown && !array_element(c.type)) refuse_element(c.type, a.pos);
+    typing.add(a, c.type, c.unknown);
     elements.push_back(is_null(c) ? std::nullopt : std::optional{c.unknown ? c.text : text_of(c)});
   }
-  return {bytes_of(text_array_out(elements)), SqlType{SqlKind::TextArray}, false, {}, e.pos};
+  return {bytes_of(text_array_out(elements)), typing.type(), false, {}, e.pos};
 }
 
 // ARRAY[…]::text[], as PostgreSQL reads it: each element cast to text, so
@@ -3176,17 +3204,17 @@ auto clock_default(const std::string& name, std::int64_t precision, SqlType t, c
 }
 
 // A DEFAULT of a constant cast to a type (pg_dump writes every string
-// default so: ''::character varying, '0'::bigint): the constant read as
+// default so: ''::character varying, '0'::bigint, '{}'::text[]): the constant read as
 // the cast's type, as its input function reads it, then assigned to the
 // column. Taken where that assignment keeps the value's type class: string
-// to string, integer to integer, or the column's own type; jsonb only to
+// to string, integer to integer, array to array, or the column's own type; jsonb only to
 // jsonb. A string to another type is PG 17's 42804; any other pair
 // PostgreSQL assigns is refused, as not built yet.
 auto cast_default(const ast::ColumnDefAst& c, SqlType t) -> Datum {
   using K = ast::Literal::Kind;
   ast::ColumnDefAst ct{"", c.default_cast, c.default_cast_typmods, false, false, std::nullopt, c.pos, {}};
   ct.type_schema = c.default_cast_schema;
-  auto cast_t = sql_type(ct);
+  auto cast_t = ct.type.ends_with("[]") ? array_type(ct) : sql_type(ct);
   const auto& l = *c.default_value;
   // A string has no assignment cast to a type outside the strings: PG 17's
   // 42804, as for an INSERT of a text value.
@@ -3201,7 +3229,7 @@ auto cast_default(const ast::ColumnDefAst& c, SqlType t) -> Datum {
     }
     return fold_default(l, t, c.name);
   }
-  auto strings = is_string(cast_t) && is_string(t);
+  auto strings = (is_string(cast_t) && is_string(t)) || (cast_t.kind == SqlKind::TextArray && t.kind == SqlKind::TextArray);
   if (!strings && !(is_integer(cast_t) && is_integer(t)) && cast_t != t) {
     not_supported("a DEFAULT cast to " + pg_type_name(cast_t) + " for a column of type " + pg_type_name(t), c.pos);
   }
@@ -4048,17 +4076,14 @@ public:
     if (e.args.empty()) empty_array(e.pos);
     refuse_nested_array(e);
     auto out = logical::expr(logical::Expr::Kind::Array, SqlType{SqlKind::TextArray});
-    auto varchar = false;
-    auto text = false;
+    ArrayTyping typing;
     for (const auto& a : e.args) {
       auto v = value(a, resolve, Peer{SqlType{SqlKind::Text}, nullptr, nullptr, Use::Operand});
       if (!array_element(v.type)) refuse_element(v.type, a.pos);
-      auto untyped = a.kind == ast::Expr::Kind::Param || (is_constant(a) && fold(a).unknown);
-      varchar |= v.type.kind == SqlKind::Varchar;
-      text |= v.type.kind == SqlKind::Text && !untyped;
+      typing.add(a, v.type, a.kind == ast::Expr::Kind::Param || (is_constant(a) && fold(a).unknown));
       out.args.push_back(std::move(v));
     }
-    if (varchar && !text) out.type.length = kVarcharElements;
+    out.type = typing.type();
     return out;
   }
 
@@ -4257,11 +4282,17 @@ public:
         }
       }
     }
+    // PostgreSQL types a CASE by its ELSE first.
+    if (e.kind == K::Case && e.rhs && (parts.back().bound || (parts.back().constant && !parts.back().constant->unknown))) {
+      std::ranges::rotate(known, known.end() - 1);
+    }
     if (std::ranges::any_of(results, [](const ast::Expr* r) { return r->kind == K::Param; })) {
       if (!peer) not_yet("a parameter in " + what + " with no column among its results to give it a type", e.pos);
       known.push_back(peer->type);
     }
     auto type = union_type(known, what, e.pos);
+    // A NULLIF is its first argument, whose length an array keeps.
+    if (e.kind == K::NullIf && type.kind == SqlKind::TextArray) type = known.front();
     // A VARCHAR(n) or CHAR(n) of every branch of a CASE or COALESCE keeps
     // its length, as PostgreSQL's exprTypmod does, when none is a literal or
     // a $n and a CASE has an ELSE (its default NULL has no length).
@@ -6079,7 +6110,11 @@ public:
   static auto uncast_param(const ast::Expr* e, const Column& c) -> const ast::Expr* {
     if (!param_cast(*e)) return e;
     if (c.sql.kind == SqlKind::Numeric && e->cast_type == "numeric" && e->cast_typmods.empty()) return e->rhs.get();
-    if (modified_cast(*e) || cast_type(*e).kind != c.sql.kind) return nullptr;
+    if (modified_cast(*e)) return nullptr;
+    const auto type = cast_type(*e);
+    if (type.kind != c.sql.kind) return nullptr;
+    // text[] and varchar[] are two types of one kind.
+    if (type.kind == SqlKind::TextArray && unmodified_array(type) != unmodified_array(c.sql)) return nullptr;
     return e->rhs.get();
   }
 

@@ -322,3 +322,66 @@
       expected: [[7], [null], [null]]
   teardown:
     - DROP TABLE r9
+
+- name: which of text[] and varchar[] an ARRAY, a CASE and a NULLIF are
+  features: [pg:text-array]
+  ordered: true
+  setup:
+    - CREATE TABLE r40 (k INTEGER PRIMARY KEY, t TEXT, c VARCHAR(3), a TEXT[], v VARCHAR(3)[], u VARCHAR[])
+    - INSERT INTO r40 VALUES (1, 't', 'v', '{a}', '{v}', '{u}')
+  steps:
+    - sql: SELECT k FROM r40 WHERE v = ARRAY['v'::varchar]
+      expected: [[1]]
+    - sql: SELECT k FROM r40 WHERE u = ARRAY['u'::character varying, NULL] OR v = ARRAY['v'::varchar, 'w']
+      expected: []
+    - sql: SELECT k FROM r40 WHERE v IN (ARRAY['v'::varchar], '{z}')
+      expected: [[1]]
+    - sql: SELECT k FROM r40 WHERE v = ARRAY[c, t]
+      expected: []
+    - sql: SELECT k FROM r40 WHERE v = ARRAY[t, c]
+      error: "42883"
+    - sql: SELECT ARRAY['a'::varchar] = ARRAY['a']
+      error: "42883"
+    - sql: SELECT k FROM r40 WHERE CASE WHEN k = 1 THEN a ELSE v END = v
+      expected: []
+    - sql: SELECT k FROM r40 WHERE CASE WHEN k = 1 THEN v ELSE a END = v
+      error: "42883"
+    - sql: SELECT k FROM r40 WHERE v = $1::text[]
+      params: ['{v}']
+      error: "42883"
+    - sql: SELECT k FROM r40 WHERE a = $1::varchar[]
+      params: ['{a}']
+      error: "42883"
+    - sql: UPDATE r40 SET v = $1::text[], a = $2::varchar[]
+      params: ['{w}', '{b}']
+      rowcount: 1
+    - sql: SELECT a, v FROM r40
+      expected: [["{b}", "{w}"]]
+    - sql: CREATE TABLE r41 AS SELECT nullif(v, '{q}') AS n, ARRAY[c] AS z, ARRAY[c, 'x'] AS y FROM r40
+      rowcount: 1
+    - sql: INSERT INTO r41 (n) VALUES ('{abcd}')
+      error: "22001"
+    - sql: INSERT INTO r41 (z) VALUES ('{abcd}')
+      error: "22001"
+    - sql: INSERT INTO r41 (y) VALUES ('{abcd}')
+      rowcount: 1
+  teardown:
+    - DROP TABLE r41
+    - DROP TABLE r40
+
+- name: a DEFAULT of an array cast, as pg_dump writes it
+  features: [pg:text-array]
+  ordered: true
+  setup:
+    - CREATE TABLE r42 (k INTEGER PRIMARY KEY, a TEXT[] NOT NULL DEFAULT '{}'::text[], v VARCHAR(3)[] DEFAULT '{ x ,y}'::character varying[], w VARCHAR(3)[] DEFAULT '{abcd}'::varchar(2)[])
+    - ALTER TABLE r42 ADD COLUMN d TEXT[] DEFAULT '{"q r"}'::text[]
+    - INSERT INTO r42 (k) VALUES (1)
+  steps:
+    - sql: SELECT * FROM r42
+      expected: [[1, "{}", "{x,y}", "{ab}", "{\"q r\"}"]]
+    - sql: CREATE TABLE r43 (k INTEGER, a TEXT[] DEFAULT '{x'::text[])
+      error: "22P02"
+    - sql: CREATE TABLE r43 (k INTEGER, a TEXT[] DEFAULT 'x'::text)
+      error: "42804"
+  teardown:
+    - DROP TABLE r42
