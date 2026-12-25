@@ -630,6 +630,10 @@ struct ExecutionOptions {
   // and is 40001 after the last retry. A statement that writes no table
   // records nothing: it is serialized at its snapshot.
   Isolation isolation{Isolation::Snapshot};
+  // Whether the statement enforces foreign keys (docs/foreign_keys_design.md):
+  // false is PostgreSQL's session_replication_role = replica, under which a
+  // write neither checks its keys nor cascades, in or out of a transaction.
+  bool check_foreign_keys{true};
 };
 
 class Database;
@@ -2226,6 +2230,7 @@ auto Database::acquire_context() -> bc_ctx* {
 
 void Database::release_context(bc_ctx* cx) noexcept {
   bc_ctx_set_isolation(cx, BC_ISOLATION_SNAPSHOT);  // a pooled context's next caller sets its own
+  bc_ctx_set_foreign_keys(cx, true);
   std::lock_guard<std::mutex> lock{contexts_mu_};
   try {
     idle_.push_back(cx);
@@ -3130,6 +3135,7 @@ auto Database::run_auto(bc_ctx* cx, const std::function<std::shared_ptr<const Co
   check_params(*c, params);
   bp = plan_params(*c, params, reading(now_us, opts.user));
   bc_ctx_set_isolation(cx, runtime_isolation(opts.isolation));
+  bc_ctx_set_foreign_keys(cx, opts.check_foreign_keys);
   auto r = bc_execute(cx, c->code->fn(), &c->ref, &bp, budget, sync_commits_, kMaxRetries);
   // bc_ctx_run checks the plan against the catalog it pinned. A DDL that
   // raced the run since the plan was taken makes a plan it changed
@@ -3159,6 +3165,7 @@ auto Database::run_txn(bc_ctx* cx, const Compiled& c, const std::vector<Value>& 
   check_params(c, params);
   auto bp = plan_params(c, params, r);
   bc_ctx_begin_txn(cx, txn, &bp, budget_for(opts));
+  bc_ctx_set_foreign_keys(cx, opts.check_foreign_keys);
   if (window != nullptr) bc_ctx_window(cx, range.skip, range.limit);
   bc_ctx_run(cx, c.code->fn(), &c.ref);
   // The plan was bound at the transaction's pin, which the runtime checks it
@@ -3393,6 +3400,7 @@ auto Database::run_procedure(const CompiledProcedure& p, const Procedure& def, c
     check_params(c, params);
     bp = plan_params(c, params, reading(h.started_us, h.user));
     bc_ctx_begin_txn(sx, h.txn, &bp, budget);
+    bc_ctx_set_foreign_keys(sx, opts.check_foreign_keys);
 #ifdef BYTECASK_SQL_TESTING
     if (after_txn_pin_) after_txn_pin_();
 #endif
@@ -3853,9 +3861,12 @@ void Transaction::check_in_use(const Ddl& ddl, const Catalog& cat) const {
   };
   if (const auto* d = std::get_if<DropTableDdl>(&ddl)) {
     // PostgreSQL checks dependencies before CheckTableNotInUse: a table a
-    // view depends on is 2BP01, which next_version raises.
+    // view or another table's foreign key depends on is 2BP01, which
+    // next_version raises.
     const auto* t = cat.table(d->name);
-    if (t == nullptr || cat.find_view_dependent(t->id) == nullptr) table_in_use("DROP TABLE", d->name);
+    const auto needed = t != nullptr && (cat.find_view_dependent(t->id) != nullptr ||
+                                         std::ranges::any_of(cat.referencing(t->id), [&](const ForeignKeyLink& l) { return l.child != t; }));
+    if (!needed) table_in_use("DROP TABLE", d->name);
   } else if (const auto* ci = std::get_if<CreateIndexDdl>(&ddl)) {
     table_in_use("CREATE INDEX", ci->table);
   } else if (const auto* ac = std::get_if<AddColumnDdl>(&ddl)) {
