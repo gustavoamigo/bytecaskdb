@@ -347,16 +347,18 @@ public:
 
 // Frozen, move-only, read-only view of DB state at a point in time.
 // Holds open any referenced data files until destroyed.
+// Do not use one that was moved from. With include/bytecask.hpp every method
+// of it, and changes_since given it, throws std::logic_error. With
+// `import bytecask;` only sequence() and marker() do: any other read of it is
+// undefined behavior. Either way WritePlan(snap) throws std::invalid_argument.
 class Snapshot {
 public:
     // The last write this snapshot sees: every write at or below it, none
     // above. A WritePlan built from it is checked against this state.
     [[nodiscard]] auto sequence() const -> std::uint64_t;
     // The database's change marker at sequence(): with it, the read point of
-    // WritePlan(sequence, marker).
-    // Every method of a moved-from Snapshot or WritePlan throws
-    // std::logic_error, except WritePlan::read_sequence(), which returns
-    // nullopt; so do apply_batch and changes_since given one.
+    // WritePlan(sequence, marker). Both throw std::logic_error on a
+    // moved-from snapshot.
     [[nodiscard]] auto marker() const -> ChangeMarker;
     // A second independent handle on the same frozen state (a refcount
     // increment). Reads what this one reads; outlives it and the DB.
@@ -430,6 +432,11 @@ class ApplyResult;
 // keys in the write set. Use ensure_unchanged for read-only dependencies: keys whose
 // value influenced the plan but that the plan does not modify.
 // A guardless plan without a base always commits (no conflict possible).
+// apply_batch consumes the plan, whether it returns or throws: build a new one
+// to retry. With include/bytecask.hpp every method of a moved-from plan, and
+// apply_batch given one, throws std::logic_error; read_sequence() returns
+// nullopt instead. `import bytecask;` does not check: applying a moved-from
+// plan can report success and write nothing.
 class WritePlan {
 public:
     WritePlan();                         // no base: only ensure_present/ensure_absent available

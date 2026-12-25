@@ -172,8 +172,9 @@ Builds the C++23 engine. Targets:
 | `sql_layer_tests` | binary | SQL layer tests (Catch2), from `bytecaskdb-sql-layer/xmake.lua` |
 
 The `bytecask` static target compiles `bytecaskdb/` sources plus
-`bytecaskdb/bytecask_hpp.cpp` (the header's bridge to the modules). Tests
-link against their own engine objects without it.
+`bytecaskdb/bytecask_hpp.cpp` (the header's bridge to the modules).
+`bytecask_tests` compiles both into the test binary itself, the bridge for
+`tests/bytecask_hpp_test.cpp`.
 
 Build:
 ```sh

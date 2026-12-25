@@ -2,9 +2,9 @@
 // Copyright (c) 2026 Gustavo Amigo
 //
 // The C++20 header API (include/bytecask.hpp), which out-of-tree callers
-// such as the MariaDB plugin use. Its types wrap the engine's behind a
-// pointer, so a moved-from handle holds none: every use of one must throw
-// rather than dereference it.
+// such as the MariaDB plugin use. Its Snapshot and WritePlan wrap the
+// engine's behind a pointer, so a moved-from one holds none: every use of it
+// must throw rather than dereference it.
 
 #include "../include/bytecask.hpp"
 
@@ -69,7 +69,9 @@ TEST_CASE("header API: a moved-from WritePlan throws instead of reading a "
   CHECK_THROWS_AS(plan.ensure_unchanged(bytes("k")), std::logic_error);
   CHECK_THROWS_AS(plan.ensure_range_unchanged(bytes("a"), bytes("b")),
                   std::logic_error);
+  const auto last = db.snapshot().sequence();
   CHECK_THROWS_AS((void)db.apply_batch({}, std::move(plan)), std::logic_error);
+  CHECK(db.snapshot().sequence() == last);
 }
 
 TEST_CASE("header API: a moved-from Snapshot throws instead of reading a "
@@ -94,6 +96,7 @@ TEST_CASE("header API: a moved-from Snapshot throws instead of reading a "
   CHECK_THROWS_AS((void)snap.riter_from({}, bytes("")), std::logic_error);
   CHECK_THROWS_AS((void)snap.rkeys_from({}, bytes("")), std::logic_error);
   CHECK_THROWS_AS((void)db.changes_since(snap, 0), std::logic_error);
+  CHECK_THROWS_AS(bytecask::WritePlan{std::move(snap)}, std::invalid_argument);
 
   // The snapshot it moved into still reads.
   CHECK(kept.get({}, bytes("k"), out));

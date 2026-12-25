@@ -461,8 +461,7 @@ public:
   // elsewhere: everything older is forgotten. Storing the deletes may fail
   // for want of memory: the log then forgets everything instead, which makes
   // older plans too old rather than unchecked, since every delete lost is at
-  // or below `last`. A group assigns at least one sequence: a call for none
-  // would move the recorded run back and forget the log at the next group.
+  // or below `last`. A group assigns at least one sequence, so first <= last.
   void record(StagedRemovals &staged, std::uint64_t first,
               std::uint64_t last) noexcept {
     assert(first <= last);
