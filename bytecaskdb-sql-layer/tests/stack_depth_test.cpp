@@ -45,6 +45,9 @@ namespace {
 #if __has_feature(address_sanitizer) || __has_feature(thread_sanitizer) || __has_feature(memory_sanitizer)
 #define BYTECASK_WIDE_FRAMES
 #endif
+#if __has_feature(thread_sanitizer)
+#define BYTECASK_THREAD_SANITIZER
+#endif
 #endif
 
 // The stacks the sweeps run on: small ones and Linux's default. A
@@ -54,6 +57,16 @@ namespace {
 constexpr std::array kStacks{std::size_t{2} << 20};
 #else
 constexpr std::array kStacks{std::size_t{128} << 10, std::size_t{256} << 10, std::size_t{512} << 10, std::size_t{8} << 20};
+#endif
+
+// What a statement is prepared on, to be bound on less. The thread sanitizer
+// follows 65,536 nested calls and writes past its own memory after them, then
+// reports errors that are not there: 24 for each nested BEGIN freed, of which
+// 8 MiB allow some 3,300.
+#ifdef BYTECASK_THREAD_SANITIZER
+constexpr auto kLarge = std::size_t{4} << 20;
+#else
+constexpr auto kLarge = std::size_t{8} << 20;
 #endif
 
 // Runs f on a thread whose stack has `bytes`, above a page none may touch.
@@ -271,8 +284,7 @@ TEST_CASE("a statement nested too deeply is 54001 on any stack, never a crash", 
 // thread that did not parse it, so no walk may rely on the parser's having
 // refused a deeper one. It is freed by the thread that closes the database.
 TEST_CASE("a statement prepared on a large stack is bound and freed on a small one", "[sql][stack]") {
-  constexpr auto kLarge = std::size_t{8} << 20;
-  constexpr auto kSmall = kLarge / 32;
+  constexpr auto kSmall = std::size_t{256} << 10;
   for (const auto& shape : shapes()) {
     sql_test::TempDir dir{"stack_rebind"};
     auto db = open_table(dir);
@@ -367,10 +379,21 @@ TEST_CASE("a plan's text nested too deeply for TinyCC is 54001", "[sql][stack]")
 TEST_CASE("a plan of too much code is 54001, and a long UNION's is not", "[sql][stack]") {
   sql_test::TempDir dir{"stack_text"};
   auto db = open_table(dir);
-  // Each of these joins prints what is above it twice.
-  std::string sql = "SELECT t.k FROM t";
-  for (std::size_t i = 0; i < 24; ++i) sql += " LEFT JOIN t t" + std::to_string(i) + " ON t" + std::to_string(i) + ".k = t.k";
-  CHECK(outcome([&] { (void)db->execute(sql); }) == "54001");
+  // Each of these joins prints what is above it twice, from another call. So
+  // few joins and many items: the thread sanitizer keeps every path of calls
+  // that allocates, which with twice the joins and one item is over 11 GB.
+  auto sql = "SELECT " + chain(1600, "t.k + 1", ", ") + " FROM t";
+  for (std::size_t i = 0; i < 12; ++i) sql += " LEFT JOIN t t" + std::to_string(i) + " ON t" + std::to_string(i) + ".k = t.k";
+  std::string refused;
+  CHECK(outcome([&] {
+          try {
+            (void)db->execute(sql);
+          } catch (const std::exception& e) {
+            refused = e.what();
+            throw;
+          }
+        }) == "54001");
+  CHECK(refused.find("MiB of code") != std::string::npos);
   // One table for all of a UNION's arms, whichever are written together.
   const auto arms = chain(500, "SELECT k FROM t", " UNION ");
   CHECK(db->prepare(arms).plan_source().size() < std::size_t{1} << 20);
