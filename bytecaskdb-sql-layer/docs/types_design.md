@@ -237,7 +237,7 @@ elements' n, 0 for `TEXT`.
   binary is `array_send`'s: no dimension for an empty array, else one with
   lower bound 1, the has-NULL flag, the element OID (`text` or `varchar`),
   then each element's length and bytes, -1 for a NULL.
-- **Not yet.** More than one dimension, dimension decoration
+- **Not yet** (`arrays_design.md` designs the next stages). More than one dimension, dimension decoration
   (`'[1:2]={a,b}'`) and arrays of other types are 0A000. An array is not
   compared, ordered, grouped, aggregated, cast, computed with or keyed
   (0A000): its text's byte order is not PostgreSQL's array order, and its
