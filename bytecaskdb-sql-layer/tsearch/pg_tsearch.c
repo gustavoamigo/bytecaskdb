@@ -276,7 +276,7 @@ static void check_text(const struct Source* s) {
 
 static Datum cstring_of(const struct Source* s) {
   char* copy = palloc(s->size + 1);
-  memcpy(copy, s->data, s->size);
+  if (s->size > 0) memcpy(copy, s->data, s->size);  // an empty text may be at no address
   copy[s->size] = '\0';
   return CStringGetDatum(copy);
 }
@@ -696,7 +696,7 @@ struct varlena* pg_detoast_datum_copy(struct varlena* value) {
 text* cstring_to_text_with_len(const char* s, int size) {
   text* out = palloc((Size)size + VARHDRSZ);
   SET_VARSIZE(out, size + VARHDRSZ);
-  memcpy(VARDATA(out), s, (size_t)size);
+  if (size > 0) memcpy(VARDATA(out), s, (size_t)size);
   return out;
 }
 

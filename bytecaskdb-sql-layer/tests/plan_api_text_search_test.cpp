@@ -246,10 +246,12 @@ TEST_CASE("plan API text search: a scan's memory is what one row's texts take, w
           "[sql][algebra][tsearch]") {
   Fixture f;
   make_d(f);
-  // Each row another document of 24 KB: 64 of them hold 1.5 MB, as text alone.
+  // Each row another document of 24 KB: 64 of them hold 1.5 MB, as text
+  // alone. Its words are long, so a query of them all nests no deeper than a
+  // sanitizer's frames leave room for.
   for (std::int64_t k = 0; k < 64; ++k) {
     std::string doc;
-    while (doc.size() < 24u << 10) doc += "w" + std::to_string(k) + "x" + std::to_string(doc.size()) + " ";
+    while (doc.size() < 24u << 10) doc += "w" + std::to_string(k) + "x" + std::to_string(doc.size()) + std::string(500, 'y') + " ";
     REQUIRE(run(f, insert_d, {k, bytes(doc)}) == BC_COMMITTED);
   }
   auto matches_itself = [](bc_ctx* cx) {
@@ -331,8 +333,8 @@ TEST_CASE("plan API text search: a call no plan makes is BC_E_HANDLE", "[sql][al
 TEST_CASE("plan API text search: a budget sweep gives 54000 or the whole result", "[sql][algebra][tsearch]") {
   Fixture f;
   make_d(f);
-  std::string big;
-  for (int i = 0; i < 400; ++i) big += "word" + std::to_string(i) + " ";
+  std::string big;  // of long words, as above
+  for (int i = 0; i < 50; ++i) big += "word" + std::to_string(i) + std::string(60, 'y') + " ";
   struct Case {
     bc_plan_fn plan;
     std::vector<bc_value> params;
