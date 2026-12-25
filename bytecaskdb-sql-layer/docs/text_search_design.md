@@ -1,25 +1,42 @@
 # Text search
 
-Status: **design, approved by the owner on 2026-12-25** (#933). Nothing is
-built. *Stages* says which PR builds what.
+Status: **design, approved by the owner on 2026-12-25** (#933), then widened
+at their request from Mattermost's searches to PostgreSQL applications in
+general. The index is as approved. Nothing is built. *Stages* says which PR
+builds what.
 
-PostgreSQL 17's full-text search in the SQL layer: `to_tsvector`, the
-`tsquery` functions and `@@`, with PostgreSQL's results, and one kind of
-search index behind `CREATE INDEX … USING gin`. Two decisions of the owner
-frame it:
+PostgreSQL 17's full-text search in the SQL layer, with PostgreSQL's results,
+and one kind of search index behind `CREATE INDEX … USING gin`. Three
+decisions of the owner frame it:
 
-- **PostgreSQL decides the semantics** (2026-12-07): its parser, stemmer
+- **PostgreSQL decides the semantics** (2026-12-07): its parser, stemmers
   and `tsquery` code are used, not another engine's.
 - **One index design, built once** (2026-12-25): no first version to be
   replaced later. The layout below was chosen among five: three measured on
   the engine with 10 million chat posts, one refused for the conflicts it
   caused in a smaller test, one ruled out (*Why this layout*).
+- **Any PostgreSQL application** (2026-12-25), not only Mattermost.
 
 ## What applications use
 
-Mattermost (#889) is the application that needs it. Its `master` on
-2026-12-25 uses one predicate, over posts, files and channels. Posts and
-files search so:
+| Who | What they send |
+|---|---|
+| PostgreSQL's manual, chapter 12 | `to_tsvector('english', body)` in a query and in an index; a column `GENERATED ALWAYS AS (to_tsvector(…)) STORED` with a GIN index on it; the configuration in a column of the table; `ts_rank`, `ts_rank_cd` and `ts_headline`, often over `FROM t, to_tsquery(…) query` |
+| Django 5.2, `contrib.postgres.search` | By default `to_tsvector(…) @@ plainto_tsquery(…)`, with no configuration. On request: a configuration, constant or in a column; phrase, web and raw queries; `setweight` and `\|\|`; `ts_rank` and `ts_rank_cd` with weights and normalization; `ts_headline`; a `tsvector` column; a GIN index over an expression |
+| Rails, `pg_search` | By default `to_tsvector('simple', …) @@ (to_tsquery('simple', …) && …)`, one `to_tsquery` a word, ordered by `ts_rank`. On request: prefixes, negation, `\|\|`; `setweight`; `ts_headline`; a `tsvector` column |
+| Mattermost, `master` on 2026-12-25 (#889) | `to_tsvector` of an expression `@@ to_tsquery`, and nothing else |
+
+- **Filling a stored column** is left to a trigger in Django's and
+  `pg_search`'s documentation. The layer has no triggers. A generated column
+  does the same work.
+- **`unaccent` and `pg_trgm`** are options in both. They are extensions, not
+  part of text search, and stay out (*Refused*).
+- `pg_search` also wraps each search in a subquery in `FROM`, which the layer
+  refuses today, whatever it holds. That is work of its own.
+
+### Mattermost's searches, which set the performance target
+
+Posts and files search so:
 
 ```sql
 WHERE to_tsvector('english', Message) @@ to_tsquery('english', $1)
@@ -33,38 +50,76 @@ ORDER BY CreateAt DESC LIMIT 100
   of the two, and orders by name. The `OR` scans the table, with an index or
   without.
 - An excluded phrase, `-"bar baz"`, becomes `& !(bar <-> baz)`.
-- It stores no `tsvector` column, ranks nothing and uses no weights.
 - Its GIN indexes are over expressions: `name || ' ' || displayname || …`
   and `translate(name, '.,-', '   ')`, besides plain columns. Two more are
   `jsonb_path_ops` indexes, which are out of scope here.
 
 ## Types, functions and operators
 
-| Built | Form |
-|---|---|
-| Types | `tsvector` (OID 3614) and `tsquery` (OID 3615), as the type of an expression, a parameter and a result, in text and binary form |
-| Functions | `to_tsvector`, `to_tsquery`, `plainto_tsquery`, `phraseto_tsquery`, `websearch_to_tsquery`, each `([config,] text)` |
-| Operators | `tsvector @@ tsquery`, `tsquery @@ tsvector`, `text @@ tsquery`, `text @@ text` |
-| Casts | `text` to and from both types, with PostgreSQL's input grammar |
-| In a `tsquery` | `& \| !`, `<->`, `<N>`, `:*`, weights `:A` to `:D`, parentheses |
-| Configurations | `english` and `simple`, named by a constant, qualified by `pg_catalog` or not, with or without a cast to `regconfig` |
-| For file search | `translate(text, text, text)`, which the layer lacks |
+| Built | Form | PR |
+|---|---|---|
+| Types | `tsvector` (OID 3614) and `tsquery` (OID 3615), as the type of an expression, a parameter and a result, in text and binary form | 2 |
+| Functions | `to_tsvector`, `to_tsquery`, `plainto_tsquery`, `phraseto_tsquery`, `websearch_to_tsquery`, each `([config,] text)` | 2 |
+| Matching | `tsvector @@ tsquery`, `tsquery @@ tsvector`, `text @@ tsquery`, `text @@ text` | 2 |
+| Casts | `text` to and from both types, with PostgreSQL's input grammar | 2 |
+| In a `tsquery` | `& \| !`, `<->`, `<N>`, `:*`, weights `:A` to `:D`, parentheses | 2 |
+| Configurations | All 29 that PostgreSQL installs: `simple` and 28 languages, named by a constant, qualified by `pg_catalog` or not, with or without a cast to `regconfig` | 2 |
+| Text | `translate(text, text, text)`, which the layer lacks | 2 |
+| Ranking | `ts_rank`, `ts_rank_cd`, with weights and normalization | 3 |
+| Highlighting | `ts_headline` of `text`, with its options | 3 |
+| Building a `tsvector` | `setweight`, `tsvector \|\| tsvector`, `strip`, `length`, `to_tsvector(jsonb)` | 3 |
+| Building a `tsquery` | `&&`, `\|\|`, `!!`, `<->`, `tsquery_phrase`, `numnode`, `querytree` | 3 |
+| The configuration at run time | from a parameter, from a column (`lang::regconfig`), or from `default_text_search_config`, which `SET` can then change | 3 |
+| A query in `FROM` | `FROM t, to_tsquery(…) query`, for a function whose arguments read no table | 3 |
+| Stored | columns of both types, `=`, `<>`, `DISTINCT`, `GROUP BY` and set operations of them, and generated columns (*Values and stored columns*) | 4 |
 
-- The form without a configuration uses `default_text_search_config`,
-  which is `pg_catalog.english` and read-only (`server_design.md`).
-- A configuration PostgreSQL has and the layer does not (`french`) is
-  0A000. One PostgreSQL lacks is 42704, as there. A configuration that is
-  not a constant is 0A000.
+- The form without a configuration uses `default_text_search_config`:
+  `pg_catalog.english`, and read-only until PR 3 (`server_design.md`). A plan
+  holds the configuration it was compiled with, so the setting becomes part of
+  the plan cache's key.
+- A configuration PostgreSQL does not install is 42704, as there.
 - The errors are PostgreSQL's: 42601 for a malformed `tsquery`, 22023 for a
   phrase distance over 16,384, 54000 for a query or a word past its size
   limits or a document over 1 MB of lexemes. Its NOTICEs (a
   query of only stop words, a word too long to be indexed) are reported
   through the result's notices.
 
-**Refused, 0A000, until an application needs it:** a stored `tsvector` or
-`tsquery` column; `ts_rank`, `ts_headline`, `ts_rewrite`, `setweight` and
-the other functions and operators of the two types; `to_tsvector` of
-`jsonb`; other dictionaries. None needs a change to the index.
+### Values and stored columns
+
+- **A value's bytes** are PostgreSQL's own for the type, without the length
+  header, in an expression and in a row alike. `@@` and `ts_rank` read them
+  where they lie, and PostgreSQL keeps the format from one release to the
+  next. They are a little-endian host's; the analyzer does not compile on
+  another.
+- **A column** of either type takes a value of that type, a literal or a
+  parameter. It can't be a key, `UNIQUE` or a part of an ordinary index.
+  Equal values have equal bytes, so a `SELECT DISTINCT` of a whole row works.
+- **Generated columns** are new to the layer: `GENERATED ALWAYS AS (expr)
+  STORED`, for a column of any type and any expression PostgreSQL calls
+  immutable. It is computed with the row, after the defaults and before the
+  `CHECK`s, by the statement's own plan. A value given for one is 428C9; an
+  expression that is not immutable, or reads another generated column, is
+  42P17.
+- **`ADD COLUMN` of a generated column** computes it for every row in the
+  DDL's batch, within the 1 GiB limit of a backfill (`catalog_design.md`,
+  *Backfill is one batch*).
+- **Lexemes in a column stay as written.** A new analyzer version does not
+  change them, as an upgrade of PostgreSQL does not. An index on the column
+  holds what the column holds, so the two agree.
+
+### Refused
+
+All are 0A000. None needs a change to the index.
+
+| Refused | Why |
+|---|---|
+| `CREATE TEXT SEARCH …`: own configurations, dictionaries (synonyms, thesaurus, Ispell) and parsers; `unaccent` | They read files on the server or are extensions, and the lexemes of an index would then depend on them |
+| Triggers, `tsvector_update_trigger` among them | The layer has none. A generated column does it |
+| `USING gist`; `USING gin` over several columns, `jsonb`, `text[]` or trigrams (`pg_trgm`) | Other kinds of index. The layout has room for the last three and for several columns (*Later needs*) |
+| `ORDER BY`, `<` and the like of the two types | PostgreSQL's order of them means nothing to a reader |
+| `ts_rewrite`, `ts_stat`, `ts_delete`, `ts_filter`, `unnest(tsvector)`, `array_to_tsvector`, `tsvector_to_array`, `jsonb_to_tsvector`, `ts_headline(jsonb)`, `@>` of queries | Rare, and `ts_rewrite` and `ts_stat` run a query given as text |
+| `ts_debug`, `ts_parse`, `ts_lexize`, `ts_token_type` | For testing a configuration, and there is none to write |
+| A column of type `regconfig` | A `text` column cast to it does, but not in an index, as in PostgreSQL |
 
 ## The analyzer: PostgreSQL's own code
 
@@ -73,15 +128,16 @@ The analyzer is the code that turns text into lexemes. It is PostgreSQL
 
 | Files | What |
 |---|---|
-| `tsearch/wparser_def.c`, `ts_parse.c`, `to_tsany.c`, `ts_utils.c`, `ts_locale.c` | the parser, and the functions over it |
+| `tsearch/wparser_def.c`, `ts_parse.c`, `to_tsany.c`, `ts_locale.c`, and `wparser.c` for `ts_headline` | the parser, and the functions over it |
 | `utils/adt/tsvector.c`, `tsvector_parser.c`, `tsvector_op.c` | `tsvector`, `@@` |
-| `utils/adt/tsquery.c`, `tsquery_util.c`, `tsquery_cleanup.c` | `tsquery` |
+| `utils/adt/tsquery.c`, `tsquery_util.c`, `tsquery_cleanup.c`, and `tsquery_op.c` for the operators | `tsquery` |
+| `utils/adt/tsrank.c` | ranking |
 | `utils/hash/pg_crc.c`, `port/qsort_arg.c` | what those call |
-| `snowball/libstemmer/stem_UTF_8_english.c`, `api.c`, `utilities.c`, `snowball/stopwords/english.stop` | the English stemmer (BSD-3-Clause) and stop words |
+| `snowball/libstemmer/stem_UTF_8_*.c`, `api.c`, `utilities.c`, `snowball/stopwords/*.stop` | the 28 stemmers (BSD-3-Clause), 360 KB of code together, and the 15 lists of stop words |
 | `common/unicode_category.c`, `unicode_case.c`, and the width tables of `common/wchar.c` | character classes, case and width |
 
 - **Fetched, not vendored,** as libpg_query is: an xmake package pinned to
-  the 17.12 release and its checksum. All but the stemmer is under the
+  the 17.12 release and its checksum. All but the stemmers is under the
   PostgreSQL licence.
 - **The version is the proof machine's PostgreSQL, to the minor:** 17.7
   drops a 2,047-byte word that 17.12 keeps. CI runs the floating image
@@ -90,8 +146,8 @@ The analyzer is the code that turns text into lexemes. It is PostgreSQL
 - **The runtime is libpg_query's.** It already carries `palloc`, `ereport`
   and most encoding functions. About 200 lines of C of ours supply the rest:
   calling one function from another, `text` values, four encoding functions,
-  and the two dictionaries and configurations, which PostgreSQL reads from
-  its catalog, as fixed tables and functions.
+  and the dictionaries and configurations, which PostgreSQL reads from its
+  catalog, as fixed tables and functions.
 - **One module, `sql/tsearch.cppm`,** is the only importer of it. An error
   raised inside comes out as a value holding its SQLSTATE and message; no
   `longjmp` crosses a C++ frame.
@@ -139,10 +195,12 @@ version is rebuilt (*Building*).
 
 ## Search indexes: what is stored
 
-`CREATE INDEX name ON t USING gin (to_tsvector('config', expr))` makes a
-**search index**. It holds a set of *entries*, one per item and row: here an
-item is a lexeme of the row's document. The row is the truth; the index only
-says where to look.
+`CREATE INDEX name ON t USING gin (expr)` makes a **search index**. `expr` is
+a column of type `tsvector`, or any expression of that type PostgreSQL calls
+immutable: `to_tsvector('english', title || ' ' || body)`, or `setweight(…) ||
+setweight(…)`. The index holds a set of *entries*, one per item and row: here
+an item is a lexeme of the row's `tsvector`. The row is the truth; the index
+only says where to look. From here on nothing depends on which `expr` it is.
 
 ### The catalog record
 
@@ -364,9 +422,12 @@ per index, and starts the pass for them. The catalog and the snapshot are
 taken together, or an index just created could pass for a dropped one. Ids
 are never reused, so nothing reads what is left.
 
-**Not taken,** all 0A000: `CONCURRENTLY` (42601 today; the build already lets
-writers through), `UNIQUE`, as in PostgreSQL, more than one column, and
-`USING gin` over anything but `to_tsvector`.
+**`CONCURRENTLY`** is taken for a search index, since migrations of Django and
+Rails write it, and changes nothing: the build lets writers through anyway. In
+a transaction block it is 25001, as in PostgreSQL.
+
+**Not taken,** all 0A000: `UNIQUE`, as in PostgreSQL, more than one column, and
+`USING gin` over anything but a `tsvector`.
 
 ## Searching
 
@@ -423,6 +484,11 @@ The plan holds both and picks one when it runs, as it does for ranges
 (`planner_design.md`, *Choosing at run time*): the count comes from the
 index's pages, exact to a page, at one or two page reads per level.
 
+`ORDER BY ts_rank(…) DESC LIMIT 20` has one plan: read, rank and sort every
+match, as PostgreSQL does. The rank needs the positions of the words, and they
+are in the row. Over an expression each match is analyzed again; over a stored
+column it is not.
+
 ## Why this layout
 
 Three layouts were loaded with 10 million posts, each two of 2.1 million
@@ -452,7 +518,9 @@ With `bigint` keys the same index takes 1 GB.
 `jsonb`, `text[]` and trigrams for `LIKE '%x%'`. Several columns take a column
 byte before the item. Results sorted by date inside the index take the date
 before the row key. None changes an existing index's bytes. Positions stored
-in the index would be a page format 2, beside format 1.
+in the index would be a page format 2, beside format 1. The wider scope of
+2026-12-25 (stored columns, other languages, ranking) was checked too, and
+changed nothing here.
 
 ## Limits
 
@@ -460,6 +528,7 @@ in the index would be a page format 2, beside format 1.
 |---|---|
 | Sustained inserts | The pass folded 15,000 posts a second without analyzing them; about 12,000 with it is an estimate. Past that, searches slow down: a median of 35 ms and a worst of 89 ms while 147,000 records piled up |
 | Common words sorted by date | Worst at 10 million posts for a word in about 30,000: roughly 6 s uncached, under 1 s cached (estimate) |
+| Ranked searches | Every match is read: about 0.2 ms each uncached, so 2 s for a word in 10,000 rows (by calculation) |
 | Write latency, 8 writers at 960 commits a second | Median 0.06 ms, 99th percentile 0.5 to 0.7 ms, slowest 28 to 58 ms over two runs, unsynced, searches and vacuum running |
 | 100 million posts | About 700,000 pages and 15 MB of key directory, by calculation; not tested |
 
@@ -469,13 +538,18 @@ in the index would be a page format 2, beside format 1.
   can't be indexed is then reported in the log, not to the client.
 - A character added to Unicode after 15.1 may be classified differently from
   a PostgreSQL on a newer glibc.
+- `CREATE INDEX CONCURRENTLY` drops the index if its build fails. PostgreSQL
+  leaves it, marked invalid.
 
 ## Tests
 
-- **Lexemes and matches:** the proof machine compares `to_tsvector`, the
-  `tsquery` functions and `@@` with a PostgreSQL 17.12 whose database is
-  `C.UTF-8`. Functional cases are recorded from it. Fuzz targets cover the
-  document and query parsers.
+- **Lexemes, matches, ranks and headlines:** the proof machine compares every
+  function of *Types, functions and operators*, in each of the 29
+  configurations, with a PostgreSQL 17.12 whose database is `C.UTF-8`.
+  Functional cases are recorded from it, the statements of *What applications
+  use* among them. Fuzz targets cover the document and query parsers.
+- **Generated columns:** after random inserts, updates and an `ADD COLUMN`,
+  each equals its expression over its row.
 - **The index against its rows:** random writes, folds cut short at every
   batch, builds, drops and rebuilds, on small pages so that every level is
   reached; at each step, searches are compared with a scan of the rows at
@@ -510,20 +584,24 @@ in the index would be a page format 2, beside format 1.
 | Change | Row | Stage |
 |---|---|---|
 | Added | `to_tsvector`, the `tsquery` functions and `@@` give PostgreSQL 17's results and errors in a `C.UTF-8` database | 2 |
-| Added | A statement returns the same rows with a search index as without it, in a transaction that wrote some of them too | 3 |
-| Added | A search index adds no write conflict: keeping one never fails a transaction | 3 |
-| Widened | Index expressions: `USING gin (to_tsvector('config', …))` is taken | 3 |
-| Widened | A search index adds no write conflict: building or emptying one never fails a transaction either | 4 |
-| Widened | An index with a `WHERE` on a table with rows: a search index is built there | 4 |
-| Narrowed | Each DDL is atomic: a search index is created in one commit and filled after it, and a dropped one's entries are removed later; no search can tell. A `CREATE INDEX` that fails after its commit drops the index with a second one, and one ended by `close()`, a crash or a degraded engine leaves it, still building | 4 |
-| Narrowed | A write racing a DDL's backfill is a conflict: not during the build of a search index, only at the commit that creates it, and the one that drops it if its build fails | 4 |
+| Widened | The same of ranking, headlines and the functions that build a `tsvector` or a `tsquery` | 3 |
+| Added | A generated column holds its expression over its row, whatever statement wrote the row | 4 |
+| Added | A statement returns the same rows with a search index as without it, in a transaction that wrote some of them too | 5 |
+| Added | A search index adds no write conflict: keeping one never fails a transaction | 5 |
+| Widened | Index expressions: `USING gin` over a `tsvector` is taken | 5 |
+| Widened | A search index adds no write conflict: building or emptying one never fails a transaction either | 6 |
+| Widened | An index with a `WHERE` on a table with rows: a search index is built there | 6 |
+| Narrowed | Each DDL is atomic: a search index is created in one commit and filled after it, and a dropped one's entries are removed later; no search can tell. A `CREATE INDEX` that fails after its commit drops the index with a second one, and one ended by `close()`, a crash or a degraded engine leaves it, still building | 6 |
+| Narrowed | A write racing a DDL's backfill is a conflict: not during the build of a search index, only at the commit that creates it, and the one that drops it if its build fails | 6 |
 
 ## Stages
 
 | PR | Contents |
 |---|---|
 | 1 | This document |
-| 2 | The analyzer package, the types, functions and `@@`, over a table scan, `translate`, and the pinned PostgreSQL in CI. Mattermost's text search predicates run |
-| 3 | The catalog record, item functions, pending records, the pass, `bc_search` and the plan that uses it for one predicate, for an index created on an empty table |
-| 4 | Building on a table with rows, drops, rebuilds, vacuum in the Python module |
-| 5 | The planner: `OR` of search indexes, the run-time choice for `ORDER BY … LIMIT`, and a benchmark at 10 million posts |
+| 2 | The analyzer package with all 29 configurations, the types, the five functions and `@@`, over a table scan, `translate`, and the pinned PostgreSQL in CI. Mattermost's text search predicates and Django's default search run |
+| 3 | Ranking, headlines, the functions and operators that build a `tsvector` or a `tsquery`, the configuration at run time, a query in `FROM` |
+| 4 | Columns of the two types, and generated columns |
+| 5 | The catalog record, item functions, pending records, the pass, `bc_search` and the plan that uses it for one predicate, for an index created on an empty table |
+| 6 | Building on a table with rows, `CONCURRENTLY`, drops, rebuilds, vacuum in the Python module |
+| 7 | The planner: `OR` of search indexes, the run-time choice for `ORDER BY … LIMIT`, and a benchmark at 10 million posts |
