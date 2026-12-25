@@ -1,7 +1,7 @@
 /* SPDX-License-Identifier: MIT
    Copyright (c) 2026 Gustavo Amigo
 
-   bc_plan.h — the plan API of docs/plan_api_design.md (revision 28). A plan is
+   bc_plan.h — the plan API of docs/plan_api_design.md (revision 29). A plan is
    a function in a restricted subset of C that calls these functions and
    nothing else. Declarations are the document's, verbatim; bc_db, bc_catalog
    and bc_params are opaque here and built by the runtime
@@ -102,6 +102,9 @@ enum bc_sub_kind {
                          param+2: NULL if a row was NULL, else FALSE; param+3: a BOOL, whether it emitted a row */
   BC_SUB_SET = 3,     /* the set of its non-NULL values; param and param+1 as BC_SUB_BOUNDS's +2 and +3 */
 };
+
+/* bc_tarr_any's operators. */
+enum bc_any_op { BC_ANY_EQ = 0, BC_ANY_NE = 1, BC_ANY_LT = 2, BC_ANY_LE = 3, BC_ANY_GT = 4, BC_ANY_GE = 5 };
 
 enum bc_scan_flags {
   BC_SCAN_FORWARD = 0,
@@ -518,11 +521,15 @@ int      bc_jsonb_cmp(bc_ctx *, bc_jsonb a, bc_jsonb b);
                   element, a NULL above every other and equal to a NULL, a
                   prefix first. It is memcmp of the two array sort keys,
                   bc_sort_key_tarr's, so ORDER BY, GROUP BY and = agree.
+   bc_tarr_any    x op ANY (a), x NULL where x_null: 1 where an element e
+                  makes x op e true (enum bc_any_op, bytewise), else -1 for
+                  NULL where an element is NULL, or x is and a has one, else 0.
    A stored array that is no array_out text is BC_E_CORRUPT. */
 bc_tarr  bc_tarr_in(bc_ctx *, bc_view text, uint32_t length);
 bc_view  bc_tarr_text(bc_ctx *, bc_tarr);
 bc_tarr  bc_tarr_build(bc_ctx *, uint32_t n, const bc_view *elements, const bool *nulls);
 int      bc_tarr_cmp(bc_ctx *, bc_tarr a, bc_tarr b);
+int32_t  bc_tarr_any(bc_ctx *, int32_t op, bool x_null, bc_view x, bc_tarr a);
 /* Casts computed per row (docs/planner_design.md, *Plan API calls for runtime
    casts*), each over the same functions the binder folds a constant's cast
    with (sql/text.cppm), so a constant, a parameter and a row's value cast
@@ -743,6 +750,9 @@ bc_view  bc_null_row(bc_ctx *, uint32_t table);     /* a row of the table's layo
    until `sub` runs again, which starts it empty. bc_sub_end releases what
    the run made: its handles, sorters, hash tables and aggregates. */
 void bc_sub_begin(bc_ctx *, uint32_t sub, int32_t kind, int32_t type, uint32_t param);  /* type: a bc_type */
+/* Right after bc_sub_begin: each row is a BC_T_TEXT_ARRAY, and its elements
+   are what is folded, a NULL array as one NULL. `type` is BC_T_BYTES. */
+void bc_sub_elements(bc_ctx *);
 void bc_sub_end(bc_ctx *);
 /* An argument of a subquery's next run: sets parameter i, which the caller
    passed as NULL (another is BC_E_HANDLE), until it is set again. A view of

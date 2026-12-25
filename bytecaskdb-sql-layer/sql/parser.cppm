@@ -380,6 +380,16 @@ auto expr(const PgQuery__Node* n) -> Expr {
       e.args.push_back(operand(a->rexpr));
       return e;
     }
+    // x op ANY (array) and x op ALL (array), as a Func "any" or "all".
+    if (a->kind == PG_QUERY__A__EXPR__KIND__AEXPR_OP_ANY || a->kind == PG_QUERY__A__EXPR__KIND__AEXPR_OP_ALL) {
+      auto all = a->kind == PG_QUERY__A__EXPR__KIND__AEXPR_OP_ALL;
+      Expr e{Expr::Kind::Func, {}, 0, nullptr, nullptr, a->location};
+      e.func = all ? "all" : "any";
+      e.cmp = value_compare(str(a->name[a->n_name - 1]), a->location);
+      e.args.push_back(operand(a->lexpr));
+      e.args.push_back(operand(a->rexpr));
+      return e;
+    }
     if (op != "+" && op != "-" && op != "*" && op != "/") reject("only +, -, *, / and % are supported here", a->location);
     // Unary: PostgreSQL's grammar folds - of a number into the literal, so
     // what is left is + of anything and - of an expression.
@@ -842,10 +852,10 @@ auto predicate(const PgQuery__Node* n, const std::string& clause, std::int32_t p
       if (a->n_name == 1 && str(a->name[0]) == "<>") return negated(std::move(c));  // NOT IN
       return c;
     }
-    case PG_QUERY__A__EXPR__KIND__AEXPR_NULLIF: return standing(expr(n));
-    case PG_QUERY__A__EXPR__KIND__A_EXPR_KIND_UNDEFINED:
+    case PG_QUERY__A__EXPR__KIND__AEXPR_NULLIF:
     case PG_QUERY__A__EXPR__KIND__AEXPR_OP_ANY:
-    case PG_QUERY__A__EXPR__KIND__AEXPR_OP_ALL:
+    case PG_QUERY__A__EXPR__KIND__AEXPR_OP_ALL: return standing(expr(n));
+    case PG_QUERY__A__EXPR__KIND__A_EXPR_KIND_UNDEFINED:
     case PG_QUERY__A__EXPR__KIND__AEXPR_DISTINCT:
     case PG_QUERY__A__EXPR__KIND__AEXPR_NOT_DISTINCT:
     case PG_QUERY__A__EXPR__KIND__AEXPR_SIMILAR:

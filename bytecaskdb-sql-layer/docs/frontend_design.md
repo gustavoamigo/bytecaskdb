@@ -2300,7 +2300,7 @@ row is one PR; P1a alone unblocks jsonb stage 3's `->>` in a `WHERE`.
   layer has no expression indexes. Results agree.
 - `random()` in a filter, `abs($1)` of an untyped parameter, a float in an
   expression, `expr IN (SELECT …)`, `GREATEST`, `LEAST`, `IS DISTINCT
-  FROM`, `= ANY(array)`: refused (above).
+  FROM`: refused (above).
 
 #### Owner's decisions on stage P
 
@@ -3940,7 +3940,7 @@ implemented (`functional_testing_design.md`).
   written and returned as PostgreSQL's array text (`types_design.md`,
   *Arrays*). Refused (0A000): arrays of other types or of more than one
   dimension, dimension decoration, a key part, `MIN` and `MAX` of one, and
-  `||`; `= ANY (array)`, `unnest` and the other array functions are not
+  `||`; `unnest` and the other array functions are not
   built. They follow in stages (`arrays_design.md`).
 - **`TIME WITH TIME ZONE` is partial.** The type, its order, keys,
   `CURRENT_TIME` and the casts of constants are built (`types_design.md`,

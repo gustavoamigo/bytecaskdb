@@ -2375,7 +2375,8 @@ def test_text_array_comparison_order_and_groups_agree_with_postgresql_on_both_ta
     <= > >=, IN, BETWEEN, NULLIF, ORDER BY, GROUP BY, DISTINCT, COUNT(DISTINCT),
     UNION, INTERSECT, EXCEPT and subqueries, of columns, casts, ARRAY[...],
     parameters and literals drawn from a seeded generator, in PostgreSQL 17's
-    array order in a C database (by element, NULL last, a prefix first). Each
+    array order in a C database (by element, NULL last, a prefix first); and,
+    stage 2, ANY and ALL of a parameter's array and of a row's. Each
     result and each SQLSTATE is PostgreSQL 17's, embedded and over the wire."""
     import random
 
@@ -2393,6 +2394,7 @@ def test_text_array_comparison_order_and_groups_agree_with_postgresql_on_both_ta
             c = None if k % 9 == 0 else "{" + ",".join(rng.choice(["a", "b", "ab", "NULL", '""']) for _ in range(k % 4)) + "}"
             sql = "INSERT INTO a1 (k, v, w, c, s) VALUES ($1, $2, $3, $4, $5)"
             assert m.both(sql, [k, v, w, c, rng.choice(["a", "b", "", None])]).error is None, (k, v, w, c)
+        ops = ["=", "<>", "<", "<=", ">", ">="]
         for _ in range(30):
             a, b = array(2), array(2)
             for sql, ps in [
@@ -2404,6 +2406,8 @@ def test_text_array_comparison_order_and_groups_agree_with_postgresql_on_both_ta
                 ("SELECT k, nullif(v, $1) FROM a1 ORDER BY k", [a]),
                 ("SELECT $1::text[] = $2::text[], $1::text[] < $2::text[], $1::text[]::varchar(1)[]", [a, b]),
                 ("SELECT k FROM a1 WHERE v > ARRAY[$1, s] ORDER BY k", ["a"]),
+                *((f"SELECT k FROM a1 WHERE s {op} {all_or_any} ($1) ORDER BY k", [a]) for op in ops for all_or_any in ("ANY", "ALL")),
+                *((f"SELECT k, s {op} ANY (v), $1 {op} ALL (c), s {op} ALL ($2) FROM a1 ORDER BY k", ["b", b]) for op in ops),
             ]:
                 m.both(sql, ps)
         for sql in ["SELECT k, v = w, v <> w, v < w, v <= w, v > w, v >= w FROM a1 ORDER BY k",

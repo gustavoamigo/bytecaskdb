@@ -1325,6 +1325,7 @@ struct bc_ctx {
     std::int32_t kind{BC_SUB_VALUE};
     PhysType type{PhysType::I64};
     std::uint32_t param{0};
+    bool elements{false};          // bc_sub_elements: `type` is an emitted array's
     RowLayout layout;
     std::int64_t rows{0};
     bool saw_null{false};
@@ -5016,6 +5017,26 @@ void with_tarr_key(bc_ctx* cx, BytesView array, Use&& use) {
   if (put_tarr_key(cx, array, key)) use(std::move(key));
 }
 
+// An array's elements, their strings charged while `use` reads them.
+template <typename Use>
+void with_tarr_elements(bc_ctx* cx, BytesView array, Use&& use) {
+  const auto held = array_temporaries(array);
+  if (!cx->take(held)) return;
+  struct Release {
+    bc_ctx* cx;
+    std::uint64_t n;
+    ~Release() { cx->release(n); }
+  } release{cx, held};
+  std::vector<std::optional<std::string>> elements;
+  try {
+    elements = bytecask::sql::text_array_elements(text_of(array));
+  } catch (const bytecask::sql::TextError&) {
+    cx->fail(BC_E_CORRUPT, "a stored array is not an array's text");
+    return;
+  }
+  use(std::span<const std::optional<std::string>>{elements});
+}
+
 // Folds the value v of a subquery's row into its bounds, ordered by `key`,
 // v's sort key, which is kept beside the bound it orders.
 void fold_by_key(bc_ctx::Sub& s, Datum v, Bytes key) {
@@ -5301,6 +5322,65 @@ auto sub_less(const Datum& a, const Datum& b) -> bool {
   return a < b;  // int64 or bool, one alternative
 }
 
+// One value of a subquery's rows, folded as its kind says.
+void fold_sub_value(bc_ctx* cx, Datum v) {
+  auto& s = *cx->sub;
+  ++s.rows;
+  auto null = std::holds_alternative<std::monostate>(v);
+  switch (s.kind) {
+    case BC_SUB_VALUE:
+      if (s.rows > 1) {
+        cx->fail(BC_E_CARDINALITY, "more than one row returned by a subquery used as an expression");
+        return;
+      }
+      s.value = std::move(v);
+      return;
+    case BC_SUB_EXISTS: return;
+    case BC_SUB_BOUNDS:
+      if (null) {
+        s.saw_null = true;
+        return;
+      }
+      if (!s.lo || sub_less(v, *s.lo)) s.lo = v;
+      if (!s.hi || sub_less(*s.hi, v)) s.hi = std::move(v);
+      return;
+    case BC_SUB_SET: {
+      if (null) {
+        s.saw_null = true;
+        return;
+      }
+      auto& set = cx->sub_sets[s.id];
+      auto k = sub_key(v);
+      auto bytes = k.size() + kHashEntryBytes;
+      if (set.values.contains(k) || !cx->take(bytes)) return;
+      set.values.insert(std::move(k));
+      set.held += bytes;
+      return;
+    }
+    default: cx->fail(BC_L_PLAN, "unknown subquery kind");
+  }
+}
+
+// A subquery's row of an array, its elements folded as rows of their own; a
+// NULL array is one NULL (bc_sub_elements).
+void fold_sub_elements(bc_ctx* cx, const bytecask::sql::ColumnRead& r) {
+  if (r.state != bytecask::sql::ColumnState::Value) {
+    fold_sub_value(cx, Datum{});
+    return;
+  }
+  with_tarr_elements(cx, r.bytes, [&](std::span<const std::optional<std::string>> elements) {
+    for (const auto& e : elements) {
+      if (!cx->ok()) return;
+      if (!e) {
+        fold_sub_value(cx, Datum{});
+        continue;
+      }
+      auto b = std::as_bytes(std::span{e->data(), e->size()});
+      fold_sub_value(cx, Datum{Bytes(b.begin(), b.end())});
+    }
+  });
+}
+
 // The row a subquery emitted, folded as its kind says.
 void end_sub_row(bc_ctx* cx) {
   auto& s = *cx->sub;
@@ -5323,6 +5403,10 @@ void end_sub_row(bc_ctx* cx) {
   Datum v;
   if (r.state == bytecask::sql::ColumnState::Malformed) {
     cx->fail(BC_E_CORRUPT, "a subquery's row does not parse");
+    return;
+  }
+  if (s.elements) {
+    fold_sub_elements(cx, r);
     return;
   }
   if (r.state == bytecask::sql::ColumnState::Value) {
@@ -5361,40 +5445,7 @@ void end_sub_row(bc_ctx* cx) {
       }
     }
   }
-  ++s.rows;
-  auto null = std::holds_alternative<std::monostate>(v);
-  switch (s.kind) {
-    case BC_SUB_VALUE:
-      if (s.rows > 1) {
-        cx->fail(BC_E_CARDINALITY, "more than one row returned by a subquery used as an expression");
-        return;
-      }
-      s.value = std::move(v);
-      return;
-    case BC_SUB_EXISTS: return;
-    case BC_SUB_BOUNDS:
-      if (null) {
-        s.saw_null = true;
-        return;
-      }
-      if (!s.lo || sub_less(v, *s.lo)) s.lo = v;
-      if (!s.hi || sub_less(*s.hi, v)) s.hi = std::move(v);
-      return;
-    case BC_SUB_SET: {
-      if (null) {
-        s.saw_null = true;
-        return;
-      }
-      auto& set = cx->sub_sets[s.id];
-      auto k = sub_key(v);
-      auto bytes = k.size() + kHashEntryBytes;
-      if (set.values.contains(k) || !cx->take(bytes)) return;
-      set.values.insert(std::move(k));
-      set.held += bytes;
-      return;
-    }
-    default: cx->fail(BC_L_PLAN, "unknown subquery kind");
-  }
+  fold_sub_value(cx, std::move(v));
 }
 
 // How many parameters a kind sets.
@@ -5498,6 +5549,21 @@ void bc_sub_begin(bc_ctx* cx, uint32_t sub, int32_t kind, int32_t type, uint32_t
   }
   cx->sub.emplace(std::move(s));
   if (kind == BC_SUB_SET) cx->sub_sets[sub];  // run, so bc_sub_has_* knows it
+  BC_GUARD_END(cx)
+}
+
+void bc_sub_elements(bc_ctx* cx) {
+  BC_GUARD_BEGIN
+  if (!cx->ok()) return;
+  if (!cx->sub || cx->emit || cx->sub->rows != 0 || cx->sub->type != PhysType::Bytes ||
+      (cx->sub->kind != BC_SUB_SET && cx->sub->kind != BC_SUB_BOUNDS)) {
+    cx->fail(BC_E_HANDLE, "bc_sub_elements: no BC_SUB_SET or BC_SUB_BOUNDS subquery of BC_T_BYTES just begun");
+    return;
+  }
+  cx->sub->elements = true;
+  cx->sub->type = PhysType::TextArray;
+  std::array<PhysType, 1> types{PhysType::TextArray};
+  cx->sub->layout = bytecask::sql::make_result_layout(types);
   BC_GUARD_END(cx)
 }
 
@@ -6794,6 +6860,47 @@ int bc_tarr_cmp(bc_ctx* cx, bc_tarr a, bc_tarr b) {
   return out;
   BC_GUARD_END(cx)
   return 0;
+}
+
+int32_t bc_tarr_any(bc_ctx* cx, int32_t op, bool x_null, bc_view x, bc_tarr a) {
+  BC_GUARD_BEGIN
+  if (!cx->ok()) return -1;
+  if (op < BC_ANY_EQ || op > BC_ANY_GE) {
+    cx->fail(BC_E_HANDLE, "bc_tarr_any: an unknown operator");
+    return -1;
+  }
+  auto array = cx->resolve_tarr(a);
+  if (!array) return -1;
+  std::string_view value;
+  if (!x_null) {
+    auto b = cx->resolve(x);
+    if (!b) return -1;
+    value = text_of(*b);
+  }
+  auto holds = [op](std::strong_ordering o) {
+    switch (op) {
+      case BC_ANY_EQ: return std::is_eq(o);
+      case BC_ANY_NE: return std::is_neq(o);
+      case BC_ANY_LT: return std::is_lt(o);
+      case BC_ANY_LE: return std::is_lteq(o);
+      case BC_ANY_GT: return std::is_gt(o);
+      default: return std::is_gteq(o);
+    }
+  };
+  std::int32_t out = 0;
+  with_tarr_elements(cx, *array, [&](std::span<const std::optional<std::string>> elements) {
+    for (const auto& e : elements) {
+      if (!e || x_null) {
+        out = -1;
+      } else if (holds(value <=> std::string_view{*e})) {  // char_traits<char>: as unsigned bytes
+        out = 1;
+        return;
+      }
+    }
+  });
+  return out;
+  BC_GUARD_END(cx)
+  return -1;
 }
 
 bc_view bc_tarr_text(bc_ctx* cx, bc_tarr a) {

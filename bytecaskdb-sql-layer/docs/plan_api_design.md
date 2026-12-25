@@ -1,6 +1,8 @@
 # Plan API: a physical algebra for generated plans
 
-Status: **built**, revision 28 (revision 28 with text arrays, `bc_tarr` and
+Status: **built**, revision 29 (revision 29 with
+`bc_tarr_any` and `bc_sub_elements`, `ANY` and `ALL` of an array (*Text
+arrays in the plan API* below); revision 28 with text arrays, `bc_tarr` and
 its calls (*Text arrays in the plan API* below); revision 27 with partial indexes: the
 membership masks of `bc_insert`, `bc_insert_on_conflict`,
 `bc_insert_or_existing` and `bc_update` (*Partial indexes* below);
@@ -809,6 +811,8 @@ bc_tarr bc_tarr_in(bc_ctx *, bc_view text, uint32_t length);
 bc_view bc_tarr_text(bc_ctx *, bc_tarr);
 bc_tarr bc_tarr_build(bc_ctx *, uint32_t n, const bc_view *elements, const bool *nulls);
 int     bc_tarr_cmp(bc_ctx *, bc_tarr a, bc_tarr b);
+int32_t bc_tarr_any(bc_ctx *, int32_t op, bool x_null, bc_view x, bc_tarr a);
+void    bc_sub_elements(bc_ctx *);
 void    bc_sort_key_tarr(bc_ctx *, bc_sort_key, bc_tarr, uint32_t dir, uint32_t nulls);
 void    bc_row_set_tarr(bc_ctx *, bc_row, uint32_t col, bc_tarr);
 void    bc_emit_tarr(bc_ctx *, bc_tarr);
@@ -823,6 +827,8 @@ bool    bc_sub_has_tarr(bc_ctx *, uint32_t sub, bc_tarr);
 | `bc_tarr_text` | Its text. |
 | `bc_tarr_build` | `ARRAY[…]`: n elements, `nulls[i]` a NULL one. |
 | `bc_tarr_cmp` | -1, 0 or 1, `memcmp` of the two array sort keys, which `bc_sort_key_tarr` writes, so `ORDER BY`, `GROUP BY` and `=` agree. A stored value that is no `array_out` text is `BC_E_CORRUPT`. |
+| `bc_tarr_any` | `x op ANY (a)`, `op` a `bc_any_op`, `x` NULL where `x_null`: 1 where an element makes it true, else -1 (NULL) where an element is NULL, or `x` is and `a` is not empty, else 0. Elements compare bytewise. |
+| `bc_sub_elements` | Right after `bc_sub_begin` of a `BC_SUB_SET` or `BC_SUB_BOUNDS` of `BC_T_BYTES`: each row emitted is an array, and its elements are what is folded, a NULL array as one NULL. Anywhere else it is `BC_E_HANDLE`. |
 | `bc_row_set_tarr` | A row's array column; an element past a `varchar(n)[]`'s n is `BC_C_RANGE`. |
 | `bc_sub_arg_tarr`, `bc_sub_has_tarr` | A correlated subquery's argument, and membership of a set of arrays, by sort key. |
 
@@ -1423,6 +1429,7 @@ one run per outer row (`planner_design.md`, *Subqueries*):
 ```c
 enum bc_sub_kind { BC_SUB_VALUE = 0, BC_SUB_EXISTS = 1, BC_SUB_BOUNDS = 2, BC_SUB_SET = 3 };
 void bc_sub_begin(bc_ctx *, uint32_t sub, int32_t kind, int32_t type, uint32_t param);  /* type: a bc_type */
+void bc_sub_elements(bc_ctx *);  /* text arrays, above */
 void bc_sub_end(bc_ctx *);
 bool bc_sub_has_i64(bc_ctx *, uint32_t sub, int64_t);
 bool bc_sub_has_f64(bc_ctx *, uint32_t sub, double);

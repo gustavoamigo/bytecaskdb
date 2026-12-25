@@ -459,6 +459,24 @@ TEST_CASE("codegen: a subquery is a function of its own, run first into its para
   CHECK(has(all, "bc_sub_begin(cx, 0, BC_SUB_BOUNDS, BC_T_I64, 0);"));
 }
 
+TEST_CASE("codegen: ANY of an array the same for every row is read once, before the rows", "[sql][codegen][array]") {
+  sql_test::Fixture f;
+  f.ddl(CreateTableDdl{{kPublicSchema, "w"}, {sql_test::Fixture::col("k", PhysType::I64, false), {"s", bytecask::sql::SqlType{bytecask::sql::SqlKind::Text}, true, {}, {}}}, {"k"}});
+  auto has = [](const GeneratedPlan& p, std::string_view s) { return p.source.find(s) != std::string::npos; };
+  auto any = generate(f.cat(), "SELECT k FROM w WHERE s = ANY($1)");
+  CHECK(has(any, "bc_sub_begin(cx, 0, BC_SUB_SET, BC_T_BYTES, 1);\n  bc_sub_elements(cx);\n  sub0(cx);\n  bc_sub_end(cx);"));
+  CHECK(has(any, "bc_sub_has_bytes(cx, 0, "));
+  CHECK_FALSE(has(any, "bc_tarr_any"));
+  auto all = generate(f.cat(), "SELECT k FROM w WHERE s >= ALL(ARRAY['a', $1])");
+  CHECK(has(all, "bc_sub_begin(cx, 0, BC_SUB_BOUNDS, BC_T_BYTES, "));
+  CHECK(has(all, "bc_sub_elements(cx);"));
+  // Of an array read from the row, or as a value: a call per row.
+  auto row = generate(f.cat(), "SELECT k FROM w WHERE s = ANY(ARRAY['a', s])");
+  CHECK(has(row, "bc_tarr_any(cx, BC_ANY_EQ, "));
+  CHECK_FALSE(has(row, "bc_sub_begin"));
+  CHECK(has(generate(f.cat(), "SELECT s <> ALL($1) FROM w"), "bc_tarr_any(cx, BC_ANY_EQ, "));
+}
+
 TEST_CASE("codegen: a correlated subquery runs at its conjunct, for the row in hand", "[sql][codegen]") {
   sql_test::Fixture f;
   f.ddl(CreateTableDdl{{kPublicSchema, "u"}, {sql_test::Fixture::col("k", PhysType::I64, false), sql_test::Fixture::col("v", PhysType::I64, true)},
