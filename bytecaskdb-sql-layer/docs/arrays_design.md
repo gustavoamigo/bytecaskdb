@@ -1,7 +1,7 @@
 # Queries over text arrays
 
 Status: **approved by the owner on 2026-12-25, as recommended under
-*Decisions for the owner*; stage 1 built** (plan API revision 28). It
+*Decisions for the owner*; stages 1 to 4 built** (plan API revision 31). It
 follows #945 (Mattermost plan phase 2f), which stores and returns
 `text[]` and `varchar(n)[]` columns and refuses everything else an array
 does (`types_design.md`, *Arrays*). This document covers what comes next:
@@ -21,8 +21,8 @@ from the elements; the same encoding is a stored key part, so an array can
 be a primary key, `UNIQUE` or index column. `x = ANY(arr)` and `x <> ALL(arr)`
 over a row-independent array (a parameter, a constant) fill the runtime set
 that `IN (SELECT …)` already uses, so each row costs one set lookup;
-over a column, a loop over its elements. `unnest` of a row-independent
-array is a derived relation, which the layer already reads; `unnest` of a
+over a column, each row's elements are read. `unnest` of a row-independent
+array is a system relation the statement fills before it reads it; `unnest` of a
 column (a lateral function scan) waits for the leaf jsonb's set-returning
 functions need. GIN indexes are not built.
 
@@ -60,9 +60,12 @@ anything else is 42883 `operator does not exist: text[] = integer`.
 NULL when none is and `x` or some element is NULL, false otherwise and for
 `'{}'`; a NULL array gives NULL. `x op ALL (arr)` is `NOT (x op' ANY arr)`
 with `op'` the negation of `op`, and true for `'{}'`. An untyped literal
-or parameter on the right is typed as an array of `x`'s type, so
-`id = ANY($1)` with `id varchar(26)` takes `$1` as `varchar[]` (OID 1015).
-`x = ANY(arr)` with `x` not text is 42883, as in PG.
+or parameter on the right is `text[]` for an `x` of `text` or
+`varchar(n)`, so `id = ANY($1)` with `id varchar(26)` takes `$1` as
+`text[]` (OID 1009); beside an `x` of any other type it is an array of that
+type, 0A000 until such arrays exist. `x = ANY(arr)` with `x` not a string
+is 42883, and something other than an array on the right 42809, as in PG.
+`CHAR(n)` beside a `varchar[]`, which PG compares as `bpchar`, is 0A000.
 
 **Constructors and casts.** `ARRAY[e, …]` of text, varchar, unknown
 literals and parameters is an array of its first typed element's type, so
@@ -94,8 +97,30 @@ element. An `ARRAY` of elements of another type is 0A000.
 | `array_to_string(a, sep [, null_text])` | elements joined; NULL elements skipped without `null_text` |
 | `string_to_array(s, sep [, null_text])` | PG's splitting, including `sep` NULL (one element per character) and `''` (one element) |
 
-Slices (`a[1:2]`), `array_dims`, `array_lower`, `array_upper` and
-multi-dimension forms are refused (0A000) until other dimensions are.
+Their arguments resolve as PG's do. An untyped literal or `$n` beside an
+array is an array for `||`, `@>`, `<@` and `&&` (so `a || 'x'` is 22P02),
+and an element where the function takes one. `@>`, `<@` and `&&` take two
+arrays of one type: `text[]` with `varchar[]` is 42883. `||`,
+`array_append`, `array_prepend`, `array_cat`, `array_position`,
+`array_remove` and `array_replace` mix the two, their result's elements
+the first typed argument's. An element of a `varchar(n)[]` is a
+`varchar(n)`. A subscript of another number type is cast to `integer`.
+
+Two limits to know. The type a client declares for `$n` is not used
+(`server_design.md`), so `a || $1` is always two arrays: with `$1` declared
+`text`, `x` is 22P02 and `{x}` appends `x`, where PostgreSQL appends the
+text itself; write `a || $1::text` or `array_append(a, $1)`. And reading
+an array's elements charges each of them to the statement's budget, so
+with the default 64 MB a function of an array of more than about 500,000
+elements is 54000, though one that long can be stored.
+
+Slices (`a[1:2]`), a second subscript, `array_position` with a start, a
+subscript of a jsonb, and a `CHAR(n)` or `NAME` element beside a
+`varchar[]` or before a `text[]` are 0A000. `array_dims`, `array_ndims`,
+`array_lower`, `array_upper`, `array_positions` and `trim_array` are not
+built. An array function is not folded, so it is no `DEFAULT` and no value
+of an `INSERT … VALUES`; an `UPDATE`'s `SET` and an `INSERT … SELECT` take
+one.
 
 **`unnest(arr)`** gives one row per element, NULL elements included, none
 for `'{}'` or NULL; `WITH ORDINALITY` adds the position. Built here: in
@@ -168,23 +193,52 @@ index holding an array. *Decisions for the owner*, Q2.
   lists, joins on an array** build the sort key where text builds its
   bytes (`bc_sort_key_tarr`, `bc_tarr_cmp`), and `uncompared` stops
   listing `TextArray`.
-- **`x = ANY(arr)` and `x <> ALL(arr)`, row-independent `arr`.** The binder
-  writes them as the subquery *Set* predicate (`planner_design.md`,
-  *Subqueries*): `x InSet S`, with S's two flags (an element was NULL; the
-  array was non-empty). The set is filled once, before the plan runs, from
-  the array's elements instead of a subquery's rows (`bc_set_fill_tarr`).
-  So each row costs one hash lookup however long the array is. It is a
+- **`x op ANY(arr)` and `x op ALL(arr)`, a conjunct over a column `x` of
+  `text` or `varchar(n)`, row-independent `arr`.** The binder writes them
+  as `x op ANY (SELECT arr)`, a subquery whose rows are arrays and whose
+  elements are what is folded (`logical::Subquery::elements`,
+  `bc_sub_elements`): `=` tests the *Set*, any other operator the *Bounds*
+  (`planner_design.md`, *Subqueries*), with the two flags (an element was
+  NULL; the array was non-empty). A NULL array folds as one NULL, which
+  makes the result NULL. It runs once, before the plan's rows, so each row
+  costs one set lookup, or one comparison, however long the array is. It is a
   filter, not a key lookup; using it to probe a key per element is #659's
   work for `IN (SELECT …)` and serves both once built.
-- **Other `op ANY`/`ALL`, or `arr` read from the row.** A loop over the
-  elements in the generated C (`bc_tarr_len`, `bc_tarr_elem`), with the
-  three-valued rule above.
-- **`unnest` of a row-independent array** is a derived relation
-  (`planner_design.md`, *Derived relations*) whose plan is a loop over the
-  elements: a leaf `ArrayRows(arr, ordinality)` in place of a view's
-  `GroupEmit`. It is read as the plan's first loop, so it joins tables by
-  key lookup or hash (`SELECT t.* FROM unnest($1::text[]) u(id) JOIN t
-  USING (id)` reads each `id` by its primary key).
+- **Any other `ANY` or `ALL`** (`arr` read from the row, `x` an expression,
+  in a select list, inside a subquery): one call per row, `bc_tarr_any`,
+  which reads the elements and gives the three-valued result above.
+- **The operators and functions** are one logical expression,
+  `ArrayFn`, with the function in `logical::Expr::Array`, and one call per
+  row each. A call parses each array's text, and `@>`, `<@` and `&&` sort
+  the searched side, on every row, a parameter's array too. The binder reduces the forms: `a <@ b` is `b @> a`, and
+  `array_append`, `array_prepend`, `array_cat` and every `||` are the
+  concatenation of two arrays, an element beside one an `ARRAY[e]`.
+  `@>`, `<@` and `||` are an array's where an operand is written as an array
+  (`written_array`: a column, a cast, `ARRAY[…]`, a function giving one, a
+  scalar subquery of any of them)
+  and none is a jsonb. A function of parameters and constants alone is
+  row-independent, so `x = ANY(string_to_array($1, ','))` fills the set
+  once and `unnest(string_to_array($1, ','))` works.
+- **`unnest` of a row-independent array** is a system relation
+  (`catalog_design.md`, *System relations*) that no name finds: columns
+  `unnest`, `ordinality` where it is asked for, and a hidden row id, the
+  element's position. Each `unnest` of a statement takes one of 64
+  (`Table::unnest`), read by an instance whose columns carry the alias's
+  names. Its rows are filled before the plan reads anything, by a subquery
+  `SELECT arr` of kind `Unnest` (`logical::Subquery`, `BC_SUB_UNNEST`),
+  charged to the statement's budget and dropped with the execution. To the
+  planner it is a table of 10 rows, PostgreSQL's estimate for an array it
+  cannot see, so every join, sort, group and subquery takes it with no
+  form of its own: `SELECT t.* FROM unnest($1::text[]) u(id) JOIN t USING
+  (id)` reads each `id` by its primary key when `t` is large. The first
+  draft of this document made it a derived relation, which is read only as
+  a plan's first loop, not NULL-extended, and not sorted or grouped by text
+  (#833, #834).
+- **`SELECT unnest(arr), …` without `FROM`** is rewritten by the parser to
+  `SELECT u, … FROM unnest(arr) u`, `u` a name no statement can write (it holds a NUL byte). The
+  call may be cast. Two calls (PostgreSQL pads the shorter with NULLs), a
+  call inside another expression, beside an aggregate or in a query with a
+  `FROM` are 0A000.
 - **`unnest` of a column, lateral** is an inner loop per outer row, which
   derived relations can't be. jsonb's set-returning functions need the same
   physical leaf (`jsonb_design.md`, *jsonb set-returning functions*), so

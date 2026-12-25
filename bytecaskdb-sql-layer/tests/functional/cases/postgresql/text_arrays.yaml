@@ -323,6 +323,610 @@
   teardown:
     - DROP TABLE r9
 
+- name: a value against ANY and ALL of an array the same for every row
+  features: [pg:text-array]
+  ordered: true
+  setup:
+    - CREATE TABLE r10 (id INTEGER PRIMARY KEY, v VARCHAR(4), s TEXT)
+    - INSERT INTO r10 VALUES (1, 'a', 'x'), (2, 'b', NULL), (3, 'ab', ''), (4, NULL, 'NULL'), (5, 'c', 'z')
+  steps:
+    - sql: SELECT id FROM r10 WHERE v = ANY($1) ORDER BY id
+      params: ['{a,c,abcdef}']
+      expected: [[1], [5]]
+    - sql: SELECT id FROM r10 WHERE v = ANY($1) ORDER BY id
+      params: ['{}']
+      expected: []
+    - sql: SELECT id FROM r10 WHERE v = ANY($1) ORDER BY id
+      params: [null]
+      expected: []
+    - sql: SELECT id FROM r10 WHERE NOT v = ANY($1) ORDER BY id
+      params: ['{a,NULL}']
+      expected: []
+    - sql: SELECT id FROM r10 WHERE v <> ALL($1) ORDER BY id
+      params: ['{a,c}']
+      expected: [[2], [3]]
+    - sql: SELECT id FROM r10 WHERE v <> ALL($1) ORDER BY id
+      params: ['{}']
+      expected: [[1], [2], [3], [4], [5]]
+    - sql: SELECT id FROM r10 WHERE v <> ALL($1) ORDER BY id
+      params: ['{a,NULL}']
+      expected: []
+    - sql: SELECT id FROM r10 WHERE v <> ALL($1) ORDER BY id
+      params: [null]
+      expected: []
+    - sql: SELECT id FROM r10 WHERE s = ANY('{x,NULL,"NULL",""}') ORDER BY id
+      expected: [[1], [3], [4]]
+    - sql: SELECT id FROM r10 WHERE s = ANY($1::text[]) AND v = ANY(ARRAY['a', $2]) ORDER BY id
+      params: ['{x,z}', c]
+      expected: [[1], [5]]
+    - sql: SELECT id FROM r10 WHERE v < ANY('{b,ab}') ORDER BY id
+      expected: [[1], [3]]
+    - sql: SELECT id FROM r10 WHERE v >= ALL('{b,ab}') ORDER BY id
+      expected: [[2], [5]]
+    - sql: SELECT id FROM r10 WHERE v <> ANY('{b,b}') ORDER BY id
+      expected: [[1], [3], [5]]
+    - sql: SELECT id FROM r10 WHERE v = ALL('{b,b}') ORDER BY id
+      expected: [[2]]
+    - sql: SELECT id FROM r10 WHERE v > ANY('{}') OR v <= ALL('{}') ORDER BY id
+      expected: [[1], [2], [3], [4], [5]]
+    - sql: SELECT id FROM r10 WHERE id > 1 AND (v = ANY('{a,b}') OR s = ANY('{z}')) ORDER BY id
+      expected: [[2], [5]]
+    - sql: SELECT id FROM r10 WHERE (v = ANY('{a}')) IS NULL ORDER BY id
+      expected: [[4]]
+    - sql: SELECT count(*) FROM r10 WHERE id = 3 AND v = ANY('{ab}')
+      expected: [[1]]
+    - sql: SELECT x.id, y.id FROM r10 x JOIN r10 y ON x.id = y.id AND x.v = ANY('{a,b}') WHERE y.id < 5 ORDER BY 1
+      expected: [[1, 1], [2, 2]]
+    - sql: SELECT x.id, y.id FROM r10 x LEFT JOIN r10 y ON x.id = y.id AND y.v = ANY('{a,b}') ORDER BY 1
+      expected: [[1, 1], [2, 2], [3, null], [4, null], [5, null]]
+    - sql: SELECT id FROM r10 WHERE id IN (SELECT id FROM r10 WHERE v = ANY('{a,c}')) ORDER BY id
+      expected: [[1], [5]]
+    - sql: SELECT id FROM r10 WHERE id < 3 AND v = ANY('{a}') UNION ALL SELECT id FROM r10 WHERE v = ANY('{c}') ORDER BY 1
+      expected: [[1], [5]]
+    - sql: UPDATE r10 SET s = 'new' WHERE v = ANY($1)
+      params: ['{a,b}']
+      rowcount: 2
+    - sql: DELETE FROM r10 WHERE v = ANY($1) AND s <> ALL('{new}')
+      params: ['{a,c}']
+      rowcount: 1
+    - sql: SELECT id, s FROM r10 ORDER BY id
+      expected: [[1, new], [2, new], [3, ""], [4, "NULL"]]
+    - sql: SELECT id FROM r10 WHERE v = ANY('ab')
+      error: "22P02"
+    - sql: SELECT id FROM r10 WHERE v = ANY(s)
+      error: "42809"
+    - sql: SELECT id FROM r10 WHERE v = ANY(1)
+      error: "42809"
+    - sql: SELECT id FROM r10 WHERE id = ANY('{a}'::text[])
+      error: "42883"
+  teardown:
+    - DROP TABLE r10
+
+- name: a value against ANY and ALL of a row's array
+  features: [pg:text-array]
+  ordered: true
+  setup:
+    - CREATE TABLE r11 (id INTEGER PRIMARY KEY, s TEXT, c CHAR(3), n NAME, a TEXT[], w VARCHAR(3)[])
+    - >-
+      INSERT INTO r11 VALUES (1, 'a', 'a', 'a', '{a,b}', '{b}'), (2, 'b', 'b', 'b', '{a,NULL}', '{}'),
+      (3, NULL, NULL, NULL, '{}', NULL), (4, 'NULL', 'x', 'x', '{NULL,"NULL"}', '{x}'), (5, 'z', 'z', 'z', NULL, '{y,z}'),
+      (6, NULL, 'q', 'q', '{q}', '{NULL}')
+  steps:
+    - sql: SELECT id FROM r11 WHERE s = ANY(a) ORDER BY id
+      expected: [[1], [4]]
+    - sql: SELECT id FROM r11 WHERE $1 = ANY(a) ORDER BY id
+      params: [a]
+      expected: [[1], [2]]
+    - sql: SELECT id FROM r11 WHERE 'z' = ANY(w) ORDER BY id
+      expected: [[5]]
+    - sql: SELECT id FROM r11 WHERE 'a' <> ALL(a) ORDER BY id
+      expected: [[3], [6]]
+    - sql: SELECT id, s = ANY(a), s <> ALL(a), s = ANY(w), s = ALL(a), s <> ANY(a) FROM r11 ORDER BY id
+      expected:
+        - [1, t, f, f, f, t]
+        - [2, null, null, f, f, t]
+        - [3, f, t, null, t, f]
+        - [4, t, f, f, null, null]
+        - [5, null, null, t, null, null]
+        - [6, null, null, null, null, null]
+    - sql: SELECT id, s < ANY(a), s <= ANY(a), s > ANY(a), s >= ANY(a), s < ALL(a), s <= ALL(a), s > ALL(a), s >= ALL(a) FROM r11 ORDER BY id
+      expected:
+        - [1, t, t, f, t, f, t, f, f]
+        - [2, null, null, t, t, f, f, null, null]
+        - [3, f, f, f, f, t, t, t, t]
+        - [4, null, t, null, t, f, null, f, null]
+        - [5, null, null, null, null, null, null, null, null]
+        - [6, null, null, null, null, null, null, null, null]
+    - sql: SELECT id, c = ANY(a), n = ANY(a), n = ANY(w), upper(s) = ANY(a), (s || '') = ANY(a) FROM r11 ORDER BY id
+      expected:
+        - [1, t, t, f, f, t]
+        - [2, null, null, f, null, null]
+        - [3, f, f, null, f, f]
+        - [4, null, null, t, t, t]
+        - [5, null, null, t, null, null]
+        - [6, t, t, null, null, null]
+    - sql: SELECT id, s = ANY($1), $2 = ANY(a), 'b' = ANY(ARRAY[s, 'c']), NULL = ANY(a), s = ANY(NULL) FROM r11 ORDER BY id
+      params: ['{a,b}', b]
+      expected:
+        - [1, t, t, f, null, null]
+        - [2, t, null, t, null, null]
+        - [3, null, f, null, f, null]
+        - [4, f, null, f, null, null]
+        - [5, f, null, f, null, null]
+        - [6, null, f, null, null, null]
+    - sql: SELECT id, CASE WHEN s = ANY(a) THEN 'in' ELSE 'out' END, coalesce(s = ANY(a), false) FROM r11 ORDER BY id
+      expected:
+        - [1, in, t]
+        - [2, out, f]
+        - [3, out, f]
+        - [4, in, t]
+        - [5, out, f]
+        - [6, out, f]
+    - sql: SELECT s = ANY(a), count(*) FROM r11 GROUP BY s = ANY(a) ORDER BY 1
+      expected: [[f, 1], [t, 2], [null, 3]]
+    - sql: SELECT id FROM r11 ORDER BY s = ANY(a), id
+      expected: [[3], [1], [4], [2], [5], [6]]
+    - sql: SELECT count(*) FROM r11 WHERE NOT ('a' = ANY(a))
+      expected: [[2]]
+    - sql: SELECT x.id, y.id FROM r11 x JOIN r11 y ON x.s = ANY(y.a) ORDER BY 1, 2
+      expected: [[1, 1], [1, 2], [2, 1], [4, 4]]
+    - sql: UPDATE r11 SET n = 'hit' WHERE s = ANY(a)
+      rowcount: 2
+    - sql: SELECT id FROM r11 WHERE n = ANY('{hit}'::text[]) ORDER BY id
+      expected: [[1], [4]]
+    - sql: SELECT 'a' = ANY('{a}'), 'a' = ANY(ARRAY['b', NULL]), 'a' <> ALL('{b}'), NULL = ANY('{}'::text[]), $1 = ANY($2)
+      params: [k, '{j,k}']
+      expected: [[t, null, t, f, t]]
+    - sql: SELECT a = ANY(a) FROM r11
+      error: "42883"
+    - sql: SELECT id = ANY(a) FROM r11
+      error: "42883"
+    - sql: SELECT s = ANY(s) FROM r11
+      error: "42809"
+  teardown:
+    - DROP TABLE r11
+
+- name: ANY and ALL of an array in a CHECK constraint and a view
+  features: [pg:text-array]
+  ordered: true
+  setup:
+    - >-
+      CREATE TABLE r12 (id INTEGER PRIMARY KEY, s TEXT, a TEXT[],
+      CONSTRAINT kinds CHECK (s = ANY (ARRAY['x'::text, 'y'::text, 'z'::text])), CHECK ('no' <> ALL (a)))
+    - CREATE VIEW w12 AS SELECT id, s FROM r12 WHERE s = ANY ('{x,y}'::text[])
+  steps:
+    - sql: INSERT INTO r12 VALUES (1, 'x', '{p}'), (2, 'y', NULL), (3, 'z', '{}'), (4, NULL, '{q,NULL}')
+      rowcount: 4
+    - sql: INSERT INTO r12 VALUES (5, 'w', NULL)
+      error: "23514"
+    - sql: INSERT INTO r12 VALUES (5, 'x', '{yes,no}')
+      error: "23514"
+    - sql: SELECT id, s FROM w12 ORDER BY id
+      expected: [[1, x], [2, y]]
+    - sql: SELECT id FROM w12 WHERE s <> ALL ('{y}')
+      expected: [[1]]
+  teardown:
+    - DROP VIEW w12
+    - DROP TABLE r12
+
+- name: unnest of an array in FROM, its names and WITH ORDINALITY
+  features: [pg:text-array]
+  ordered: true
+  steps:
+    - sql: SELECT * FROM unnest('{b,NULL,a,"",b}'::text[])
+      expected: [[b], [null], [a], [""], [b]]
+    - sql: SELECT u, u.u FROM unnest(ARRAY['b', NULL, 'a']) AS u ORDER BY u DESC
+      expected: [[null, null], [b, b], [a, a]]
+    - sql: SELECT * FROM unnest($1::text[]) WITH ORDINALITY
+      params: ['{b,NULL,a}']
+      expected: [[b, 1], [null, 2], [a, 3]]
+    - sql: SELECT x.id, n FROM unnest($1::varchar[]) WITH ORDINALITY AS x (id, n) WHERE n > 1 ORDER BY n DESC
+      params: ['{b,NULL,a}']
+      expected: [[a, 3], [null, 2]]
+    - sql: SELECT x.*, ordinality + 1 FROM unnest('{b,a}'::varchar(3)[]) WITH ORDINALITY x (id)
+      expected: [[b, 1, 2], [a, 2, 3]]
+    - sql: SELECT unnest.unnest FROM LATERAL unnest('{p}'::text[])
+      expected: [[p]]
+    - sql: SELECT count(*), count(e), min(e), max(e) FROM unnest('{b,NULL,a}'::text[]) e
+      expected: [[3, 2, a, b]]
+    - sql: SELECT count(*) FROM unnest($1::text[]) e
+      params: [null]
+      expected: [[0]]
+    - sql: SELECT * FROM unnest('{}'::text[])
+      expected: []
+    - sql: SELECT * FROM unnest(NULL::text[])
+      expected: []
+    - sql: SELECT e, count(*) FROM unnest('{b,a,b,NULL,NULL}'::text[]) e GROUP BY e HAVING count(*) > 1 ORDER BY e
+      expected: [[b, 2], [null, 2]]
+    - sql: SELECT DISTINCT upper(e) FROM unnest('{b,a,B}'::text[]) e ORDER BY 1 LIMIT 1 OFFSET 1
+      expected: [[B]]
+    - sql: SELECT e FROM unnest('{b,a}'::text[]) e UNION ALL SELECT f FROM unnest('{c}'::text[]) f ORDER BY 1
+      expected: [[a], [b], [c]]
+    - sql: SELECT a, b FROM unnest('{1,2}'::text[]) a, unnest('{x,y}'::text[]) b ORDER BY a, b
+      expected: [[1, x], [1, y], [2, x], [2, y]]
+    - sql: SELECT a.n, a.e, b.e FROM unnest('{p,q,r}'::text[]) WITH ORDINALITY a (e, n) LEFT JOIN unnest('{x,y}'::text[]) WITH ORDINALITY b (e, n) ON a.n = b.n ORDER BY 1
+      expected: [[1, p, x], [2, q, y], [3, r, null]]
+    - sql: SELECT unnest FROM unnest('{a}'::text[]) AS u
+      error: "42703"
+    - sql: SELECT nothing FROM unnest('{a}'::text[]) AS u (e)
+      error: "42703"
+    - sql: SELECT * FROM unnest('{a}'::text[]) AS u (a, b)
+      error: "42P10"
+    - sql: SELECT * FROM unnest('{a}')
+      error: "42725"
+    - sql: SELECT * FROM unnest('a'::text)
+      error: "42883"
+    - sql: SELECT * FROM unnest(1)
+      error: "42883"
+    - sql: SELECT * FROM unnest('{a'::text[])
+      error: "22P02"
+    - sql: SELECT * FROM unnest('{a}'::text[]) e, unnest('{b}'::text[]) e
+      error: "42712"
+
+- name: unnest of a parameter joined with tables
+  features: [pg:text-array]
+  ordered: true
+  setup:
+    - CREATE TABLE r13 (id VARCHAR(10) PRIMARY KEY, name TEXT, qty INTEGER)
+    - INSERT INTO r13 VALUES ('a', 'ann', 1), ('b', 'bob', 2), ('c', NULL, 3), ('e', 'a', 5)
+    - CREATE TABLE r14 (k INTEGER PRIMARY KEY, ref TEXT)
+    - INSERT INTO r14 VALUES (1, 'a'), (2, 'a'), (3, 'c'), (4, NULL)
+  steps:
+    - sql: SELECT t.id, t.name FROM unnest($1::text[]) AS u (id) JOIN r13 t ON t.id = u.id ORDER BY t.id
+      params: ['{c,a,zz,NULL,a}']
+      expected: [[a, ann], [a, ann], [c, null]]
+    - sql: SELECT id, qty, n FROM r13 JOIN unnest($1::text[]) WITH ORDINALITY AS u (id, n) USING (id) ORDER BY n
+      params: ['{c,a,zz,b}']
+      expected: [[c, 3, 1], [a, 1, 2], [b, 2, 4]]
+    - sql: SELECT u.id, t.qty FROM unnest($1::text[]) WITH ORDINALITY u (id, n) LEFT JOIN r13 t ON t.id = u.id ORDER BY u.n
+      params: ['{c,zz,NULL,a}']
+      expected: [[c, 3], [zz, null], [null, null], [a, 1]]
+    - sql: SELECT t.id, u.x FROM unnest('{a,b}'::text[]) u (x) RIGHT JOIN r13 t ON t.id = u.x ORDER BY t.id
+      expected: [[a, a], [b, b], [c, null], [e, null]]
+    - sql: SELECT u.x, t.qty, s.k FROM unnest('{a,c}'::text[]) u (x) JOIN r13 t ON t.id = u.x JOIN r14 s ON s.ref = u.x ORDER BY s.k
+      expected: [[a, 1, 1], [a, 1, 2], [c, 3, 3]]
+    - sql: SELECT id FROM r13 WHERE id IN (SELECT unnest($1::text[])) ORDER BY id
+      params: ['{c,a,zz}']
+      expected: [[a], [c]]
+    - sql: SELECT id FROM r13 WHERE id NOT IN (SELECT x FROM unnest($1::text[]) x WHERE x <> 'a') ORDER BY id
+      params: ['{c,a,zz}']
+      expected: [[a], [b], [e]]
+    - sql: SELECT id FROM r13 t WHERE NOT EXISTS (SELECT 1 FROM unnest($1::text[]) AS u (x) WHERE u.x = t.id) ORDER BY id
+      params: ['{c,a,NULL}']
+      expected: [[b], [e]]
+    - sql: SELECT name, (SELECT count(*) FROM unnest($1::text[])) FROM r13 WHERE id = ANY($1::text[])
+      params: ['{b,x,y}']
+      expected: [[bob, 3]]
+    - sql: SELECT id FROM r13 JOIN unnest('{ann,a}'::text[]) id ON r13.name = id.id ORDER BY r13.id
+      error: "42702"
+    - sql: SELECT r13.id, r13 FROM r13 x, unnest('{t}'::text[]) r13 WHERE x.id = 'a'
+      error: "42703"
+    - sql: SELECT x.id, r13 FROM r13 x, unnest('{t}'::text[]) r13 WHERE x.id = 'a'
+      expected: [[a, t]]
+    - sql: INSERT INTO r13 (id, qty) SELECT id, 9 FROM unnest($1::text[]) AS id ON CONFLICT (id) DO NOTHING
+      params: ['{a,n1,n2}']
+      rowcount: 2
+    - sql: UPDATE r13 SET qty = 8 WHERE id IN (SELECT u.id FROM unnest($1::text[]) u (id))
+      params: ['{a,zz}']
+      rowcount: 1
+    - sql: INSERT INTO r14 (k, ref) SELECT n + 10, e FROM unnest($1::text[]) WITH ORDINALITY u (e, n)
+      params: ['{r,s}']
+      rowcount: 2
+    - sql: DELETE FROM r13 WHERE id IN (SELECT unnest($1::text[]))
+      params: ['{n1,b}']
+      rowcount: 2
+    - sql: SELECT id, qty FROM r13 ORDER BY id
+      expected: [[a, 8], [c, 3], [e, 5], [n2, 9]]
+    - sql: SELECT k, ref FROM r14 WHERE k > 10 ORDER BY k
+      expected: [[11, r], [12, s]]
+    - sql: INSERT INTO r13 (id) SELECT unnest('{a_long_name_of_an_id}'::text[])
+      error: "22001"
+  teardown:
+    - DROP TABLE r13
+    - DROP TABLE r14
+
+- name: unnest in the select list of a query without FROM
+  features: [pg:text-array]
+  ordered: true
+  setup:
+    - CREATE TABLE r15 (id TEXT PRIMARY KEY, n INTEGER)
+  steps:
+    - sql: SELECT unnest($1::text[])
+      params: ['{b,NULL,a}']
+      expected: [[b], [null], [a]]
+    - sql: SELECT unnest('{3,1,2}'::text[])::integer AS n, 'x' ORDER BY n
+      expected: [[1, x], [2, x], [3, x]]
+    - sql: SELECT unnest('{3,1,2}'::text[])::integer WHERE false
+      expected: []
+    - sql: SELECT DISTINCT unnest('{b,a,b}'::text[]) ORDER BY unnest LIMIT 1
+      expected: [[a]]
+    - sql: SELECT unnest('{b}'::text[]) UNION SELECT unnest('{a,b}'::text[]) ORDER BY 1
+      expected: [[a], [b]]
+    - sql: INSERT INTO r15 (id) SELECT unnest($1::text[])
+      params: ['{k1,k2}']
+      rowcount: 2
+    - sql: INSERT INTO r15 (id, n) SELECT unnest($1::text[]), $2 ON CONFLICT DO NOTHING
+      params: ['{k2,k3}', 7]
+      rowcount: 1
+    - sql: SELECT * FROM r15 ORDER BY id
+      expected: [[k1, null], [k2, null], [k3, 7]]
+    - sql: SELECT unnest('{}'::text[])
+      expected: []
+    - sql: SELECT unnest('{a}')
+      error: "42725"
+    - sql: SELECT unnest('a'::text)
+      error: "42883"
+    - sql: SELECT unnest('{a}'::text[]) ORDER BY upper(unnest)
+      error: "42703"
+    - sql: SELECT id FROM r15 WHERE unnest('{a}'::text[]) = id
+      error: "0A000"
+  teardown:
+    - DROP TABLE r15
+
+- name: an element of an array by its subscript
+  features: [pg:text-array]
+  ordered: true
+  setup:
+    - CREATE TABLE r16 (k INTEGER PRIMARY KEY, a TEXT[], v VARCHAR(3)[], i INTEGER, s TEXT, b BIGINT, n NUMERIC(5,2))
+    - INSERT INTO r16 VALUES (1, '{a,NULL,b,a}', '{x,y}', 3, 'b', 2, 1.6), (2, '{}', '{}', 1, 'a', 1, 0), (3, NULL, NULL, NULL, NULL, NULL, NULL), (4, '{"a b",c}', '{b}', 2, 'c', 99999999999, 2.4)
+  steps:
+    - sql: SELECT a[1], a[i], a[0], a[-1], a[9], a[NULL], v[2] FROM r16 ORDER BY k
+      expected:
+        - [a, b, null, null, null, null, y]
+        - [null, null, null, null, null, null, null]
+        - [null, null, null, null, null, null, null]
+        - [a b, c, null, null, null, null, null]
+    - sql: SELECT a['1'], a[1.6], a[n], a[$1] FROM r16 ORDER BY k
+      params: [2]
+      expected:
+        - [a, null, null, null]
+        - [null, null, null, null]
+        - [null, null, null, null]
+        - [a b, c, c, c]
+    - sql: SELECT a[b] FROM r16 WHERE k = 1
+      expected: [[null]]
+    - sql: SELECT a[b] FROM r16 WHERE k = 4
+      error: "22003"
+    - sql: SELECT (ARRAY['p', 'q'])[2], ('{a,b}'::text[])[1], (string_to_array('a-b', '-'))[2]
+      expected: [[q, a, b]]
+    - sql: SELECT k FROM r16 WHERE a[1] = 'a' OR a[2] = s ORDER BY k
+      expected: [[1], [4]]
+    - sql: SELECT a[1], count(*) FROM r16 GROUP BY a[1] ORDER BY a[1]
+      expected: [[a, 1], [a b, 1], [null, 2]]
+    - sql: SELECT k FROM r16 ORDER BY a[1] DESC NULLS LAST, k
+      expected: [[4], [1], [2], [3]]
+    - sql: SELECT coalesce(a[1], 'none'), upper(v[1]), max(k) FROM r16 GROUP BY 1, 2 ORDER BY 1
+      expected: [[a, X, 1], [a b, B, 4], [none, null, 3]]
+    - sql: SELECT a['x'] FROM r16
+      error: "22P02"
+    - sql: SELECT a[s] FROM r16
+      error: "42804"
+    - sql: SELECT s[1] FROM r16
+      error: "42804"
+    - sql: SELECT ('{a}')[1]
+      error: "42804"
+  teardown:
+    - DROP TABLE r16
+
+- name: arrays containing and overlapping another
+  features: [pg:text-array]
+  ordered: true
+  setup:
+    - CREATE TABLE r17 (k INTEGER PRIMARY KEY, a TEXT[], v VARCHAR(3)[], s TEXT)
+    - INSERT INTO r17 VALUES (1, '{a,NULL,b,a}', '{x,y}', 'b'), (2, '{}', '{}', 'a'), (3, NULL, NULL, NULL), (4, '{"a b",c}', '{b}', 'c')
+  steps:
+    - sql: SELECT a @> '{a}', a @> '{}', a @> '{NULL}', a @> a, '{b,a}' <@ a, a <@ '{a,b,c,"a b"}' FROM r17 ORDER BY k
+      expected:
+        - [t, t, f, f, t, f]
+        - [f, t, f, t, f, t]
+        - [null, null, null, null, null, null]
+        - [f, t, f, t, f, t]
+    - sql: SELECT a && '{b,q}', a && '{NULL}', a && '{}', a @> NULL, NULL && a, a && a FROM r17 ORDER BY k
+      expected:
+        - [t, f, f, null, null, t]
+        - [f, f, f, null, null, f]
+        - [null, null, null, null, null, null]
+        - [f, f, f, null, null, t]
+    - sql: SELECT k FROM r17 WHERE a @> ARRAY[s] ORDER BY k
+      expected: [[1], [4]]
+    - sql: SELECT k FROM r17 WHERE a && $1 AND NOT v @> $2 ORDER BY k
+      params: ['{c,b}', '{x}']
+      expected: [[4]]
+    - sql: SELECT l.k, r.k FROM r17 l JOIN r17 r ON l.a && r.a ORDER BY 1, 2
+      expected: [[1, 1], [4, 4]]
+    - sql: SELECT a @> v FROM r17
+      error: "42883"
+    - sql: SELECT a && v FROM r17
+      error: "42883"
+    - sql: SELECT a @> s FROM r17
+      error: "42883"
+    - sql: SELECT s && a FROM r17
+      error: "42883"
+    - sql: SELECT a @> 'q' FROM r17
+      error: "22P02"
+    - sql: SELECT '{a}' && '{a}'
+      error: "42725"
+    - sql: SELECT k && k FROM r17
+      error: "42883"
+  teardown:
+    - DROP TABLE r17
+
+- name: arrays concatenated and appended to
+  features: [pg:text-array]
+  ordered: true
+  setup:
+    - CREATE TABLE r18 (k INTEGER PRIMARY KEY, a TEXT[], v VARCHAR(3)[], s TEXT, c CHAR(3))
+    - INSERT INTO r18 VALUES (1, '{a,NULL}', '{x,y}', 'b', 'q'), (2, '{}', '{}', '', ''), (3, NULL, NULL, NULL, NULL), (4, '{"a b",c}', '{b}', 'N ULL', 'b')
+  steps:
+    - sql: SELECT a || '{q}', a || s, s || a, a || a, a || v, v || a, v || s FROM r18 ORDER BY k
+      expected:
+        - ["{a,NULL,q}", "{a,NULL,b}", "{b,a,NULL}", "{a,NULL,a,NULL}", "{a,NULL,x,y}", "{x,y,a,NULL}", "{x,y,b}"]
+        - ["{q}", "{\"\"}", "{\"\"}", "{}", "{}", "{}", "{\"\"}"]
+        - ["{q}", "{NULL}", "{NULL}", null, null, null, "{NULL}"]
+        - ["{\"a b\",c,q}", "{\"a b\",c,\"N ULL\"}", "{\"N ULL\",\"a b\",c}", "{\"a b\",c,\"a b\",c}", "{\"a b\",c,b}", "{b,\"a b\",c}", "{b,\"N ULL\"}"]
+    - sql: SELECT a || NULL, NULL || a, a || NULL::text, NULL::text[] || s, NULL::text[] || NULL::text[], a || c FROM r18 ORDER BY k
+      expected:
+        - ["{a,NULL}", "{a,NULL}", "{a,NULL,NULL}", "{b}", null, "{a,NULL,q}"]
+        - ["{}", "{}", "{NULL}", "{\"\"}", null, "{\"\"}"]
+        - [null, null, "{NULL}", "{NULL}", null, "{NULL}"]
+        - ["{\"a b\",c}", "{\"a b\",c}", "{\"a b\",c,NULL}", "{\"N ULL\"}", null, "{\"a b\",c,b}"]
+    - sql: SELECT array_append(a, 'q'), array_append(a, NULL), array_append(v, s), array_prepend(s, v), array_cat(a, v), array_cat(a, NULL) FROM r18 ORDER BY k
+      expected:
+        - ["{a,NULL,q}", "{a,NULL,NULL}", "{x,y,b}", "{b,x,y}", "{a,NULL,x,y}", "{a,NULL}"]
+        - ["{q}", "{NULL}", "{\"\"}", "{\"\"}", "{}", "{}"]
+        - ["{q}", "{NULL}", "{NULL}", "{NULL}", null, null]
+        - ["{\"a b\",c,q}", "{\"a b\",c,NULL}", "{b,\"N ULL\"}", "{\"N ULL\",b}", "{\"a b\",c,b}", "{\"a b\",c}"]
+    - sql: SELECT array_append(NULL, 'b'), array_append('{a}', 'b'), array_prepend('a', '{b}'), array_cat('{a}', '{b}'), 'z'::text || ARRAY['p'], '{a}' || '{a}'
+      expected: [["{b}", "{a,b}", "{a,b}", "{a,b}", "{z,p}", "{a}{a}"]]
+    - sql: SELECT 'z' || ARRAY['p']
+      error: "22P02"
+    - sql: SELECT k FROM r18 WHERE a || 'z'::text = $1 ORDER BY k
+      params: ['{z}']
+      expected: [[2], [3]]
+    - sql: SELECT a || s, count(*) FROM r18 GROUP BY a || s ORDER BY 1
+      expected: [["{\"\"}", 1], ["{a,NULL,b}", 1], ["{\"a b\",c,\"N ULL\"}", 1], ["{NULL}", 1]]
+    - sql: SELECT coalesce(a, '{}') || s || a FROM r18 ORDER BY k
+      expected: [["{a,NULL,b,a,NULL}"], ["{\"\"}"], ["{NULL}"], ["{\"a b\",c,\"N ULL\",\"a b\",c}"]]
+    - sql: UPDATE r18 SET a = array_append(a, $1), v = v || s WHERE k < 3
+      params: ['new']
+      rowcount: 2
+    - sql: UPDATE r18 SET v = array_append(v, 'long')
+      error: "22001"
+    - sql: SELECT a, v FROM r18 ORDER BY k
+      expected: [["{a,NULL,new}", "{x,y,b}"], ["{new}", "{\"\"}"], [null, null], ["{\"a b\",c}", "{b}"]]
+    - sql: SELECT a || 'q' FROM r18
+      error: "22P02"
+    - sql: SELECT a || k FROM r18
+      error: "42883"
+    - sql: SELECT array_append(a, k) FROM r18
+      error: "42883"
+    - sql: SELECT array_append(s, 'a') FROM r18
+      error: "42883"
+    - sql: SELECT array_append(a) FROM r18
+      error: "42883"
+  teardown:
+    - DROP TABLE r18
+
+- name: the length, position, removal and replacement of an array's elements
+  features: [pg:text-array]
+  ordered: true
+  setup:
+    - CREATE TABLE r19 (k INTEGER PRIMARY KEY, a TEXT[], v VARCHAR(3)[], s TEXT)
+    - INSERT INTO r19 VALUES (1, '{a,NULL,b,a}', '{x,y}', 'b'), (2, '{}', '{}', 'a'), (3, NULL, NULL, NULL), (4, '{"a b",c}', '{b}', 'c')
+  steps:
+    - sql: SELECT array_length(a, 1), array_length(a, 2), array_length(a, 0), array_length(a, NULL), cardinality(a), array_length(v, 1) FROM r19 ORDER BY k
+      expected:
+        - [4, null, null, null, 4, 2]
+        - [null, null, null, null, 0, null]
+        - [null, null, null, null, null, null]
+        - [2, null, null, null, 2, 1]
+    - sql: SELECT array_position(a, 'a'), array_position(a, NULL), array_position(a, 'zz'), array_position(a, s), array_position(v, $1) FROM r19 ORDER BY k
+      params: ['y']
+      expected:
+        - [1, 2, null, 3, 2]
+        - [null, null, null, null, null]
+        - [null, null, null, null, null]
+        - [null, null, null, 2, null]
+    - sql: SELECT array_remove(a, 'a'), array_remove(a, NULL), array_remove(a, s), array_remove(v, 'x') FROM r19 ORDER BY k
+      expected:
+        - ["{NULL,b}", "{a,b,a}", "{a,NULL,a}", "{y}"]
+        - ["{}", "{}", "{}", "{}"]
+        - [null, null, null, null]
+        - ["{\"a b\",c}", "{\"a b\",c}", "{\"a b\"}", "{b}"]
+    - sql: SELECT array_replace(a, 'a', 'z'), array_replace(a, NULL, 'n'), array_replace(a, 'a', NULL), array_replace(a, s, '') FROM r19 ORDER BY k
+      expected:
+        - ["{z,NULL,b,z}", "{a,n,b,a}", "{NULL,NULL,b,NULL}", "{a,NULL,\"\",a}"]
+        - ["{}", "{}", "{}", "{}"]
+        - [null, null, null, null]
+        - ["{\"a b\",c}", "{\"a b\",c}", "{\"a b\",c}", "{\"a b\",\"\"}"]
+    - sql: SELECT sum(cardinality(a)), max(array_length(a, 1)) FROM r19
+      expected: [[6, 4]]
+    - sql: SELECT k FROM r19 WHERE array_length(a, 1) > 1 AND array_position(a, 'c') IS NULL
+      expected: [[1]]
+    - sql: SELECT array_length(a, 1), count(*) FROM r19 GROUP BY array_length(a, 1) ORDER BY 1 NULLS FIRST
+      expected: [[null, 2], [2, 1], [4, 1]]
+    - sql: UPDATE r19 SET a = array_remove(a, 'a'), s = a[1] WHERE a @> '{a}'
+      rowcount: 1
+    - sql: SELECT a, s FROM r19 WHERE k = 1
+      expected: [["{NULL,b}", a]]
+    - sql: SELECT array_length(s, 1) FROM r19
+      error: "42883"
+    - sql: SELECT array_length(a) FROM r19
+      error: "42883"
+    - sql: SELECT array_length('{a}', 1)
+      error: "42804"
+    - sql: SELECT cardinality('{a}')
+      error: "42804"
+    - sql: SELECT array_remove(a, 1) FROM r19
+      error: "42883"
+  teardown:
+    - DROP TABLE r19
+
+- name: array_to_string and string_to_array
+  features: [pg:text-array]
+  ordered: true
+  setup:
+    - CREATE TABLE r20 (k INTEGER PRIMARY KEY, a TEXT[], s TEXT)
+    - INSERT INTO r20 VALUES (1, '{a,NULL,b}', 'a,b,,c'), (2, '{}', ''), (3, NULL, NULL), (4, '{"a b",c}', 'é,NULL')
+  steps:
+    - sql: SELECT array_to_string(a, ','), array_to_string(a, ',', '*'), array_to_string(a, NULL), array_to_string(a, ',', NULL), array_to_string(a, '') FROM r20 ORDER BY k
+      expected:
+        - ['a,b', 'a,*,b', null, 'a,b', ab]
+        - ["", "", null, "", ""]
+        - [null, null, null, null, null]
+        - ['a b,c', 'a b,c', null, 'a b,c', a bc]
+    - sql: SELECT string_to_array(s, ','), string_to_array(s, ',', ''), string_to_array(s, NULL), string_to_array(s, ''), string_to_array(s, NULL, 'a') FROM r20 ORDER BY k
+      expected:
+        - ["{a,b,\"\",c}", "{a,b,NULL,c}", "{a,\",\",b,\",\",\",\",c}", "{\"a,b,,c\"}", "{NULL,\",\",b,\",\",\",\",c}"]
+        - ["{}", "{}", "{}", "{}", "{}"]
+        - [null, null, null, null, null]
+        - ["{é,\"NULL\"}", "{é,\"NULL\"}", "{é,\",\",N,U,L,L}", "{\"é,NULL\"}", "{é,\",\",N,U,L,L}"]
+    - sql: SELECT string_to_array('aXXbXXX', 'XX'), string_to_array('', NULL), string_to_array('', ''), string_to_array('b', '', 'b'), string_to_array(NULL, ',')
+      expected: [["{a,b,X}", "{}", "{}", "{NULL}", null]]
+    - sql: SELECT k FROM r20 WHERE s = ANY (string_to_array($1, ';')) ORDER BY k
+      params: ['x;a,b,,c;']
+      expected: [[1], [2]]
+    - sql: SELECT x FROM unnest(string_to_array($1, ',')) AS x ORDER BY x
+      params: ['b,a']
+      expected: [[a], [b]]
+    - sql: UPDATE r20 SET a = string_to_array(s, ',') WHERE k = 1
+      rowcount: 1
+    - sql: SELECT array_to_string(a, '-') || '!' FROM r20 ORDER BY k
+      expected: [[a-b--c!], ["!"], [null], [a b-c!]]
+    - sql: SELECT array_to_string(k, ',') FROM r20
+      error: "42883"
+    - sql: SELECT string_to_array(k, ',') FROM r20
+      error: "42883"
+    - sql: SELECT array_to_string('{a}', ',')
+      error: "42804"
+    - sql: SELECT string_to_array('a', 'b', 'c', 'd')
+      error: "42883"
+  teardown:
+    - DROP TABLE r20
+
+- name: array functions in a check and in a view
+  features: [pg:text-array]
+  ordered: true
+  setup:
+    - CREATE TABLE r21 (k INTEGER PRIMARY KEY, a TEXT[] CHECK (cardinality(a) > 0 AND a <@ '{x,y}'))
+    - CREATE VIEW v21 AS SELECT k, a[1] AS f, a || 'v'::text AS g, array_to_string(a, '/') AS h FROM r21
+  steps:
+    - sql: INSERT INTO r21 VALUES (1, '{x}'), (2, '{y,x}'), (3, NULL)
+      rowcount: 3
+    - sql: INSERT INTO r21 VALUES (4, '{}')
+      error: "23514"
+    - sql: INSERT INTO r21 VALUES (4, '{z}')
+      error: "23514"
+    - sql: UPDATE r21 SET a = a || 'z'::text
+      error: "23514"
+    - sql: SELECT * FROM v21 WHERE f IN ('x', 'y') ORDER BY k
+      expected: [[1, x, "{x,v}", x], [2, y, "{y,x,v}", y/x]]
+    - sql: SELECT g[2], h FROM v21 ORDER BY k
+      expected: [[v, x], [x, y/x], [null, null]]
+  teardown:
+    - DROP VIEW v21
+    - DROP TABLE r21
+
 - name: which of text[] and varchar[] an ARRAY, a CASE and a NULLIF are
   features: [pg:text-array]
   ordered: true
@@ -385,6 +989,104 @@
       error: "42804"
   teardown:
     - DROP TABLE r42
+
+- name: a partial index over ANY of an array, as pg_dump writes IN
+  features: [pg:text-array]
+  ordered: true
+  setup:
+    - CREATE TABLE r44 (k INTEGER PRIMARY KEY, a TEXT, b TEXT)
+    - CREATE UNIQUE INDEX r44_b ON r44 (b) WHERE (a = ANY (ARRAY['x'::text, 'y'::text]))
+    - CREATE INDEX r44_n ON r44 (b) WHERE a <> ALL ('{x,z}') OR b IS NULL
+    - INSERT INTO r44 VALUES (1, 'x', 'one'), (2, 'z', 'one'), (3, NULL, 'one'), (4, 'y', 'two')
+  steps:
+    - sql: INSERT INTO r44 VALUES (5, 'y', 'one')
+      error: "23505"
+    - sql: UPDATE r44 SET a = 'y' WHERE k = 2
+      error: "23505"
+    - sql: INSERT INTO r44 VALUES (5, 'w', 'two')
+      rowcount: 1
+    - sql: SELECT k FROM r44 WHERE a = ANY (ARRAY['x'::text, 'y'::text]) AND b >= 'a' ORDER BY k
+      expected: [[1], [4]]
+    - sql: SELECT k FROM r44 WHERE (a <> ALL ('{x,z}') OR b IS NULL) AND b = 'two' ORDER BY k
+      expected: [[4], [5]]
+    - sql: CREATE INDEX r44_s ON r44 (b) WHERE a = ANY (SELECT a FROM r44)
+      error: "0A000"
+  teardown:
+    - DROP TABLE r44
+
+- name: array functions of a NAME, a scalar subquery and beside a jsonb
+  features: [pg:text-array]
+  ordered: true
+  setup:
+    - CREATE TABLE r50 (k INTEGER PRIMARY KEY, a TEXT[], n NAME, s TEXT, j JSONB)
+    - INSERT INTO r50 VALUES (1, '{a,b,nm}', 'nm', 'a.b', '{"a":{"b":[1,2]}}'), (2, '{}', NULL, 'a', '{"a":1}')
+  steps:
+    - sql: SELECT a || n, array_append(a, n), array_position(a, n), array_remove(a, n), array_replace(a, n, 'x') FROM r50 ORDER BY k
+      expected:
+        - ["{a,b,nm,nm}", "{a,b,nm,nm}", 3, "{a,b}", "{a,b,x}"]
+        - ["{NULL}", "{NULL}", null, "{}", "{}"]
+    - sql: SELECT array_to_string(a, n), string_to_array(s, n), string_to_array(n, 'm') FROM r50 ORDER BY k
+      expected: [[anmbnmnm, "{a.b}", "{n,\"\"}"], [null, "{a}", null]]
+    - sql: SELECT cardinality(array_append(a, current_user)) FROM r50 ORDER BY k
+      expected: [[4], [1]]
+    - sql: SELECT (SELECT a FROM r50 WHERE k = 1) @> '{a}', '{a}' <@ (SELECT x.a FROM r50 x WHERE x.k = 1), (SELECT a FROM r50 WHERE k = 2) || 'z'::text, '{q}' || (SELECT a FROM r50 WHERE k = 1)
+      expected: [[t, t, "{z}", "{q,a,b,nm}"]]
+    - sql: |-
+        SELECT j #>> string_to_array(s, '.'), j #> string_to_array($1, '.'), j #>> (array_remove(a, 'nm')), j #> coalesce(a, '{}') FROM r50 ORDER BY k
+      params: ['a.b']
+      expected: [["[1, 2]", "[1, 2]", "[1, 2]", null], [1, null, "{\"a\": 1}", "{\"a\": 1}"]]
+    - sql: |-
+        SELECT j #> (SELECT a FROM r50 WHERE k = 2), j #> CASE WHEN k = 1 THEN a ELSE '{a}' END FROM r50 ORDER BY k
+      expected: [["{\"a\": {\"b\": [1, 2]}}", null], ["{\"a\": 1}", 1]]
+    - sql: SELECT a && j FROM r50
+      error: "42883"
+    - sql: SELECT j && j FROM r50
+      error: "42883"
+    - sql: |-
+        SELECT s #> string_to_array(s, '.') FROM r50
+      error: "42883"
+  teardown:
+    - DROP TABLE r50
+
+- name: array operators of a NULLIF of a literal and an array
+  features: [pg:text-array]
+  ordered: true
+  setup:
+    - CREATE TABLE r52 (k INTEGER PRIMARY KEY, a TEXT[])
+    - INSERT INTO r52 VALUES (1, '{a,b}'), (2, '{q}')
+  steps:
+    - sql: SELECT NULLIF('{q}', a) || a, a || NULLIF('{q}', a), cardinality(NULLIF('{q}', a)), '{q}' <@ NULLIF('{q}', a) FROM r52 ORDER BY k
+      expected: [["{q,a,b}", "{a,b,q}", 1, t], ["{q}", "{q}", null, null]]
+  teardown:
+    - DROP TABLE r52
+
+- name: ORDER BY the name of a subscripted or cast column
+  features: [pg:text-array]
+  ordered: true
+  setup:
+    - CREATE TABLE r51 (k INTEGER PRIMARY KEY, a TEXT[], s TEXT)
+    - INSERT INTO r51 VALUES (1, '{b,z}', '10'), (2, '{a,b}', '9'), (3, '{a,a}', '2'), (4, '{c}', '1'), (5, '{b,a}', '30')
+    - CREATE VIEW v51 AS SELECT * FROM r51
+  steps:
+    - sql: SELECT a[2] FROM r51 ORDER BY a
+      expected: [[a], [a], [b], [z], [null]]
+    - sql: SELECT k, a[2] FROM v51 ORDER BY a DESC, k LIMIT 2
+      expected: [[4, null], [1, z]]
+    - sql: SELECT DISTINCT a[2] FROM r51 ORDER BY a
+      expected: [[a], [b], [z], [null]]
+    - sql: SELECT a[2], count(*) FROM r51 GROUP BY a[2] ORDER BY a
+      expected: [[a, 2], [b, 1], [z, 1], [null, 1]]
+    - sql: SELECT s::integer FROM r51 ORDER BY s
+      expected: [[1], [2], [9], [10], [30]]
+    - sql: SELECT s::integer::text, k FROM r51 ORDER BY s
+      expected: [[1, 4], [10, 1], [2, 3], [30, 5], [9, 2]]
+    - sql: SELECT a[2] FROM r51 ORDER BY r51.a
+      expected: [[a], [b], [a], [z], [null]]
+    - sql: SELECT a[1], a[2] FROM r51 ORDER BY a
+      error: "42702"
+  teardown:
+    - DROP VIEW v51
+    - DROP TABLE r51
 
 - name: NULLIF of a literal and an array is an array
   features: [pg:text-array]

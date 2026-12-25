@@ -192,6 +192,8 @@ auto fold(Expr& e) -> bool {
     case Kind::Cast:
     case Kind::Jsonb:
     case Kind::Array:
+    case Kind::ArrayAny:
+    case Kind::ArrayFn:
     case Kind::GroupKey:
     case Kind::Mod:
     case Kind::Neg:

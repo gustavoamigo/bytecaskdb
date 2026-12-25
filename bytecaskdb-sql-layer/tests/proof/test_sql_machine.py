@@ -2375,7 +2375,10 @@ def test_text_array_comparison_order_and_groups_agree_with_postgresql_on_both_ta
     <= > >=, IN, BETWEEN, NULLIF, ORDER BY, GROUP BY, DISTINCT, COUNT(DISTINCT),
     UNION, INTERSECT, EXCEPT and subqueries, of columns, casts, ARRAY[...],
     parameters and literals drawn from a seeded generator, in PostgreSQL 17's
-    array order in a C database (by element, NULL last, a prefix first). Each
+    array order in a C database (by element, NULL last, a prefix first); and,
+    stage 2, ANY and ALL of a parameter's array and of a row's; and, stage 3,
+    unnest of a parameter, alone and joined with a table; and, stage 4, the
+    array operators and functions of columns and parameters. Each
     result and each SQLSTATE is PostgreSQL 17's, embedded and over the wire."""
     import random
 
@@ -2393,6 +2396,7 @@ def test_text_array_comparison_order_and_groups_agree_with_postgresql_on_both_ta
             c = None if k % 9 == 0 else "{" + ",".join(rng.choice(["a", "b", "ab", "NULL", '""']) for _ in range(k % 4)) + "}"
             sql = "INSERT INTO a1 (k, v, w, c, s) VALUES ($1, $2, $3, $4, $5)"
             assert m.both(sql, [k, v, w, c, rng.choice(["a", "b", "", None])]).error is None, (k, v, w, c)
+        ops = ["=", "<>", "<", "<=", ">", ">="]
         for _ in range(30):
             a, b = array(2), array(2)
             for sql, ps in [
@@ -2404,6 +2408,21 @@ def test_text_array_comparison_order_and_groups_agree_with_postgresql_on_both_ta
                 ("SELECT k, nullif(v, $1) FROM a1 ORDER BY k", [a]),
                 ("SELECT $1::text[] = $2::text[], $1::text[] < $2::text[], $1::text[]::varchar(1)[]", [a, b]),
                 ("SELECT k FROM a1 WHERE v > ARRAY[$1, s] ORDER BY k", ["a"]),
+                *((f"SELECT k FROM a1 WHERE s {op} {all_or_any} ($1) ORDER BY k", [a]) for op in ops for all_or_any in ("ANY", "ALL")),
+                ("SELECT unnest($1::text[])", [a]),
+                ("SELECT e, n FROM unnest($1::text[]) WITH ORDINALITY u (e, n) ORDER BY e DESC, n", [a]),
+                ("SELECT k, n FROM unnest($1::text[]) WITH ORDINALITY u (e, n) JOIN a1 ON s = e ORDER BY k, n", [a]),
+                ("SELECT n, k FROM unnest($1::text[]) WITH ORDINALITY u (e, n) LEFT JOIN a1 ON s = e ORDER BY n, k", [a]),
+                ("SELECT k FROM a1 WHERE s NOT IN (SELECT unnest($1::text[])) ORDER BY k", [a]),
+                ("SELECT x, count(*) FROM unnest($1::text[]) x JOIN unnest($2::text[]) y ON x < y GROUP BY x ORDER BY x", [a, b]),
+                ("SELECT k, v @> $1, v <@ $1, v && $1, $1 || v, v || w, v || s, s || v FROM a1 ORDER BY k", [a]),
+                ("SELECT k FROM a1 WHERE v && $1 AND NOT w @> $2 ORDER BY k", [a, b]),
+                ("SELECT k, v[$1], c[$1], cardinality(v), array_length(v, 1), array_position(v, s) FROM a1 ORDER BY k", [rng.randint(-1, 4)]),
+                ("SELECT k, array_remove(v, $1), array_replace(v, $1, s), array_replace(v, s, $1) FROM a1 ORDER BY k",
+                 [rng.choice(["a", "ab", "", "NULL", None])]),
+                ("SELECT k, array_to_string(v, $1), array_to_string(v, $1, s), string_to_array(array_to_string(v, $1), $1, $2) FROM a1 ORDER BY k",
+                 [rng.choice([",", "", "a", " ", None]), rng.choice(["a", "", None])]),
+                *((f"SELECT k, s {op} ANY (v), $1 {op} ALL (c), s {op} ALL ($2) FROM a1 ORDER BY k", ["b", b]) for op in ops),
             ]:
                 m.both(sql, ps)
         for sql in ["SELECT k, v = w, v <> w, v < w, v <= w, v > w, v >= w FROM a1 ORDER BY k",

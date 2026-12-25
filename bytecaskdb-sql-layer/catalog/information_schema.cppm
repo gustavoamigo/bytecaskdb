@@ -37,6 +37,11 @@ export namespace bytecask::sql {
 [[nodiscard]] auto system_rows(const Catalog& cat, std::uint32_t id, std::string_view database)
     -> std::vector<std::pair<Bytes, Bytes>>;
 
+// The rows of `t`, an unnest_tables() relation, over an array's elements, as
+// (key, row), in key order: one per element, in the array's order.
+[[nodiscard]] auto unnest_rows(const Table& t, std::span<const std::optional<std::string>> elements)
+    -> std::vector<std::pair<Bytes, Bytes>>;
+
 }  // namespace bytecask::sql
 
 namespace bytecask::sql {
@@ -301,6 +306,19 @@ auto relations(const Catalog& cat) -> std::vector<Relation> {
 }
 
 }  // namespace
+
+auto unnest_rows(const Table& t, std::span<const std::optional<std::string>> elements)
+    -> std::vector<std::pair<Bytes, Bytes>> {
+  Rows rows{t};
+  const auto ordinality = t.column("ordinality") != nullptr;
+  std::int64_t position = 0;
+  for (const auto& e : elements) {
+    std::vector<Cell> cells{e ? Cell{*e} : Cell{}};
+    if (ordinality) cells.emplace_back(++position);
+    rows.add(cells);
+  }
+  return rows.take();
+}
 
 auto system_rows(const Catalog& cat, std::uint32_t id, std::string_view database)
     -> std::vector<std::pair<Bytes, Bytes>> {

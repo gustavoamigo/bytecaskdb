@@ -266,6 +266,8 @@ struct Filter {
     case Expr::Kind::Cast:
     case Expr::Kind::Jsonb:
     case Expr::Kind::Array:
+    case Expr::Kind::ArrayAny:
+    case Expr::Kind::ArrayFn:
     case Expr::Kind::GroupKey:
     case Expr::Kind::Mod:
     case Expr::Kind::Neg:
@@ -309,6 +311,8 @@ struct Filter {
     case Expr::Kind::Cast:
     case Expr::Kind::Jsonb:
     case Expr::Kind::Array:
+    case Expr::Kind::ArrayAny:
+    case Expr::Kind::ArrayFn:
     case Expr::Kind::GroupKey:
     case Expr::Kind::Mod:
     case Expr::Kind::Neg:
@@ -624,6 +628,8 @@ template <typename T>
     case Expr::Kind::Cast:
     case Expr::Kind::Jsonb:
     case Expr::Kind::Array:
+    case Expr::Kind::ArrayAny:
+    case Expr::Kind::ArrayFn:
     case Expr::Kind::Mod:
     case Expr::Kind::Neg:
     case Expr::Kind::Abs:
@@ -689,6 +695,7 @@ struct Sub {
   SqlType type{};
   std::uint32_t param{0};
   std::vector<logical::Subquery::Arg> args;
+  bool elements{false};  // folded: each row's text[]'s elements
 };
 
 struct Plan {
@@ -822,7 +829,11 @@ private:
     for (const auto& s : p_.subs) {
       if (!s.plan || !s.plan->subs.empty()) broken("a subquery with no plan, or one of its own");
       auto n = logical::Subquery::params(s.kind);
-      if (std::uint64_t{s.param} + n > p_.param_types.size()) broken("a subquery's parameters past the statement's");
+      if (s.kind == logical::Subquery::Kind::Unnest) {
+        if (!Table::unnest(s.param) || phys_type(s.type) != PhysType::TextArray || !s.args.empty()) {
+          broken("an unnest of other than a row-independent array, or of no unnest relation");
+        }
+      } else if (std::uint64_t{s.param} + n > p_.param_types.size()) broken("a subquery's parameters past the statement's");
       // An argument is a parameter of its own, of its column's type: a
       // conjunct's run sets it from the row in hand.
       for (const auto& a : s.args) {
@@ -1024,6 +1035,13 @@ private:
         break;
       }
       case Expr::Kind::Jsonb: jsonb_value(e); break;
+      case Expr::Kind::ArrayFn: array_function(e); break;
+      case Expr::Kind::ArrayAny:
+        operands(2, 2);
+        if (e.type.kind != SqlKind::Boolean || e.args[0].phys() != PhysType::Bytes || e.args[1].phys() != PhysType::TextArray) {
+          broken("an ANY of other than a text and an array of them");
+        }
+        break;
       case Expr::Kind::Array:
         operands(1, e.args.size());
         if (e.phys() != PhysType::TextArray) broken("an ARRAY of other than an array type");
@@ -1186,6 +1204,30 @@ private:
     if (!ok || e.phys() != result) broken("a jsonb accessor or function of operands codegen does not print");
   }
 
+  // An array function's result and operands, each of the type its call takes.
+  void array_function(const Expr& e) const {
+    using A = Expr::Array;
+    using P = PhysType;
+    auto takes = [&](PhysType result, std::initializer_list<PhysType> operands) {
+      return e.phys() == result && std::ranges::equal(e.args, operands, {}, &Expr::phys);
+    };
+    auto ok = false;
+    switch (e.array) {
+      case A::Contains:
+      case A::Overlaps: ok = takes(P::Bool, {P::TextArray, P::TextArray}); break;
+      case A::Concat: ok = takes(P::TextArray, {P::TextArray, P::TextArray}); break;
+      case A::Element: ok = takes(P::Bytes, {P::TextArray, P::I64}); break;
+      case A::Length: ok = takes(P::I64, {P::TextArray, P::I64}); break;
+      case A::Cardinality: ok = takes(P::I64, {P::TextArray}); break;
+      case A::Position: ok = takes(P::I64, {P::TextArray, P::Bytes}); break;
+      case A::Remove: ok = takes(P::TextArray, {P::TextArray, P::Bytes}); break;
+      case A::Replace: ok = takes(P::TextArray, {P::TextArray, P::Bytes, P::Bytes}); break;
+      case A::Join: ok = takes(P::Bytes, {P::TextArray, P::Bytes, P::Bytes}); break;
+      case A::Split: ok = takes(P::TextArray, {P::Bytes, P::Bytes, P::Bytes}); break;
+    }
+    if (!ok) broken("an array function of operands codegen does not print");
+  }
+
   // IN of a subquery: of a column of its subquery's set's type.
   void in_set(const Expr& e) const {
     auto i = static_cast<std::size_t>(e.constant);
@@ -1292,6 +1334,8 @@ private:
       case Expr::Kind::Cast:
       case Expr::Kind::Jsonb:
       case Expr::Kind::Array:
+      case Expr::Kind::ArrayAny:
+      case Expr::Kind::ArrayFn:
       case Expr::Kind::GroupKey:
       case Expr::Kind::Mod:
       case Expr::Kind::Neg:

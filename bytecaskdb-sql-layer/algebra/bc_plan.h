@@ -1,7 +1,7 @@
 /* SPDX-License-Identifier: MIT
    Copyright (c) 2026 Gustavo Amigo
 
-   bc_plan.h — the plan API of docs/plan_api_design.md (revision 28). A plan is
+   bc_plan.h — the plan API of docs/plan_api_design.md (revision 31). A plan is
    a function in a restricted subset of C that calls these functions and
    nothing else. Declarations are the document's, verbatim; bc_db, bc_catalog
    and bc_params are opaque here and built by the runtime
@@ -101,7 +101,13 @@ enum bc_sub_kind {
   BC_SUB_BOUNDS = 2,  /* param: the largest non-NULL value, param+1 the smallest (NULL for none);
                          param+2: NULL if a row was NULL, else FALSE; param+3: a BOOL, whether it emitted a row */
   BC_SUB_SET = 3,     /* the set of its non-NULL values; param and param+1 as BC_SUB_BOUNDS's +2 and +3 */
+  BC_SUB_UNNEST = 4,  /* param is no parameter but the relation, of the ids kept for unnest, whose rows are the
+                         elements of its one row's array, none for NULL; type is BC_T_TEXT_ARRAY. Until it has
+                         run, reading the relation is BC_E_HANDLE; it runs once an execution */
 };
+
+/* bc_tarr_any's operators. */
+enum bc_any_op { BC_ANY_EQ = 0, BC_ANY_NE = 1, BC_ANY_LT = 2, BC_ANY_LE = 3, BC_ANY_GT = 4, BC_ANY_GE = 5 };
 
 enum bc_scan_flags {
   BC_SCAN_FORWARD = 0,
@@ -518,11 +524,42 @@ int      bc_jsonb_cmp(bc_ctx *, bc_jsonb a, bc_jsonb b);
                   element, a NULL above every other and equal to a NULL, a
                   prefix first. It is memcmp of the two array sort keys,
                   bc_sort_key_tarr's, so ORDER BY, GROUP BY and = agree.
+   bc_tarr_any    x op ANY (a), x NULL where x_null: 1 where an element e
+                  makes x op e true (enum bc_any_op, bytewise), else -1 for
+                  NULL where an element is NULL, or x is and a has one, else 0.
+   bc_tarr_concat   a's elements, then b's.
+   bc_tarr_contains a @> b: each of b's elements is one of a's. A NULL
+                  element is none, so false for a b with one.
+   bc_tarr_overlaps a && b: some element of a, not NULL, is one of b's.
+   bc_tarr_element  a[i], i from 1: false for NULL, past the array's ends or
+                  of a NULL element.
+   bc_tarr_length   how many elements.
+   bc_tarr_position the first position, from 1, of e, or of a NULL where
+                  e_null; 0 for none.
+   bc_tarr_remove, bc_tarr_replace: a without each element equal to e, or
+                  with `to` in its place; a NULL equals a NULL.
+   bc_tarr_join     array_to_string: the elements with `separator` between, a
+                  NULL one as null_text, or skipped where null_null.
+   bc_tarr_split    string_to_array: s cut at each separator, a part equal to
+                  null_text a NULL; into characters where separator_null;
+                  whole for an empty one; no element for an empty s.
+   An operand beside a flag (x_null) is not read where it is true.
    A stored array that is no array_out text is BC_E_CORRUPT. */
 bc_tarr  bc_tarr_in(bc_ctx *, bc_view text, uint32_t length);
 bc_view  bc_tarr_text(bc_ctx *, bc_tarr);
 bc_tarr  bc_tarr_build(bc_ctx *, uint32_t n, const bc_view *elements, const bool *nulls);
 int      bc_tarr_cmp(bc_ctx *, bc_tarr a, bc_tarr b);
+int32_t  bc_tarr_any(bc_ctx *, int32_t op, bool x_null, bc_view x, bc_tarr a);
+bc_tarr  bc_tarr_concat(bc_ctx *, bc_tarr a, bc_tarr b);
+bool     bc_tarr_contains(bc_ctx *, bc_tarr a, bc_tarr b);
+bool     bc_tarr_overlaps(bc_ctx *, bc_tarr a, bc_tarr b);
+bool     bc_tarr_element(bc_ctx *, bc_tarr a, int64_t i, bc_view *out);
+int64_t  bc_tarr_length(bc_ctx *, bc_tarr a);
+int64_t  bc_tarr_position(bc_ctx *, bc_tarr a, bool e_null, bc_view e);
+bc_tarr  bc_tarr_remove(bc_ctx *, bc_tarr a, bool e_null, bc_view e);
+bc_tarr  bc_tarr_replace(bc_ctx *, bc_tarr a, bool e_null, bc_view e, bool to_null, bc_view to);
+bc_view  bc_tarr_join(bc_ctx *, bc_tarr a, bc_view separator, bool null_null, bc_view null_text);
+bc_tarr  bc_tarr_split(bc_ctx *, bc_view s, bool separator_null, bc_view separator, bool null_null, bc_view null_text);
 /* Casts computed per row (docs/planner_design.md, *Plan API calls for runtime
    casts*), each over the same functions the binder folds a constant's cast
    with (sql/text.cppm), so a constant, a parameter and a row's value cast
@@ -743,6 +780,9 @@ bc_view  bc_null_row(bc_ctx *, uint32_t table);     /* a row of the table's layo
    until `sub` runs again, which starts it empty. bc_sub_end releases what
    the run made: its handles, sorters, hash tables and aggregates. */
 void bc_sub_begin(bc_ctx *, uint32_t sub, int32_t kind, int32_t type, uint32_t param);  /* type: a bc_type */
+/* Right after bc_sub_begin: each row is a BC_T_TEXT_ARRAY, and its elements
+   are what is folded, a NULL array as one NULL. `type` is BC_T_BYTES. */
+void bc_sub_elements(bc_ctx *);
 void bc_sub_end(bc_ctx *);
 /* An argument of a subquery's next run: sets parameter i, which the caller
    passed as NULL (another is BC_E_HANDLE), until it is set again. A view of

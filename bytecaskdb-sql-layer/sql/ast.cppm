@@ -10,6 +10,7 @@
 
 module;
 #include <algorithm>
+#include <array>
 #include <cstdint>
 #include <limits>
 #include <memory>
@@ -27,6 +28,11 @@ export import bytecask.sql.sqlstate;
 export import bytecask.sql.names;
 
 export namespace bytecask::sql::ast {
+
+// The functions over arrays, each a Func of its name.
+inline constexpr std::array<std::string_view, 10> kArrayFunctions{
+    "array_append", "array_prepend", "array_cat",   "array_position",  "array_remove",
+    "array_replace", "array_length", "cardinality", "array_to_string", "string_to_array"};
 
 // A relation's, procedure's or type's name as written: its schema, "" when
 // unqualified, and its name, each folded as PostgreSQL folds them. The
@@ -490,12 +496,27 @@ struct FromItem {
   // query resolved (a view's dependencies, docs/catalog_design.md, *Views
   // resolve against what they were created against*).
   bool of_view{false};
+  // unnest(array): the array, whose elements the item's rows are, and
+  // whether WITH ORDINALITY numbers them. `table` is then the item's name,
+  // of no relation, and `alias` empty. Null for any other item.
+  std::shared_ptr<const Expr> unnest;
+  bool ordinality{false};
 
+  // An unnest's column names, as its alias gives them: the elements' its
+  // alias's own where it lists none.
+  [[nodiscard]] auto unnest_columns() const -> std::vector<std::string>;
   // What a column of the item is qualified by.
   [[nodiscard]] auto name() const -> const std::string&;
 };
 
 auto FromItem::name() const -> const std::string& { return alias.empty() ? table.name : alias; }
+
+auto FromItem::unnest_columns() const -> std::vector<std::string> {
+  std::vector<std::string> out{table.name};
+  if (ordinality) out.emplace_back("ordinality");
+  std::copy_n(column_aliases.begin(), std::min(column_aliases.size(), out.size()), out.begin());
+  return out;
+}
 
 struct Select {
   std::vector<Expr> targets;

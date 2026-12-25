@@ -459,6 +459,76 @@ TEST_CASE("codegen: a subquery is a function of its own, run first into its para
   CHECK(has(all, "bc_sub_begin(cx, 0, BC_SUB_BOUNDS, BC_T_I64, 0);"));
 }
 
+TEST_CASE("codegen: ANY of an array the same for every row is read once, before the rows", "[sql][codegen][array]") {
+  sql_test::Fixture f;
+  f.ddl(CreateTableDdl{{kPublicSchema, "w"}, {sql_test::Fixture::col("k", PhysType::I64, false), {"s", bytecask::sql::SqlType{bytecask::sql::SqlKind::Text}, true, {}, {}}}, {"k"}});
+  auto has = [](const GeneratedPlan& p, std::string_view s) { return p.source.find(s) != std::string::npos; };
+  auto any = generate(f.cat(), "SELECT k FROM w WHERE s = ANY($1)");
+  CHECK(has(any, "bc_sub_begin(cx, 0, BC_SUB_SET, BC_T_BYTES, 1);\n  bc_sub_elements(cx);\n  sub0(cx);\n  bc_sub_end(cx);"));
+  CHECK(has(any, "bc_sub_has_bytes(cx, 0, "));
+  CHECK_FALSE(has(any, "bc_tarr_any"));
+  auto all = generate(f.cat(), "SELECT k FROM w WHERE s >= ALL(ARRAY['a', $1])");
+  CHECK(has(all, "bc_sub_begin(cx, 0, BC_SUB_BOUNDS, BC_T_BYTES, "));
+  CHECK(has(all, "bc_sub_elements(cx);"));
+  // Of an array read from the row, or as a value: a call per row.
+  auto row = generate(f.cat(), "SELECT k FROM w WHERE s = ANY(ARRAY['a', s])");
+  CHECK(has(row, "bc_tarr_any(cx, BC_ANY_EQ, "));
+  CHECK_FALSE(has(row, "bc_sub_begin"));
+  CHECK(has(generate(f.cat(), "SELECT s <> ALL($1) FROM w"), "bc_tarr_any(cx, BC_ANY_EQ, "));
+  // Each level is checked once: twice each, 40 of them would not end.
+  std::string nested = "s";
+  for (int i = 0; i < 40; ++i) nested = "(" + nested + " = ANY(ARRAY['a', s]))::text";
+  CHECK(has(generate(f.cat(), "SELECT " + nested + " FROM w"), "bc_tarr_any(cx, BC_ANY_EQ, "));
+}
+
+TEST_CASE("codegen: an array function is a call of its operands, a split parameter read once for ANY", "[sql][codegen][array]") {
+  sql_test::Fixture f;
+  using bytecask::sql::SqlKind;
+  using bytecask::sql::SqlType;
+  f.ddl(CreateTableDdl{{kPublicSchema, "w"},
+                       {sql_test::Fixture::col("k", PhysType::I64, false), {"s", SqlType{SqlKind::Text}, true, {}, {}}, {"a", SqlType{SqlKind::TextArray}, true, {}, {}}},
+                       {"k"}});
+  auto has = [](const GeneratedPlan& p, std::string_view s) { return p.source.find(s) != std::string::npos; };
+  // <@ is @> with its operands swapped.
+  CHECK(has(generate(f.cat(), "SELECT k FROM w WHERE $1 <@ a"), "bc_tarr_contains(cx, bc_col_tarr("));
+  CHECK(has(generate(f.cat(), "SELECT k FROM w WHERE a @> $1"), "bc_tarr_contains(cx, bc_col_tarr("));
+  CHECK(has(generate(f.cat(), "SELECT array_append(a, s) FROM w"), "bc_tarr_concat(cx, "));
+  auto split = generate(f.cat(), "SELECT k FROM w WHERE s = ANY(string_to_array($1, ','))");
+  CHECK(has(split, "bc_sub_elements(cx);"));
+  CHECK(has(split, "bc_sub_has_bytes(cx, 0, "));
+  CHECK_FALSE(has(split, "bc_tarr_any"));
+  // Each level is checked once: twice each, 60 of them would not end.
+  std::string chain = "a";
+  std::string nested = "a";
+  for (int i = 0; i < 60; ++i) {
+    chain += " || 'x'::text";
+    nested = "array_append(" + nested + ", 'x')";
+  }
+  CHECK(has(generate(f.cat(), "SELECT " + chain + ", " + nested + " FROM w"), "bc_tarr_concat(cx, "));
+}
+
+TEST_CASE("codegen: unnest fills its relation before the plan, and joins a table by its key", "[sql][codegen][array]") {
+  sql_test::Fixture f;
+  f.ddl(CreateTableDdl{{kPublicSchema, "w"}, {{"s", bytecask::sql::SqlType{bytecask::sql::SqlKind::Text}, false, {}, {}}, sql_test::Fixture::col("k", PhysType::I64, false)}, {"s"}});
+  auto has = [](const GeneratedPlan& p, std::string_view s) { return p.source.find(s) != std::string::npos; };
+  using bytecask::sql::Table;
+  auto fill = [](std::uint32_t sub, std::uint32_t id) {
+    auto n = std::to_string(sub);
+    return "bc_sub_begin(cx, " + n + ", BC_SUB_UNNEST, BC_T_TEXT_ARRAY, " + std::to_string(id) + ");\n  sub" + n + "(cx);\n  bc_sub_end(cx);";
+  };
+  // A table of many rows is read by key, one lookup an element.
+  auto join = bytecask::sql::generate_plan(
+      bytecask::sql::bound::bind(bytecask::sql::ast::parse("SELECT w.k FROM w JOIN unnest($1::text[]) u (id) ON w.s = u.id"), f.cat()), f.cat(), "",
+      [](const Table&) { return std::optional<std::uint64_t>{100'000}; });
+  CHECK(has(join, fill(0, Table::unnest_id(0, false))));
+  CHECK(has(join, "bc_get("));
+  // One relation for each unnest, a subquery's filled before the subquery runs.
+  auto two = generate(f.cat(), "SELECT k FROM w, unnest($1::text[]) WITH ORDINALITY u WHERE s IN (SELECT unnest($2::text[]))");
+  CHECK(has(two, fill(0, Table::unnest_id(0, true))));
+  CHECK(has(two, fill(1, Table::unnest_id(1, false))));
+  CHECK(two.source.find("BC_SUB_UNNEST") < two.source.find("BC_SUB_SET"));
+}
+
 TEST_CASE("codegen: a correlated subquery runs at its conjunct, for the row in hand", "[sql][codegen]") {
   sql_test::Fixture f;
   f.ddl(CreateTableDdl{{kPublicSchema, "u"}, {sql_test::Fixture::col("k", PhysType::I64, false), sql_test::Fixture::col("v", PhysType::I64, true)},
