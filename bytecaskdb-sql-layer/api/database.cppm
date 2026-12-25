@@ -1627,6 +1627,8 @@ private:
   // passes (22P02 for a label the type does not have).
   static auto enum_param(const Compiled& c, std::size_t i) -> bool;
   static auto enum_position(const Compiled& c, std::size_t i, const Bytes& label) -> std::int64_t;
+  static auto array_param(const Compiled& c, std::size_t i) -> bool;
+  static auto array_text(std::size_t i, const Bytes& text) -> Bytes;
   // What the plan's parameters are bound to: the caller's, a NAME's cut to
   // its 63 bytes, then the statement's constants, with the time's and the
   // session's slots filled from `r`.
@@ -2971,6 +2973,26 @@ auto Database::enum_param(const Compiled& c, std::size_t i) -> bool {
   return i < c.params.size() && c.params[i].type.kind == SqlKind::Enum;
 }
 
+auto Database::array_param(const Compiled& c, std::size_t i) -> bool {
+  return i < c.params.size() && c.params[i].type.kind == SqlKind::TextArray;
+}
+
+// A text array's parameter, any array_in text, as the array_out text the
+// plan reads. Its elements' lengths are the row builder's to check.
+auto Database::array_text(std::size_t i, const Bytes& text) -> Bytes {
+  Value v;
+  try {
+    v = from_text(std::string_view{reinterpret_cast<const char*>(text.data()), text.size()}, SqlType{SqlKind::TextArray}, true);
+  } catch (const TextError& e) {
+    throw ExecError(e.what(), BC_E_DATA, known_sqlstate(e.sqlstate()).value_or(kInvalidTextRepresentation).packed(),
+                    std::string{e.detail()}, "", std::string{e.context()});
+  }
+  if (auto why = out_of_range(SqlType{SqlKind::TextArray}, v)) {
+    throw ExecError(*why + " for parameter $" + std::to_string(i + 1), BC_E_CONSTRAINT, ConstraintDetail{BC_C_RANGE, 0}.encode());
+  }
+  return std::get<Bytes>(std::move(v));
+}
+
 auto Database::enum_position(const Compiled& c, std::size_t i, const Bytes& label) -> std::int64_t {
   try {
     return std::get<std::int64_t>(from_text(std::string_view{reinterpret_cast<const char*>(label.data()), label.size()}, c.params[i].type, true));
@@ -2993,6 +3015,9 @@ void Database::check_params(const Compiled& c, const std::vector<Value>& params)
       continue;
     }
     if (!datum_fits(params[i], types[i])) throw ParamError("parameter $" + std::to_string(i + 1) + " has the wrong type");
+  }
+  for (std::size_t i = 0; i < params.size(); ++i) {
+    if (const auto* text = std::get_if<Bytes>(&params[i]); text != nullptr && array_param(c, i)) (void)array_text(i, *text);
   }
   // An UPDATE's SET values first, then the rest, as PostgreSQL folds a
   // statement's target list before its WHERE: of two out of range, the
@@ -3065,6 +3090,7 @@ auto Database::plan_params(const Compiled& c, const std::vector<Value>& params, 
     if (const auto* label = std::get_if<Bytes>(&params[i]); label != nullptr && enum_param(c, i)) {
       out[i] = enum_position(c, i, *label);
     }
+    if (const auto* text = std::get_if<Bytes>(&params[i]); text != nullptr && array_param(c, i)) out[i] = array_text(i, *text);
   }
   // A parameter typed name is cut to its 63 bytes, as PostgreSQL's namein
   // reads one: a key or a comparison sees what a NAME column stores.

@@ -429,7 +429,7 @@ class Sides:
         import psycopg
 
         self.wire_server = server
-        self.wire = o.jsonb_as_text(psycopg.connect(server.dsn(), autocommit=True, prepare_threshold=None))
+        self.wire = o.edge_text(psycopg.connect(server.dsn(), autocommit=True, prepare_threshold=None))
 
     def stop_wire(self) -> None:
         if self.wire is not None:
@@ -2310,6 +2310,7 @@ def test_jsonb_comparison_order_and_groups_agree_with_postgresql_on_both_targets
                     "SELECT k FROM j2 WHERE v IN (SELECT w FROM j2) ORDER BY k",
                     "SELECT k FROM j2 WHERE v > ALL (SELECT w FROM j2 WHERE w IS NOT NULL) ORDER BY k",
                     "SELECT v FROM j2 GROUP BY v HAVING count(*) > 1 ORDER BY v",
+                    "SELECT jsonb_build_array(v), count(*) FROM j2 GROUP BY jsonb_build_array(v) ORDER BY 1",
                     "SELECT max(v) FROM j2", "SELECT k FROM j2 WHERE v = 'x'::text", "SELECT k FROM j2 WHERE v = 'x'"]:
             m.both(sql)
         assert o.run_pg(m.pg.conn, "DROP TABLE j2").error is None
@@ -2365,6 +2366,65 @@ def test_the_jsonb_operators_and_functions_agree_with_postgresql_on_both_targets
         assert m.both("UPDATE j4 SET v = v || $1 WHERE k = 1 AND NOT v ? $2", ['["u"]', "u"]).error is None
         m.both("SELECT k, v FROM j4 ORDER BY k")
         assert o.run_pg(m.pg.conn, "DROP TABLE j4").error is None
+    finally:
+        m.teardown()
+
+
+def test_text_array_comparison_order_and_groups_agree_with_postgresql_on_both_targets(c_dsn):
+    """text[]'s comparison and order (docs/arrays_design.md, stage 1): = <> <
+    <= > >=, IN, BETWEEN, NULLIF, ORDER BY, GROUP BY, DISTINCT, COUNT(DISTINCT),
+    UNION, INTERSECT, EXCEPT and subqueries, of columns, casts, ARRAY[...],
+    parameters and literals drawn from a seeded generator, in PostgreSQL 17's
+    array order in a C database (by element, NULL last, a prefix first). Each
+    result and each SQLSTATE is PostgreSQL 17's, embedded and over the wire."""
+    import random
+
+    m = keyless_machine(c_dsn)()
+    try:
+        assert m.both("CREATE TABLE a1 (k BIGINT PRIMARY KEY, v text[], w text[], c varchar(3)[], s TEXT)").error is None
+        elements = ["a", "b", "ab", "B", "NULL", '""', '"NULL"', "\u00e9", '"a b"', '"a,b"', '"q\\"x"', '"\\\\"', "1", '"\x01"']
+        rng = random.Random(20261225)
+
+        def array(limit=3):
+            return "{" + ",".join(rng.choice(elements) for _ in range(rng.randint(0, limit))) + "}"
+
+        for k in range(40):
+            v, w = (None if rng.random() < 0.1 else array() for _ in range(2))
+            c = None if k % 9 == 0 else "{" + ",".join(rng.choice(["a", "b", "ab", "NULL", '""']) for _ in range(k % 4)) + "}"
+            sql = "INSERT INTO a1 (k, v, w, c, s) VALUES ($1, $2, $3, $4, $5)"
+            assert m.both(sql, [k, v, w, c, rng.choice(["a", "b", "", None])]).error is None, (k, v, w, c)
+        for _ in range(30):
+            a, b = array(2), array(2)
+            for sql, ps in [
+                ("SELECT k FROM a1 WHERE v = $1 ORDER BY k", [a]),
+                ("SELECT k FROM a1 WHERE v < $1 OR w >= $2 ORDER BY k", [a, b]),
+                ("SELECT k FROM a1 WHERE v IN ($1, $2) ORDER BY k", [a, b]),
+                ("SELECT k FROM a1 WHERE v NOT IN ($1, $2) ORDER BY k", [a, b]),
+                ("SELECT k FROM a1 WHERE v BETWEEN $1 AND $2 ORDER BY k", [a, b]),
+                ("SELECT k, nullif(v, $1) FROM a1 ORDER BY k", [a]),
+                ("SELECT $1::text[] = $2::text[], $1::text[] < $2::text[], $1::text[]::varchar(1)[]", [a, b]),
+                ("SELECT k FROM a1 WHERE v > ARRAY[$1, s] ORDER BY k", ["a"]),
+            ]:
+                m.both(sql, ps)
+        for sql in ["SELECT k, v = w, v <> w, v < w, v <= w, v > w, v >= w FROM a1 ORDER BY k",
+                    "SELECT k FROM a1 ORDER BY v, k", "SELECT k FROM a1 ORDER BY v DESC NULLS LAST, w, k",
+                    "SELECT k FROM a1 ORDER BY v DESC, k LIMIT 5", "SELECT k FROM a1 ORDER BY c, k",
+                    "SELECT v, count(*) FROM a1 GROUP BY v ORDER BY v", "SELECT c, count(*), min(k) FROM a1 GROUP BY c ORDER BY c",
+                    "SELECT w, count(*), count(DISTINCT v) FROM a1 GROUP BY w ORDER BY w DESC",
+                    "SELECT DISTINCT v FROM a1 ORDER BY v", "SELECT count(DISTINCT v), count(DISTINCT c) FROM a1",
+                    "SELECT v FROM a1 UNION SELECT w FROM a1 ORDER BY 1", "SELECT v FROM a1 INTERSECT SELECT w FROM a1 ORDER BY 1",
+                    "SELECT v FROM a1 EXCEPT SELECT w FROM a1 ORDER BY 1",
+                    "SELECT ARRAY[s, 'x'], count(*) FROM a1 GROUP BY ARRAY[s, 'x'] ORDER BY 1",
+                    "SELECT a.k, b.k FROM a1 a JOIN a1 b ON a.v = b.w ORDER BY 1, 2",
+                    "SELECT k FROM a1 WHERE v IN (SELECT w FROM a1) ORDER BY k",
+                    "SELECT k, ARRAY[s, 'x', NULL], ARRAY[k, 1]::text[], v::text, w::varchar(1)[] FROM a1 ORDER BY k",
+                    "SELECT k, coalesce(v, w, '{none}'), CASE WHEN k < 9 THEN v ELSE w END FROM a1 ORDER BY k",
+                    "SELECT k, v::text::text[] = v, s::text[] FROM a1 WHERE s = 'zz' ORDER BY k",
+                    "SELECT s::text[] FROM a1", "SELECT k FROM a1 WHERE v = 'x'::text", "SELECT k FROM a1 WHERE v = 'x'",
+                    "SELECT k FROM a1 WHERE v = c", "SELECT k FROM a1 WHERE v = c::text[] ORDER BY k",
+                    "INSERT INTO a1 (k, c) VALUES (99, '{abcd}')", "SELECT ARRAY[]"]:
+            m.both(sql)
+        assert o.run_pg(m.pg.conn, "DROP TABLE a1").error is None
     finally:
         m.teardown()
 

@@ -66,17 +66,338 @@
   teardown:
     - DROP TABLE r3
 
-- name: an array compared or used as a key is not built
+- name: arrays compare by elements, NULL last, a prefix first
   features: [pg:text-array]
-  # comparing, ordering and keying an array are refused (0A000)
-  unimplemented: true
+  ordered: true
   setup:
-    - CREATE TABLE r4 (id INTEGER PRIMARY KEY, ids TEXT[])
-    - INSERT INTO r4 VALUES (1, '{a}'), (2, '{a,b}')
+    - CREATE TABLE r4 (id INTEGER PRIMARY KEY, ids TEXT[], v VARCHAR(4)[])
+    - >-
+      INSERT INTO r4 VALUES (1, '{a}', '{a}'), (2, '{a,b}', '{b}'), (3, '{}', '{}'), (4, NULL, '{x}'),
+      (5, '{a,NULL}', '{a,NULL}'), (6, '{NULL}', NULL), (7, '{""}', '{"",""}'), (8, '{b}', '{abc}'),
+      (9, '{a}', '{abc}'), (10, '{"NULL"}', '{"NULL"}'), (11, '{ab}', '{ab}'), (12, '{a,""}', '{é}')
   steps:
-    - sql: SELECT id FROM r4 WHERE ids = '{a}'
-      expected: [[1]]
-    - sql: SELECT id FROM r4 ORDER BY ids
-      expected: [[1], [2]]
+    - sql: SELECT id FROM r4 WHERE ids = '{a}' ORDER BY id
+      expected: [[1], [9]]
+    - sql: SELECT id FROM r4 WHERE ids <> '{a}' ORDER BY id
+      expected: [[2], [3], [5], [6], [7], [8], [10], [11], [12]]
+    - sql: SELECT id FROM r4 WHERE ids < '{a,b}' ORDER BY id
+      expected: [[1], [3], [7], [9], [10], [12]]
+    - sql: SELECT id FROM r4 WHERE ids >= '{a,b}' ORDER BY id
+      expected: [[2], [5], [6], [8], [11]]
+    - sql: SELECT id FROM r4 WHERE '{a,b}' <= ids ORDER BY id
+      expected: [[2], [5], [6], [8], [11]]
+    - sql: SELECT id FROM r4 WHERE ids = v ORDER BY id
+      error: "42883"
+    - sql: SELECT id FROM r4 WHERE v = '{abcdef}'
+      expected: []
+    - sql: SELECT id FROM r4 WHERE v < '{abcdef}' ORDER BY id
+      expected: [[1], [3], [5], [7], [8], [9], [10], [11]]
+    - sql: SELECT id FROM r4 WHERE ids = $1 ORDER BY id
+      params: ['{ "a" }']
+      expected: [[1], [9]]
+    - sql: SELECT id FROM r4 WHERE ids = ARRAY[$1, $2] ORDER BY id
+      params: [a, null]
+      expected: [[5]]
+    - sql: SELECT id FROM r4 WHERE v = ARRAY[$1, $2] ORDER BY id
+      params: [a, null]
+      error: "42883"
+    - sql: SELECT id FROM r4 WHERE ids IN ('{b}', ARRAY['a', 'b'], '{}') ORDER BY id
+      expected: [[2], [3], [8]]
+    - sql: SELECT id FROM r4 WHERE ids NOT IN ('{b}', ARRAY['a', 'b'], '{}') ORDER BY id
+      expected: [[1], [5], [6], [7], [9], [10], [11], [12]]
+    - sql: SELECT id FROM r4 WHERE ids BETWEEN '{a}' AND '{ab}' ORDER BY id
+      expected: [[1], [2], [5], [9], [11], [12]]
+    - sql: SELECT id, ids FROM r4 ORDER BY ids, id
+      expected:
+        - [3, "{}"]
+        - [7, "{\"\"}"]
+        - [10, "{\"NULL\"}"]
+        - [1, "{a}"]
+        - [9, "{a}"]
+        - [12, "{a,\"\"}"]
+        - [2, "{a,b}"]
+        - [5, "{a,NULL}"]
+        - [11, "{ab}"]
+        - [8, "{b}"]
+        - [6, "{NULL}"]
+        - [4, null]
+    - sql: SELECT id, ids FROM r4 ORDER BY ids DESC NULLS LAST, id LIMIT 5
+      expected: [[6, "{NULL}"], [8, "{b}"], [11, "{ab}"], [5, "{a,NULL}"], [2, "{a,b}"]]
+    - sql: SELECT id FROM r4 WHERE ids = NULL
+      expected: []
+    - sql: SELECT id, ids = v::text[], ids > v::text[], NULLIF(ids, v::text[]) FROM r4 ORDER BY id
+      expected:
+        - [1, t, f, null]
+        - [2, f, f, "{a,b}"]
+        - [3, t, f, null]
+        - [4, null, null, null]
+        - [5, t, f, null]
+        - [6, null, null, "{NULL}"]
+        - [7, f, f, "{\"\"}"]
+        - [8, f, t, "{b}"]
+        - [9, f, f, "{a}"]
+        - [10, t, f, null]
+        - [11, t, f, null]
+        - [12, f, f, "{a,\"\"}"]
+    - sql: SELECT id, ids = v FROM r4 ORDER BY id
+      error: "42883"
+    - sql: SELECT id FROM r4 WHERE ids = 'a'
+      error: "22P02"
+    - sql: SELECT id FROM r4 WHERE ids = 1
+      error: "42883"
+    - sql: SELECT id FROM r4 WHERE ids = 'a'::text
+      error: "42883"
   teardown:
     - DROP TABLE r4
+
+- name: arrays group, are distinct, join and meet in set operations by value
+  features: [pg:text-array]
+  ordered: true
+  setup:
+    - CREATE TABLE r5 (id INTEGER PRIMARY KEY, a TEXT[], v VARCHAR(4)[])
+    - CREATE TABLE r6 (id INTEGER PRIMARY KEY, a TEXT[])
+    - INSERT INTO r5 VALUES (1, '{x,y}', '{x}'), (2, '{ x , y }', '{y}'), (3, NULL, '{x}'), (4, '{}', NULL), (5, NULL, '{y}')
+    - INSERT INTO r6 VALUES (1, '{x}'), (2, '{x,y}'), (3, NULL), (4, '{}')
+  steps:
+    - sql: SELECT a, count(*), min(id) FROM r5 GROUP BY a ORDER BY a
+      expected: [["{}", 1, 4], ["{x,y}", 2, 1], [null, 2, 3]]
+    - sql: SELECT v, count(*) FROM r5 GROUP BY v HAVING v > '{x}' ORDER BY v
+      expected: [["{y}", 2]]
+    - sql: SELECT DISTINCT a FROM r5 ORDER BY a
+      expected: [["{}"], ["{x,y}"], [null]]
+    - sql: SELECT count(a), count(DISTINCT a), count(DISTINCT v) FROM r5
+      expected: [[3, 2, 2]]
+    - sql: SELECT r5.id, r6.id FROM r5 JOIN r6 ON r5.a = r6.a ORDER BY 1, 2
+      expected: [[1, 2], [2, 2], [4, 4]]
+    - sql: SELECT r5.id, x.id FROM r5 LEFT JOIN r5 AS x ON r5.v = x.v ORDER BY 1, 2
+      expected:
+        - [1, 1]
+        - [1, 3]
+        - [2, 2]
+        - [2, 5]
+        - [3, 1]
+        - [3, 3]
+        - [4, null]
+        - [5, 2]
+        - [5, 5]
+    - sql: SELECT r5.id, r6.id FROM r5 LEFT JOIN r6 ON r5.v = r6.a ORDER BY 1, 2
+      error: "42883"
+    - sql: SELECT a FROM r5 UNION SELECT a FROM r6 ORDER BY 1
+      expected: [["{}"], ["{x}"], ["{x,y}"], [null]]
+    - sql: SELECT a FROM r5 INTERSECT SELECT a FROM r6 ORDER BY 1
+      expected: [["{}"], ["{x,y}"], [null]]
+    - sql: SELECT a FROM r6 EXCEPT SELECT a FROM r5 ORDER BY 1
+      expected: [["{x}"]]
+    - sql: SELECT v FROM r5 UNION SELECT a FROM r6 ORDER BY 1 DESC
+      expected: [[null], ["{y}"], ["{x,y}"], ["{x}"], ["{}"]]
+    - sql: SELECT id FROM r5 WHERE a IN (SELECT a FROM r6) ORDER BY id
+      expected: [[1], [2], [4]]
+    - sql: SELECT id FROM r5 WHERE a NOT IN (SELECT a FROM r6 WHERE id = 1) ORDER BY id
+      expected: [[1], [2], [4]]
+    - sql: SELECT id FROM r5 WHERE v NOT IN (SELECT a FROM r6 WHERE a IS NOT NULL) ORDER BY id
+      error: "42883"
+    - sql: SELECT id FROM r5 WHERE a = (SELECT a FROM r6 WHERE id = 2) ORDER BY id
+      expected: [[1], [2]]
+    - sql: SELECT id FROM r6 WHERE EXISTS (SELECT 1 FROM r5 WHERE r5.a = r6.a) ORDER BY id
+      expected: [[2], [4]]
+    - sql: SELECT id FROM r5 WHERE a > ANY (SELECT a FROM r6) ORDER BY id
+      expected: [[1], [2]]
+    - sql: SELECT coalesce(a, v), CASE WHEN id < 3 THEN v ELSE '{none}' END FROM r5 ORDER BY id
+      expected: [["{x,y}", "{x}"], ["{x,y}", "{y}"], ["{x}", "{none}"], ["{}", "{none}"], ["{y}", "{none}"]]
+  teardown:
+    - DROP TABLE r5
+    - DROP TABLE r6
+
+- name: casts to and from arrays
+  features: [pg:text-array]
+  ordered: true
+  setup:
+    - CREATE TABLE r7 (id INTEGER PRIMARY KEY, t TEXT, a TEXT[], v VARCHAR(2)[])
+    - INSERT INTO r7 VALUES (1, '{ a , "b c" }', '{abc,é1x,NULL}', '{ab}'), (2, NULL, NULL, NULL)
+  steps:
+    - sql: SELECT t::text[], a::text, a::varchar(2)[], v::text[], v::text FROM r7 ORDER BY id
+      expected:
+        - ["{a,\"b c\"}", "{abc,é1x,NULL}", "{ab,é1,NULL}", "{ab}", "{ab}"]
+        - [null, null, null, null, null]
+    - sql: SELECT id FROM r7 WHERE t::text[] = '{a,b c}'
+      expected: [[1]]
+    - sql: SELECT '{a}'::text[] = '{a}'::varchar(5)[]
+      error: "42883"
+    - sql: SELECT '{abc, d}'::varchar(2)[], '{a}'::varchar[] = '{a}'::varchar(5)[], CAST(NULL AS text[])
+      expected: [["{ab,d}", t, null]]
+    - sql: SELECT $1::text[]
+      params: ['{ q,"r" }']
+      expected: [["{q,r}"]]
+    - sql: SELECT $1::text[] = ARRAY['q', 'r']
+      params: ['{ q,"r" }']
+      expected: [[t]]
+    - sql: SELECT a::integer FROM r7
+      error: "42846"
+    - sql: SELECT 1::text[]
+      error: "42846"
+    - sql: SELECT '{a'::text[]
+      error: "22P02"
+    - sql: SELECT 'x{a}'::text[]
+      error: "22P02"
+    - sql: UPDATE r7 SET t = a WHERE id = 1
+      rowcount: 1
+    - sql: SELECT t FROM r7 WHERE id = 1
+      expected: [["{abc,é1x,NULL}"]]
+    - sql: UPDATE r7 SET v = a WHERE id = 1
+      error: "22001"
+    - sql: UPDATE r7 SET a = v WHERE id = 1
+      rowcount: 1
+    - sql: UPDATE r7 SET v = '{x,yz}'::text[] WHERE id = 2
+      rowcount: 1
+    - sql: UPDATE r7 SET a = t WHERE id = 1
+      error: "42804"
+    - sql: SELECT * FROM r7 ORDER BY id
+      expected: [[1, "{abc,é1x,NULL}", "{ab}", "{ab}"], [2, null, null, "{x,yz}"]]
+  teardown:
+    - DROP TABLE r7
+
+- name: ARRAY[...] of constants, columns and parameters
+  features: [pg:text-array]
+  ordered: true
+  setup:
+    - CREATE TABLE r8 (id INTEGER PRIMARY KEY, t TEXT, v VARCHAR(5), a TEXT[], w VARCHAR(2)[])
+    - INSERT INTO r8 VALUES (1, 'x y', 'v', '{}', '{}'), (2, NULL, 'NULL', '{}', '{}')
+  steps:
+    - sql: SELECT ARRAY['a', 'b c', NULL, '', 'NULL', 'q"\'], ARRAY[NULL], ARRAY[]::text[], ARRAY[1, 2]::text[], ARRAY['abc']::varchar(2)[]
+      expected: [["{a,\"b c\",NULL,\"\",\"NULL\",\"q\\\"\\\\\"}", "{NULL}", "{}", "{1,2}", "{ab}"]]
+    - sql: SELECT id, ARRAY[t, v, 'k', upper(t)] FROM r8 ORDER BY id
+      expected: [[1, "{\"x y\",v,k,\"X Y\"}"], [2, "{NULL,\"NULL\",k,NULL}"]]
+    - sql: SELECT ARRAY[t, $1] FROM r8 WHERE id = 1
+      params: ['p,q']
+      expected: [["{\"x y\",\"p,q\"}"]]
+    - sql: SELECT ARRAY[id, 5]::text[] FROM r8 ORDER BY id
+      expected: [["{1,5}"], ["{2,5}"]]
+    - sql: SELECT id FROM r8 WHERE ARRAY[t, v] = ARRAY['x y', 'v']
+      expected: [[1]]
+    - sql: SELECT id FROM r8 ORDER BY ARRAY[v, t]
+      expected: [[2], [1]]
+    - sql: SELECT ARRAY[v], count(*) FROM r8 GROUP BY ARRAY[v] ORDER BY 1
+      expected: [["{\"NULL\"}", 1], ["{v}", 1]]
+    - sql: UPDATE r8 SET a = ARRAY[t, v], w = ARRAY['ab'] WHERE id = 1
+      rowcount: 1
+    - sql: INSERT INTO r8 (id, a) VALUES (3, ARRAY['m', NULL])
+      rowcount: 1
+    - sql: INSERT INTO r8 (id, w) VALUES (4, ARRAY['abc'])
+      error: "22001"
+    - sql: UPDATE r8 SET w = ARRAY[t] WHERE id = 1
+      error: "22001"
+    - sql: INSERT INTO r8 (id, a) SELECT id + 10, ARRAY[v, 'i'] FROM r8 WHERE id < 3
+      rowcount: 2
+    - sql: SELECT id, a, w FROM r8 ORDER BY id
+      expected:
+        - [1, "{\"x y\",v}", "{ab}"]
+        - [2, "{}", "{}"]
+        - [3, "{m,NULL}", null]
+        - [11, "{v,i}", null]
+        - [12, "{\"NULL\",i}", null]
+    - sql: SELECT ARRAY[]
+      error: "42P18"
+  teardown:
+    - DROP TABLE r8
+
+- name: a jsonb path that is an array column
+  features: [pg:text-array]
+  ordered: true
+  setup:
+    - CREATE TABLE r9 (id INTEGER PRIMARY KEY, j JSONB, p TEXT[])
+    - INSERT INTO r9 VALUES (1, '{"a":{"b":7},"c":1}', '{a,b}'), (2, '{"a":[5,6]}', '{a,1}'), (3, '{"a":1}', NULL)
+  steps:
+    - sql: "SELECT id, j #> p, j #>> p, j #- p FROM r9 ORDER BY id"
+      expected:
+        - [1, 7, 7, "{\"a\": {}, \"c\": 1}"]
+        - [2, 6, 6, "{\"a\": [5]}"]
+        - [3, null, null, null]
+    - sql: SELECT id, j - p FROM r9 ORDER BY id
+      expected: [[1, "{\"c\": 1}"], [2, "{}"], [3, null]]
+    - sql: SELECT id, j ?| p FROM r9 ORDER BY id
+      expected: [[1, t], [2, t], [3, null]]
+    - sql: SELECT id, jsonb_set(j, p, '"n"') FROM r9 ORDER BY id
+      expected: [[1, "{\"a\": {\"b\": \"n\"}, \"c\": 1}"], [2, "{\"a\": [5, \"n\"]}"], [3, null]]
+    - sql: "SELECT j #>> '{a,b}'::text[] FROM r9 ORDER BY id"
+      expected: [[7], [null], [null]]
+  teardown:
+    - DROP TABLE r9
+
+- name: which of text[] and varchar[] an ARRAY, a CASE and a NULLIF are
+  features: [pg:text-array]
+  ordered: true
+  setup:
+    - CREATE TABLE r40 (k INTEGER PRIMARY KEY, t TEXT, c VARCHAR(3), a TEXT[], v VARCHAR(3)[], u VARCHAR[])
+    - INSERT INTO r40 VALUES (1, 't', 'v', '{a}', '{v}', '{u}')
+  steps:
+    - sql: SELECT k FROM r40 WHERE v = ARRAY['v'::varchar]
+      expected: [[1]]
+    - sql: SELECT k FROM r40 WHERE u = ARRAY['u'::character varying, NULL] OR v = ARRAY['v'::varchar, 'w']
+      expected: []
+    - sql: SELECT k FROM r40 WHERE v IN (ARRAY['v'::varchar], '{z}')
+      expected: [[1]]
+    - sql: SELECT k FROM r40 WHERE v = ARRAY[c, t]
+      expected: []
+    - sql: SELECT k FROM r40 WHERE v = ARRAY[t, c]
+      error: "42883"
+    - sql: SELECT ARRAY['a'::varchar] = ARRAY['a']
+      error: "42883"
+    - sql: SELECT k FROM r40 WHERE CASE WHEN k = 1 THEN a ELSE v END = v
+      expected: []
+    - sql: SELECT k FROM r40 WHERE CASE WHEN k = 1 THEN v ELSE a END = v
+      error: "42883"
+    - sql: SELECT k FROM r40 WHERE v = $1::text[]
+      params: ['{v}']
+      error: "42883"
+    - sql: SELECT k FROM r40 WHERE a = $1::varchar[]
+      params: ['{a}']
+      error: "42883"
+    - sql: UPDATE r40 SET v = $1::text[], a = $2::varchar[]
+      params: ['{w}', '{b}']
+      rowcount: 1
+    - sql: SELECT a, v FROM r40
+      expected: [["{b}", "{w}"]]
+    - sql: CREATE TABLE r41 AS SELECT nullif(v, '{q}') AS n, ARRAY[c] AS z, ARRAY[c, 'x'] AS y FROM r40
+      rowcount: 1
+    - sql: INSERT INTO r41 (n) VALUES ('{abcd}')
+      error: "22001"
+    - sql: INSERT INTO r41 (z) VALUES ('{abcd}')
+      error: "22001"
+    - sql: INSERT INTO r41 (y) VALUES ('{abcd}')
+      rowcount: 1
+  teardown:
+    - DROP TABLE r41
+    - DROP TABLE r40
+
+- name: a DEFAULT of an array cast, as pg_dump writes it
+  features: [pg:text-array]
+  ordered: true
+  setup:
+    - CREATE TABLE r42 (k INTEGER PRIMARY KEY, a TEXT[] NOT NULL DEFAULT '{}'::text[], v VARCHAR(3)[] DEFAULT '{ x ,y}'::character varying[], w VARCHAR(3)[] DEFAULT '{abcd}'::varchar(2)[])
+    - ALTER TABLE r42 ADD COLUMN d TEXT[] DEFAULT '{"q r"}'::text[]
+    - INSERT INTO r42 (k) VALUES (1)
+  steps:
+    - sql: SELECT * FROM r42
+      expected: [[1, "{}", "{x,y}", "{ab}", "{\"q r\"}"]]
+    - sql: CREATE TABLE r43 (k INTEGER, a TEXT[] DEFAULT '{x'::text[])
+      error: "22P02"
+    - sql: CREATE TABLE r43 (k INTEGER, a TEXT[] DEFAULT 'x'::text)
+      error: "42804"
+  teardown:
+    - DROP TABLE r42
+
+- name: NULLIF of a literal and an array is an array
+  features: [pg:text-array]
+  ordered: true
+  setup:
+    - CREATE TABLE r45 (k INTEGER PRIMARY KEY, a TEXT[], v VARCHAR(3)[])
+    - INSERT INTO r45 VALUES (1, '{a,b}', '{x}'), (2, '{q}', NULL)
+  steps:
+    - sql: SELECT NULLIF('{ q , "b" }', a), NULLIF('{ x }', v), NULLIF('{q}', a) = ARRAY['q'] FROM r45 ORDER BY k
+      expected: [["{q,b}", null, t], ["{q,b}", "{x}", null]]
+    - sql: SELECT NULLIF('{abcd}', v) FROM r45 ORDER BY k
+      expected: [["{abcd}"], ["{abcd}"]]
+    - sql: SELECT NULLIF('{q', a) FROM r45 ORDER BY k
+      error: "22P02"
+  teardown:
+    - DROP TABLE r45

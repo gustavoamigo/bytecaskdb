@@ -895,6 +895,58 @@ void BM_CountRange(benchmark::State &state) {
   attach_jitter(state, samples);
 }
 
+// ──────────────────────────── RangeGuard ─────────────────────────────────────
+//
+// apply_batch of a plan that guards [k_i, k_{i+Len}) of the sorted key set
+// and puts one key outside it, after another write since its snapshot. The
+// write is to the key after the range (Conflict false: the plan commits) or
+// to the range's last key (Conflict true: it is refused). Only apply_batch is
+// timed.
+
+template <typename A, int RangeLen, bool Conflict>
+void BM_RangeGuard(benchmark::State &state) {
+  static auto keys = [] {
+    auto k = A::generate_keys(kDatasetSize);
+    std::ranges::sort(k);
+    return k;
+  }();
+  static auto val = make_value();
+  static auto db = A::open_populated("rangeguard", keys, val);
+  bytecask::WriteOptions wo;
+  wo.sync = false;
+
+  std::size_t idx = 0;
+  std::vector<double> samples;
+  samples.reserve(kMaxSamples);
+
+  for (auto _ : state) {
+    const auto i = idx * 7 % (keys.size() - RangeLen - 1);
+    const auto &to = keys[i + RangeLen];
+    bytecask::WritePlan plan{db.engine.snapshot()};
+    plan.ensure_range_unchanged(bc_key(keys[i]), bc_key(to));
+    plan.put(bc_key("~guarded"), bc_val(val));
+    db.engine.put(wo, bc_key(Conflict ? keys[i + RangeLen - 1] : to),
+                  bc_val(val));
+    const auto t0 = std::chrono::high_resolution_clock::now();
+    const auto result = db.engine.apply_batch(wo, std::move(plan));
+    const auto t1 = std::chrono::high_resolution_clock::now();
+    if (result.has_value() == Conflict) {
+      state.SkipWithError("the plan's outcome is not the case's");
+      break;
+    }
+    const auto ns = static_cast<double>(
+        std::chrono::duration_cast<std::chrono::nanoseconds>(t1 - t0).count());
+    state.SetIterationTime(ns / 1e9);
+    if (samples.size() < kMaxSamples) samples.push_back(ns);
+    ++idx;
+  }
+
+  state.SetItemsProcessed(static_cast<int64_t>(state.iterations()));
+  state.counters["ops_per_us"] = benchmark::Counter(
+      static_cast<double>(state.iterations()), benchmark::Counter::kIsRate);
+  attach_jitter(state, samples);
+}
+
 // ──────────────────────────── Range ──────────────────────────────────────────
 
 template <typename A, int RangeLen> void BM_Range(benchmark::State &state) {
@@ -1524,6 +1576,12 @@ BENCH(BM_CountRange<Bc, 1000, false>) ->Name("ByteCaskDB/CountRange/Count/1000")
 BENCH(BM_CountRange<Bc, 1000, true>)  ->Name("ByteCaskDB/CountRange/Walk/1000");
 BENCH(BM_CountRange<Bc, 1024, false>) ->Name("ByteCaskDB/CountRange/Count/1024");
 BENCH(BM_CountRange<Bc, 1024, true>)  ->Name("ByteCaskDB/CountRange/Walk/1024");
+BENCHMARK(BM_RangeGuard<Bc, 1, false>)     ->Name("ByteCaskDB/RangeGuard/Commit/1")->UseManualTime();
+BENCHMARK(BM_RangeGuard<Bc, 10, false>)    ->Name("ByteCaskDB/RangeGuard/Commit/10")->UseManualTime();
+BENCHMARK(BM_RangeGuard<Bc, 40000, false>) ->Name("ByteCaskDB/RangeGuard/Commit/40000")->UseManualTime();
+BENCHMARK(BM_RangeGuard<Bc, 1, true>)      ->Name("ByteCaskDB/RangeGuard/Conflict/1")->UseManualTime();
+BENCHMARK(BM_RangeGuard<Bc, 10, true>)     ->Name("ByteCaskDB/RangeGuard/Conflict/10")->UseManualTime();
+BENCHMARK(BM_RangeGuard<Bc, 40000, true>)  ->Name("ByteCaskDB/RangeGuard/Conflict/40000")->UseManualTime();
 BENCH(BM_MixedBatch<Bc, true>)      ->Name("ByteCaskDB/MixedBatch/Sync");
 
 // --- mmap read path, the bar for the pool's hit path ---

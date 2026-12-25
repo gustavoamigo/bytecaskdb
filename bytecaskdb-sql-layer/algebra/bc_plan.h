@@ -1,7 +1,7 @@
 /* SPDX-License-Identifier: MIT
    Copyright (c) 2026 Gustavo Amigo
 
-   bc_plan.h — the plan API of docs/plan_api_design.md (revision 27). A plan is
+   bc_plan.h — the plan API of docs/plan_api_design.md (revision 28). A plan is
    a function in a restricted subset of C that calls these functions and
    nothing else. Declarations are the document's, verbatim; bc_db, bc_catalog
    and bc_params are opaque here and built by the runtime
@@ -40,6 +40,11 @@ typedef struct { uint32_t i; uint64_t g; } bc_row;    /* a row under constructio
    refuses a view that is not, and every bytes call one that is (BC_E_HANDLE),
    so text and binary never meet. */
 typedef struct { uint32_t i; uint64_t g; } bc_jsonb;
+/* A text[] or varchar(n)[] value (docs/arrays_design.md): a view of its
+   array_out text, tagged as an array, so only bc_*tarr* calls take one and
+   none takes a bc_view: an array's bytes are not its order, and never meet a
+   text call. bc_tarr_text gives its text. */
+typedef struct { uint32_t i; uint64_t g; } bc_tarr;
 
 typedef void (*bc_plan_fn)(bc_ctx *);               /* every plan has this signature */
 
@@ -171,7 +176,10 @@ typedef struct {
 /* BC_T_JSONB: a jsonb value, a bc_jsonb; a result or a jsonb column's, never a
    key's part. Read with bc_col_jsonb, set with bc_row_set_jsonb or
    bc_row_set_param, emitted as its text (jsonb_out's). */
-enum bc_type { BC_T_I64 = 1, BC_T_F64 = 2, BC_T_BOOL = 3, BC_T_BYTES = 4, BC_T_NUM = 5, BC_T_JSONB = 6 };
+/* BC_T_TEXT_ARRAY: a text[] or varchar(n)[], a bc_tarr; never yet a table's
+   or an index's key part. Read with bc_col_tarr, set with bc_row_set_tarr or
+   bc_row_set_param, emitted as its array_out text. */
+enum bc_type { BC_T_I64 = 1, BC_T_F64 = 2, BC_T_BOOL = 3, BC_T_BYTES = 4, BC_T_NUM = 5, BC_T_JSONB = 6, BC_T_TEXT_ARRAY = 7 };
 
 /* Runtime: creating, running and committing. Called by the server, never by a plan. */
 bc_ctx *bc_ctx_new(bc_db *db, const bc_catalog *cat);
@@ -321,6 +329,7 @@ bool     bc_param_null(bc_ctx *, uint32_t i);
 bc_jsonb bc_param_jsonb(bc_ctx *, uint32_t i);   /* parameter i's text, parsed as jsonb_in reads it, once per
                                                     execution; lives until reset. Text that is no JSON is
                                                     BC_E_DATA (22P02, 22P05, 22003, 54001, 22021) */
+bc_tarr  bc_param_tarr(bc_ctx *, uint32_t i);    /* parameter i, an array_out text (the caller reads any other form) */
 
 void     bc_emit_begin(bc_ctx *);                     /* a row of the plan's result layout */
 void     bc_emit_i64(bc_ctx *, int64_t);
@@ -329,6 +338,7 @@ void     bc_emit_bool(bc_ctx *, bool);
 void     bc_emit_bytes(bc_ctx *, bc_view);
 void     bc_emit_num(bc_ctx *, bc_view);              /* a BC_T_NUM column: numeric text, as bc_num_quotient's */
 void     bc_emit_jsonb(bc_ctx *, bc_jsonb);           /* a BC_T_JSONB column: the value's text (jsonb_out's) */
+void     bc_emit_tarr(bc_ctx *, bc_tarr);             /* a BC_T_TEXT_ARRAY column */
 void     bc_emit_null(bc_ctx *);
 void     bc_emit_col(bc_ctx *, bc_view row, uint32_t col);                /* the column, NULL as NULL; a jsonb's text */
 void     bc_emit_key_part(bc_ctx *, uint32_t table_or_index, bc_view key, uint32_t part);   /* not a DOUBLE part: BC_E_HANDLE */
@@ -497,6 +507,22 @@ bc_jsonb bc_jsonb_build_object(bc_ctx *, uint32_t n, const bc_jsonb *args, const
    1 = 1.0; strings bytewise). It is memcmp of the two values' sort keys,
    bc_sort_key_jsonb's, so ORDER BY, GROUP BY, DISTINCT and = agree. */
 int      bc_jsonb_cmp(bc_ctx *, bc_jsonb a, bc_jsonb b);
+/* Text arrays (docs/arrays_design.md).
+   bc_tarr_in     text read as array_in reads it, each element cut to
+                  `length` characters (0: none cut), as a cast to
+                  varchar(length)[] cuts it. BC_E_DATA (22P02, 0A000 for a
+                  second dimension or a bound other than 1).
+   bc_tarr_text   its array_out text.
+   bc_tarr_build  ARRAY[…]: n elements, nulls[i] a NULL one.
+   bc_tarr_cmp    -1, 0 or 1 in array_cmp's order under a C collation: by
+                  element, a NULL above every other and equal to a NULL, a
+                  prefix first. It is memcmp of the two array sort keys,
+                  bc_sort_key_tarr's, so ORDER BY, GROUP BY and = agree.
+   A stored array that is no array_out text is BC_E_CORRUPT. */
+bc_tarr  bc_tarr_in(bc_ctx *, bc_view text, uint32_t length);
+bc_view  bc_tarr_text(bc_ctx *, bc_tarr);
+bc_tarr  bc_tarr_build(bc_ctx *, uint32_t n, const bc_view *elements, const bool *nulls);
+int      bc_tarr_cmp(bc_ctx *, bc_tarr a, bc_tarr b);
 /* Casts computed per row (docs/planner_design.md, *Plan API calls for runtime
    casts*), each over the same functions the binder folds a constant's cast
    with (sql/text.cppm), so a constant, a parameter and a row's value cast
@@ -629,6 +655,7 @@ void     bc_sort_key_f64(bc_ctx *, bc_sort_key, double, uint32_t dir, uint32_t n
 void     bc_sort_key_bool(bc_ctx *, bc_sort_key, bool, uint32_t dir, uint32_t nulls);
 void     bc_sort_key_bytes(bc_ctx *, bc_sort_key, bc_view, uint32_t dir, uint32_t nulls);
 void     bc_sort_key_jsonb(bc_ctx *, bc_sort_key, bc_jsonb, uint32_t dir, uint32_t nulls);  /* its jsonb sort key: never decodes */
+void     bc_sort_key_tarr(bc_ctx *, bc_sort_key, bc_tarr, uint32_t dir, uint32_t nulls);  /* its array sort key: never decodes */
 void     bc_sort_key_null(bc_ctx *, bc_sort_key, uint32_t dir, uint32_t nulls);
 void     bc_sort_key_col(bc_ctx *, bc_sort_key, bc_view row, uint32_t col, uint32_t dir, uint32_t nulls);  /* NULL included */
 bc_view  bc_sort_key_end(bc_ctx *, bc_sort_key);
@@ -685,6 +712,7 @@ bc_view  bc_col_bytes(bc_ctx *, bc_view row, uint32_t col);  /* a sub-view; same
 bc_jsonb bc_col_jsonb(bc_ctx *, bc_view row, uint32_t col);  /* a jsonb column's node, its format byte checked
                                                                 (BC_E_CORRUPT otherwise): a sub-view, same lifetime
                                                                 as row */
+bc_tarr  bc_col_tarr(bc_ctx *, bc_view row, uint32_t col);   /* an array column's value; same lifetime as row */
 bc_view  bc_col_key(bc_ctx *, bc_view row, uint32_t col);    /* the value as a mem-comparable key part, NULL
                                                                 included: equal values give equal bytes. A
                                                                 group key, with no key ceiling; same lifetime
@@ -702,6 +730,8 @@ void     bc_row_set_param(bc_ctx *, bc_row, uint32_t col, uint32_t i);   /* para
                                                                             column, its text parsed (BC_E_DATA) */
 void     bc_row_set_jsonb(bc_ctx *, bc_row, uint32_t col, bc_jsonb);    /* after the full check of the value
                                                                             (BC_E_CORRUPT), its format byte and node */
+void     bc_row_set_tarr(bc_ctx *, bc_row, uint32_t col, bc_tarr);      /* an element past a varchar(n)[]'s n is
+                                                                            BC_C_RANGE, as bc_row_set_param's is */
 bc_view  bc_row_end(bc_ctx *, bc_row);
 bc_view  bc_pin(bc_ctx *, bc_view);                 /* a copy that lives until reset */
 bc_view  bc_null_row(bc_ctx *, uint32_t table);     /* a row of the table's layout, every column NULL: an outer
@@ -723,11 +753,13 @@ void bc_sub_arg_f64(bc_ctx *, uint32_t i, double);
 void bc_sub_arg_bool(bc_ctx *, uint32_t i, bool);
 void bc_sub_arg_bytes(bc_ctx *, uint32_t i, bc_view);  /* copied */
 void bc_sub_arg_jsonb(bc_ctx *, uint32_t i, bc_jsonb);  /* as its text, which bc_param_jsonb reads back */
+void bc_sub_arg_tarr(bc_ctx *, uint32_t i, bc_tarr);  /* copied */
 bool bc_sub_has_i64(bc_ctx *, uint32_t sub, int64_t);   /* whether the BC_SUB_SET holds the value */
 bool bc_sub_has_f64(bc_ctx *, uint32_t sub, double);    /* -0.0 is 0.0, and NaN is one value, as PostgreSQL's = */
 bool bc_sub_has_bool(bc_ctx *, uint32_t sub, bool);
 bool bc_sub_has_bytes(bc_ctx *, uint32_t sub, bc_view);
 bool bc_sub_has_jsonb(bc_ctx *, uint32_t sub, bc_jsonb);  /* by jsonb equality (1 = 1.0); a BC_SUB_SET of BC_T_JSONB */
+bool bc_sub_has_tarr(bc_ctx *, uint32_t sub, bc_tarr);  /* a BC_SUB_SET of BC_T_TEXT_ARRAY */
 
 /* Ephemeral structures */
 bc_sorter bc_sorter_open(bc_ctx *, int64_t keep);        /* keep the first `keep` in sort order; 0 = all */

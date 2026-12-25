@@ -135,32 +135,14 @@ public:
   [[nodiscard]] auto range_changed(std::span<const std::byte> from,
                                    std::span<const std::byte> to,
                                    std::uint64_t &rests_on) const -> Change {
-    // Keys changed or inserted since the snapshot: present in the head with
-    // a sequence the snapshot does not hold for them. A key vacuum
-    // relocated keeps its sequence, so it is not a change.
-    for (auto it = kd_lower_bound(head_.key_dir, from, head_.ctx);
-         it != std::default_sentinel; ++it) {
-      auto [key_span, entry] = *it;
-      if (Key{key_span} >= Key{to}) break;
-      const auto then = kd_get(snap_.key_dir, key_span, snap_.kd_ctx());
-      if (entry.sequence() != sequence_or_zero(then)) {
-        rests_on = entry.sequence();
-        return Change::Changed;
-      }
-    }
-    // Keys deleted since the snapshot, by del or by a range tombstone:
-    // present in the snapshot, absent from the head. They leave no entry to
-    // carry a sequence, so a retry has to see the head's latest.
-    for (auto it = kd_lower_bound(snap_.key_dir, from, snap_.kd_ctx());
-         it != std::default_sentinel; ++it) {
-      auto [key_span, entry] = *it;
-      if (Key{key_span} >= Key{to}) break;
-      if (!kd_get(head_.key_dir, key_span, head_.ctx)) {
-        rests_on = head_.next_seq - 1;
-        return Change::Changed;
-      }
-    }
-    return Change::Unchanged;
+    const auto change = kd_first_change(head_.key_dir, head_.ctx,
+                                        snap_.key_dir, snap_.kd_ctx(), from, to,
+                                        snap_.same_open(head_.recent_writes));
+    if (!change) return Change::Unchanged;
+    // A key deleted since the snapshot, by del or by a range tombstone, left
+    // no entry to carry a sequence, so a retry has to see the head's latest.
+    rests_on = change->sequence.value_or(head_.next_seq - 1);
+    return Change::Changed;
   }
 
 private:
@@ -245,7 +227,7 @@ auto TransientEngineState::validate_preconditions(
     bool defer_puts) const -> Verdict {
   const CheckedHead<KeyDirTransient> head{
       key_dir_, kd_ctx(), next_seq_, change_markers_.get(), removed_,
-      base_seq_};
+      base_seq_, recent_writes_.get()};
   return check_preconditions(head, plan, deletes, rests_on, defer_puts);
 }
 
@@ -389,6 +371,11 @@ auto TransientEngineState::check_plan(const CheckedHead<KeyDir> &head,
 void WritePlan::resolve_entries(std::shared_ptr<const EngineState> published) {
   if (!has_base()) return;
   const auto *snapshot = std::get_if<SnapshotBase>(&base_);
+  // A snapshot from before a reopen: its locations mean nothing here, so the
+  // plan stays unresolved and is checked and applied by key.
+  if (snapshot &&
+      !snapshot->snap.state_->same_open(published->recent_writes.get()))
+    return;
   if (!snapshot) resolved_in_ = std::move(published);
   const auto &s = snapshot ? *snapshot->snap.state_ : *resolved_in_;
   // The published state may be newer than a read point. An entry above it is
@@ -499,7 +486,7 @@ void WritePlan::prepare_validation(const EngineState &p,
   const StagedRemovals none_staged;
   const TransientEngineState::CheckedHead<KeyDirTree> head{
       p.key_dir, p.kd_ctx(), p.next_seq, p.change_markers.get(), none_staged,
-      p.next_seq};
+      p.next_seq, p.recent_writes.get()};
   if (TransientEngineState::check_preconditions(head, *this, deletes, ignored,
                                                 defer) !=
       TransientEngineState::Verdict::Holds)
