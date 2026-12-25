@@ -866,6 +866,22 @@ public:
     return reader.key_at(*cur_);
   }
 
+  // The tree iterators' operations of the same names (BlindBTreeIterator),
+  // and whether both point at one record: then it is one key, unchanged. None
+  // reads a record.
+  [[nodiscard]] auto before(const BlindKeyDirIter &o) const noexcept -> bool {
+    return cur_.before(o.cur_);
+  }
+  auto skip_shared(BlindKeyDirIter &o) -> bool {
+    if (!cur_.skip_shared(o.cur_)) return false;
+    lease_.reset();
+    o.lease_.reset();
+    return true;
+  }
+  [[nodiscard]] auto same_record(const BlindKeyDirIter &o) const -> bool {
+    return *cur_ == *o.cur_;
+  }
+
   // A copy holds no lease: its first dereference reads again.
   BlindKeyDirIter(const BlindKeyDirIter &o)
       : cur_{o.cur_}, files_{o.files_}, owned_{o.owned_}, ctx_{o.ctx_} {}
@@ -1120,6 +1136,47 @@ auto kd_lower_bound(const T &t, std::span<const std::byte> key,
   ScratchUse scratch{key_read_buffer(), ctx.scratch_bytes};
   KeyReader reader{ctx, scratch.buf(), lease};
   return {t.lower_bound(key, reader), ctx};
+}
+// The first key in [from, to), in key order, that `head` and `then` hold
+// differently: present in one of them only, or with another sequence.
+// `sequence` is head's entry's, absent for a key head does not hold.
+//
+// `head` descends from `then`, so the walk skips every node they share
+// without looking inside: it costs the nodes written since `then` around the
+// range, not the keys in it. A read per bound and version, and one per key
+// whose record moved.
+export struct KeyDirChange {
+  std::optional<std::uint64_t> sequence;
+};
+export template <typename T>
+auto kd_first_change(const T &head, const KeyDirCtx &head_ctx,
+                     const KeyDirTree &then, const KeyDirCtx &then_ctx,
+                     std::span<const std::byte> from,
+                     std::span<const std::byte> to)
+    -> std::optional<KeyDirChange> {
+  auto now = kd_lower_bound(head, from, head_ctx);
+  auto old = kd_lower_bound(then, from, then_ctx);
+  const auto now_end = kd_lower_bound(head, to, head_ctx);
+  const auto old_end = kd_lower_bound(then, to, then_ctx);
+  for (;;) {
+    const auto in_now = now.before(now_end);
+    const auto in_old = old.before(old_end);
+    if (!in_now && !in_old) return std::nullopt;
+    if (!in_now) return KeyDirChange{};
+    if (!in_old) return KeyDirChange{(*now).second.sequence()};
+    if (now.skip_shared(old)) continue;
+    if (!now.same_record(old)) {
+      const auto [now_key, now_entry] = *now;
+      const auto [old_key, old_entry] = *old;
+      const auto order = btree_detail::compare_bytes(now_key, old_key);
+      if (order > 0) return KeyDirChange{};
+      // A record vacuum moved keeps its sequence, so it is not a change.
+      if (order < 0 || now_entry.sequence() != old_entry.sequence())
+        return KeyDirChange{now_entry.sequence()};
+    }
+    ++now;
+    ++old;
+  }
 }
 // Keys in [from, to), counted no further than `limit`: one read to place
 // each end within its leaf, and the leaves between them counted from their

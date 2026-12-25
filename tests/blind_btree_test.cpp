@@ -1324,6 +1324,130 @@ TEST_CASE("blind tree: a path whose leaf was freed and its memory reused is "
 // that build one version from another.
 // ---------------------------------------------------------------------------
 
+// The entries two versions do not share, found by walking both and skipping
+// the nodes they do (BlindBTreeIterator::skip_shared), against the maps they
+// were built from. Any two versions of the chain are compared, both ways,
+// from one write apart to thousands, with leaves split and dropped all over.
+TEST_CASE("blind tree model: a walk that skips shared nodes meets every "
+          "difference between two versions",
+          "[blind][model]") {
+  using Map = std::map<std::string, BlindRef>;
+  std::mt19937_64 rng{GENERATE(1u, 2u, 3u, 4u)};
+  MemResolver res;
+  std::uniform_int_distribution<int> key{0, 2999};
+  std::uniform_int_distribution<int> percent{0, 99};
+  const auto random_key = [&] { return std::format("k{:04}", key(rng)); };
+
+  std::vector<std::pair<TinyTree, Map>> versions(1);
+  const auto derive = [&](int writes) {
+    auto [tree, map] = versions.back();
+    auto tr = tree.transient();
+    // Half the versions write one stretch of keys, the rest anywhere.
+    const auto base = percent(rng) < 50 ? key(rng) : -1;
+    for (int i = 0; i < writes; ++i) {
+      const auto k = base < 0 ? random_key()
+                              : std::format("k{:04}", (base + key(rng) % 40) % 3000);
+      if (percent(rng) < 60) {
+        const auto ref = res.fresh(k);
+        tr.set(to_bytes(k), ref, res);
+        map[k] = ref;
+      } else {
+        (void)tr.erase(to_bytes(k), res);
+        map.erase(k);
+      }
+    }
+    versions.emplace_back(std::move(tr).persistent(), std::move(map));
+  };
+  derive(2000);
+  for (const int writes : {0, 1, 1, 3, 10, 100, 1000, 1, 5, 2000, 2})
+    derive(writes);
+
+  std::size_t skipped = 0;
+  for (std::size_t x = 0; x < versions.size(); ++x) {
+    for (std::size_t y = 0; y < versions.size(); ++y) {
+      INFO("versions " << x << " and " << y);
+      const auto &[ta, ma] = versions[x];
+      const auto &[tb, mb] = versions[y];
+      const auto from = random_key();
+      std::set<std::string> expected;
+      for (auto it = ma.lower_bound(from); it != ma.end(); ++it) {
+        const auto other = mb.find(it->first);
+        if (other == mb.end() || !(other->second == it->second))
+          expected.insert(it->first);
+      }
+      for (auto it = mb.lower_bound(from); it != mb.end(); ++it)
+        if (!ma.contains(it->first)) expected.insert(it->first);
+
+      std::set<std::string> found;
+      auto a = ta.lower_bound(to_bytes(from), res);
+      auto b = tb.lower_bound(to_bytes(from), res);
+      while (a != ta.end() || b != tb.end()) {
+        if (a.skip_shared(b)) {
+          ++skipped;
+          continue;
+        }
+        const auto ka = a == ta.end() ? std::optional<std::string>{}
+                                      : to_string(a.key(res));
+        const auto kb = b == tb.end() ? std::optional<std::string>{}
+                                      : to_string(b.key(res));
+        const auto only_a = !kb || (ka && *ka < *kb);
+        const auto only_b = !ka || (kb && *kb < *ka);
+        if (only_a || only_b || !(*a == *b)) found.insert(only_b ? *kb : *ka);
+        if (!only_b) ++a;
+        if (!only_a) ++b;
+      }
+      REQUIRE(found == expected);
+
+      // before(): the order of two positions, ends included.
+      for (int i = 0; i < 20; ++i) {
+        const auto k1 = i == 0 ? "z" : random_key();
+        const auto k2 = i == 1 ? "z" : random_key();
+        const auto p1 = ta.lower_bound(to_bytes(k1), res);
+        const auto p2 = ta.lower_bound(to_bytes(k2), res);
+        const auto m1 = std::distance(ma.begin(), ma.lower_bound(k1));
+        const auto m2 = std::distance(ma.begin(), ma.lower_bound(k2));
+        REQUIRE(p1.before(p2) == (m1 < m2));
+      }
+    }
+  }
+  CHECK(skipped > 0);
+}
+
+TEST_CASE("blind tree: a walk over two versions one write apart passes over "
+          "what they share in a few steps",
+          "[blind]") {
+  MemResolver res;
+  const auto keys = numbered_keys("k", 50'000);
+  const auto before = build<Tree>(keys, res);
+  auto tr = before.transient();
+  tr.set(to_bytes("k25000"), res.fresh("k25000"), res);
+  const auto after = std::move(tr).persistent();
+
+  auto a = after.begin();
+  auto b = before.begin();
+  std::size_t steps = 0;
+  std::size_t skips = 0;
+  std::size_t differ = 0;
+  res.reads = 0;
+  while (a != after.end()) {
+    ++steps;
+    if (a.skip_shared(b)) {
+      ++skips;
+      continue;
+    }
+    if (!(*a == *b)) ++differ;
+    ++a;
+    ++b;
+  }
+  CHECK(b == before.end());
+  CHECK(differ == 1);
+  CHECK(res.reads == 0);
+  CHECK(skips > 0);
+  // The copied path: one leaf entry by entry, and the shared children of
+  // each inner node above it one by one. Out of 50,000 entries.
+  CHECK(steps < 1000);
+}
+
 TEST_CASE("blind tree: an overwrite leaves the version it came from",
           "[blind]") {
   const auto foreign = foreign_nodes();

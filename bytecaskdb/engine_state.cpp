@@ -135,32 +135,13 @@ public:
   [[nodiscard]] auto range_changed(std::span<const std::byte> from,
                                    std::span<const std::byte> to,
                                    std::uint64_t &rests_on) const -> Change {
-    // Keys changed or inserted since the snapshot: present in the head with
-    // a sequence the snapshot does not hold for them. A key vacuum
-    // relocated keeps its sequence, so it is not a change.
-    for (auto it = kd_lower_bound(head_.key_dir, from, head_.ctx);
-         it != std::default_sentinel; ++it) {
-      auto [key_span, entry] = *it;
-      if (Key{key_span} >= Key{to}) break;
-      const auto then = kd_get(snap_.key_dir, key_span, snap_.kd_ctx());
-      if (entry.sequence() != sequence_or_zero(then)) {
-        rests_on = entry.sequence();
-        return Change::Changed;
-      }
-    }
-    // Keys deleted since the snapshot, by del or by a range tombstone:
-    // present in the snapshot, absent from the head. They leave no entry to
-    // carry a sequence, so a retry has to see the head's latest.
-    for (auto it = kd_lower_bound(snap_.key_dir, from, snap_.kd_ctx());
-         it != std::default_sentinel; ++it) {
-      auto [key_span, entry] = *it;
-      if (Key{key_span} >= Key{to}) break;
-      if (!kd_get(head_.key_dir, key_span, head_.ctx)) {
-        rests_on = head_.next_seq - 1;
-        return Change::Changed;
-      }
-    }
-    return Change::Unchanged;
+    const auto change = kd_first_change(head_.key_dir, head_.ctx,
+                                        snap_.key_dir, snap_.kd_ctx(), from, to);
+    if (!change) return Change::Unchanged;
+    // A key deleted since the snapshot, by del or by a range tombstone, left
+    // no entry to carry a sequence, so a retry has to see the head's latest.
+    rests_on = change->sequence.value_or(head_.next_seq - 1);
+    return Change::Changed;
   }
 
 private:
