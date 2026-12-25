@@ -475,6 +475,10 @@ TEST_CASE("codegen: ANY of an array the same for every row is read once, before 
   CHECK(has(row, "bc_tarr_any(cx, BC_ANY_EQ, "));
   CHECK_FALSE(has(row, "bc_sub_begin"));
   CHECK(has(generate(f.cat(), "SELECT s <> ALL($1) FROM w"), "bc_tarr_any(cx, BC_ANY_EQ, "));
+  // Each level is checked once: twice each, 40 of them would not end.
+  std::string nested = "s";
+  for (int i = 0; i < 40; ++i) nested = "(" + nested + " = ANY(ARRAY['a', s]))::text";
+  CHECK(has(generate(f.cat(), "SELECT " + nested + " FROM w"), "bc_tarr_any(cx, BC_ANY_EQ, "));
 }
 
 TEST_CASE("codegen: an array function is a call of its operands, a split parameter read once for ANY", "[sql][codegen][array]") {

@@ -930,24 +930,27 @@ void plain_unique(const PgQuery__Constraint* c) {
 }
 
 // A FOREIGN KEY as it is accepted: MATCH SIMPLE, NO ACTION or RESTRICT on
-// DELETE and UPDATE, not deferred. Not enforced, so an action it would take
-// is refused rather than ignored.
+// DELETE and UPDATE, or CASCADE on DELETE, not deferred
+// (docs/foreign_keys_design.md). An action the runtime does not take is
+// refused rather than ignored.
 auto foreign_key(const PgQuery__Constraint* c) -> ForeignKeyAst {
-  auto action = [&](const char* a, std::string_view on) {
+  auto action = [&](const char* a, std::string_view on, bool cascade) -> std::uint8_t {
     auto v = std::string_view{a == nullptr ? "" : a};
-    if (v.empty() || v == "a" || v == "r") return;
+    if (v.empty() || v == "a") return 0;
+    if (v == "r") return 1;
+    if (v == "c" && cascade) return 2;
     auto what = v == "c" ? "CASCADE" : v == "n" ? "SET NULL" : v == "d" ? "SET DEFAULT" : "this action";
     reject("ON " + std::string{on} + " " + what + " is not supported", c->location);
   };
-  action(c->fk_del_action, "DELETE");
-  action(c->fk_upd_action, "UPDATE");
+  auto on_delete = action(c->fk_del_action, "DELETE", true);
+  auto on_update = action(c->fk_upd_action, "UPDATE", false);
   if (!empty(c->fk_matchtype) && std::string_view{c->fk_matchtype} != "s") {
     reject("MATCH FULL and MATCH PARTIAL are not supported", c->location);
   }
   if (c->deferrable || c->initdeferred || c->skip_validation || c->n_fk_del_set_cols != 0) {
     reject("a FOREIGN KEY that is DEFERRABLE, NOT VALID or sets columns is not supported", c->location);
   }
-  ForeignKeyAst f{c->conname, {}, relation(c->pktable), {}, c->location};
+  ForeignKeyAst f{c->conname, {}, relation(c->pktable), {}, c->location, on_delete, on_update};
   for (std::size_t k = 0; k < c->n_fk_attrs; ++k) f.columns.push_back(str(c->fk_attrs[k]));
   for (std::size_t k = 0; k < c->n_pk_attrs; ++k) f.ref_columns.push_back(str(c->pk_attrs[k]));
   return f;
@@ -998,6 +1001,7 @@ auto column_def(const PgQuery__ColumnDef* cd, int& primary_keys, std::string_vie
     const auto* c = cd->constraints[k]->constraint;
     if (c->contype == PG_QUERY__CONSTR_TYPE__CONSTR_PRIMARY) {
       col.primary_key = true;
+      col.pk_name = c->conname;
       ++primary_keys;
     } else if (c->contype == PG_QUERY__CONSTR_TYPE__CONSTR_NOTNULL) {
       col.not_null = true;
@@ -1013,7 +1017,7 @@ auto column_def(const PgQuery__ColumnDef* cd, int& primary_keys, std::string_vie
       } else if (d->node_case == PG_QUERY__NODE__NODE_TYPE_CAST && d->type_cast->arg != nullptr &&
                  d->type_cast->arg->node_case == PG_QUERY__NODE__NODE_A_CONST) {
         // c::T: the constant, and the type the binder reads it as.
-        auto type = type_ast(d->type_cast->type_name, "", d->type_cast->location);
+        auto type = type_ast(d->type_cast->type_name, "", d->type_cast->location, TypeNameUse::Cast);
         col.default_value = literal(d->type_cast->arg);
         col.default_cast = std::move(type.type);
         col.default_cast_typmods = std::move(type.typmods);
@@ -1074,6 +1078,7 @@ auto create_table(const PgQuery__CreateStmt* s, std::int32_t pos, std::string_vi
         if (c->contype != PG_QUERY__CONSTR_TYPE__CONSTR_PRIMARY) reject("table constraint not supported", c->location);
         ++primary_keys;
         at_most_one(c->location);
+        t.pk_name = c->conname;
         for (std::size_t k = 0; k < c->n_keys; ++k) t.pk.push_back(str(c->keys[k]));
         continue;
       }
@@ -2170,7 +2175,8 @@ void unnest_in_select_list(Select& sel) {
   Expr element{Expr::Kind::Column, "", 0, nullptr, nullptr, call->pos};
   element.alias = call->alias;
   auto from = unnest_item(std::move(*call));
-  from.table.name = "unnest()";
+  using namespace std::string_literals;
+  from.table.name = "unnest\0"s;  // no identifier holds a NUL byte
   from.written = "unnest";
   element.column = from.table.name;
   *call = std::move(element);
