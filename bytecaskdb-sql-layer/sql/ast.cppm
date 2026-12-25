@@ -573,6 +573,19 @@ struct SetOperation {
   return out;
 }
 
+// Calls `f` with each Expr and Compare `s` itself is written with, for a
+// walk that must miss no clause: its select list, GROUP BY, WHERE (every ON
+// in it), HAVING and ORDER BY. A set operation's arms, and the subqueries,
+// are the caller's to enter.
+template <typename S, typename F>
+void each_operand(S& s, F&& f) {
+  for (auto& e : s.targets) f(e);
+  for (auto& e : s.group_by) f(e);
+  for (auto& c : s.where) f(c);
+  for (auto& c : s.having) f(c);
+  for (auto& o : s.order_by) f(o.expr);
+}
+
 struct Update {
   ObjectName table;
   std::vector<Assignment> set;

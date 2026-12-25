@@ -160,8 +160,9 @@ struct Bound {
 // CREATE TABLE AS's query, its parameters wanted although folding one of its
 // constants raised a data exception at `pos` (docs/frontend_design.md, *The
 // dialect*): that constant expression, a select-list item or a GROUP BY,
-// WHERE, ON or HAVING operand of `s` itself, replaced by NULL. Whether one
-// was; a constant in a set operation's arm or a subquery is not looked for.
+// WHERE, ON, HAVING or ORDER BY operand of `s` itself, replaced by NULL.
+// Whether one was; a constant in a set operation's arm or a subquery is not
+// looked for.
 [[nodiscard]] auto null_failing_constant(ast::Select& s, std::int32_t pos) -> bool;
 
 // A procedure's body (docs/procedures_design.md, *Compilation pipeline*).
@@ -2970,12 +2971,9 @@ void params_used(const ast::Compare& c, std::set<std::uint32_t>& out) {
 auto group_names_resolved(const ast::Select& s, const Catalog& cat) -> std::optional<ast::Select>;
 
 auto select_param_count(const ast::Select& s) -> std::uint32_t {
-  if (s.set) return std::max(select_param_count(s.set->left), select_param_count(s.set->right));
   std::uint32_t n = 0;
-  for (const auto& e : s.targets) params_in(e, n);
-  for (const auto& e : s.group_by) params_in(e, n);
-  for (const auto& c : s.where) params_in(c, n);
-  for (const auto& c : s.having) params_in(c, n);
+  ast::each_operand(s, [&](const auto& x) { params_in(x, n); });
+  if (s.set) n = std::max({n, select_param_count(s.set->left), select_param_count(s.set->right)});
   return n;
 }
 
@@ -5060,7 +5058,9 @@ public:
     if (t.row_id() == nullptr && same(t.pk_col_ids)) return t.id;
     std::vector<std::uint32_t> usable;
     if (oc.where) {
-      Binder scratch{cat_, 0};
+      std::uint32_t own = 0;
+      for (const auto& c : *oc.where) params_in(c, own);
+      Binder scratch{cat_, own};
       usable = scratch.usable_partial(t, scratch.where(t, *oc.where));
     }
     for (const auto& ix : t.indexes) {
@@ -5216,7 +5216,11 @@ public:
     // them cut at run time, as a constant is cut here.
     if (col.sql.kind == SqlKind::Char && use != Use::Assigned) not_yet("a parameter compared with a CHAR(n) column", pos);
     if (uncompared(col.sql.kind) && use != Use::Assigned) refuse_numeric("a parameter compared or computed with a NUMERIC", pos);
-    if (params_.size() <= n) params_.resize(n + 1);
+    // Past the count the constants' slots start from: the $n would read the
+    // first constant's (param_count missed where the statement names it).
+    if (params_.size() <= n) {
+      throw std::logic_error{"binder: $" + std::to_string(n + 1) + " is not among the statement's parameters"};
+    }
     auto& p = params_[n];
     if (n < fixed_params_ && p.first) {
       const auto& fixed = p.first->col->sql;
@@ -8045,43 +8049,43 @@ auto view_definition(const View& v, const Catalog& cat) -> ast::CreateView {
 // its subqueries' and a derived relation's among them, is of_view. A
 // subquery shared by two places (an ORDER BY key written as a select item)
 // stays one, so the binder still finds them alike.
-// Whether `name` is a column of one of s's FROM items, as PostgreSQL 17
-// finds a GROUP BY name an input column before it looks at the select
-// list: a table's visible column or a view's, under the names the item's
-// alias gives the first of them, or a derived relation's; of a table, also
-// PostgreSQL's system columns, which the layer has none of, so binding
-// refuses the name (42703), never takes it for an output name. An item that
-// names no relation counts as having it: binding the query reports that.
-constexpr std::array<std::string_view, 6> kSystemColumns{"ctid", "xmin", "xmax", "cmin", "cmax", "tableoid"};
-
-auto input_column(const ast::Select& s, const std::string& name, const Catalog& cat) -> bool {
-  auto renamed = [&](const ast::FromItem& item, const std::vector<std::string>& columns) {
-    if (std::ranges::contains(item.column_aliases, name)) return true;
+// Whether FROM item `item` gives a column `name`: a table's visible column
+// or a view's, under the names the item's alias gives the first of them, or
+// a derived relation's. An item that names no relation counts as having it:
+// binding the query reports that.
+auto item_column(const ast::FromItem& item, const std::string& name, const Catalog& cat) -> bool {
+  if (std::ranges::contains(item.column_aliases, name)) return true;
+  if (item.derived) return false;
+  auto past_aliases = [&](const std::vector<std::string>& columns) {
     for (std::size_t i = item.column_aliases.size(); i < columns.size(); ++i) {
       if (columns[i] == name) return true;
     }
     return false;
   };
-  for (const auto& item : s.from) {
-    if (item.derived) {
-      if (std::ranges::contains(item.column_aliases, name)) return true;
-      continue;
+  auto relation = lookup_name(item.table, cat);
+  if (const auto* t = cat.table(relation)) {
+    std::vector<std::string> columns;
+    for (const auto& c : t->columns) {
+      if (!c.hidden) columns.push_back(c.name);
     }
-    auto relation = lookup_name(item.table, cat);
-    if (const auto* t = cat.table(relation)) {
-      if (std::ranges::contains(kSystemColumns, name)) return true;
-      std::vector<std::string> columns;
-      for (const auto& c : t->columns) {
-        if (!c.hidden) columns.push_back(c.name);
-      }
-      if (renamed(item, columns)) return true;
-    } else if (const auto* v = cat.view(relation)) {
-      if (renamed(item, v->columns)) return true;
-    } else {
-      return true;
-    }
+    return past_aliases(columns);
   }
-  return false;
+  if (const auto* v = cat.view(relation)) return past_aliases(v->columns);
+  return true;
+}
+
+// Whether `name` is a column of one of s's FROM items (item_column), as
+// PostgreSQL 17 finds a GROUP BY name an input column before it looks at the
+// select list; of a table, also PostgreSQL's system columns, which the layer
+// has none of, so binding refuses the name (42703), never takes it for an
+// output name.
+constexpr std::array<std::string_view, 6> kSystemColumns{"ctid", "xmin", "xmax", "cmin", "cmax", "tableoid"};
+
+auto input_column(const ast::Select& s, const std::string& name, const Catalog& cat) -> bool {
+  return std::ranges::any_of(s.from, [&](const ast::FromItem& item) {
+    if (item_column(item, name, cat)) return true;
+    return !item.derived && cat.table(lookup_name(item.table, cat)) != nullptr && std::ranges::contains(kSystemColumns, name);
+  });
 }
 
 // An unaliased select item's output name, PostgreSQL 17's FigureColname: a
@@ -9084,13 +9088,13 @@ public:
             for (auto& a : st.set) names(a.value);
             for (auto& c : st.where) names(c);
             for (auto& a : st.set) expr(a.value);
-            for (auto& c : st.where) compare(c);
+            for (auto& c : st.where) expr(c);
             if (!st.current_of.empty()) not_yet("WHERE CURRENT OF in a procedure", st.pos);
           } else if constexpr (std::is_same_v<T, ast::Delete>) {
             if (!st.returning.empty()) not_yet("RETURNING in a procedure", st.pos);
             scope_.insert(lookup_name(st.table, cat_));
             for (auto& c : st.where) names(c);
-            for (auto& c : st.where) compare(c);
+            for (auto& c : st.where) expr(c);
             if (!st.current_of.empty()) not_yet("WHERE CURRENT OF in a procedure", st.pos);
           } else {
             not_yet("this statement in a procedure: only SELECT, INSERT, UPDATE and DELETE run in one", -1);
@@ -9105,9 +9109,7 @@ private:
   // The tables and views a statement names, in every FROM, subqueries' included.
   void names(const ast::Select& q) {
     for (const auto& f : q.from) scope_.insert(lookup_name(f.table, cat_));
-    for (const auto& e : q.targets) names(e);
-    for (const auto& c : q.where) names(c);
-    for (const auto& c : q.having) names(c);
+    ast::each_operand(q, [&](const auto& x) { names(x); });
     if (q.set) {
       names(q.set->left);
       names(q.set->right);
@@ -9146,7 +9148,9 @@ private:
         auto k = static_cast<std::uint32_t>(it - vars_.begin());
         if (it == vars_.end()) vars_.push_back(var->id);
         auto pos = e.pos;
+        auto name = e.alias.empty() ? e.column : e.alias;  // a select item keeps its output name
         e = ast::Expr{ast::Expr::Kind::Param, {}, k, nullptr, nullptr, pos};
+        e.alias = std::move(name);
         return;
       }
     }
@@ -9158,17 +9162,43 @@ private:
     if (e.rhs) expr(*e.rhs);
     for (auto& a : e.args) expr(a);
   }
-  void compare(ast::Compare& c) {
+  void expr(ast::Compare& c) {
     expr(c.lhs);
     expr(c.rhs);
-    for (auto& a : c.args) compare(a);
+    for (auto& a : c.args) expr(a);
     if (c.subquery) c.subquery = rewritten(*c.subquery);
   }
+  // Whether q returns a column `name`, one of a star's or, unless
+  // `stars_only`, any item's; a set operation returns its left arm's.
+  auto returns(const ast::Select& q, const std::string& name, bool stars_only) const -> bool {
+    if (q.set) return returns(q.set->left, name, stars_only);
+    return std::ranges::any_of(q.targets, [&](const ast::Expr& e) {
+      if (e.kind != ast::Expr::Kind::Star) return !stars_only && (e.alias.empty() ? implicit_name(e) : e.alias) == name;
+      return std::ranges::any_of(q.from, [&](const ast::FromItem& item) {
+        return (e.table.empty() || item.name() == e.table) && item_column(item, name, cat_);
+      });
+    });
+  }
+  // Whether key `e` of q's ORDER BY or GROUP BY is a name PostgreSQL finds
+  // among the columns q returns, so no variable's: an ORDER BY name first, a
+  // GROUP BY name where no input column has it. The parser has put the items
+  // a plain query's ORDER BY names in their place, all but a star's columns.
+  auto names_output(const ast::Select& q, const ast::Expr& e, bool group) const -> bool {
+    if (e.kind != ast::Expr::Kind::Column || !e.table.empty()) return false;
+    if (group) return !input_column(q, e.column, cat_) && returns(q, e.column, false);
+    return returns(q, e.column, !q.set);
+  }
   void select(ast::Select& q) {
-    for (auto& e : q.targets) expr(e);
-    for (auto& c : q.where) compare(c);
-    for (auto& e : q.group_by) expr(e);
-    for (auto& c : q.having) compare(c);
+    std::set<const void*> outputs;
+    for (const auto& e : q.group_by) {
+      if (names_output(q, e, true)) outputs.insert(&e);
+    }
+    for (const auto& o : q.order_by) {
+      if (names_output(q, o.expr, false)) outputs.insert(&o.expr);
+    }
+    ast::each_operand(q, [&](auto& x) {
+      if (!outputs.contains(&x)) expr(x);
+    });
     if (q.set) {
       auto set = std::make_shared<ast::SetOperation>();
       set->kind = q.set->kind;
@@ -9941,8 +9971,9 @@ auto bind_schema_element(const ast::SchemaElement& element, std::uint32_t schema
 
 auto null_failing_constant(ast::Select& s, std::int32_t pos) -> bool {
   if (pos < 0 || s.set) return false;
-  auto in = [&](auto& list) { return std::ranges::any_of(list, [&](auto& x) { return null_constant_at(x, pos); }); };
-  return in(s.targets) || in(s.group_by) || in(s.where) || in(s.having);
+  auto found = false;
+  ast::each_operand(s, [&](auto& x) { found = found || null_constant_at(x, pos); });
+  return found;
 }
 
 }  // namespace bytecask::sql::bound

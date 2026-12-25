@@ -2752,6 +2752,56 @@ TEST_CASE("embedded API: a $n only a subquery names is one of the statement's pa
   CHECK(ids("SELECT c0 FROM t0 WHERE c1 = (SELECT c1 FROM t0 WHERE c0 = $1) AND c0 <> 5 ORDER BY c0", {i(7)}).empty());
 }
 
+TEST_CASE("embedded API: a $n only ORDER BY names is one of the statement's parameters", "[sql][api]") {
+  sql_test::TempDir dir{"api_order_param"};
+  auto db = Database::open(dir.path());
+  auto text = [](std::string_view v) { return Value{sql_test::bytes(v)}; };
+  auto run = [&](std::string_view sql, const std::vector<Value>& params = {}) { return db->execute(sql, params).rows; };
+  auto state = [&](std::string_view sql, const std::vector<Value>& params = {}) -> std::string {
+    try {
+      (void)db->execute(sql, params);
+    } catch (const std::exception& e) {
+      return std::string{sqlstate(e)};
+    }
+    return "ran";
+  };
+  (void)run("CREATE TABLE t (k INTEGER PRIMARY KEY, s TEXT)");
+  (void)run("CREATE TABLE u (k INTEGER PRIMARY KEY, s TEXT)");
+  (void)run("INSERT INTO t VALUES (1, 'a'), (2, 'b'), (3, 'c')");
+  (void)run("INSERT INTO u VALUES (1, 'a'), (3, 'c'), (4, 'd')");
+  // The WHERE's constant keeps its slot, of the $n's type or another.
+  const auto* same_type = "SELECT k FROM t WHERE s <> 'c' ORDER BY s = $1 DESC, k";
+  CHECK(run(same_type, {text("a")}) == Grid{{i(1)}, {i(2)}});
+  CHECK(run(same_type, {text("b")}) == Grid{{i(2)}, {i(1)}});
+  CHECK(run(same_type, {kNull}) == Grid{{i(1)}, {i(2)}});
+  CHECK(run("SELECT k FROM t WHERE k < 3 ORDER BY s = $1 DESC, k", {text("b")}) == Grid{{i(2)}, {i(1)}});
+  CHECK(db->prepare(same_type).param_types() == std::vector<PhysType>{PhysType::Bytes});
+  // A bare $n, which orders nothing; a $n beside another the WHERE names.
+  CHECK(run("SELECT k FROM t WHERE s <> 'c' ORDER BY $1, k DESC", {text("a")}) == Grid{{i(2)}, {i(1)}});
+  CHECK(run("SELECT k FROM t WHERE s <> $1 AND k < 9 ORDER BY s = $2 DESC, k", {text("a"), text("c")}) == Grid{{i(3)}, {i(2)}});
+  // A subquery's ORDER BY, and a set operation's arms'.
+  CHECK(run("SELECT k FROM t WHERE k IN (SELECT k FROM u WHERE s <> 'a' ORDER BY s = $1 DESC, k LIMIT 1)", {text("c")}) ==
+        Grid{{i(3)}});
+  CHECK(run("(SELECT k FROM t WHERE s <> 'c' ORDER BY s = $1 DESC, k LIMIT 1) UNION ALL "
+            "(SELECT k FROM u WHERE s <> 'z' ORDER BY s = $2 DESC, k LIMIT 1) ORDER BY 1",
+            {text("b"), text("d")}) == Grid{{i(2)}, {i(4)}});
+  // Rows written from such a query.
+  CHECK(db->execute("CREATE TABLE made AS SELECT k FROM t WHERE s <> 'c' ORDER BY s = $1 DESC, k", {text("a")}).affected == 2);
+  CHECK(run("SELECT k FROM made ORDER BY k") == Grid{{i(1)}, {i(2)}});
+  // A CREATE TABLE AS whose ORDER BY has a constant that fails to fold still
+  // describes its parameters; running it is the constant's error.
+  const auto* failing = "CREATE TABLE never AS SELECT k FROM t WHERE k = $1 ORDER BY k + 1 / 0";
+  CHECK(db->prepare(failing).param_types() == std::vector<PhysType>{PhysType::I64});
+  CHECK(state(failing, {i(1)}) == "22012");
+  // A view takes no parameter, in its ORDER BY either.
+  CHECK(state("CREATE VIEW v AS SELECT k FROM t ORDER BY s = $1") == "42P02");
+  // ON CONFLICT's WHERE names an index's predicate, compared as written.
+  (void)run("CREATE TABLE p (k INTEGER, s TEXT)");
+  (void)run("CREATE UNIQUE INDEX pk ON p (k) WHERE s <> 'z'");
+  CHECK(state("INSERT INTO p VALUES (1, 'a') ON CONFLICT (k) WHERE s <> 'z' DO NOTHING") == "ran");
+  CHECK(state("INSERT INTO p VALUES ($1, $2) ON CONFLICT (k) WHERE s <> $2 DO NOTHING", {i(1), text("z")}) == "42P10");
+}
+
 TEST_CASE("embedded API: CASE, COALESCE and NULLIF over columns, parameters and subqueries", "[sql][api]") {
   sql_test::TempDir dir{"api_case_columns"};
   auto db = Database::open(dir.path());
@@ -4777,6 +4827,47 @@ END $$)");
   CHECK(run("SELECT qty FROM stock WHERE id = 2") == Grid{{i(18)}});
 }
 
+TEST_CASE("embedded API: a procedure's variable is read in a statement's ORDER BY", "[sql][api][procedure]") {
+  sql_test::TempDir dir{"api_procedure_order"};
+  auto db = Database::open(dir.path());
+  auto text = [](std::string_view v) { return Value{sql_test::bytes(v)}; };
+  auto proc = [&](std::string_view name, std::string_view args, std::string_view body) {
+    (void)db->execute("CREATE PROCEDURE " + std::string{name} + "(" + std::string{args} + ") LANGUAGE plpgsql AS $$ " +
+                      std::string{body} + " $$");
+  };
+  (void)db->execute("CREATE TABLE t (id INTEGER PRIMARY KEY, v INTEGER, s TEXT)");
+  (void)db->execute("INSERT INTO t VALUES (1, 10, 'a'), (2, 20, 'b'), (3, 30, 'c')");
+  proc("first", "p TEXT, INOUT r INTEGER", "BEGIN SELECT id INTO r FROM t WHERE s <> 'c' ORDER BY s = p DESC, id LIMIT 1; END");
+  CHECK(db->call("first", {text("a"), Value{}}).rows == Grid{{i(1)}});
+  CHECK(db->call("first", {text("b"), Value{}}).rows == Grid{{i(2)}});
+  // Beside another variable the WHERE names, and alone, where it orders nothing.
+  proc("two", "p TEXT, q TEXT, INOUT r INTEGER",
+       "BEGIN SELECT id INTO r FROM t WHERE s <> q ORDER BY s = p DESC, q, id LIMIT 1; END");
+  CHECK(db->call("two", {text("c"), text("a"), Value{}}).rows == Grid{{i(3)}});
+  CHECK(db->call("two", {text("a"), text("a"), Value{}}).rows == Grid{{i(2)}});
+  // The query of a FOR, and an UPDATE's subquery.
+  proc("walk", "p TEXT, INOUT r INTEGER",
+       "DECLARE n INTEGER; BEGIN r := 0; FOR n IN SELECT id FROM t ORDER BY s = p DESC, id LOOP r := r * 10 + n; END LOOP; END");
+  CHECK(db->call("walk", {text("b"), Value{}}).rows == Grid{{i(213)}});
+  proc("bump", "p TEXT", "BEGIN UPDATE t SET v = 0 WHERE id = (SELECT id FROM t ORDER BY s = p DESC, id LIMIT 1); END");
+  (void)db->call("bump", {text("c")});
+  CHECK(db->execute("SELECT id FROM t WHERE v = 0").rows == Grid{{i(3)}});
+  // A column the query returns is ordered by though a variable has its name,
+  // a star's and a set operation's too; so is it grouped by where no input
+  // column has the name.
+  auto walked = [&](std::string_view name, std::string_view query, std::string_view targets) {
+    proc(name, "INOUT r INTEGER",
+         "DECLARE id INTEGER; v INTEGER; s TEXT; g INTEGER; BEGIN r := 0; FOR " + std::string{targets} + " IN " +
+             std::string{query} + " LOOP r := r * 10 + " + std::string{targets.substr(0, targets.find(','))} + "; END LOOP; END");
+    return db->call(name, {Value{}}).rows;
+  };
+  CHECK(walked("stars", "SELECT * FROM t ORDER BY id DESC", "id, v, s") == Grid{{i(321)}});
+  CHECK(walked("star", "SELECT t.* FROM t ORDER BY id DESC", "id, v, s") == Grid{{i(321)}});
+  CHECK(walked("item", "SELECT t.id FROM t ORDER BY id DESC", "id") == Grid{{i(321)}});
+  CHECK(walked("arms", "SELECT t.id FROM t UNION SELECT t.id + 3 FROM t ORDER BY id DESC", "id") == Grid{{i(654321)}});
+  CHECK(walked("grouped", "SELECT t.id % 2 + 1 AS g FROM t GROUP BY g ORDER BY g DESC", "id") == Grid{{i(21)}});
+}
+
 TEST_CASE("embedded API: a procedure's errors are PostgreSQL's, found at CREATE or at the call", "[sql][api][procedure]") {
   sql_test::TempDir dir{"api_procedure_errors"};
   auto db = Database::open(dir.path());
@@ -4811,6 +4902,17 @@ TEST_CASE("embedded API: a procedure's errors are PostgreSQL's, found at CREATE 
   // A name that is a variable and a column of the statement's table: 42702, at the call (bodies bind there).
   CHECK(ddl(proc("clash", "v INTEGER", "BEGIN UPDATE t SET s = 'z' WHERE id = v; END")) == "ran");
   CHECK(call("clash", {i(1)}) == "42702");
+  // In ORDER BY too, alone, in an expression and in a subquery.
+  for (std::string_view key : {"v", "v + 1", "(SELECT t.id FROM t WHERE v = 10 LIMIT 1)"}) {
+    CHECK(ddl("DROP PROCEDURE IF EXISTS clash_order") == "ran");
+    CHECK(ddl(proc("clash_order", "v INTEGER, INOUT r INTEGER",
+                   "BEGIN SELECT id INTO r FROM t ORDER BY " + std::string{key} + " LIMIT 1; END")) == "ran");
+    CHECK(call("clash_order", {i(1), Value{}}) == "42702");
+  }
+  // $1 is no name for an argument, in ORDER BY as in the WHERE (PostgreSQL takes it as one).
+  CHECK(ddl(proc("number", "k INTEGER, INOUT r INTEGER",
+                 "BEGIN SELECT id INTO r FROM t WHERE id <> k ORDER BY id = $1 LIMIT 1; END")) == "ran");
+  CHECK(call("number", {i(1), Value{}}) == "42P02");
   // A column of the INSERT's target is no conflict: VALUES cannot name it.
   CHECK(ddl(proc("ins", "id INTEGER, v INTEGER", "BEGIN INSERT INTO t VALUES (id, v, 'n'); END")) == "ran");
   CHECK(call("ins", {i(3), i(30)}) == "ran");
