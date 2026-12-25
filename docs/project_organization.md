@@ -85,6 +85,13 @@ configure it off and do not run on a change to the layer alone. Its design docum
 what it guarantees is in `bytecaskdb-sql-layer/CONTRACT.md`, whose vocabulary
 `.github/workflows/contract.yml` checks.
 
+### MIT — Cluster Package (`bytecaskdb-cluster/`)
+
+A library that lets any node of a cluster commit through one leader, for any
+application of the engine. A design only, in
+`bytecaskdb-cluster/docs/cluster_design.md`. It includes `include/bytecask.hpp`
+and nothing from the SQL layer or the plugin; both may depend on it.
+
 ### GPL-2.0 — MariaDB Integration (`bytecaskdb-mariadb-plugin/`)
 
 Files under `bytecaskdb-mariadb-plugin/` `#include` MariaDB server headers (`handler.h`,
@@ -139,6 +146,9 @@ bytecask/
 │   ├── docs/             # The layer's design documents
 │   ├── CONTRACT.md       # What the layer guarantees, with the tests that prove it
 │   └── xmake.lua         # sql_layer, sql_layer_testing, sql_layer_tests, sql_layer_bench, bytecask_sql; libpg_query and TinyCC package rules
+│
+├── bytecaskdb-cluster/   # MIT — any node commits through one leader (design only)
+│   └── docs/
 │
 ├── tests/                # MIT — engine tests (no MariaDB)
 ├── benchmarks/           # MIT — engine benchmarks
