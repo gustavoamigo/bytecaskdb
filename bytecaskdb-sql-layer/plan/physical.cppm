@@ -265,6 +265,7 @@ struct Filter {
     case Expr::Kind::Extract:
     case Expr::Kind::Cast:
     case Expr::Kind::Jsonb:
+    case Expr::Kind::Array:
     case Expr::Kind::GroupKey:
     case Expr::Kind::Mod:
     case Expr::Kind::Neg:
@@ -307,6 +308,7 @@ struct Filter {
     case Expr::Kind::Extract:
     case Expr::Kind::Cast:
     case Expr::Kind::Jsonb:
+    case Expr::Kind::Array:
     case Expr::Kind::GroupKey:
     case Expr::Kind::Mod:
     case Expr::Kind::Neg:
@@ -621,6 +623,7 @@ template <typename T>
     case Expr::Kind::Extract:
     case Expr::Kind::Cast:
     case Expr::Kind::Jsonb:
+    case Expr::Kind::Array:
     case Expr::Kind::Mod:
     case Expr::Kind::Neg:
     case Expr::Kind::Abs:
@@ -1021,6 +1024,13 @@ private:
         break;
       }
       case Expr::Kind::Jsonb: jsonb_value(e); break;
+      case Expr::Kind::Array:
+        operands(1, e.args.size());
+        if (e.phys() != PhysType::TextArray) broken("an ARRAY of other than an array type");
+        for (const auto& a : e.args) {
+          if (a.phys() != PhysType::Bytes) broken("an ARRAY element that is not text");
+        }
+        break;
       case Expr::Kind::And:
       case Expr::Kind::Or: operands(2, e.args.size()); break;
       case Expr::Kind::Coalesce: operands(2, e.args.size()); break;
@@ -1281,6 +1291,7 @@ private:
       case Expr::Kind::Extract:
       case Expr::Kind::Cast:
       case Expr::Kind::Jsonb:
+      case Expr::Kind::Array:
       case Expr::Kind::GroupKey:
       case Expr::Kind::Mod:
       case Expr::Kind::Neg:

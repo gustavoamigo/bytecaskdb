@@ -439,6 +439,7 @@ auto decode_row(const RowLayout& layout, BytesView row) -> std::expected<std::ve
       case PhysType::Bool: out.emplace_back(v.boolean()); break;
       case PhysType::Bytes:
       case PhysType::Num:
+      case PhysType::TextArray:
       case PhysType::Jsonb: out.emplace_back(Bytes(v.bytes.begin(), v.bytes.end())); break;  // a result's jsonb is its text
     }
   }
@@ -475,6 +476,7 @@ auto plan_api_symbols() -> std::span<const ApiSymbol> {
       {"bc_param_bool", fn_addr(bc_param_bool)},
       {"bc_param_bytes", fn_addr(bc_param_bytes)},
       {"bc_param_jsonb", fn_addr(bc_param_jsonb)},
+      {"bc_param_tarr", fn_addr(bc_param_tarr)},
       {"bc_param_null", fn_addr(bc_param_null)},
       {"bc_emit_begin", fn_addr(bc_emit_begin)},
       {"bc_emit_i64", fn_addr(bc_emit_i64)},
@@ -483,6 +485,7 @@ auto plan_api_symbols() -> std::span<const ApiSymbol> {
       {"bc_emit_bytes", fn_addr(bc_emit_bytes)},
       {"bc_emit_num", fn_addr(bc_emit_num)},
       {"bc_emit_jsonb", fn_addr(bc_emit_jsonb)},
+      {"bc_emit_tarr", fn_addr(bc_emit_tarr)},
       {"bc_emit_null", fn_addr(bc_emit_null)},
       {"bc_emit_col", fn_addr(bc_emit_col)},
       {"bc_emit_key_part", fn_addr(bc_emit_key_part)},
@@ -517,6 +520,10 @@ auto plan_api_symbols() -> std::span<const ApiSymbol> {
       {"bc_jsonb_path_add", fn_addr(bc_jsonb_path_add)},
       {"bc_jsonb_path", fn_addr(bc_jsonb_path)},
       {"bc_jsonb_cmp", fn_addr(bc_jsonb_cmp)},
+      {"bc_tarr_cmp", fn_addr(bc_tarr_cmp)},
+      {"bc_tarr_in", fn_addr(bc_tarr_in)},
+      {"bc_tarr_text", fn_addr(bc_tarr_text)},
+      {"bc_tarr_build", fn_addr(bc_tarr_build)},
       {"bc_jsonb_path_text", fn_addr(bc_jsonb_path_text)},
       {"bc_jsonb_typeof", fn_addr(bc_jsonb_typeof)},
       {"bc_jsonb_array_length", fn_addr(bc_jsonb_array_length)},
@@ -578,11 +585,13 @@ auto plan_api_symbols() -> std::span<const ApiSymbol> {
       {"bc_sub_arg_bool", fn_addr(bc_sub_arg_bool)},
       {"bc_sub_arg_bytes", fn_addr(bc_sub_arg_bytes)},
       {"bc_sub_arg_jsonb", fn_addr(bc_sub_arg_jsonb)},
+      {"bc_sub_arg_tarr", fn_addr(bc_sub_arg_tarr)},
       {"bc_sub_has_i64", fn_addr(bc_sub_has_i64)},
       {"bc_sub_has_f64", fn_addr(bc_sub_has_f64)},
       {"bc_sub_has_bool", fn_addr(bc_sub_has_bool)},
       {"bc_sub_has_bytes", fn_addr(bc_sub_has_bytes)},
       {"bc_sub_has_jsonb", fn_addr(bc_sub_has_jsonb)},
+      {"bc_sub_has_tarr", fn_addr(bc_sub_has_tarr)},
       {"bc_null_row", fn_addr(bc_null_row)},
       {"bc_key_begin", fn_addr(bc_key_begin)},
       {"bc_key_i64", fn_addr(bc_key_i64)},
@@ -601,6 +610,7 @@ auto plan_api_symbols() -> std::span<const ApiSymbol> {
       {"bc_sort_key_bool", fn_addr(bc_sort_key_bool)},
       {"bc_sort_key_bytes", fn_addr(bc_sort_key_bytes)},
       {"bc_sort_key_jsonb", fn_addr(bc_sort_key_jsonb)},
+      {"bc_sort_key_tarr", fn_addr(bc_sort_key_tarr)},
       {"bc_sort_key_null", fn_addr(bc_sort_key_null)},
       {"bc_sort_key_col", fn_addr(bc_sort_key_col)},
       {"bc_sort_key_end", fn_addr(bc_sort_key_end)},
@@ -629,6 +639,7 @@ auto plan_api_symbols() -> std::span<const ApiSymbol> {
       {"bc_col_bool", fn_addr(bc_col_bool)},
       {"bc_col_bytes", fn_addr(bc_col_bytes)},
       {"bc_col_jsonb", fn_addr(bc_col_jsonb)},
+      {"bc_col_tarr", fn_addr(bc_col_tarr)},
       {"bc_col_key", fn_addr(bc_col_key)},
       {"bc_row_key", fn_addr(bc_row_key)},
       {"bc_row_begin", fn_addr(bc_row_begin)},
@@ -638,6 +649,7 @@ auto plan_api_symbols() -> std::span<const ApiSymbol> {
       {"bc_row_set_bool", fn_addr(bc_row_set_bool)},
       {"bc_row_set_bytes", fn_addr(bc_row_set_bytes)},
       {"bc_row_set_jsonb", fn_addr(bc_row_set_jsonb)},
+      {"bc_row_set_tarr", fn_addr(bc_row_set_tarr)},
       {"bc_row_set_null", fn_addr(bc_row_set_null)},
       {"bc_row_set_param", fn_addr(bc_row_set_param)},
       {"bc_row_end", fn_addr(bc_row_end)},

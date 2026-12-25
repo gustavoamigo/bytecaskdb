@@ -81,6 +81,7 @@ auto params_for(const Statement& s) -> std::vector<Value> {
       case PhysType::Bytes: out.emplace_back(sql_test::bytes(n % 2 == 0 ? "n2" : "n4")); break;
       case PhysType::Num: FAIL("no parameter is a NUMERIC"); break;
       case PhysType::Jsonb: FAIL("no parameter is a jsonb"); break;
+      case PhysType::TextArray: FAIL("no parameter is an array"); break;
     }
   }
   return out;

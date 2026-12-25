@@ -103,7 +103,7 @@ auto wire_of_oid(std::int32_t oid) -> std::optional<Wire> {
 
 // A parameter type's family: a binary value of one family is read only as
 // a type of the same family, or as PostgreSQL converts it (check_readable).
-enum class Family { String, Bytea, Json, Bool, Integer, Float, Numeric, Date, Time, TimeTz, Timestamp, Other };
+enum class Family { String, Bytea, Json, Bool, Integer, Float, Numeric, Date, Time, TimeTz, Timestamp, TextArray, Other };
 
 auto family_of_oid(std::int32_t oid) -> Family {
   switch (oid) {
@@ -128,6 +128,9 @@ auto family_of_oid(std::int32_t oid) -> Family {
     case 1266: return Family::TimeTz;
     case 1114:
     case 1184: return Family::Timestamp;
+    case 1009:   // text[]
+    case 1015:   // varchar[]
+      return Family::TextArray;
     default: return Family::Other;
   }
 }
@@ -286,6 +289,51 @@ auto text_array_send(std::string_view text, SqlType t) -> std::string {
   return out;
 }
 
+// array_recv of a text or varchar array, as its array_out text: at most one
+// dimension of lower bound 1, the arrays the layer has (text_array_in).
+// `element` is the OID its elements must name.
+auto text_array_recv(std::string_view bytes, std::int32_t element) -> std::string {
+  Reader r{bytes};
+  const auto dimensions = r.i32();
+  if (dimensions < 0) throw TextError("invalid number of dimensions: " + std::to_string(dimensions), "22P03");
+  if (dimensions > 6) {
+    throw TextError("number of array dimensions (" + std::to_string(dimensions) + ") exceeds the maximum allowed (6)", "54000");
+  }
+  const auto flags = r.i32();
+  if (flags != 0 && flags != 1) throw TextError("invalid array flags", "22P03");
+  const auto named = [](std::int32_t oid) { return std::to_string(oid) + " (" + oid_name(oid) + ")"; };
+  if (const auto given = r.i32(); given != element) {
+    throw TextError("binary data has array element type " + named(given) + " instead of expected " + named(element),
+                    "42804");
+  }
+  if (dimensions > 1) throw TextError("a multidimensional array is not supported yet", "0A000");
+  std::vector<std::optional<std::string>> elements;
+  if (dimensions == 1) {
+    const auto count = r.i32();
+    if (r.i32() != 1 && count != 0) throw TextError("an array of a lower bound other than 1 is not supported yet", "0A000");
+    constexpr std::int32_t kMaxElements = 134'217'727;  // MaxArraySize
+    if (count < 0 || count > kMaxElements) {
+      throw TextError("array size exceeds the maximum allowed (" + std::to_string(kMaxElements) + ")", "54000");
+    }
+    for (std::int32_t i = 0; i < count; ++i) {
+      const auto size = r.i32();
+      if (size == -1) {
+        elements.emplace_back(std::nullopt);
+        continue;
+      }
+      if (size < 0 || static_cast<std::size_t>(size) > r.s.size()) throw TextError("insufficient data left in message", "22P03");
+      const auto text = r.s.substr(0, static_cast<std::size_t>(size));
+      if (auto why = out_of_range(SqlType{SqlKind::Text}, std::as_bytes(std::span{text.data(), text.size()}))) {
+        throw TextError(*why, "22021");
+      }
+      elements.emplace_back(text);
+      r.s.remove_prefix(text.size());
+    }
+  }
+  if (!r.s.empty()) throw TextError("incorrect binary data format", "22P03");
+  return text_array_out(elements);
+}
+
 // numeric_send of numeric's text: base-10000 digits around the point,
 // leading and trailing zero digits stripped, dscale the text's fraction
 // digits.
@@ -353,6 +401,7 @@ auto float_text(double d, bool float4, SqlType target) -> std::string {
     case Family::Time:
     case Family::TimeTz:
     case Family::Timestamp:
+    case Family::TextArray:
     case Family::Other: break;
   }
   return text_of(d, target.kind == SqlKind::Double ? SqlKind::Double : SqlKind::Real);
@@ -433,12 +482,12 @@ auto wire_text(Wire w, Reader& r, SqlType target) -> std::string {
 }  // namespace
 
 auto from_binary(std::string_view bytes, const ParamInfo& p, std::int32_t client_oid) -> Value {
-  if (p.path) throw TextError("binary format is not supported for a parameter of type text[]", "0A000");
-  const auto inferred = type_info(p.type).oid;
+  const auto inferred = p.path ? 1009 : type_info(p.type).oid;
   // Unspecified and unknown: the bytes are the inferred type's.
   const auto client = client_oid == 0 || client_oid == 705 ? inferred : client_oid;
   if (p.type.kind == SqlKind::Enum && client == inferred) return from_text(bytes, p);  // enum_recv: the label's text
   check_readable(client, inferred);
+  if (family_of_oid(client) == Family::TextArray) return from_text(text_array_recv(bytes, client == 1009 ? 25 : 1043), p);
   if (auto wire = wire_of_oid(client)) {
     Reader r{bytes};
     auto text = wire_text(*wire, r, p.type);
@@ -473,6 +522,7 @@ auto from_binary(std::string_view bytes, const ParamInfo& p, std::int32_t client
     case Family::Time:
     case Family::TimeTz:
     case Family::Timestamp:
+    case Family::TextArray:
     case Family::Other: break;  // read by wire above, or refused by check_readable
   }
   throw TextError("binary format is not supported for a parameter of type " + oid_name(client), "0A000");
@@ -545,7 +595,9 @@ auto type_info(SqlType t) -> TypeInfo {
     case SqlKind::Jsonb: return {3802, -1, -1};
     case SqlKind::Enum: return {enum_oid(t), 4, -1};
     // _text and _varchar, the typmod its elements'.
-    case SqlKind::TextArray: return t.length == 0 ? TypeInfo{1009, -1, -1} : TypeInfo{1015, -1, static_cast<std::int32_t>(t.length) + 4};
+    case SqlKind::TextArray:
+      if (t.length == 0) return {1009, -1, -1};
+      return {1015, -1, t.length == kVarcharElements ? -1 : static_cast<std::int32_t>(t.length) + 4};
   }
   return {25, -1, -1};
 }
