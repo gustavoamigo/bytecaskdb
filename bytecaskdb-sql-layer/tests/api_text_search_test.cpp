@@ -370,7 +370,7 @@ TEST_CASE("embedded API: a slow text search ends at its cancel flag and its dead
 
 TEST_CASE("embedded API: a slow constant ends at its deadline in a transaction DDL has passed too", "[sql][api][tsearch]") {
   sql_test::TempDir dir{"api_tsearch_cancel_ddl"};
-  auto db = documents(dir);
+  auto db = documents(dir, {.statement_memory_bytes = 1u << 30});  // the deadline comes first, not the memory's bound
   auto t = db->begin();
   CHECK(t.execute("SELECT id FROM d WHERE id = 1").rows.size() == 1);  // pinned
   (void)db->execute("CREATE TABLE other (id INTEGER PRIMARY KEY)");
