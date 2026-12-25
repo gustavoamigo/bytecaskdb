@@ -819,6 +819,7 @@ private:
     // there.
     const StagedRemovals &staged;
     std::uint64_t base_seq;
+    const RecentWrites *recent_writes;  // see EngineState::same_open
   };
   // What changed since a plan's base, one class per base (engine_state.cpp).
   // Each answers admit(), changed(key, entry, write index) and
@@ -1459,8 +1460,8 @@ private:
   // Blocks until the published state covers sequence, or the engine
   // degrades or closes.
   void wait_published(std::uint64_t sequence) const;
-  // Returns once the outcome of a slot that appended nothing rests only on
-  // published writes. Throws DbDegraded when a write it rests on will never
+  // Returns once the published state gives the outcome of a slot that
+  // appended nothing, or covers every write it rests on. Throws DbDegraded when a write it rests on will never
   // be published.
   void settle_unappended(const EngineSlot &slot) const;
 

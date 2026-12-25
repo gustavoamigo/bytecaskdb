@@ -160,8 +160,9 @@ struct Bound {
 // CREATE TABLE AS's query, its parameters wanted although folding one of its
 // constants raised a data exception at `pos` (docs/frontend_design.md, *The
 // dialect*): that constant expression, a select-list item or a GROUP BY,
-// WHERE, ON or HAVING operand of `s` itself, replaced by NULL. Whether one
-// was; a constant in a set operation's arm or a subquery is not looked for.
+// WHERE, ON, HAVING or ORDER BY operand of `s` itself, replaced by NULL.
+// Whether one was; a constant in a set operation's arm or a subquery is not
+// looked for.
 [[nodiscard]] auto null_failing_constant(ast::Select& s, std::int32_t pos) -> bool;
 
 // A procedure's body (docs/procedures_design.md, *Compilation pipeline*).
@@ -241,6 +242,7 @@ auto type_name(PhysType t) -> std::string {
     case PhysType::Bool: return "boolean";
     case PhysType::Num: return "numeric";
     case PhysType::Jsonb: return "jsonb";
+    case PhysType::TextArray: return "text[]";
   }
   return "?";
 }
@@ -360,12 +362,28 @@ auto sql_type(const ast::ColumnDefAst& c) -> SqlType {
   throw SqlError{"type " + c.type + " is not supported", c.pos};
 }
 
+// An array of TEXT or VARCHAR(n), one dimension (docs/types_design.md, *Arrays*).
+auto array_type(const ast::ColumnDefAst& c) -> SqlType {
+  auto element = std::string_view{c.type}.substr(0, c.type.size() - 2);
+  if (element == "text" && c.typmods.empty()) return SqlType{SqlKind::TextArray};
+  if (element == "varchar" && c.typmods.empty()) return SqlType{SqlKind::TextArray, kVarcharElements};
+  if (element == "varchar" && c.typmods.size() == 1 && c.typmods[0] > 0) {
+    return SqlType{SqlKind::TextArray, static_cast<std::uint32_t>(c.typmods[0])};
+  }
+  throw SqlError{"an array of other than text or varchar(n) is not supported yet", c.pos, kFeatureNotSupported};
+}
+
 // A cast's type, as a column definition names one.
 auto cast_def(const ast::Expr& e) -> ast::ColumnDefAst {
-  if (e.cast_type == "text[]") throw SqlError{"a text[] other than as a jsonb path is not supported yet", e.pos};
   ast::ColumnDefAst c{"", e.cast_type, e.cast_typmods, false, false, std::nullopt, e.pos, {}};
   c.type_schema = e.cast_schema;
   return c;
+}
+
+// A cast's type: sql_type's, or an array of text or varchar(n).
+auto cast_sql_type(const ast::Expr& e) -> SqlType {
+  if (!e.cast_type.ends_with("[]")) return sql_type(cast_def(e));
+  return array_type(cast_def(e));
 }
 
 // A number's text as a NUMERIC stores it (numeric_in): its error, at pos,
@@ -386,17 +404,7 @@ auto numeric_bytes(std::string_view text, std::int32_t pos) -> Bytes {
 // domain or a procedure argument of it still needs a precision.
 auto column_type(const ast::ColumnDefAst& c) -> SqlType {
   if (c.type == "numeric" && c.typmods.empty()) return SqlType{SqlKind::Numeric};
-  // An array of TEXT or VARCHAR(n), one dimension (docs/types_design.md, *Arrays*).
-  if (c.type.ends_with("[]")) {
-    auto element = c.type.substr(0, c.type.size() - 2);
-    if (element == "text" && c.typmods.empty()) return SqlType{SqlKind::TextArray};
-    if (element == "varchar" && c.typmods.empty()) return SqlType{SqlKind::TextArray};
-    if (element == "varchar" && c.typmods.size() == 1 && c.typmods[0] > 0) {
-      return SqlType{SqlKind::TextArray, static_cast<std::uint32_t>(c.typmods[0])};
-    }
-    throw SqlError{"an array column of other than text or varchar(n) is not supported yet", c.pos, kFeatureNotSupported};
-  }
-  return sql_type(c);
+  return c.type.ends_with("[]") ? array_type(c) : sql_type(c);
 }
 
 // Why a literal is not a DECIMAL value: not of the form [-]digits[.digits],
@@ -584,11 +592,14 @@ auto type_refusal(SqlKind from, SqlKind to, bool assignment) -> std::optional<Sq
   return assignment ? kDatatypeMismatch : kUndefinedFunction;
 }
 
-// type_refusal of two types, which two enums of different types are too.
+// type_refusal of two types, which two enums of different types are too, and
+// text[] compared with varchar[], which only assign to each other.
 auto type_refusal(const SqlType& from, const SqlType& to, bool assignment) -> std::optional<SqlState> {
   if (from.kind == SqlKind::Enum && to.kind == SqlKind::Enum && from.length != to.length) {
     return assignment ? kDatatypeMismatch : kUndefinedFunction;
   }
+  auto arrays = from.kind == SqlKind::TextArray && to.kind == SqlKind::TextArray;
+  if (arrays && !assignment && unmodified_array(from) != unmodified_array(to)) return kUndefinedFunction;
   return type_refusal(from.kind, to.kind, assignment);
 }
 
@@ -768,18 +779,9 @@ void name_union(SqlType first, SqlType next, const std::string& what, std::int32
 
 // The type the layer stores and carries but does not compare, order,
 // group, compute or aggregate but by COUNT yet (0A000): a NUMERIC of no
-// precision (refuse_numeric). jsonb compares by its sort key
-// (docs/jsonb_design.md, stage 2).
-// An array is its text too (docs/types_design.md, *Arrays*).
-constexpr auto uncompared(SqlKind k) -> bool { return k == SqlKind::Numeric || k == SqlKind::TextArray; }
-
-// refuse_numeric's for an uncompared value of kind k: an array's names it.
-[[noreturn]] void refuse_uncompared(SqlKind k, std::string what, std::int32_t pos) {
-  if (k != SqlKind::TextArray) refuse_numeric(what, pos);
-  if (auto at = what.find("a NUMERIC"); at != std::string::npos) what.replace(at, 9, "an array");
-  if (auto at = what.find("NUMERIC"); at != std::string::npos) what.replace(at, 7, "an array");
-  throw SqlError{what + " is not supported yet", pos, kFeatureNotSupported};
-}
+// precision (refuse_numeric). jsonb and arrays compare by their sort keys
+// (docs/jsonb_design.md, stage 2; docs/arrays_design.md).
+constexpr auto uncompared(SqlKind k) -> bool { return k == SqlKind::Numeric; }
 
 auto integer_constant(std::int64_t v, std::int32_t pos) -> Constant {
   return {v, SqlType{std::in_range<std::int32_t>(v) ? SqlKind::Integer : SqlKind::BigInt}, false, {}, pos};
@@ -856,6 +858,70 @@ auto leftmost(const ast::Expr& e) -> std::int32_t {
   return out;
 }
 
+// x op ANY (array) or x op ALL (array), as the parser writes them.
+// The end of PostgreSQL's HINT for an operator or function it does not find.
+constexpr auto kCasts = "You might need to add explicit type casts.";
+
+auto is_array_any(const ast::Expr& e) -> bool {
+  return e.kind == ast::Expr::Kind::Func && (e.func == "any" || e.func == "all");
+}
+
+auto is_constant(const ast::Expr& e) -> bool;
+auto fold(const ast::Expr& e) -> Constant;
+
+// Whether e is an array as it is written; `leaf` answers for a column, a $n
+// or a scalar subquery.
+template <typename Leaf>
+auto written_array(const ast::Expr& e, const Leaf& leaf) -> bool {
+  using K = ast::Expr::Kind;
+  auto array = [&](const ast::Expr& x) { return written_array(x, leaf); };
+  switch (e.kind) {
+    case K::Column:
+    case K::Param:
+    case K::Subquery: return leaf(e);
+    case K::Cast: return e.cast_type.ends_with("[]");
+    case K::Func:
+      if (e.func == "||") return std::ranges::any_of(e.args, array);
+      return e.func == "array" || e.func == "string_to_array" || e.func == "array_append" || e.func == "array_prepend" ||
+             e.func == "array_cat" || e.func == "array_remove" || e.func == "array_replace";
+    case K::Coalesce: return std::ranges::any_of(e.args, array);
+    case K::NullIf: return array(*e.lhs) || (is_constant(*e.lhs) && fold(*e.lhs).unknown && array(*e.rhs));
+    case K::Case:
+      for (std::size_t i = 1; i < e.args.size(); i += 2) {
+        if (array(e.args[i])) return true;
+      }
+      return e.rhs && array(*e.rhs);
+    case K::Const:
+    case K::Literal:
+    case K::Plus:
+    case K::Neg:
+    case K::Add:
+    case K::Sub:
+    case K::Mul:
+    case K::Div:
+    case K::Compare:
+    case K::IsNull:
+    case K::Not:
+    case K::And:
+    case K::Or:
+    case K::Aggregate:
+    case K::Star:
+    case K::Clock:
+    case K::Default: return false;
+  }
+  return false;
+}
+
+// Whether e calls an array function or operator, its operands' columns and
+// parameters arrays as `leaf` says. The binder leaves out one beside a jsonb.
+template <typename Leaf>
+auto is_array_call(const ast::Expr& e, const Leaf& leaf) -> bool {
+  if (e.kind != ast::Expr::Kind::Func) return false;
+  if (e.func == "&&" || e.func == "subscript" || std::ranges::contains(ast::kArrayFunctions, e.func)) return true;
+  return (e.func == "||" || e.func == "@>" || e.func == "<@") &&
+         std::ranges::any_of(e.args, [&](const ast::Expr& a) { return written_array(a, leaf); });
+}
+
 auto is_constant(const ast::Expr& e) -> bool {
   using K = ast::Expr::Kind;
   switch (e.kind) {
@@ -876,7 +942,10 @@ auto is_constant(const ast::Expr& e) -> bool {
     case K::And:
     case K::Or:
     // random(lo, hi) draws anew at each evaluation: never folded.
-    case K::Func: return e.func != "random" && std::ranges::all_of(e.args, is_constant);
+    // unnest gives rows, not a value. Nor is x op ANY (array), or another array call: bound over its constants, as of any values.
+    case K::Func:
+      return e.func != "random" && e.func != "unnest" && !is_array_any(e) && !is_array_call(e, [](const ast::Expr&) { return false; }) &&
+             std::ranges::all_of(e.args, is_constant);
     case K::Case:
       return (!e.lhs || is_constant(*e.lhs)) && (!e.rhs || is_constant(*e.rhs)) && std::ranges::all_of(e.args, is_constant);
     case K::Column:
@@ -1391,9 +1460,24 @@ auto jsonb_order(const Constant& x, const Constant& y) -> int {
   return std::is_lt(o) ? -1 : std::is_gt(o) ? 1 : 0;
 }
 
+// The order of two array constants: memcmp of their sort keys, the plan's
+// own order (bc_tarr_cmp).
+auto array_order(const Constant& x, const Constant& y) -> int {
+  auto key = [](const Constant& c) {
+    const auto& b = std::get<Bytes>(c.value);
+    Bytes out(text_array_sort_key_bound(b.size()));
+    auto n = text_array_sort_key(std::string_view{reinterpret_cast<const char*>(b.data()), b.size()}, out);
+    if (!n) throw std::logic_error{"an array constant with no sort key"};
+    out.resize(*n);
+    return out;
+  };
+  auto o = key(x) <=> key(y);
+  return std::is_lt(o) ? -1 : std::is_gt(o) ? 1 : 0;
+}
+
 // x op y, of constants: a BOOLEAN, NULL if either is. An unknown literal
-// takes the other side's type; two compare as text; two jsonb by their sort
-// keys.
+// takes the other side's type; two compare as text; two jsonb, or two
+// arrays, by their sort keys.
 auto compare_constants(Constant x, Constant y, ast::ValueCompare op, std::int32_t pos) -> Constant {
   if (!x.unknown && !y.unknown && type_refusal(x.type, y.type, false)) {
     throw SqlError{"operator does not exist: " + pg_type_name(x.type) + " " + std::string{value_op_text(op)} + " " +
@@ -1411,7 +1495,8 @@ auto compare_constants(Constant x, Constant y, ast::ValueCompare op, std::int32_
     return {std::monostate{}, SqlType{SqlKind::Boolean}, false, {}, pos};
   }
   // jsonb with jsonb (an unknown literal beside it read by jsonb_in above).
-  auto o = is_jsonb(x) && is_jsonb(y) ? jsonb_order(x, y) : order(x, y, op, pos);
+  auto arrays = x.type.kind == SqlKind::TextArray && y.type.kind == SqlKind::TextArray;
+  auto o = is_jsonb(x) && is_jsonb(y) ? jsonb_order(x, y) : arrays ? array_order(x, y) : order(x, y, op, pos);
   auto truth = [&] {
     switch (op) {
       case ast::ValueCompare::Eq: return o == 0;
@@ -1467,7 +1552,7 @@ auto fold_cast(const Constant& arg, SqlType t, std::int32_t pos) -> Constant {
   try {
     const auto& v = arg.value;
     if (is_string(t)) return result(bytes_of(cast_to_text(v, arg.type, t)));
-    if (holds_string(arg.type)) {
+    if (holds_string(arg.type) || arg.type.kind == K::TextArray) {
       const auto& b = std::get<Bytes>(v);
       return result(cast_from_text(std::string_view{reinterpret_cast<const char*>(b.data()), b.size()}, t));
     }
@@ -1504,7 +1589,7 @@ auto cast_constant(const ast::Expr& e, const Constant& arg) -> Constant {
   if (is_jsonb(arg) && e.cast_type == "numeric" && e.cast_typmods.empty() && e.cast_schema.empty()) {
     return *cast_jsonb_out(arg, SqlType{SqlKind::Numeric}, e.pos);
   }
-  auto t = sql_type(cast_def(e));
+  auto t = cast_sql_type(e);
   if (t.kind == SqlKind::Varchar) not_yet("a cast to VARCHAR(n)", e.pos);
   if (t.kind == SqlKind::Char) not_yet("a cast to CHAR(n)", e.pos);
   if (!arg.unknown) return fold_cast(arg, t, e.pos);
@@ -1515,8 +1600,6 @@ auto cast_constant(const ast::Expr& e, const Constant& arg) -> Constant {
     literal_input_error(arg, err);
   }
 }
-
-auto fold(const ast::Expr& e) -> Constant;
 
 // A conditional's branch, folded. A runtime error (SQLSTATE class 22) is
 // kept, not thrown: PostgreSQL raises it only if the branch is evaluated,
@@ -1603,6 +1686,8 @@ auto common_type(const std::vector<const Constant*>& parts, const std::string& w
     } else if (type.kind != c->type.kind && is_string(type) && is_string(c->type)) {
       name_union(first->type, c->type, what, pos);
       type = SqlType{SqlKind::Text};
+    } else if (type.kind == SqlKind::TextArray && c->type.kind == SqlKind::TextArray) {
+      if (type != c->type) type = unmodified_array(type);
     } else if (type.kind != c->type.kind) {
       not_yet(what + " of " + pg_type_name(type) + " and " + pg_type_name(c->type), pos);
     }
@@ -2191,7 +2276,7 @@ auto is_jsonb_function4(std::string_view name) -> bool {
 }
 
 // An operator's name in an expression: its column is ?column?.
-auto is_operator_name(std::string_view f) -> bool { return f == "||" || f == "%" || is_jsonb_accessor(f) || is_jsonb_operator4(f); }
+auto is_operator_name(std::string_view f) -> bool { return f == "||" || f == "%" || f == "&&" || f == "any" || f == "all" || is_jsonb_accessor(f) || is_jsonb_operator4(f); }
 
 // What an argument is read as: a jsonb, a text, a path (text[]), a
 // BOOLEAN, an integer, or any type to_jsonb converts.
@@ -2328,7 +2413,7 @@ struct FoldArg {
   std::optional<Bytes> path;
 };
 
-// x::text[] of a string literal or NULL: a path, as array_in reads it.
+// x::text[], whose operand's type is not looked at.
 auto is_text_array_cast(const ast::Expr& a) -> bool { return a.kind == ast::Expr::Kind::Cast && a.cast_type == "text[]"; }
 
 // x::numeric of a number or a string literal, as an argument of a jsonb
@@ -2345,18 +2430,14 @@ auto numeric_cast_constant(const ast::Expr& a) -> std::optional<Constant> {
   return Constant{numeric_bytes(c.unknown ? c.text : text_of(c), a.pos), SqlType{SqlKind::Numeric}, false, {}, a.pos};
 }
 
+// An array constant as a jsonb path reads it, its text by path_literal.
+auto array_literal(const Constant& c) -> Constant {
+  if (is_null(c)) return c;
+  auto text = text_of(c);
+  return {bytes_of(text), SqlType{SqlKind::Text}, true, text, c.pos};
+}
+
 auto fold_arg(const ast::Expr& a) -> FoldArg {
-  if (is_text_array_cast(a)) {
-    auto inner = fold(*a.rhs);
-    if (!inner.unknown) not_yet("a cast of a typed value to text[]", a.pos);
-    FoldArg f;
-    f.desc.array = true;
-    f.desc.array_text = true;
-    f.desc.name = "text[]";
-    f.c = inner;
-    if (!is_null(inner)) f.path = path_literal(inner);
-    return f;
-  }
   if (a.kind == ast::Expr::Kind::Func && a.func == "array") {
     if (a.args.empty()) empty_array(a.pos);
     std::string bad;
@@ -2370,7 +2451,11 @@ auto fold_arg(const ast::Expr& a) -> FoldArg {
   }
   auto numeric = numeric_cast_constant(a);
   auto c = numeric ? *numeric : fold(a);
-  return {jarg_of(c), c, std::nullopt};
+  FoldArg f{jarg_of(c), c, std::nullopt};
+  if (c.type.kind != SqlKind::TextArray) return f;
+  f.desc.array = f.desc.array_text = true;
+  if (!is_null(c)) f.path = path_literal(array_literal(c));
+  return f;
 }
 
 // A built or modified node as its constant: its canonical text.
@@ -2556,6 +2641,82 @@ auto fold_jsonb_concat(const Constant& a, const Constant& b, std::int32_t pos) -
   return fold_jsonb_call("||", true, std::move(args), pos);
 }
 
+// Whether ARRAY[…] takes an element of type t: text and varchar(n), the
+// element types an array has.
+auto array_element(SqlType t) -> bool { return t.kind == SqlKind::Text || t.kind == SqlKind::Varchar; }
+
+// Another element's refusal: PostgreSQL has the array, the layer not yet.
+[[noreturn]] void refuse_element(SqlType t, std::int32_t pos) {
+  not_supported("an ARRAY of " + pg_type_name(t) + " values", pos);
+}
+
+// The type of ARRAY[…]: PostgreSQL's array of its first typed element's
+// type, varchar[] or text[], and of the elements' length where all have one
+// VARCHAR(n). A cast to varchar of no length, which is a TEXT otherwise, is
+// a varchar here, since text[] and varchar[] do not compare.
+class ArrayTyping {
+ public:
+  void add(const ast::Expr& e, SqlType type, bool untyped) {
+    if (untyped) {
+      one_length_ = false;
+      return;
+    }
+    const auto varchar = type.kind == SqlKind::Varchar || (e.kind == ast::Expr::Kind::Cast && e.cast_type == "varchar");
+    const auto length = !varchar ? 0 : type.kind == SqlKind::Varchar && type.length > 0 ? type.length : kVarcharElements;
+    if (!first_) first_ = length;
+    one_length_ = one_length_ && *first_ == length;
+  }
+  [[nodiscard]] auto type() const -> SqlType {
+    const SqlType t{SqlKind::TextArray, first_.value_or(0)};
+    return one_length_ ? t : unmodified_array(t);
+  }
+
+ private:
+  std::optional<std::uint32_t> first_;  // a TextArray's length for the first typed element
+  bool one_length_{true};
+};
+
+// ARRAY[…] of constants: a string literal or NULL an element as it is
+// written.
+auto fold_array(const ast::Expr& e) -> Constant {
+  if (e.args.empty()) empty_array(e.pos);
+  refuse_nested_array(e);
+  std::vector<std::optional<std::string>> elements;
+  ArrayTyping typing;
+  for (const auto& a : e.args) {
+    auto c = fold(a);
+    if (!c.unknown && !array_element(c.type)) refuse_element(c.type, a.pos);
+    typing.add(a, c.type, c.unknown);
+    elements.push_back(is_null(c) ? std::nullopt : std::optional{c.unknown ? c.text : text_of(c)});
+  }
+  return {bytes_of(text_array_out(elements)), typing.type(), false, {}, e.pos};
+}
+
+// ARRAY[…]::text[], as PostgreSQL reads it: each element cast to text, so
+// ARRAY[1, 2] is taken and ARRAY[] is the empty array; to varchar(n)[] that
+// text[] then cast. Null for any other cast.
+auto cast_array(const ast::Expr& e) -> std::optional<ast::Expr> {
+  if (e.kind != ast::Expr::Kind::Cast || !e.cast_type.ends_with("[]") || e.rhs->kind != ast::Expr::Kind::Func ||
+      e.rhs->func != "array") {
+    return std::nullopt;
+  }
+  refuse_nested_array(*e.rhs);
+  auto out = ast::clone(*e.rhs);
+  for (auto& a : out.args) {
+    ast::Expr c{ast::Expr::Kind::Cast, {}, 0, nullptr, nullptr, a.pos};
+    c.cast_type = "text";
+    c.rhs = std::make_unique<ast::Expr>(std::move(a));
+    a = std::move(c);
+  }
+  return out;
+}
+
+// cast_array of constants, folded; ARRAY[] the empty array.
+auto fold_cast_array(const ast::Expr& array) -> Constant {
+  if (!array.args.empty()) return fold_array(array);
+  return {bytes_of("{}"), SqlType{SqlKind::TextArray}, false, {}, array.pos};
+}
+
 auto fold_function(const ast::Expr& e) -> Constant {
   if (is_jsonb_accessor(e.func)) return fold_jsonb_accessor(e);
   if (e.func == "jsonb_typeof" || e.func == "jsonb_array_length") return fold_jsonb_function(e);
@@ -2564,7 +2725,7 @@ auto fold_function(const ast::Expr& e) -> Constant {
     for (const auto& a : e.args) args.push_back(fold_arg(a));
     return fold_jsonb_call(e.func, is_jsonb_operator4(e.func), std::move(args), e.pos);
   }
-  if (e.func == "array") not_yet("an ARRAY other than as a jsonb path", e.pos);
+  if (e.func == "array") return fold_array(e);
   std::vector<Constant> given;
   for (const auto& a : e.args) given.push_back(fold(a));
   // substr is substring's function-call form, its arguments in the same order.
@@ -2708,7 +2869,10 @@ auto fold(const ast::Expr& e) -> Constant {
     case K::Not:
     case K::And:
     case K::Or: return fold_boolean(e);
-    case K::Cast: return cast_constant(e, fold(*e.rhs));
+    case K::Cast: {
+      auto array = cast_array(e);
+      return cast_constant(e, array ? fold_cast_array(*array) : fold(*e.rhs));
+    }
     case K::Case: return fold_case(e);
     case K::Coalesce: return fold_coalesce(e);
     case K::NullIf: return fold_nullif(e);
@@ -2751,7 +2915,7 @@ auto coerce_value(const Constant& k, const Column& c, bool assigned, std::string
       }
     }
     if (k.unknown || type_class(k.type.kind) == type_class(c.sql.kind)) {
-      refuse_uncompared(c.sql.kind, "a NUMERIC column compared or computed with a constant", k.pos);
+      refuse_numeric("a NUMERIC column compared or computed with a constant", k.pos);
     }
   }
   if (k.unknown) {
@@ -2970,12 +3134,12 @@ void params_used(const ast::Compare& c, std::set<std::uint32_t>& out) {
 auto group_names_resolved(const ast::Select& s, const Catalog& cat) -> std::optional<ast::Select>;
 
 auto select_param_count(const ast::Select& s) -> std::uint32_t {
-  if (s.set) return std::max(select_param_count(s.set->left), select_param_count(s.set->right));
   std::uint32_t n = 0;
-  for (const auto& e : s.targets) params_in(e, n);
-  for (const auto& e : s.group_by) params_in(e, n);
-  for (const auto& c : s.where) params_in(c, n);
-  for (const auto& c : s.having) params_in(c, n);
+  ast::each_operand(s, [&](const auto& x) { params_in(x, n); });
+  for (const auto& item : s.from) {
+    if (item.unnest) params_in(*item.unnest, n);
+  }
+  if (s.set) n = std::max({n, select_param_count(s.set->left), select_param_count(s.set->right)});
   return n;
 }
 
@@ -3106,17 +3270,17 @@ auto clock_default(const std::string& name, std::int64_t precision, SqlType t, c
 }
 
 // A DEFAULT of a constant cast to a type (pg_dump writes every string
-// default so: ''::character varying, '0'::bigint): the constant read as
+// default so: ''::character varying, '0'::bigint, '{}'::text[]): the constant read as
 // the cast's type, as its input function reads it, then assigned to the
 // column. Taken where that assignment keeps the value's type class: string
-// to string, integer to integer, or the column's own type; jsonb only to
+// to string, integer to integer, array to array, or the column's own type; jsonb only to
 // jsonb. A string to another type is PG 17's 42804; any other pair
 // PostgreSQL assigns is refused, as not built yet.
 auto cast_default(const ast::ColumnDefAst& c, SqlType t) -> Datum {
   using K = ast::Literal::Kind;
   ast::ColumnDefAst ct{"", c.default_cast, c.default_cast_typmods, false, false, std::nullopt, c.pos, {}};
   ct.type_schema = c.default_cast_schema;
-  auto cast_t = sql_type(ct);
+  auto cast_t = ct.type.ends_with("[]") ? array_type(ct) : sql_type(ct);
   const auto& l = *c.default_value;
   // A string has no assignment cast to a type outside the strings: PG 17's
   // 42804, as for an INSERT of a text value.
@@ -3131,7 +3295,7 @@ auto cast_default(const ast::ColumnDefAst& c, SqlType t) -> Datum {
     }
     return fold_default(l, t, c.name);
   }
-  auto strings = is_string(cast_t) && is_string(t);
+  auto strings = (is_string(cast_t) && is_string(t)) || (cast_t.kind == SqlKind::TextArray && t.kind == SqlKind::TextArray);
   if (!strings && !(is_integer(cast_t) && is_integer(t)) && cast_t != t) {
     not_supported("a DEFAULT cast to " + pg_type_name(cast_t) + " for a column of type " + pg_type_name(t), c.pos);
   }
@@ -3208,14 +3372,16 @@ auto references_type(SqlType fk, SqlType key) -> bool {
   if (is_float(key)) return is_integer(fk) || fk.kind == SqlKind::Decimal || is_float(fk);
   if (is_string(key)) return is_string(fk);
   if (is_date(key)) return is_date(fk);
+  // text[] and varchar[] have no equality of the two; varchar(n)[] of any
+  // lengths do.
+  if (fk.kind == SqlKind::TextArray && key.kind == SqlKind::TextArray) return (fk.length == 0) == (key.length == 0);
   return fk.kind == key.kind;
 }
 
 // PostgreSQL's checks of a FOREIGN KEY when it is created: its columns,
 // those it references, and a primary key or unique index of exactly those
-// columns, in any order, of types an equality compares. Nothing is kept:
-// the constraint is not enforced (docs/frontend_design.md, *Known
-// differences*).
+// columns, in any order, of types an equality compares; then the layer's
+// own, types whose values it compares (fk_encodings_compare).
 void check_foreign_key(const CreateTableDdl& t, const ast::ForeignKeyAst& f, const ReferencedKeys& ref) {
   auto type_of = [&](const auto& cols, const std::string& name) -> std::optional<SqlType> {
     for (const auto& [n, ty] : cols) {
@@ -3269,6 +3435,14 @@ void check_foreign_key(const CreateTableDdl& t, const ast::ForeignKeyAst& f, con
         name += "_fkey";
       }
       throw SqlError{"foreign key constraint \"" + name + "\" cannot be implemented", f.pos, kDatatypeMismatch};
+    }
+  }
+  for (std::size_t i = 0; i < refs.size(); ++i) {
+    auto fk = *type_of(own, f.columns[i]);
+    auto key = *type_of(ref.columns, refs[i]);
+    if (!fk_encodings_compare(fk, key)) {
+      throw SqlError{"a foreign key from type " + sql_type_name(fk) + " to type " + sql_type_name(key) + " is not supported yet",
+                     f.pos, kFeatureNotSupported};
     }
   }
 }
@@ -3414,7 +3588,8 @@ public:
   // statement's plan (logical::Subquery), its values in hidden parameters
   // after the constants': its index and first parameter. One level deep,
   // not FOR UPDATE; of one column, but for EXISTS, whose rows are counted
-  // and taken one at most. A correlated one (correlation, below) takes
+  // and taken one at most. `elements`: of text[]s, whose elements are the
+  // rows (logical::Subquery). A correlated one (correlation, below) takes
   // each outer column it reads as a hidden parameter of its own, an
   // argument set from the outer row before each run.
   struct BoundSubquery {
@@ -3423,7 +3598,7 @@ public:
     SqlType type;
     std::string name;
   };
-  auto subquery(const ast::Select& written, logical::Subquery::Kind kind, std::int32_t pos) -> BoundSubquery {
+  auto subquery(const ast::Select& written, logical::Subquery::Kind kind, std::int32_t pos, bool elements = false) -> BoundSubquery {
     if (depth_ > 0) not_yet("a subquery inside a subquery", pos);
     if (written.for_update) not_yet("FOR UPDATE in a subquery", pos);
     // A GROUP BY output name is the subquery's item, never a column of the
@@ -3456,10 +3631,10 @@ public:
     } else {
       const auto& outs = outputs_of(*root);
       if (outs.size() != 1) throw SqlError{"subquery must return only one column", pos};
-      type = outs[0].expr.type;
+      type = elements ? SqlType{SqlKind::Text} : outs[0].expr.type;
       // AVG's or a NUMERIC column's: compared or matched where a subquery
       // stands, which a NUMERIC is not yet.
-      if (uncompared(type.kind)) refuse_uncompared(type.kind, "a subquery of a NUMERIC value", pos);
+      if (uncompared(type.kind)) refuse_numeric("a subquery of a NUMERIC value", pos);
       name = outs[0].name;
     }
     // Its parameters, NULL until it runs: its value or values, then its flags.
@@ -3481,7 +3656,7 @@ public:
         break;
     }
     auto index = bytecask::sql::narrow<std::uint32_t>(subqueries_.size());
-    subqueries_.push_back({std::move(root), kind, type, first, std::move(args)});
+    subqueries_.push_back({std::move(root), kind, type, first, std::move(args), elements});
     return {index, first, type, name};
   }
 
@@ -3604,6 +3779,8 @@ public:
     for (const auto& item : q.from) {
       if (item.derived) {  // its columns are its aliases
         if (std::ranges::contains(item.column_aliases, e.column)) return false;
+      } else if (item.unnest) {
+        if (std::ranges::contains(item.unnest_columns(), e.column)) return false;
       } else if (const auto* t = cat_.table(lookup_name(item.table, cat_)); t != nullptr && t->column(e.column) != nullptr) {
         return false;
       }
@@ -3646,7 +3823,8 @@ public:
            (is_string(sub) && is_string(c.sql)) || (!is_integer(sub) && sub.kind != SqlKind::Decimal && sub.kind == c.sql.kind);
   }
 
-  static void comparable(SqlType sub, const Column& c, std::int32_t pos) {
+  static void comparable(SqlType sub, const Column& c, std::string_view op, std::int32_t pos) {
+    if (sub.kind == SqlKind::TextArray && c.sql.kind == SqlKind::TextArray) no_operator(c.sql, op, sub, pos);
     if (type_class(sub.kind) == type_class(c.sql.kind)) numeric_compared(sub, c.sql, pos);
     if (!compares(sub, c)) {
       not_yet("comparing " + c.name + " (" + sql_type_name(c.sql) + ") with a subquery of " + sql_type_name(sub), pos);
@@ -3656,8 +3834,9 @@ public:
   // x op ANY (subquery), x a column, three-valued as PostgreSQL's: true
   // where a row's value makes x op it true; else NULL where a row is NULL,
   // or x is and a row exists; else false, over no rows too. = ANY tests the
-  // subquery's set; every other operator its bounds.
-  auto any_of(const logical::Expr& x, const Column& c, ast::ValueCompare op, const ast::Select& q, std::int32_t pos)
+  // subquery's set; every other operator its bounds. `elements`: of the
+  // elements of the subquery's array.
+  auto any_of(const logical::Expr& x, const Column& c, ast::ValueCompare op, const ast::Select& q, std::int32_t pos, bool elements = false)
       -> logical::Expr {
     using K = logical::Expr::Kind;
     auto truth = [](std::uint32_t p) {
@@ -3668,15 +3847,15 @@ public:
     logical::Expr core;
     std::uint32_t flags = 0;
     if (op == ast::ValueCompare::Eq) {
-      auto s = subquery(q, logical::Subquery::Kind::Set, pos);
-      comparable(s.type, c, pos);
+      auto s = subquery(q, logical::Subquery::Kind::Set, pos, elements);
+      comparable(s.type, c, value_op_text(op), pos);
       core = logical::expr(K::InSet, SqlType{SqlKind::Boolean});
       core.args.push_back(x);
       core.constant = s.index;
       flags = s.param;
     } else {
-      auto s = subquery(q, logical::Subquery::Kind::Bounds, pos);
-      comparable(s.type, c, pos);
+      auto s = subquery(q, logical::Subquery::Kind::Bounds, pos, elements);
+      comparable(s.type, c, value_op_text(op), pos);
       auto hi = logical::param(s.param, subquery_param_type(s.type, c));
       auto lo = logical::param(s.param + 1, subquery_param_type(s.type, c));
       flags = s.param + 2;
@@ -3801,6 +3980,10 @@ public:
         case K::Cast: return true;
         // A NULL element is the path's; jsonb_set_lax and the build
         // functions read their NULL arguments.
+        case K::Array:
+        // False of an empty array, whatever its other operand.
+        case K::ArrayAny: return false;
+        case K::ArrayFn: return strict_array_function(x.array);
         case K::Jsonb:
           return x.jsonb != logical::Expr::Jsonb::PathArray && x.jsonb != logical::Expr::Jsonb::SetLax &&
                  x.jsonb != logical::Expr::Jsonb::BuildArray && x.jsonb != logical::Expr::Jsonb::BuildObject;
@@ -3871,7 +4054,7 @@ public:
         // cast; a cast of anything else is computed per row (cast_value).
         if (!param_cast(e)) return cast_value(e, resolve);
         if (e.cast_type == "numeric" && e.cast_typmods.empty()) refuse_numeric("a cast of a parameter to NUMERIC", e.pos);
-        if (modified_cast(e)) not_yet("a cast of a parameter to DECIMAL, VARCHAR(n) or CHAR(n)", e.pos);
+        if (modified_cast(e)) not_yet("a cast of a parameter to DECIMAL, VARCHAR(n), CHAR(n) or VARCHAR(n)[]", e.pos);
         return typed_param(*e.rhs, cast_type(e), Use::Operand);
       }
       case K::Case:
@@ -3902,6 +4085,7 @@ public:
     if (known.empty()) return SqlType{SqlKind::Text};
     auto type = known.front();
     if (type.kind == SqlKind::Varchar) type = SqlType{SqlKind::Text};
+    if (type.kind == SqlKind::TextArray) type = unmodified_array(type);
     for (const auto& t : std::span{known}.subspan(1)) {
       if (type_class(type.kind) != type_class(t.kind)) {
         throw SqlError{what + " types " + pg_type_name(type) + " and " + pg_type_name(t) + " cannot be matched", pos, kDatatypeMismatch};
@@ -3961,7 +4145,348 @@ public:
     return out;
   }
 
+  // ARRAY[…] of values only run time gives: a text[], or a varchar[] where
+  // every element with a type of its own is a VARCHAR(n); a $n or an unknown
+  // literal is of the others' type.
+  auto array_value(const ast::Expr& e, const Resolve& resolve) -> logical::Expr {
+    if (e.args.empty()) empty_array(e.pos);
+    refuse_nested_array(e);
+    auto out = logical::expr(logical::Expr::Kind::Array, SqlType{SqlKind::TextArray});
+    ArrayTyping typing;
+    for (const auto& a : e.args) {
+      auto v = value(a, resolve, Peer{SqlType{SqlKind::Text}, nullptr, nullptr, Use::Operand});
+      if (!array_element(v.type)) refuse_element(v.type, a.pos);
+      typing.add(a, v.type, a.kind == ast::Expr::Kind::Param || (is_constant(a) && fold(a).unknown));
+      out.args.push_back(std::move(v));
+    }
+    out.type = typing.type();
+    return out;
+  }
+
+  // Whether PostgreSQL's function is strict; the others read a NULL.
+  static auto strict_array_function(logical::Expr::Array f) -> bool {
+    using A = logical::Expr::Array;
+    switch (f) {
+      case A::Contains:
+      case A::Overlaps:
+      case A::Element:
+      case A::Length:
+      case A::Cardinality: return true;
+      case A::Concat:
+      case A::Position:
+      case A::Remove:
+      case A::Replace:
+      case A::Join:
+      case A::Split: return false;
+    }
+    return false;
+  }
+
+  // What an array call's argument is read as. Array and Element are
+  // PostgreSQL's anycompatiblearray and anycompatible, one element type for
+  // the call; AnyArray its anyarray, whose type an untyped argument leaves open.
+  enum class ArraySlot : std::uint8_t { Array, Element, AnyArray, Text, Integer };
+
+  // An argument bound, but for an untyped one, which waits for the others.
+  struct ArrayArg {
+    const ast::Expr* ast{nullptr};
+    std::optional<logical::Expr> v;
+    [[nodiscard]] auto type_name() const -> std::string { return v ? pg_type_name(v->type) : "unknown"; }
+  };
+
+  auto array_args(const ast::Expr& e, const Resolve& resolve) -> std::vector<ArrayArg> {
+    std::vector<ArrayArg> args;
+    for (const auto& a : e.args) args.push_back({&a, untyped(a) ? std::nullopt : std::optional{value(a, resolve)}});
+    return args;
+  }
+
+  static auto fits(SqlType t, ArraySlot slot) -> bool {
+    switch (slot) {
+      case ArraySlot::Array:
+      case ArraySlot::AnyArray: return t.kind == SqlKind::TextArray;
+      case ArraySlot::Element:
+      case ArraySlot::Text: return holds_string(t) && t.kind != SqlKind::Jsonb;
+      case ArraySlot::Integer: return t.kind == SqlKind::SmallInt || t.kind == SqlKind::Integer;
+    }
+    return false;
+  }
+
+  [[noreturn]] static void no_array_operator(const std::string& a, const std::string& op, const std::string& b, std::int32_t pos) {
+    throw SqlError{"operator does not exist: " + a + " " + op + " " + b, pos, kUndefinedFunction}.with_notes(
+        "", std::string{"No operator matches the given name and argument types. "} + kCasts);
+  }
+
+  // The arguments as their slots read them, each fitting its own, and the
+  // array type the call gives: of the first typed one's elements, text where
+  // none is. Beside a varchar PostgreSQL reads a CHAR(n) or a NAME as one,
+  // which is not built.
+  auto array_slots(std::vector<ArrayArg>& args, std::span<const ArraySlot> slots, const Resolve& resolve)
+      -> std::pair<std::vector<logical::Expr>, SqlType> {
+    std::optional<SqlType> element;
+    for (std::size_t i = 0; i < args.size(); ++i) {
+      if (!args[i].v || (slots[i] != ArraySlot::Array && slots[i] != ArraySlot::Element)) continue;
+      const auto t = args[i].v->type;
+      const auto of = t.kind == SqlKind::TextArray ? SqlType{t.length == 0 ? SqlKind::Text : SqlKind::Varchar} : t;
+      if (!element) element = of;
+      if (!array_element(of) && element->kind != SqlKind::Text) {
+        not_supported("an array of varchar with a " + pg_type_name(of) + " value, or of " + pg_type_name(of) + " values,", args[i].ast->pos);
+      }
+    }
+    const SqlType array{SqlKind::TextArray, element && element->kind == SqlKind::Varchar ? kVarcharElements : 0};
+    std::vector<logical::Expr> out;
+    for (std::size_t i = 0; i < args.size(); ++i) {
+      auto& a = args[i];
+      if (!a.v) {
+        auto as = slots[i] == ArraySlot::Array ? array : SqlType{slots[i] == ArraySlot::Integer ? SqlKind::Integer : SqlKind::Text};
+        if (slots[i] == ArraySlot::AnyArray) {
+          throw SqlError{"could not determine polymorphic type because input has type unknown", a.ast->pos, kDatatypeMismatch};
+        }
+        a.v = value(*a.ast, resolve, Peer{as, nullptr, nullptr, Use::Operand});
+      } else if (a.v->type.kind == SqlKind::Name && a.v->kind != logical::Expr::Kind::Cast) {
+        a.v->type = SqlType{SqlKind::Text};  // a relabel, as cast_of's
+      } else if (a.v->type.kind == SqlKind::Char || a.v->type.kind == SqlKind::Name) {
+        a.v = cast_node(std::move(*a.v), SqlType{SqlKind::Text});  // a CHAR(n) without its trailing spaces
+      }
+      out.push_back(std::move(*a.v));
+    }
+    return {std::move(out), array};
+  }
+
+  // The array of one element beside an array, `type` the result's.
+  static auto array_side(logical::Expr x, SqlType type) -> logical::Expr {
+    if (x.type.kind == SqlKind::TextArray) return x;
+    auto out = logical::expr(logical::Expr::Kind::Array, type);
+    out.args.push_back(std::move(x));
+    return out;
+  }
+
+  static auto array_node(logical::Expr::Array f, SqlType type, std::vector<logical::Expr> args) -> logical::Expr {
+    auto out = logical::expr(logical::Expr::Kind::ArrayFn, type);
+    out.array = f;
+    out.args = std::move(args);
+    return out;
+  }
+
+  static auto array_concat(std::vector<logical::Expr> sides, SqlType type) -> logical::Expr {
+    for (auto& s : sides) s = array_side(std::move(s), type);
+    return array_node(logical::Expr::Array::Concat, type, std::move(sides));
+  }
+
+  // @>, <@ and && of two arrays, and || of an array with another or with an
+  // element. An untyped operand is an array, as PostgreSQL resolves it.
+  auto array_operator(const ast::Expr& e, const Resolve& resolve) -> logical::Expr {
+    using A = logical::Expr::Array;
+    auto args = array_args(e, resolve);
+    auto none = [&] [[noreturn]] { no_array_operator(args[0].type_name(), e.func, args[1].type_name(), e.pos); };
+    if (e.func == "||") {
+      std::vector<ArraySlot> slots;
+      for (const auto& a : args) {
+        slots.push_back(!a.v || a.v->type.kind == SqlKind::TextArray ? ArraySlot::Array : ArraySlot::Element);
+        if (a.v && !fits(a.v->type, slots.back())) none();
+      }
+      auto [sides, type] = array_slots(args, slots, resolve);
+      return array_concat(std::move(sides), type);
+    }
+    if (!args[0].v && !args[1].v) {
+      throw SqlError{"operator is not unique: unknown " + e.func + " unknown", e.pos, kAmbiguousFunction}.with_notes(
+          "", std::string{"Could not choose a best candidate operator. "} + kCasts);
+    }
+    const auto type = unmodified_array((args[0].v ? args[0] : args[1]).v->type);
+    for (auto& a : args) {
+      if (a.v && (a.v->type.kind != SqlKind::TextArray || unmodified_array(a.v->type) != type)) none();
+    }
+    std::vector<logical::Expr> sides;
+    for (auto& a : args) sides.push_back(a.v ? std::move(*a.v) : value(*a.ast, resolve, Peer{type, nullptr, nullptr, Use::Operand}));
+    if (e.func == "<@") std::swap(sides[0], sides[1]);
+    return array_node(e.func == "&&" ? A::Overlaps : A::Contains, SqlType{SqlKind::Boolean}, std::move(sides));
+  }
+
+  // a[i]: an element of a varchar(n)[] is a varchar(n). The subscript is
+  // assigned to an integer, so a number of another type is cast to one.
+  auto array_subscript(const ast::Expr& e, const Resolve& resolve) -> logical::Expr {
+    auto args = array_args(e, resolve);
+    auto& a = args[0];
+    if (a.v && a.v->type.kind == SqlKind::Jsonb) not_supported("a subscript of a jsonb", e.pos);
+    if (!a.v || a.v->type.kind != SqlKind::TextArray) {
+      throw SqlError{"cannot subscript type " + a.type_name() + " because it does not support subscripting", e.pos, kDatatypeMismatch};
+    }
+    auto& i = args[1];
+    if (!i.v) {
+      i.v = value(*i.ast, resolve, Peer{SqlType{SqlKind::Integer}, nullptr, nullptr, Use::Operand});
+    } else if (type_class(i.v->type.kind) != TypeClass::Number) {
+      throw SqlError{"array subscript must have type integer", i.ast->pos, kDatatypeMismatch};
+    } else if (!fits(i.v->type, ArraySlot::Integer)) {
+      ast::Expr cast{ast::Expr::Kind::Cast, {}, 0, nullptr, nullptr, i.ast->pos};
+      cast.cast_type = "int4";
+      cast.rhs = std::make_unique<ast::Expr>(ast::clone(*i.ast));
+      i.v = value(cast, resolve);
+    }
+    const auto n = a.v->type.length;
+    const auto type = n == 0 || n == kVarcharElements ? SqlType{SqlKind::Text} : SqlType{SqlKind::Varchar, n};
+    std::vector<logical::Expr> bound;
+    bound.push_back(std::move(*a.v));
+    bound.push_back(std::move(*i.v));
+    return array_node(logical::Expr::Array::Element, type, std::move(bound));
+  }
+
+  // The array functions, their arguments resolved as PostgreSQL 17 does.
+  auto array_function(const ast::Expr& e, const Resolve& resolve) -> logical::Expr {
+    using A = logical::Expr::Array;
+    using S = ArraySlot;
+    struct Signature {
+      std::string_view name;
+      A fn;
+      std::vector<S> slots;
+      std::size_t required;
+    };
+    static const std::array<Signature, 10> kSignatures{{{"array_append", A::Concat, {S::Array, S::Element}, 2},
+                                                        {"array_prepend", A::Concat, {S::Element, S::Array}, 2},
+                                                        {"array_cat", A::Concat, {S::Array, S::Array}, 2},
+                                                        {"array_position", A::Position, {S::Array, S::Element}, 2},
+                                                        {"array_remove", A::Remove, {S::Array, S::Element}, 2},
+                                                        {"array_replace", A::Replace, {S::Array, S::Element, S::Element}, 3},
+                                                        {"array_length", A::Length, {S::AnyArray, S::Integer}, 2},
+                                                        {"cardinality", A::Cardinality, {S::AnyArray}, 1},
+                                                        {"array_to_string", A::Join, {S::AnyArray, S::Text, S::Text}, 2},
+                                                        {"string_to_array", A::Split, {S::Text, S::Text, S::Text}, 2}}};
+    const auto& sig = *std::ranges::find(kSignatures, e.func, &Signature::name);
+    if (sig.fn == A::Position && e.args.size() == 3) not_supported("array_position with a start", e.pos);
+    auto args = array_args(e, resolve);
+    auto matches = args.size() >= sig.required && args.size() <= sig.slots.size();
+    for (std::size_t i = 0; matches && i < args.size(); ++i) matches = !args[i].v || fits(args[i].v->type, sig.slots[i]);
+    if (!matches) {
+      std::string types;
+      for (const auto& a : args) types += (types.empty() ? "" : ", ") + a.type_name();
+      throw SqlError{"function " + e.func + "(" + types + ") does not exist", e.pos, kUndefinedFunction}.with_notes(
+          "", std::string{"No function matches the given name and argument types. "} + kCasts);
+    }
+    auto [bound, array] = array_slots(args, sig.slots, resolve);
+    switch (sig.fn) {
+      case A::Concat: return array_concat(std::move(bound), array);
+      case A::Join:
+      case A::Split:
+        if (bound.size() == 2) bound.push_back(fixed(std::monostate{}, SqlType{SqlKind::Text}));
+        return array_node(sig.fn, SqlType{sig.fn == A::Join ? SqlKind::Text : SqlKind::TextArray}, std::move(bound));
+      case A::Remove:
+      case A::Replace: return array_node(sig.fn, array, std::move(bound));
+      case A::Position:
+      case A::Length:
+      case A::Cardinality: return array_node(sig.fn, SqlType{SqlKind::Integer}, std::move(bound));
+      case A::Contains:
+      case A::Overlaps:
+      case A::Element: break;  // operators, no function's
+    }
+    throw std::logic_error{"an array function of no signature"};
+  }
+
+  // An array call, where e is one; an operator beside a jsonb is jsonb's.
+  // Whether a scalar subquery's one item is an array as it is written, its
+  // columns those of the tables it reads.
+  auto array_subquery(const ast::Select& q) const -> bool {
+    auto leaf = [&](const ast::Expr& x) {
+      if (x.kind == ast::Expr::Kind::Subquery) return array_subquery(*x.subquery);
+      if (x.kind != ast::Expr::Kind::Column) return false;
+      return std::ranges::any_of(q.from, [&](const ast::FromItem& item) {
+        if (item.unnest || (!x.table.empty() && x.table != item.name())) return false;
+        const auto* t = cat_.table(lookup_name(item.table, cat_));
+        return t != nullptr && std::ranges::any_of(t->columns, [&](const Column& c) {
+                 return !c.hidden && c.name == x.column && c.sql.kind == SqlKind::TextArray;
+               });
+      });
+    };
+    return q.targets.size() == 1 && written_array(q.targets[0], leaf);
+  }
+
+  auto array_call(const ast::Expr& e, const Resolve& resolve) -> std::optional<logical::Expr> {
+    auto leaf = [&](const ast::Expr& x) {
+      if (x.kind == ast::Expr::Kind::Column) return resolve(x).second->sql.kind == SqlKind::TextArray;
+      if (x.kind == ast::Expr::Kind::Subquery) return array_subquery(*x.subquery);
+      return x.param < params_.size() && params_[x.param].first && params_[x.param].first->col->sql.kind == SqlKind::TextArray;
+    };
+    if (!is_array_call(e, leaf)) return std::nullopt;
+    if (e.func == "subscript") return array_subscript(e, resolve);
+    if (std::ranges::contains(ast::kArrayFunctions, e.func)) return array_function(e, resolve);
+    // && is no jsonb operator: beside one it is array_operator's 42883.
+    if (e.func != "&&" && std::ranges::any_of(e.args, [&](const ast::Expr& a) { return jsonb_operand(a, resolve); })) return std::nullopt;
+    return array_operator(e, resolve);
+  }
+
+  // x op ANY (array), and x op ALL (array) as NOT (x op' ANY), op' its
+  // negation, evaluated on each row by reading the array's elements
+  // (docs/arrays_design.md, *How each form is planned*). An untyped array is
+  // of x's type, an untyped x of the elements'.
+  auto array_any(const ast::Expr& e, const Resolve& resolve) -> logical::Expr {
+    auto all = e.func == "all";
+    auto untyped_x = untyped(e.args[0]);
+    auto x = value(e.args[0], resolve, Peer{SqlType{SqlKind::Text}, nullptr, nullptr, Use::Operand});
+    if (untyped(e.args[1]) && !array_element(x.type)) refuse_element(x.type, e.args[1].pos);
+    auto a = value(e.args[1], resolve, Peer{SqlType{SqlKind::TextArray}, nullptr, nullptr, Use::Operand});
+    if (a.type.kind != SqlKind::TextArray) {
+      throw SqlError{"op ANY/ALL (array) requires array on right side", e.pos, kWrongObjectType};
+    }
+    auto varchar = a.type.length != 0;
+    if (!untyped_x && (!holds_string(x.type) || x.type.kind == SqlKind::Jsonb)) {
+      no_array_operator(pg_type_name(x.type), std::string{value_op_text(e.cmp)},
+                        pg_type_name(SqlType{varchar ? SqlKind::Varchar : SqlKind::Text}), e.pos);
+    }
+    // Beside a varchar, PostgreSQL compares a CHAR(n) as bpchar, ignoring
+    // the elements' trailing spaces.
+    if (x.type.kind == SqlKind::Char && varchar) not_supported("CHAR(n) compared with the elements of a varchar[]", e.pos);
+    if (null_const(a)) return null_boolean();
+    auto out = logical::expr(logical::Expr::Kind::ArrayAny, SqlType{SqlKind::Boolean});
+    out.constant = static_cast<std::int64_t>(all ? negation(e.cmp) : e.cmp);
+    out.args.push_back(std::move(x));
+    out.args.push_back(std::move(a));
+    return all ? logical::predicate_of(logical::Expr::Kind::Not, {std::move(out)}) : out;
+  }
+
+  static auto untyped(const ast::Expr& x) -> bool {
+    return x.kind == ast::Expr::Kind::Param || (is_constant(x) && fold(x).unknown);
+  }
+
+  auto null_boolean() -> logical::Expr {
+    auto out = fixed(std::monostate{}, SqlType{SqlKind::Boolean});
+    null_consts_.push_back(out.param);
+    return out;
+  }
+
+  // Whether e, x op ANY (array) or ALL, is a predicate a subquery's set or
+  // bounds answer: x a text column, and the array a $n, a string literal or
+  // an array written of them or made of them by a function, the same for
+  // every row, so its elements are read once, before the plan's rows, and
+  // each row costs one lookup. Not in an index's predicate, which is
+  // evaluated for a row, with no plan's start.
+  auto array_as_rows(const ast::Expr& e, const Resolve& resolve) const -> bool {
+    if (!arrays_as_rows_ || depth_ > 0 || e.args[0].kind != ast::Expr::Kind::Column || !array_element(resolve(e.args[0]).second->sql)) return false;
+    std::function<bool(const ast::Expr&)> fixed_value = [&](const ast::Expr& a) {
+      if (a.kind == ast::Expr::Kind::Param || is_constant(a)) return true;
+      if (a.kind == ast::Expr::Kind::Cast) return fixed_value(*a.rhs);
+      return a.kind == ast::Expr::Kind::Func &&
+             (a.func == "array" || a.func == "||" || std::ranges::contains(ast::kArrayFunctions, a.func)) &&
+             std::ranges::all_of(a.args, fixed_value);
+    };
+    const auto& a = e.args[1];
+    if (!fixed_value(a)) return false;
+    if (untyped(a)) return !is_constant(a) || !std::holds_alternative<std::monostate>(fold(a).value);
+    return written_array(a, [](const ast::Expr&) { return false; });
+  }
+
+  // The array of array_as_rows as the rows of a subquery, SELECT array.
+  static auto array_rows(const ast::Expr& array) -> ast::Select {
+    ast::Select q;
+    auto written = ast::clone(array);
+    if (untyped(array)) {
+      ast::Expr cast{ast::Expr::Kind::Cast, {}, 0, nullptr, nullptr, array.pos};
+      cast.cast_type = "text[]";
+      cast.rhs = std::make_unique<ast::Expr>(std::move(written));
+      written = std::move(cast);
+    }
+    q.targets.push_back(std::move(written));
+    return q;
+  }
+
   auto function_value(const ast::Expr& e, const Resolve& resolve) -> logical::Expr {
+    if (auto array = array_call(e, resolve)) return std::move(*array);
     if (is_jsonb_accessor(e.func)) return jsonb_accessor(e, resolve);
     if (e.func == "jsonb_typeof" || e.func == "jsonb_array_length") return jsonb_function(e, resolve);
     if (is_jsonb_operator4(e.func) || is_jsonb_function4(e.func)) {
@@ -3969,7 +4494,9 @@ public:
       for (const auto& a : e.args) args.push_back(jsonb_arg(a, resolve));
       return jsonb_call(e.func, is_jsonb_operator4(e.func), std::move(args), e.pos);
     }
-    if (e.func == "array") not_yet("an ARRAY other than as a jsonb path", e.pos);
+    if (e.func == "array") return array_value(e, resolve);
+    if (is_array_any(e)) return array_any(e, resolve);
+    if (e.func == "unnest") not_supported("unnest other than in FROM, or as an item of a SELECT without FROM,", e.pos);
     auto texty = [](SqlType t) { return holds_string(t); };
     auto exact = [](SqlType t) {
       return t.kind == SqlKind::SmallInt || t.kind == SqlKind::Integer || t.kind == SqlKind::BigInt || t.kind == SqlKind::Decimal;
@@ -4022,7 +4549,8 @@ public:
       auto a = arg(e.args[0], SqlType{SqlKind::Text});
       auto b = arg(e.args[1], SqlType{SqlKind::Text});
       for (const auto* x : {&a, &b}) {
-        if (uncompared(x->type.kind)) refuse_uncompared(x->type.kind, "|| of a NUMERIC", e.pos);
+        if (x->type.kind == SqlKind::Numeric) refuse_numeric("|| of a NUMERIC", e.pos);
+        if (x->type.kind == SqlKind::TextArray) not_supported("|| of an array", e.pos);
         if (!texty(x->type) && !exact(x->type)) not_yet("|| of a " + pg_type_name(x->type) + " value", e.pos);
       }
       if (!texty(a.type) && !texty(b.type)) {
@@ -4155,16 +4683,29 @@ public:
         }
       }
     }
+    // PostgreSQL types a CASE by its ELSE first.
+    if (e.kind == K::Case && e.rhs && (parts.back().bound || (parts.back().constant && !parts.back().constant->unknown))) {
+      std::ranges::rotate(known, known.end() - 1);
+    }
     if (std::ranges::any_of(results, [](const ast::Expr* r) { return r->kind == K::Param; })) {
       if (!peer) not_yet("a parameter in " + what + " with no column among its results to give it a type", e.pos);
       known.push_back(peer->type);
     }
+    // NULLIF's unknown literal beside an array is of the array's type, as
+    // the comparison read it.
+    if (e.kind == K::NullIf && parts.back().constant && parts.back().constant->unknown) {
+      const auto& compared = bound_conds.front().args;
+      const auto array = std::ranges::find(compared, SqlKind::TextArray, [](const logical::Expr& a) { return a.type.kind; });
+      if (array != compared.end()) known.push_back(unmodified_array(array->type));
+    }
     auto type = union_type(known, what, e.pos);
+    // A NULLIF is its first argument, whose length an array keeps.
+    if (e.kind == K::NullIf && type.kind == SqlKind::TextArray) type = known.front();
     // A VARCHAR(n) or CHAR(n) of every branch of a CASE or COALESCE keeps
     // its length, as PostgreSQL's exprTypmod does, when none is a literal or
     // a $n and a CASE has an ELSE (its default NULL has no length).
     // (union_type keeps a lone CHAR(n), NULLIF's first argument's included.)
-    auto lengthed = [](SqlType t) { return t.kind == SqlKind::Varchar || t.kind == SqlKind::Char; };
+    auto lengthed = [](SqlType t) { return t.kind == SqlKind::Varchar || t.kind == SqlKind::Char || t.kind == SqlKind::TextArray; };
     if (e.kind != K::NullIf && (e.kind != K::Case || e.rhs) && !known.empty() && lengthed(known.front()) &&
         std::ranges::none_of(results, [](const ast::Expr* r) { return r->kind == K::Param; }) &&
         std::ranges::none_of(parts, [](const Part& p) { return p.constant && p.constant->unknown; }) &&
@@ -4344,6 +4885,20 @@ public:
     std::optional<logical::Expr> v;  // a value, or ARRAY[…]'s path
   };
 
+  // An array's value as a jsonb path: its text read as one per row.
+  auto path_in(logical::Expr array) -> logical::Expr {
+    auto in = logical::expr(logical::Expr::Kind::Jsonb, SqlType{SqlKind::Text});
+    in.jsonb = logical::Expr::Jsonb::PathIn;
+    in.args.push_back(array.type.kind == SqlKind::TextArray ? cast_node(std::move(array), SqlType{SqlKind::Text}) : std::move(array));
+    return in;
+  }
+
+  // An array constant as one.
+  auto path_constant(const Constant& c) -> logical::Expr {
+    if (is_null(c)) return constant_value(bound::null_constant(SqlKind::Text, c.pos));
+    return fixed(path_literal(array_literal(c)), SqlType{SqlKind::Text});
+  }
+
   auto jsonb_arg(const ast::Expr& a, const Resolve& resolve) -> JsonbArg {
     JsonbArg r;
     r.ast = &a;
@@ -4359,10 +4914,8 @@ public:
         r.v = std::move(in);
         return r;
       }
-      if (!is_constant(*a.rhs)) not_yet("a cast of a value to text[]", a.pos);
-      auto inner = fold(*a.rhs);
-      if (!inner.unknown) not_yet("a cast of a typed value to text[]", a.pos);
-      r.v = is_null(inner) ? constant_value(bound::null_constant(SqlKind::Text, a.pos)) : fixed(path_literal(inner), SqlType{SqlKind::Text});
+      auto v = is_constant(a) ? std::nullopt : std::optional{value(a, resolve)};
+      r.v = v ? path_in(std::move(*v)) : path_constant(fold(a));
       return r;
     }
     if (a.kind == ast::Expr::Kind::Func && a.func == "array") {
@@ -4408,6 +4961,7 @@ public:
         r.desc.type = t;
         r.desc.name = pg_type_name(t);
         r.v = typed_param(a, t, Use::Operand);
+        array_as_path(r);
         return r;
       }
       r.desc.untyped = true;
@@ -4420,12 +4974,24 @@ public:
       r.c = numeric_cast_constant(a);
       if (!r.c) r.c = fold(a);
       r.desc = jarg_of(*r.c);
+      if (r.c->type.kind == SqlKind::TextArray) {
+        r.desc.array = r.desc.array_text = true;
+        r.v = path_constant(*r.c);
+      }
       return r;
     }
     r.v = value(a, resolve);
     r.desc.type = r.v->type;
     r.desc.name = pg_type_name(r.v->type);
+    array_as_path(r);
     return r;
+  }
+
+  // An argument that is an array, as the calls take one: a path.
+  void array_as_path(JsonbArg& r) {
+    if (r.v->type.kind != SqlKind::TextArray) return;
+    r.desc.array = r.desc.array_text = true;
+    r.v = path_in(std::move(*r.v));
   }
 
   // An argument as its kind reads it: a $n of that type (a path's text,
@@ -4618,6 +5184,13 @@ public:
       out.jsonb = as_text ? J::PathText : J::Path;
       return finish(std::move(in));
     }
+    if (path && r.kind != K::Func && array_typed(r, resolve)) {
+      auto y = jsonb_arg(r, resolve);
+      if (lhs_unknown) ambiguous_operator(lhs, op, y.desc.name, e.pos);
+      if (!lhs_jsonb) missing_operator(lhs, op, y.desc.name, e.pos);
+      out.jsonb = as_text ? J::PathText : J::Path;
+      return finish(std::move(*y.v));
+    }
     if (is_constant(r)) {
       auto k = fold(r);
       auto kind = jsonb_key_kind(op, lhs_jsonb, lhs, k.unknown, k.type, operand_type_name(k), e.pos);
@@ -4635,6 +5208,12 @@ public:
       return finish(constant_value(std::move(k)));
     }
     auto y = value(r, resolve);
+    if (path && y.type.kind == SqlKind::TextArray) {
+      if (lhs_unknown) ambiguous_operator(lhs, op, pg_type_name(y.type), e.pos);
+      if (!lhs_jsonb) missing_operator(lhs, op, pg_type_name(y.type), e.pos);
+      out.jsonb = as_text ? J::PathText : J::Path;
+      return finish(path_in(std::move(y)));
+    }
     auto kind = jsonb_key_kind(op, lhs_jsonb, lhs, false, y.type, pg_type_name(y.type), e.pos);
     if (kind == JsonbKey::Index) {
       out.jsonb = as_text ? J::ElementText : J::Element;
@@ -4642,6 +5221,12 @@ public:
       out.jsonb = as_text ? J::FieldText : J::Field;
     }
     return finish(std::move(y));
+  }
+
+  // Whether x is a column of an array type, or a cast to one.
+  static auto array_typed(const ast::Expr& x, const Resolve& resolve) -> bool {
+    if (x.kind == ast::Expr::Kind::Column) return resolve(x).second->sql.kind == SqlKind::TextArray;
+    return x.kind == ast::Expr::Kind::Cast && x.cast_type.ends_with("[]");
   }
 
   // jsonb_typeof(x) and jsonb_array_length(x) of a value only run time
@@ -4674,7 +5259,10 @@ public:
   // layer does not take yet refused (refuse_cast); jsonb to NUMERIC of no
   // precision is jsonb_numeric (docs/jsonb_design.md, stage 3). Strict: a
   // NULL constant operand is a NULL of T.
-  auto cast_value(const ast::Expr& e, const Resolve& resolve) -> logical::Expr { return cast_of(e, value(*e.rhs, resolve)); }
+  auto cast_value(const ast::Expr& e, const Resolve& resolve) -> logical::Expr {
+    auto array = cast_array(e);
+    return cast_of(e, value(array ? *array : *e.rhs, resolve));
+  }
 
   // Cast e of the operand v, bound.
   auto cast_of(const ast::Expr& e, logical::Expr v) -> logical::Expr {
@@ -4780,7 +5368,7 @@ public:
   auto compare_values(const ast::Expr& lhs, const ast::Expr& rhs, ast::Compare::Op op, std::string_view written, std::int32_t pos,
                       const Resolve& resolve) -> logical::Expr {
     auto [l, r] = operands(lhs, rhs, resolve, Use::Compared);
-    if (type_class(l.type.kind) != type_class(r.type.kind)) {
+    if (type_refusal(l.type, r.type, false)) {
       throw SqlError{"operator does not exist: " + pg_type_name(l.type) + " " + std::string{written} + " " + pg_type_name(r.type), pos,
                      kUndefinedFunction};
     }
@@ -4971,7 +5559,10 @@ public:
       throw SqlError{"syntax error in the index predicate " + text, -1};
     }
     if (select_param_count(*q) != 0) throw SqlError{"there is no parameter $1", -1, kUndefinedParameter};
-    return where(t, q->where);
+    arrays_as_rows_ = false;
+    auto out = where(t, q->where);
+    arrays_as_rows_ = true;
+    return out;
   }
 
   // Each partial index of `t`, in its index order, with its predicate as
@@ -5053,7 +5644,9 @@ public:
     if (t.row_id() == nullptr && same(t.pk_col_ids)) return t.id;
     std::vector<std::uint32_t> usable;
     if (oc.where) {
-      Binder scratch{cat_, 0};
+      std::uint32_t own = 0;
+      for (const auto& c : *oc.where) params_in(c, own);
+      Binder scratch{cat_, own};
       usable = scratch.usable_partial(t, scratch.where(t, *oc.where));
     }
     for (const auto& ix : t.indexes) {
@@ -5209,7 +5802,11 @@ public:
     // them cut at run time, as a constant is cut here.
     if (col.sql.kind == SqlKind::Char && use != Use::Assigned) not_yet("a parameter compared with a CHAR(n) column", pos);
     if (uncompared(col.sql.kind) && use != Use::Assigned) refuse_numeric("a parameter compared or computed with a NUMERIC", pos);
-    if (params_.size() <= n) params_.resize(n + 1);
+    // Past the count the constants' slots start from: the $n would read the
+    // first constant's (param_count missed where the statement names it).
+    if (params_.size() <= n) {
+      throw std::logic_error{"binder: $" + std::to_string(n + 1) + " is not among the statement's parameters"};
+    }
     auto& p = params_[n];
     if (n < fixed_params_ && p.first) {
       const auto& fixed = p.first->col->sql;
@@ -5333,6 +5930,8 @@ public:
   static auto aggregate_support(ast::Expr::Fn fn, SqlType t) -> AggregateSupport {
     using Fn = ast::Expr::Fn;
     if (fn == Fn::Count) return {true, kSyntaxError};
+    // Its result is an array of the value's type: text[] or varchar[] alone.
+    if (fn == Fn::ArrayAgg) return {t.kind == SqlKind::Text || t.kind == SqlKind::Varchar, kFeatureNotSupported};
     auto sum = fn == Fn::Sum || fn == Fn::Avg;
     switch (t.kind) {
       case SqlKind::SmallInt:
@@ -5355,7 +5954,7 @@ public:
       case SqlKind::Time: return {!sum, kSyntaxError};
       case SqlKind::Numeric: return {false, kFeatureNotSupported};  // a column's text: refuse_numeric
       case SqlKind::Jsonb: return {false, kUndefinedFunction};       // PostgreSQL has no SUM, AVG, MIN or MAX of jsonb
-      case SqlKind::TextArray: return {false, sum ? kUndefinedFunction : kFeatureNotSupported};  // MIN and MAX not yet
+      case SqlKind::TextArray: return {!sum, kUndefinedFunction};
     }
     std::unreachable();
   }
@@ -5367,8 +5966,16 @@ public:
       case ast::Expr::Fn::Min: return "MIN";
       case ast::Expr::Fn::Max: return "MAX";
       case ast::Expr::Fn::Avg: return "AVG";
+      case ast::Expr::Fn::ArrayAgg: return "ARRAY_AGG";
     }
     std::unreachable();
+  }
+
+  // Its name as PostgreSQL's functions and their result columns have it.
+  static auto aggregate_function(ast::Expr::Fn fn) -> std::string {
+    std::string name{aggregate_name(fn)};
+    std::ranges::transform(name, name.begin(), [](char ch) { return static_cast<char>(std::tolower(static_cast<unsigned char>(ch))); });
+    return name;
   }
 
   // An aggregate call's argument, bound as a select item's expression is
@@ -5377,9 +5984,9 @@ public:
   // PostgreSQL refuses it. Of DISTINCT values any expression is taken, but
   // COUNT of one of CHAR type other than a column (0A000, as GROUP BY's):
   // CHAR's equality ignores trailing spaces, which an evaluated value's key
-  // does not.
-  auto aggregate_arg(const ast::Expr& e, const Resolve& resolve) -> std::optional<logical::Expr> {
-    if (e.star) return std::nullopt;
+  // does not. An array_agg's is followed by its ORDER BY keys (array_agg_args).
+  auto aggregate_args(const ast::Expr& e, const Resolve& resolve) -> std::vector<logical::Expr> {
+    if (e.star) return {};
     const auto& a = e.args.at(0);
     std::function<const ast::Expr*(const ast::Expr&)> inner = [&](const ast::Expr& x) -> const ast::Expr* {
       if (x.kind == ast::Expr::Kind::Aggregate) return &x;
@@ -5392,7 +5999,9 @@ public:
       }
       return nullptr;
     };
-    if (const auto* nested = inner(a)) throw SqlError{"aggregate function calls cannot be nested", nested->pos, kGroupingError};
+    for (const auto& x : e.args) {
+      if (const auto* nested = inner(x)) throw SqlError{"aggregate function calls cannot be nested", nested->pos, kGroupingError};
+    }
     // A $n nothing typed, or a NULL or quoted literal not under a cast, is of
     // unknown type: PostgreSQL finds no one SUM or AVG of unknown, and no type
     // for COUNT's $n (COUNT of such a literal counts it as text does).
@@ -5403,14 +6012,14 @@ public:
       if (untyped_param && e.fn == ast::Expr::Fn::Count) {
         throw SqlError{"could not determine data type of parameter $" + std::to_string(a.param + 1), a.pos, kIndeterminateDatatype};
       }
-      if (e.fn == ast::Expr::Fn::Sum || e.fn == ast::Expr::Fn::Avg) {
-        throw SqlError{std::string{"function "} + (e.fn == ast::Expr::Fn::Sum ? "sum" : "avg") + "(unknown) is not unique", e.pos,
-                       kAmbiguousFunction};
+      if (e.fn == ast::Expr::Fn::Sum || e.fn == ast::Expr::Fn::Avg || e.fn == ast::Expr::Fn::ArrayAgg) {
+        throw SqlError{"function " + aggregate_function(e.fn) + "(unknown) is not unique", e.pos, kAmbiguousFunction};
       }
     }
+    if (e.fn == ast::Expr::Fn::ArrayAgg) return array_agg_args(e, resolve);
     auto arg = plain_output(a, resolve).expr;
     if (!e.distinct || e.fn == ast::Expr::Fn::Min || e.fn == ast::Expr::Fn::Max || arg.kind == logical::Expr::Kind::Column) {
-      return arg;
+      return {std::move(arg)};
     }
     // SUM and AVG of one are PostgreSQL's 42883, raised by aggregate().
     if (arg.type.kind == SqlKind::Char && e.fn == ast::Expr::Fn::Count) {
@@ -5427,11 +6036,37 @@ public:
     if (distinct_args_ != nullptr && !draws(arg)) {
       auto same_ref = [&](const ast::Expr& x, const ast::Expr& y) { return resolve(x) == resolve(y); };
       for (const auto& [written, bound] : *distinct_args_) {
-        if (ast::same_expr(written, a, same_ref)) return bound;
+        if (ast::same_expr(written, a, same_ref)) return {bound};
       }
       distinct_args_->emplace_back(ast::clone(a), arg);
     }
-    return arg;
+    return {std::move(arg)};
+  }
+
+  // array_agg's value and its ORDER BY keys, one per order written. The
+  // elements of DISTINCT come sorted, as PostgreSQL gives them, so with no
+  // ORDER BY the value is the key; one of other than the value is 42P10.
+  auto array_agg_args(const ast::Expr& e, const Resolve& resolve) -> std::vector<logical::Expr> {
+    auto same_ref = [&](const ast::Expr& x, const ast::Expr& y) { return resolve(x) == resolve(y); };
+    std::vector<logical::Expr> out{plain_output(e.args[0], resolve).expr};
+    for (const auto& key : std::span{e.args}.subspan(1)) {
+      if (ast::same_expr(key, e.args[0], same_ref)) {
+        out.push_back(out[0]);
+        continue;
+      }
+      if (e.distinct) {
+        throw SqlError{"in an aggregate with DISTINCT, ORDER BY expressions must appear in argument list", key.pos,
+                       kInvalidColumnReference};
+      }
+      auto k = plain_output(key, resolve).expr;
+      if (k.type.kind == SqlKind::Numeric) refuse_numeric("ARRAY_AGG ordered by a NUMERIC", key.pos);
+      if (k.type.kind == SqlKind::Char && k.kind != logical::Expr::Kind::Column) {
+        not_supported("ARRAY_AGG ordered by a CHAR expression other than a column", key.pos);
+      }
+      out.push_back(std::move(k));
+    }
+    if (e.distinct && out.size() == 1) out.push_back(out[0]);
+    return out;
   }
 
   // MIN's or MAX's type of a CHAR(n) argument: PostgreSQL's bpchar of no
@@ -5442,7 +6077,8 @@ public:
 
   // MIN's and MAX's result type: the argument's, but text for VARCHAR and
   // NAME (PostgreSQL has max(text), and none of those), and CHAR of no
-  // length for a CHAR(n), as PostgreSQL's max(bpchar).
+  // length for a CHAR(n), as PostgreSQL's max(bpchar), and varchar[] for a
+  // varchar(n)[].
   static auto min_max_type(SqlType t) -> SqlType {
     switch (t.kind) {
       case SqlKind::Varchar:
@@ -5464,8 +6100,8 @@ public:
       case SqlKind::TimeTz:
       case SqlKind::Numeric:
       case SqlKind::Jsonb:
-      case SqlKind::Enum:
-      case SqlKind::TextArray: return t;
+      case SqlKind::Enum: return t;
+      case SqlKind::TextArray: return unmodified_array(t);
     }
     std::unreachable();
   }
@@ -5484,7 +6120,7 @@ public:
   // min_max_type gives; AVG a numeric of no declared precision, its scale
   // PostgreSQL's division's (the API computes it from the plan's sum and
   // count, docs/planner_design.md, *Aggregates*).
-  static auto aggregate(std::optional<logical::Expr> arg, const ast::Expr& e) -> logical::Output {
+  static auto aggregate(std::vector<logical::Expr> args, const ast::Expr& e) -> logical::Output {
     using Fn = ast::Expr::Fn;
     auto agg = logical::expr(logical::Expr::Kind::Aggregate, SqlType{SqlKind::BigInt});
     // MIN and MAX of the distinct values are those of all of them.
@@ -5495,21 +6131,21 @@ public:
       case Fn::Min: agg.fn = logical::Expr::Fn::Min; break;
       case Fn::Max: agg.fn = logical::Expr::Fn::Max; break;
       case Fn::Avg: agg.fn = logical::Expr::Fn::Avg; break;
+      case Fn::ArrayAgg: agg.fn = logical::Expr::Fn::ArrayAgg; break;
     }
-    if (!arg) return {std::move(agg), "count"};
-    const auto t = arg->type;
+    if (args.empty()) return {std::move(agg), "count"};
+    const auto t = args[0].type;
+    const auto column = args[0].kind == logical::Expr::Kind::Column;
     if (t.kind == SqlKind::Numeric && (e.fn != Fn::Count || agg.distinct)) {
       refuse_numeric(std::string{aggregate_name(e.fn)} + (agg.distinct ? " of DISTINCT values" : "") + " of a NUMERIC", e.pos);
     }
     if (auto s = aggregate_support(e.fn, t); !s.supported) {
       if (s.sqlstate.view() == kUndefinedFunction.view()) {
         // PostgreSQL's own refusal: it has no such aggregate.
-        auto name = std::string{aggregate_name(e.fn)};
-        std::ranges::transform(name, name.begin(), [](char ch) { return static_cast<char>(std::tolower(static_cast<unsigned char>(ch))); });
-        throw SqlError{"function " + name + "(" + pg_type_name(t) + ") does not exist", e.pos, kUndefinedFunction}.with_notes(
+        throw SqlError{"function " + aggregate_function(e.fn) + "(" + pg_type_name(t) + ") does not exist", e.pos, kUndefinedFunction}.with_notes(
             "", "No function matches the given name and argument types. You might need to add explicit type casts.");
       }
-      auto of = arg->kind == logical::Expr::Kind::Column ? " column" : " value";
+      auto of = column ? " column" : " value";
       throw SqlError{std::string{aggregate_name(e.fn)} + " of a " + sql_type_name(t) + of + " is not supported", e.pos,
                      s.sqlstate};
     }
@@ -5518,10 +6154,10 @@ public:
     // (logical::display_width). A CHAR-typed expression is not taken: that
     // its value never keeps trailing spaces is not checked (#904, open
     // question 9).
-    if (t.kind == SqlKind::Char && arg->kind != logical::Expr::Kind::Column) {
+    if (t.kind == SqlKind::Char && !column) {
       not_supported(std::string{aggregate_name(e.fn)} + " of a CHAR expression other than a column", e.pos);
     }
-    agg.args.push_back(std::move(*arg));
+    agg.args = std::move(args);
     switch (e.fn) {
       case Fn::Count: return {std::move(agg), "count"};
       case Fn::Sum:
@@ -5536,6 +6172,12 @@ public:
       case Fn::Avg:
         agg.type = t.kind == SqlKind::Double ? t : SqlType{SqlKind::Numeric, 0, 0, t.scale};
         return {std::move(agg), "avg"};
+      case Fn::ArrayAgg:
+        agg.type = SqlType{SqlKind::TextArray, t.kind == SqlKind::Varchar ? kVarcharElements : 0};
+        for (const auto& o : e.order) agg.order.push_back({o.desc, o.nulls_first});
+        // DISTINCT's own order: ascending, NULLs last.
+        if (agg.order.size() + 1 < agg.args.size()) agg.order.push_back({});
+        return {std::move(agg), "array_agg"};
     }
     return {std::move(agg), ""};
   }
@@ -5651,13 +6293,13 @@ public:
       return std::string{statement} + " of " + article + from_name + " value into column \"" + c.name + "\" of type " +
              pg_type_name(to);
     };
+    // Its elements checked against a varchar(n)[] by the row builder.
+    if (from.kind == SqlKind::TextArray && to.kind == SqlKind::TextArray) return v;
     if (uncompared(from.kind) || uncompared(to.kind) || from.kind == SqlKind::Jsonb || to.kind == SqlKind::Jsonb) {
-      // An array into an array of elements no longer: its text as it is.
-      auto fits = from.kind != SqlKind::TextArray || to.length == 0 || (from.length != 0 && from.length <= to.length);
-      if (from.kind == to.kind && fits) return v;  // its text or its jsonb value, as it is stored
+      if (from.kind == to.kind) return v;  // its text or its jsonb value, as it is stored
       if (from.kind == SqlKind::Jsonb && type_class(to.kind) == TypeClass::String) return cast_node(std::move(v), text_for(to));
       if (type_refusal(from, to, true)) throw assignment_mismatch(c.name, pg_type_name(to), pg_type_name(from), pos);
-      refuse_uncompared(uncompared(from.kind) ? from.kind : to.kind, value_into(), pos);
+      refuse_numeric(value_into(), pos);
     }
     if (is_integer(from) && is_integer(to)) return v;
     if (type_class(to.kind) == TypeClass::String) {
@@ -5880,15 +6522,9 @@ public:
         e.args.push_back(logical::param(s.param, SqlType{SqlKind::Boolean}));
         return e;
       }
-      case K::Quantified: {
+      case K::Quantified:
         if (w.lhs.kind != ast::Expr::Kind::Column) not_yet("IN, ANY or ALL of a subquery of other than a column", w.pos);
-        auto [t, c] = resolve(w.lhs);
-        auto x = logical::column_of(t->id, *c);
-        if (!w.all) return any_of(x, *c, w.quantified, *w.subquery, w.pos);
-        std::vector<logical::Expr> one;
-        one.push_back(any_of(x, *c, negation(w.quantified), *w.subquery, w.pos));
-        return logical::predicate_of(logical::Expr::Kind::Not, std::move(one));
-      }
+        return quantified(w.lhs, w.quantified, w.all, *w.subquery, w.pos, false, resolve);
       case K::And: return tree(logical::Expr::Kind::And);
       case K::Or: return tree(logical::Expr::Kind::Or);
       case K::Not:
@@ -5899,6 +6535,9 @@ public:
       case K::Const: return logical::constant(w.truth.value_or(false) ? 1 : 0, SqlType{SqlKind::Boolean});
       // A BOOLEAN standing alone; a $n is one, as PostgreSQL types it.
       case K::Value: {
+        if (is_array_any(w.lhs) && array_as_rows(w.lhs, resolve)) {
+          return quantified(w.lhs.args[0], w.lhs.cmp, w.lhs.func == "all", array_rows(w.lhs.args[1]), w.lhs.pos, true, resolve);
+        }
         auto v = value(w.lhs, resolve, Peer{SqlType{SqlKind::Boolean}, nullptr, nullptr, Use::Compared});
         if (v.type.kind != SqlKind::Boolean) {
           throw SqlError{"argument of " + w.arg_of + " must be type boolean, not type " + pg_type_name(v.type), leftmost(w.lhs),
@@ -5908,6 +6547,17 @@ public:
       }
     }
     std::unreachable();
+  }
+
+  // Column `col` op ANY or ALL of q's rows, or of their elements (any_of).
+  auto quantified(const ast::Expr& col, ast::ValueCompare op, bool all, const ast::Select& q, std::int32_t pos, bool elements,
+                  const Resolve& resolve) -> logical::Expr {
+    auto [t, c] = resolve(col);
+    auto x = logical::column_of(t->id, *c);
+    if (!all) return any_of(x, *c, op, q, pos, elements);
+    std::vector<logical::Expr> one;
+    one.push_back(any_of(x, *c, negation(op), q, pos, elements));
+    return logical::predicate_of(logical::Expr::Kind::Not, std::move(one));
   }
 
   // Whether predicate c holds a NULL constant.
@@ -5936,18 +6586,23 @@ public:
   static auto uncast_param(const ast::Expr* e, const Column& c) -> const ast::Expr* {
     if (!param_cast(*e)) return e;
     if (c.sql.kind == SqlKind::Numeric && e->cast_type == "numeric" && e->cast_typmods.empty()) return e->rhs.get();
-    if (modified_cast(*e) || cast_type(*e).kind != c.sql.kind) return nullptr;
+    if (modified_cast(*e)) return nullptr;
+    const auto type = cast_type(*e);
+    if (type.kind != c.sql.kind) return nullptr;
+    // text[] and varchar[] are two types of one kind.
+    if (type.kind == SqlKind::TextArray && unmodified_array(type) != unmodified_array(c.sql)) return nullptr;
     return e->rhs.get();
   }
 
-  // A cast to DECIMAL, VARCHAR(n) or CHAR(n), which rounds, cuts or pads
-  // to the modifier: a parameter cast to one is not taken yet.
+  // A cast to DECIMAL, VARCHAR(n), CHAR(n) or VARCHAR(n)[], which rounds,
+  // cuts or pads to the modifier: a parameter cast to one is not taken yet.
   static auto modified_cast(const ast::Expr& e) -> bool {
-    return e.cast_type == "numeric" || e.cast_type == "bpchar" || (e.cast_type == "varchar" && !e.cast_typmods.empty());
+    return e.cast_type == "numeric" || e.cast_type == "bpchar" ||
+           (e.cast_type.starts_with("varchar") && !e.cast_typmods.empty());
   }
 
   static auto cast_type(const ast::Expr& e) -> SqlType {
-    return sql_type(cast_def(e));
+    return cast_sql_type(e);
   }
 
   // A WHERE or ON comparison of any operands, as the select list binds one
@@ -6030,7 +6685,7 @@ public:
     if (col->kind == ast::Expr::Kind::Column && rhs->kind == ast::Expr::Kind::Subquery && !rhs->exists) {
       auto [t, c] = resolve(*col);
       auto s = subquery(*rhs->subquery, logical::Subquery::Kind::Value, rhs->pos);
-      comparable(s.type, *c, rhs->pos);
+      comparable(s.type, *c, written_op(w, op), rhs->pos);
       return logical::compare(op, logical::column_of(t->id, *c), logical::param(s.param, subquery_param_type(s.type, *c)));
     }
     // The clock: the statement's reading, filled in on each run.
@@ -6228,7 +6883,7 @@ public:
   // A NUMERIC compared: not yet (refuse_numeric), once PostgreSQL has the
   // operator (no_operator before it).
   static void numeric_compared(SqlType a, SqlType b, std::int32_t pos) {
-    if (uncompared(a.kind) || uncompared(b.kind)) refuse_uncompared(uncompared(a.kind) ? a.kind : b.kind, "a comparison of a NUMERIC column", pos);
+    if (uncompared(a.kind) || uncompared(b.kind)) refuse_numeric("a comparison of a NUMERIC column", pos);
   }
 
   // A CHAR(n) with a VARCHAR: PostgreSQL compares the two as bpchar, the
@@ -6365,6 +7020,10 @@ public:
         rels.push_back(derived_relation(item, pos));
         continue;
       }
+      if (item.unnest) {
+        rels.push_back(unnest_relation(item, pos));
+        continue;
+      }
       auto seen = read;
       seen.insert(seen.end(), rels.begin(), rels.end());
       const auto* t = table(item.table, pos);
@@ -6380,6 +7039,57 @@ public:
       }
     }
     return rels;
+  }
+
+  // unnest(array) read as a relation (docs/arrays_design.md, *How each form
+  // is planned*): an instance of an unnest relation of its own, its columns
+  // named by the item, whose rows a subquery of the array gives before the
+  // plan reads any. So the array reads no column of the query.
+  auto unnest_relation(const ast::FromItem& item, std::int32_t pos) -> const Table* {
+    const auto& array = *item.unnest;
+    std::function<bool(const ast::Expr&)> reads_column = [&](const ast::Expr& e) {
+      return e.kind == ast::Expr::Kind::Column || (e.lhs && reads_column(*e.lhs)) || (e.rhs && reads_column(*e.rhs)) ||
+             std::ranges::any_of(e.args, reads_column);
+    };
+    if (reads_column(array)) not_supported("unnest of an array read from a column", item.pos);
+    if (untyped(array)) {
+      throw SqlError{"function unnest(unknown) is not unique", item.pos, kAmbiguousFunction}.with_notes(
+          "", std::string{"Could not choose a best candidate function. "} + kCasts);
+    }
+    if (item.column_aliases.size() > item.unnest_columns().size()) {
+      too_many_columns(item, item.unnest_columns().size(), pos);
+    }
+    auto joins = std::move(joins_);
+    auto scope = std::move(scope_);
+    ++depth_;
+    auto root = select(array_rows(array));
+    --depth_;
+    joins_ = std::move(joins);
+    scope_ = std::move(scope);
+    auto type = outputs_of(*root).at(0).expr.type;
+    if (type.kind != SqlKind::TextArray) {
+      throw SqlError{"function unnest(" + pg_type_name(type) + ") does not exist", item.pos, kUndefinedFunction}.with_notes(
+          "", std::string{"No function matches the given name and argument types. "} + kCasts);
+    }
+    if (unnests_ == Table::kMaxUnnests) not_supported("a statement of more than " + std::to_string(unnests_) + " unnests", pos);
+    auto id = Table::unnest_id(unnests_++, item.ordinality);
+    subqueries_.push_back({std::move(root), logical::Subquery::Kind::Unnest, type, id, {}, false});
+    resolved_.push_back(id);
+    auto copy = std::make_unique<Table>(*cat_.table(id));
+    copy->id = Table::kInstanceBase + bytecask::sql::narrow<std::uint32_t>(instances_.size());
+    copy->source = id;
+    copy->name = item.table.name;
+    const auto names = item.unnest_columns();
+    for (std::size_t i = 0; i < names.size(); ++i) copy->columns[i].name = names[i];
+    refuse_repeated_names(*copy, item, pos);
+    instances_.push_back(std::move(copy));
+    return instances_.back().get();
+  }
+
+  [[noreturn]] static void too_many_columns(const ast::FromItem& item, std::size_t available, std::int32_t pos) {
+    throw SqlError{"table \"" + item.name() + "\" has " + std::to_string(available) + " columns available but " +
+                       std::to_string(item.column_aliases.size()) + " columns specified",
+                   pos, kInvalidColumnReference};
   }
 
   // A grouped view read as a relation (ast::FromItem::derived): its query
@@ -6426,11 +7136,7 @@ public:
   // instance is the alias's own (FromItem::name differs from the table's).
   void rename_columns(const Table& read, const ast::FromItem& item, std::int32_t pos) {
     auto visible = static_cast<std::size_t>(std::ranges::count_if(read.columns, [](const Column& c) { return !c.hidden; }));
-    if (item.column_aliases.size() > visible) {
-      throw SqlError{"table \"" + item.name() + "\" has " + std::to_string(visible) + " columns available but " +
-                         std::to_string(item.column_aliases.size()) + " columns specified",
-                     pos, kInvalidColumnReference};
-    }
+    if (item.column_aliases.size() > visible) too_many_columns(item, visible, pos);
     auto owned = std::ranges::find_if(instances_, [&](const auto& i) { return i.get() == &read; });
     if (owned == instances_.end()) not_yet("renaming the columns of a table under its own name", pos);
     auto& copy = **owned;
@@ -6439,8 +7145,14 @@ public:
       if (c.hidden || next == item.column_aliases.end()) continue;
       c.name = *next++;
     }
-    if (std::ranges::any_of(copy.columns, [&](const Column& c) {
-          return !c.hidden && std::ranges::count_if(copy.columns, [&](const Column& d) { return !d.hidden && d.name == c.name; }) > 1;
+    refuse_repeated_names(copy, item, pos);
+  }
+
+  // Two columns of a FROM item under one name, which PostgreSQL takes as
+  // long as nothing names them: a column is found here by its name.
+  static void refuse_repeated_names(const Table& t, const ast::FromItem& item, std::int32_t pos) {
+    if (std::ranges::any_of(t.columns, [&](const Column& c) {
+          return !c.hidden && std::ranges::count_if(t.columns, [&](const Column& d) { return !d.hidden && d.name == c.name; }) > 1;
         })) {
       throw SqlError{"column name specified more than once in the alias of \"" + item.name() + "\"", pos, kDuplicateColumn};
     }
@@ -6689,7 +7401,7 @@ public:
         continue;
       }
       auto [t, c] = resolve(e);
-      if (uncompared(c->sql.kind)) refuse_uncompared(c->sql.kind, std::string{distinct_groups ? "DISTINCT" : "GROUP BY"} + " of a NUMERIC column", e.pos);
+      if (uncompared(c->sql.kind)) refuse_numeric(std::string{distinct_groups ? "DISTINCT" : "GROUP BY"} + " of a NUMERIC column", e.pos);
       // A derived relation's groups are keyed by values the plan holds in
       // locals: integers and booleans (#833).
       if (Table::derived(t->id) && c->type != PhysType::I64 && c->type != PhysType::Bool) {
@@ -6750,7 +7462,7 @@ public:
     for (std::size_t i = 0; i < list.size(); ++i) {
       const auto& e = list[i];
       if (e.kind == ast::Expr::Kind::Aggregate) {
-        targets.push_back(aggregate(aggregate_arg(e, resolve), e));
+        targets.push_back(aggregate(aggregate_args(e, resolve), e));
         continue;
       }
       if (!aggregated) {
@@ -6805,7 +7517,7 @@ public:
     for (const auto& o : s.order_by) {
       if (o.expr.kind == ast::Expr::Kind::Column) {
         auto [t, c] = resolve(o.expr);
-        if (uncompared(c->sql.kind)) refuse_uncompared(c->sql.kind, "ORDER BY a NUMERIC column", o.pos);
+        if (uncompared(c->sql.kind)) refuse_numeric("ORDER BY a NUMERIC column", o.pos);
         auto key = aggregated ? grouped(*t, *c, o.pos) : logical::column_of(t->id, *c);
         keys.push_back({std::move(key), o.desc, o.nulls_first.value_or(o.desc)});
         continue;
@@ -6820,6 +7532,7 @@ public:
     // Each relation's rows: a table's, or a derived relation's query.
     auto leaf = [&](const Table* t) {
       if (Table::derived(t->id)) return logical::node(logical::Derived{std::move(derived_.at(t->id - Table::kDerivedBase).plan), t});
+      if (s.for_update && Table::unnest(t->storage_id())) not_supported("FOR UPDATE of a query of unnest", s.pos);
       if (s.for_update && Table::system(t->id)) not_supported("FOR UPDATE of a view of information_schema", s.pos);
       // A relation an outer join NULL-extends reads no partial index: a row
       // the index lacks could still pair as NULL-extended.
@@ -7041,7 +7754,7 @@ public:
     }
     auto key = plain_output(e, resolve).expr;
     if (key.kind == logical::Expr::Kind::Param || key.kind == logical::Expr::Kind::Const) return std::nullopt;
-    if (uncompared(key.type.kind)) refuse_uncompared(key.type.kind, "ORDER BY a NUMERIC value", e.pos);
+    if (uncompared(key.type.kind)) refuse_numeric("ORDER BY a NUMERIC value", e.pos);
     return key;
   }
 
@@ -7120,7 +7833,7 @@ public:
         auto type = set_type(lo[i].expr.type, ro[i].expr.type, l.untyped[i], r.untyped[i], what, q.pos);
         // UNION ALL only carries a NUMERIC; the others compare its rows.
         if (uncompared(type.kind) && (op.kind != ast::SetOperation::Kind::Union || !op.all)) {
-          refuse_uncompared(type.kind, what + " of a NUMERIC column", q.pos);
+          refuse_numeric(what + " of a NUMERIC column", q.pos);
         }
         out.outputs.push_back({logical::param(0, type), lo[i].name});
         arm.untyped.push_back(l.untyped[i] && r.untyped[i]);
@@ -7197,6 +7910,7 @@ public:
       if (a.kind == SqlKind::Name && b.kind == SqlKind::Name) return SqlType{SqlKind::Name};
       return SqlType{SqlKind::Text};
     }
+    if (a.kind == SqlKind::TextArray && b.kind == SqlKind::TextArray) return unmodified_array(a);
     refuse(pg_type_name(a) + " and " + pg_type_name(b));
   }
 
@@ -7275,15 +7989,12 @@ public:
       case K::Column: return {e.column, 2};
       case K::Func:
         if (is_operator_name(e.func)) return {"?column?", 0};
+        if (e.func == "subscript") return figure_colname(e.args[0]);
         return {e.func, 2};
       case K::Coalesce: return {"coalesce", 2};
       case K::NullIf: return {"nullif", 2};
       case K::Clock: return {e.column.empty() ? e.func : e.column, 2};
-      case K::Aggregate: {
-        std::string n{aggregate_name(e.fn)};
-        std::ranges::transform(n, n.begin(), [](char c) { return static_cast<char>(c - 'A' + 'a'); });
-        return {n, 2};
-      }
+      case K::Aggregate: return {aggregate_function(e.fn), 2};
       case K::Case:
         if (e.rhs) {
           if (auto r = figure_colname(*e.rhs); r.second > 1) return r;
@@ -7291,7 +8002,7 @@ public:
         return {"case", 1};
       case K::Cast: {
         auto r = figure_colname(*e.rhs);
-        if (r.second <= 1) return {e.cast_type, 1};
+        if (r.second <= 1) return {cast_name(e), 1};
         return r;
       }
       case K::Param:
@@ -7313,6 +8024,11 @@ public:
       case K::Default: break;
     }
     return {"?column?", 0};
+  }
+
+  // A cast's type as PostgreSQL names its column: an array's, its element's.
+  static auto cast_name(const ast::Expr& e) -> std::string {
+    return e.cast_type.ends_with("[]") ? e.cast_type.substr(0, e.cast_type.size() - 2) : e.cast_type;
   }
 
   auto plain_output(const ast::Expr& e, const Resolve& resolve) -> logical::Output {
@@ -7339,8 +8055,8 @@ public:
       auto name = e.kind == ast::Expr::Kind::Case                       ? std::string{"case"}
                   : e.kind == ast::Expr::Kind::Coalesce                 ? std::string{"coalesce"}
                   : e.kind == ast::Expr::Kind::NullIf                   ? std::string{"nullif"}
-                  : e.kind == ast::Expr::Kind::Func && !is_operator_name(e.func) ? e.func
-                  : param_cast(e)                                       ? e.cast_type
+                  : e.kind == ast::Expr::Kind::Func                     ? figure_colname(e).first
+                  : param_cast(e)                                       ? cast_name(e)
                                                                         : std::string{"?column?"};
       return {value(e, resolve), name};
     }
@@ -7448,7 +8164,7 @@ public:
       case ast::Expr::Kind::Case: return "case";
       case ast::Expr::Kind::Coalesce: return "coalesce";
       case ast::Expr::Kind::NullIf: return "nullif";
-      case ast::Expr::Kind::Func: return is_operator_name(e.func) ? "?column?" : e.func;
+      case ast::Expr::Kind::Func: return figure_colname(e).first;
       case ast::Expr::Kind::Column:
       case ast::Expr::Kind::Param:
       case ast::Expr::Kind::Const:
@@ -7505,7 +8221,7 @@ public:
     if (e.kind == K::Param) text_if_untyped(e);
     auto g = e.kind == K::Param ? logical::param(e.param, params_[e.param].first->col->sql) : plain_output(e, resolve).expr;
     const auto* of = distinct ? "DISTINCT" : "GROUP BY";
-    if (uncompared(g.type.kind)) refuse_uncompared(g.type.kind, std::string{of} + " of a NUMERIC value", e.pos);
+    if (uncompared(g.type.kind)) refuse_numeric(std::string{of} + " of a NUMERIC value", e.pos);
     if (g.type.kind == SqlKind::Char && g.kind != logical::Expr::Kind::Column) {
       not_supported(std::string{of} + " of a CHAR expression other than a column", e.pos);
     }
@@ -7525,7 +8241,8 @@ public:
     const auto& want = resolve(*x).second->sql;
     // A modifier on a type that keeps none (timestamptz(6)) is a coercion
     // PostgreSQL applies; NUMERIC of no precision is a NUMERIC column's own.
-    auto modified = want.kind == SqlKind::Varchar || want.kind == SqlKind::Char || want.kind == SqlKind::Decimal;
+    auto modified = want.kind == SqlKind::Varchar || want.kind == SqlKind::Char || want.kind == SqlKind::Decimal ||
+                    (want.kind == SqlKind::TextArray && want != unmodified_array(want));
     for (const auto* k = &e; k->kind == K::Cast; k = k->rhs.get()) {
       if (!k->cast_schema.empty()) return nullptr;
       if (k->cast_type == "numeric" && k->cast_typmods.empty()) {
@@ -7547,7 +8264,7 @@ public:
       -> logical::Expr {
     if (auto k = key_of(o.expr)) return std::move(*k);
     if (o.expr.kind == ast::Expr::Kind::Aggregate) {
-      auto agg = aggregate(aggregate_arg(o.expr, resolve), o.expr).expr;
+      auto agg = aggregate(aggregate_args(o.expr, resolve), o.expr).expr;
       if (agg.fn == logical::Expr::Fn::Avg) not_yet("ORDER BY AVG in a grouped or aggregated query", o.pos);
       return agg;
     }
@@ -7627,17 +8344,16 @@ public:
       arg = c;
       table_id = t->id;
     }
-    auto agg = aggregate(aggregate_arg(*lhs, resolve), *lhs);
+    auto agg = aggregate(aggregate_args(*lhs, resolve), *lhs);
     if (agg.expr.fn == logical::Expr::Fn::Avg) throw SqlError{"HAVING on AVG is not supported yet", lhs->pos};
     // MIN or MAX of text is compared as text whatever its argument (a
     // VARCHAR's, a NAME's: PostgreSQL's max(text)); of a CHAR(n) column as
     // the column is, so a parameter is refused as one compared with it.
     const auto text = agg.expr.fn != logical::Expr::Fn::Count && agg.expr.type.kind == SqlKind::Text;
-    auto phys = agg.expr.fn != logical::Expr::Fn::Count && agg.expr.args[0].type.kind == SqlKind::Double ? PhysType::F64
-                : agg.expr.fn != logical::Expr::Fn::Count && agg.expr.args[0].phys() == PhysType::Bytes ? PhysType::Bytes
-                                                                                                        : PhysType::I64;
+    const auto phys = agg.expr.phys();
     const Column* as = arg;
-    if (agg.expr.fn == logical::Expr::Fn::Count || agg.expr.fn == logical::Expr::Fn::Sum || arg == nullptr || text) {
+    if (agg.expr.fn == logical::Expr::Fn::Count || agg.expr.fn == logical::Expr::Fn::Sum ||
+        agg.expr.fn == logical::Expr::Fn::ArrayAgg || arg == nullptr || text) {
       synthetic_.push_back(Column{0, agg.name, agg.expr.type, phys, true, {}});
       as = &synthetic_.back();
     }
@@ -7789,6 +8505,7 @@ private:
     std::uint32_t source{0};
   };
   std::vector<DerivedRelation> derived_;
+  std::uint32_t unnests_{0};  // the unnest relations taken, one per FROM item
   std::vector<std::uint32_t> resolved_;
   std::vector<ViewName> resolved_names_;
   std::vector<ParamUse> params_;
@@ -7801,6 +8518,7 @@ private:
   std::vector<SqlType> fixed_sql_;
   std::vector<ClockSlot> clocks_;
   std::vector<logical::Subquery> subqueries_;  // in the order bound; InSet names one by its index
+  bool arrays_as_rows_{true};                  // whether ANY of an array may be a subquery (array_as_rows)
   int depth_{0};                               // inside a subquery: one more is refused
   std::vector<const Table*> scope_;            // the tables of the query being bound
   // The correlated subquery being bound (correlation): its query, the outer
@@ -7993,7 +8711,7 @@ void stored_names(ast::Select& s, const View& v, const Catalog& cat) {
     return;
   }
   for (auto& item : s.from) {
-    if (!item.table.schema.empty()) continue;
+    if (!item.table.schema.empty() || item.unnest) continue;
     auto it = std::ranges::find(v.names, item.table.name, &ViewName::name);
     if (it == v.names.end()) {
       throw SqlError{"view " + v.name + " has no stored resolution for " + item.table.name, -1, kInternalError};
@@ -8018,7 +8736,9 @@ void path_names(ast::Select& s, const std::function<void(ast::ObjectName&)>& on_
     s.set = std::make_shared<const ast::SetOperation>(std::move(set));
     return;
   }
-  for (auto& item : s.from) on_path(item.table);
+  for (auto& item : s.from) {
+    if (!item.unnest) on_path(item.table);
+  }
   each_subquery(s, [&](std::shared_ptr<const ast::Select>& q) {
     auto copy = ast::clone(*q);
     path_names(copy, on_path);
@@ -8038,43 +8758,45 @@ auto view_definition(const View& v, const Catalog& cat) -> ast::CreateView {
 // its subqueries' and a derived relation's among them, is of_view. A
 // subquery shared by two places (an ORDER BY key written as a select item)
 // stays one, so the binder still finds them alike.
-// Whether `name` is a column of one of s's FROM items, as PostgreSQL 17
-// finds a GROUP BY name an input column before it looks at the select
-// list: a table's visible column or a view's, under the names the item's
-// alias gives the first of them, or a derived relation's; of a table, also
-// PostgreSQL's system columns, which the layer has none of, so binding
-// refuses the name (42703), never takes it for an output name. An item that
-// names no relation counts as having it: binding the query reports that.
-constexpr std::array<std::string_view, 6> kSystemColumns{"ctid", "xmin", "xmax", "cmin", "cmax", "tableoid"};
-
-auto input_column(const ast::Select& s, const std::string& name, const Catalog& cat) -> bool {
-  auto renamed = [&](const ast::FromItem& item, const std::vector<std::string>& columns) {
-    if (std::ranges::contains(item.column_aliases, name)) return true;
+// Whether FROM item `item` gives a column `name`: a table's visible column
+// or a view's, under the names the item's alias gives the first of them, a
+// derived relation's or an unnest's. An item that names no relation counts
+// as having it: binding the query reports that.
+auto item_column(const ast::FromItem& item, const std::string& name, const Catalog& cat) -> bool {
+  if (std::ranges::contains(item.column_aliases, name)) return true;
+  if (item.derived) return false;
+  if (item.unnest) return std::ranges::contains(item.unnest_columns(), name);
+  auto past_aliases = [&](const std::vector<std::string>& columns) {
     for (std::size_t i = item.column_aliases.size(); i < columns.size(); ++i) {
       if (columns[i] == name) return true;
     }
     return false;
   };
-  for (const auto& item : s.from) {
-    if (item.derived) {
-      if (std::ranges::contains(item.column_aliases, name)) return true;
-      continue;
+  auto relation = lookup_name(item.table, cat);
+  if (const auto* t = cat.table(relation)) {
+    std::vector<std::string> columns;
+    for (const auto& c : t->columns) {
+      if (!c.hidden) columns.push_back(c.name);
     }
-    auto relation = lookup_name(item.table, cat);
-    if (const auto* t = cat.table(relation)) {
-      if (std::ranges::contains(kSystemColumns, name)) return true;
-      std::vector<std::string> columns;
-      for (const auto& c : t->columns) {
-        if (!c.hidden) columns.push_back(c.name);
-      }
-      if (renamed(item, columns)) return true;
-    } else if (const auto* v = cat.view(relation)) {
-      if (renamed(item, v->columns)) return true;
-    } else {
-      return true;
-    }
+    return past_aliases(columns);
   }
-  return false;
+  if (const auto* v = cat.view(relation)) return past_aliases(v->columns);
+  return true;
+}
+
+// Whether `name` is a column of one of s's FROM items (item_column), as
+// PostgreSQL 17 finds a GROUP BY name an input column before it looks at the
+// select list; of a table, also PostgreSQL's system columns, which the layer
+// has none of, so binding refuses the name (42703), never takes it for an
+// output name.
+constexpr std::array<std::string_view, 6> kSystemColumns{"ctid", "xmin", "xmax", "cmin", "cmax", "tableoid"};
+
+auto input_column(const ast::Select& s, const std::string& name, const Catalog& cat) -> bool {
+  return std::ranges::any_of(s.from, [&](const ast::FromItem& item) {
+    if (item_column(item, name, cat)) return true;
+    return !item.derived && !item.unnest && cat.table(lookup_name(item.table, cat)) != nullptr &&
+           std::ranges::contains(kSystemColumns, name);
+  });
 }
 
 // An unaliased select item's output name, PostgreSQL 17's FigureColname: a
@@ -8364,9 +9086,9 @@ private:
       return out;
     };
     for (auto& e : returning) {
-      auto name = e.kind == ast::Expr::Kind::Column ? (e.alias.empty() ? e.column : e.alias) : e.alias;
+      auto name = kept_name(e);
       swap_columns(e, swap);
-      e.alias = name;
+      e.alias = std::move(name);
     }
     s.returning = std::move(returning);
   }
@@ -8582,6 +9304,7 @@ private:
     }
     auto columns_of = [&](const ast::FromItem& item) -> std::vector<std::string> {
       if (item.derived) return item.column_aliases;
+      if (item.unnest) return item.unnest_columns();
       if (cat_.table(lookup_name(item.table, cat_)) == nullptr && cat_.view(lookup_name(item.table, cat_)) == nullptr) return {};
       return relation_columns(item.table);
     };
@@ -8618,7 +9341,7 @@ private:
   // A FROM item that names a view still to expand: not one already read
   // as a derived relation.
   [[nodiscard]] auto names_view(const ast::FromItem& item) const -> bool {
-    return item.derived == nullptr && cat_.view(lookup_name(item.table, cat_)) != nullptr;
+    return item.derived == nullptr && item.unnest == nullptr && cat_.view(lookup_name(item.table, cat_)) != nullptr;
   }
 
   [[nodiscard]] auto mentions(const ast::Select& s) const -> bool {
@@ -8701,6 +9424,9 @@ private:
     // Resolved against the views' columns, before they are merged away.
     if (auto resolved = group_names_resolved(s, cat_)) s.group_by = std::move(resolved->group_by);
     if (views == 0) return s;
+    if (std::ranges::any_of(s.from, [](const ast::FromItem& item) { return item.unnest != nullptr; })) {
+      not_supported("a view joined with unnest", s.from[0].pos);
+    }
     if (std::ranges::any_of(s.from, [](const ast::FromItem& item) { return !item.alias.empty(); })) {
       not_yet("a view in a query that names a table twice", s.from[0].pos);
     }
@@ -8868,14 +9594,30 @@ private:
     return true;
   }
 
+  // The alias that keeps e's output name once its view's columns are
+  // replaced: of a column, or a subscript or a cast of one, the column's.
+  static auto kept_name(const ast::Expr& e) -> std::string {
+    if (!e.alias.empty()) return e.alias;
+    const auto* x = &e;
+    while (true) {
+      if (x->kind == ast::Expr::Kind::Cast) {
+        x = x->rhs.get();
+      } else if (x->kind == ast::Expr::Kind::Func && x->func == "subscript") {
+        x = &x->args[0];
+      } else {
+        return x->kind == ast::Expr::Kind::Column ? x->column : std::string{};
+      }
+    }
+  }
+
   // The query's clauses, each view column replaced by its item. A select-list
   // column keeps its view name; a grouping column may become an expression,
   // a key like any other (#904 stage G1).
   void apply(ast::Select& s, const ColumnSwap& swap) {
     for (auto& e : s.targets) {
-      auto name = e.kind == ast::Expr::Kind::Column ? (e.alias.empty() ? e.column : e.alias) : std::string{};
+      auto name = kept_name(e);
       swap_columns(e, swap);
-      if (!name.empty()) e.alias = name;
+      e.alias = std::move(name);
     }
     for (auto& c : s.where) swap_columns(c, swap);
     for (auto& c : s.having) swap_columns(c, swap);
@@ -9077,13 +9819,13 @@ public:
             for (auto& a : st.set) names(a.value);
             for (auto& c : st.where) names(c);
             for (auto& a : st.set) expr(a.value);
-            for (auto& c : st.where) compare(c);
+            for (auto& c : st.where) expr(c);
             if (!st.current_of.empty()) not_yet("WHERE CURRENT OF in a procedure", st.pos);
           } else if constexpr (std::is_same_v<T, ast::Delete>) {
             if (!st.returning.empty()) not_yet("RETURNING in a procedure", st.pos);
             scope_.insert(lookup_name(st.table, cat_));
             for (auto& c : st.where) names(c);
-            for (auto& c : st.where) compare(c);
+            for (auto& c : st.where) expr(c);
             if (!st.current_of.empty()) not_yet("WHERE CURRENT OF in a procedure", st.pos);
           } else {
             not_yet("this statement in a procedure: only SELECT, INSERT, UPDATE and DELETE run in one", -1);
@@ -9097,10 +9839,11 @@ public:
 private:
   // The tables and views a statement names, in every FROM, subqueries' included.
   void names(const ast::Select& q) {
-    for (const auto& f : q.from) scope_.insert(lookup_name(f.table, cat_));
-    for (const auto& e : q.targets) names(e);
-    for (const auto& c : q.where) names(c);
-    for (const auto& c : q.having) names(c);
+    for (const auto& f : q.from) {
+      if (f.unnest) not_supported("unnest in a procedure", f.pos);
+      scope_.insert(lookup_name(f.table, cat_));
+    }
+    ast::each_operand(q, [&](const auto& x) { names(x); });
     if (q.set) {
       names(q.set->left);
       names(q.set->right);
@@ -9139,7 +9882,9 @@ private:
         auto k = static_cast<std::uint32_t>(it - vars_.begin());
         if (it == vars_.end()) vars_.push_back(var->id);
         auto pos = e.pos;
+        auto name = e.alias.empty() ? e.column : e.alias;  // a select item keeps its output name
         e = ast::Expr{ast::Expr::Kind::Param, {}, k, nullptr, nullptr, pos};
+        e.alias = std::move(name);
         return;
       }
     }
@@ -9151,17 +9896,43 @@ private:
     if (e.rhs) expr(*e.rhs);
     for (auto& a : e.args) expr(a);
   }
-  void compare(ast::Compare& c) {
+  void expr(ast::Compare& c) {
     expr(c.lhs);
     expr(c.rhs);
-    for (auto& a : c.args) compare(a);
+    for (auto& a : c.args) expr(a);
     if (c.subquery) c.subquery = rewritten(*c.subquery);
   }
+  // Whether q returns a column `name`, one of a star's or, unless
+  // `stars_only`, any item's; a set operation returns its left arm's.
+  auto returns(const ast::Select& q, const std::string& name, bool stars_only) const -> bool {
+    if (q.set) return returns(q.set->left, name, stars_only);
+    return std::ranges::any_of(q.targets, [&](const ast::Expr& e) {
+      if (e.kind != ast::Expr::Kind::Star) return !stars_only && (e.alias.empty() ? implicit_name(e) : e.alias) == name;
+      return std::ranges::any_of(q.from, [&](const ast::FromItem& item) {
+        return (e.table.empty() || item.name() == e.table) && item_column(item, name, cat_);
+      });
+    });
+  }
+  // Whether key `e` of q's ORDER BY or GROUP BY is a name PostgreSQL finds
+  // among the columns q returns, so no variable's: an ORDER BY name first, a
+  // GROUP BY name where no input column has it. The parser has put the items
+  // a plain query's ORDER BY names in their place, all but a star's columns.
+  auto names_output(const ast::Select& q, const ast::Expr& e, bool group) const -> bool {
+    if (e.kind != ast::Expr::Kind::Column || !e.table.empty()) return false;
+    if (group) return !input_column(q, e.column, cat_) && returns(q, e.column, false);
+    return returns(q, e.column, !q.set);
+  }
   void select(ast::Select& q) {
-    for (auto& e : q.targets) expr(e);
-    for (auto& c : q.where) compare(c);
-    for (auto& e : q.group_by) expr(e);
-    for (auto& c : q.having) compare(c);
+    std::set<const void*> outputs;
+    for (const auto& e : q.group_by) {
+      if (names_output(q, e, true)) outputs.insert(&e);
+    }
+    for (const auto& o : q.order_by) {
+      if (names_output(q, o.expr, false)) outputs.insert(&o.expr);
+    }
+    ast::each_operand(q, [&](auto& x) {
+      if (!outputs.contains(&x)) expr(x);
+    });
     if (q.set) {
       auto set = std::make_shared<ast::SetOperation>();
       set->kind = q.set->kind;
@@ -9625,9 +10396,11 @@ auto bind_statement(const ast::Statement& stmt, const Catalog& cat, std::span<co
           }
           if (s.refusal) throw *s.refusal;
           CreateTableDdl out{name, {}, s.pk, {}, {}, s.if_not_exists};
+          out.pk_name = s.pk_name;
           for (const auto& c : s.columns) {
             out.columns.push_back(column_spec(c));
             if (c.primary_key) out.pk.push_back(c.name);
+            if (!c.pk_name.empty()) out.pk_name = c.pk_name;
           }
           for (const auto& u : s.unique) out.unique.push_back({u.name, u.columns});
           if (!s.checks.empty()) {
@@ -9647,7 +10420,10 @@ auto bind_statement(const ast::Statement& stmt, const Catalog& cat, std::span<co
           for (const auto& f : s.foreign_keys) {
             // A table may reference itself, by the keys it is created with:
             // the same (schema, name), never the name alone.
-            check_foreign_key(out, f, lookup_name(f.table, cat) == name ? referenced_keys(out) : referenced_keys(*b.table(f.table, f.pos)));
+            auto parent = lookup_name(f.table, cat);
+            check_foreign_key(out, f, parent == name ? referenced_keys(out) : referenced_keys(*b.table(f.table, f.pos)));
+            out.foreign_keys.push_back({f.name, f.columns, parent, f.ref_columns, static_cast<FkAction>(f.on_delete),
+                                        static_cast<FkAction>(f.on_update)});
           }
           return {Ddl{std::move(out)}, s.pos};
         } else if constexpr (std::is_same_v<T, ast::CreateIndex>) {
@@ -9929,8 +10705,9 @@ auto bind_schema_element(const ast::SchemaElement& element, std::uint32_t schema
 
 auto null_failing_constant(ast::Select& s, std::int32_t pos) -> bool {
   if (pos < 0 || s.set) return false;
-  auto in = [&](auto& list) { return std::ranges::any_of(list, [&](auto& x) { return null_constant_at(x, pos); }); };
-  return in(s.targets) || in(s.group_by) || in(s.where) || in(s.having);
+  auto found = false;
+  ast::each_operand(s, [&](auto& x) { found = found || null_constant_at(x, pos); });
+  return found;
 }
 
 }  // namespace bytecask::sql::bound

@@ -630,6 +630,10 @@ struct ExecutionOptions {
   // and is 40001 after the last retry. A statement that writes no table
   // records nothing: it is serialized at its snapshot.
   Isolation isolation{Isolation::Snapshot};
+  // Whether the statement enforces foreign keys (docs/foreign_keys_design.md):
+  // false is PostgreSQL's session_replication_role = replica, under which a
+  // write neither checks its keys nor cascades, in or out of a transaction.
+  bool check_foreign_keys{true};
 };
 
 class Database;
@@ -1623,6 +1627,8 @@ private:
   // passes (22P02 for a label the type does not have).
   static auto enum_param(const Compiled& c, std::size_t i) -> bool;
   static auto enum_position(const Compiled& c, std::size_t i, const Bytes& label) -> std::int64_t;
+  static auto array_param(const Compiled& c, std::size_t i) -> bool;
+  static auto array_text(std::size_t i, const Bytes& text) -> Bytes;
   // What the plan's parameters are bound to: the caller's, a NAME's cut to
   // its 63 bytes, then the statement's constants, with the time's and the
   // session's slots filled from `r`.
@@ -2224,6 +2230,7 @@ auto Database::acquire_context() -> bc_ctx* {
 
 void Database::release_context(bc_ctx* cx) noexcept {
   bc_ctx_set_isolation(cx, BC_ISOLATION_SNAPSHOT);  // a pooled context's next caller sets its own
+  bc_ctx_set_foreign_keys(cx, true);
   std::lock_guard<std::mutex> lock{contexts_mu_};
   try {
     idle_.push_back(cx);
@@ -2966,6 +2973,26 @@ auto Database::enum_param(const Compiled& c, std::size_t i) -> bool {
   return i < c.params.size() && c.params[i].type.kind == SqlKind::Enum;
 }
 
+auto Database::array_param(const Compiled& c, std::size_t i) -> bool {
+  return i < c.params.size() && c.params[i].type.kind == SqlKind::TextArray;
+}
+
+// A text array's parameter, any array_in text, as the array_out text the
+// plan reads. Its elements' lengths are the row builder's to check.
+auto Database::array_text(std::size_t i, const Bytes& text) -> Bytes {
+  Value v;
+  try {
+    v = from_text(std::string_view{reinterpret_cast<const char*>(text.data()), text.size()}, SqlType{SqlKind::TextArray}, true);
+  } catch (const TextError& e) {
+    throw ExecError(e.what(), BC_E_DATA, known_sqlstate(e.sqlstate()).value_or(kInvalidTextRepresentation).packed(),
+                    std::string{e.detail()}, "", std::string{e.context()});
+  }
+  if (auto why = out_of_range(SqlType{SqlKind::TextArray}, v)) {
+    throw ExecError(*why + " for parameter $" + std::to_string(i + 1), BC_E_CONSTRAINT, ConstraintDetail{BC_C_RANGE, 0}.encode());
+  }
+  return std::get<Bytes>(std::move(v));
+}
+
 auto Database::enum_position(const Compiled& c, std::size_t i, const Bytes& label) -> std::int64_t {
   try {
     return std::get<std::int64_t>(from_text(std::string_view{reinterpret_cast<const char*>(label.data()), label.size()}, c.params[i].type, true));
@@ -2988,6 +3015,9 @@ void Database::check_params(const Compiled& c, const std::vector<Value>& params)
       continue;
     }
     if (!datum_fits(params[i], types[i])) throw ParamError("parameter $" + std::to_string(i + 1) + " has the wrong type");
+  }
+  for (std::size_t i = 0; i < params.size(); ++i) {
+    if (const auto* text = std::get_if<Bytes>(&params[i]); text != nullptr && array_param(c, i)) (void)array_text(i, *text);
   }
   // An UPDATE's SET values first, then the rest, as PostgreSQL folds a
   // statement's target list before its WHERE: of two out of range, the
@@ -3060,6 +3090,7 @@ auto Database::plan_params(const Compiled& c, const std::vector<Value>& params, 
     if (const auto* label = std::get_if<Bytes>(&params[i]); label != nullptr && enum_param(c, i)) {
       out[i] = enum_position(c, i, *label);
     }
+    if (const auto* text = std::get_if<Bytes>(&params[i]); text != nullptr && array_param(c, i)) out[i] = array_text(i, *text);
   }
   // A parameter typed name is cut to its 63 bytes, as PostgreSQL's namein
   // reads one: a key or a comparison sees what a NAME column stores.
@@ -3104,6 +3135,7 @@ auto Database::run_auto(bc_ctx* cx, const std::function<std::shared_ptr<const Co
   check_params(*c, params);
   bp = plan_params(*c, params, reading(now_us, opts.user));
   bc_ctx_set_isolation(cx, runtime_isolation(opts.isolation));
+  bc_ctx_set_foreign_keys(cx, opts.check_foreign_keys);
   auto r = bc_execute(cx, c->code->fn(), &c->ref, &bp, budget, sync_commits_, kMaxRetries);
   // bc_ctx_run checks the plan against the catalog it pinned. A DDL that
   // raced the run since the plan was taken makes a plan it changed
@@ -3133,6 +3165,7 @@ auto Database::run_txn(bc_ctx* cx, const Compiled& c, const std::vector<Value>& 
   check_params(c, params);
   auto bp = plan_params(c, params, r);
   bc_ctx_begin_txn(cx, txn, &bp, budget_for(opts));
+  bc_ctx_set_foreign_keys(cx, opts.check_foreign_keys);
   if (window != nullptr) bc_ctx_window(cx, range.skip, range.limit);
   bc_ctx_run(cx, c.code->fn(), &c.ref);
   // The plan was bound at the transaction's pin, which the runtime checks it
@@ -3367,6 +3400,7 @@ auto Database::run_procedure(const CompiledProcedure& p, const Procedure& def, c
     check_params(c, params);
     bp = plan_params(c, params, reading(h.started_us, h.user));
     bc_ctx_begin_txn(sx, h.txn, &bp, budget);
+    bc_ctx_set_foreign_keys(sx, opts.check_foreign_keys);
 #ifdef BYTECASK_SQL_TESTING
     if (after_txn_pin_) after_txn_pin_();
 #endif
@@ -3827,9 +3861,12 @@ void Transaction::check_in_use(const Ddl& ddl, const Catalog& cat) const {
   };
   if (const auto* d = std::get_if<DropTableDdl>(&ddl)) {
     // PostgreSQL checks dependencies before CheckTableNotInUse: a table a
-    // view depends on is 2BP01, which next_version raises.
+    // view or another table's foreign key depends on is 2BP01, which
+    // next_version raises.
     const auto* t = cat.table(d->name);
-    if (t == nullptr || cat.find_view_dependent(t->id) == nullptr) table_in_use("DROP TABLE", d->name);
+    const auto needed = t != nullptr && (cat.find_view_dependent(t->id) != nullptr ||
+                                         std::ranges::any_of(cat.referencing(t->id), [&](const ForeignKeyLink& l) { return l.child != t; }));
+    if (!needed) table_in_use("DROP TABLE", d->name);
   } else if (const auto* ci = std::get_if<CreateIndexDdl>(&ddl)) {
     table_in_use("CREATE INDEX", ci->table);
   } else if (const auto* ac = std::get_if<AddColumnDdl>(&ddl)) {

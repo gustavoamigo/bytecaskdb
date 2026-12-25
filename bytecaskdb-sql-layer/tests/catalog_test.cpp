@@ -176,7 +176,7 @@ TEST_CASE("catalog: a table record round-trips every field", "[sql][catalog]") {
   CHECK(serialize_table(u) == rec);
 }
 
-TEST_CASE("catalog: every table record is format 8, its CHECK constraints then its schema its tail", "[sql][catalog]") {
+TEST_CASE("catalog: a table record without an array key is format 8, its CHECK constraints then its schema its tail", "[sql][catalog]") {
   auto plain = rich_table();
   auto rec_plain = serialize_table(plain);
   CHECK(rec_plain[0] == std::byte{8});
@@ -201,6 +201,33 @@ TEST_CASE("catalog: every table record is format 8, its CHECK constraints then i
   }
   t.checks = {{"c1", "a > 0"}, {"c1", "a < 9"}};
   CHECK_THROWS_AS(parse_table(serialize_table(t)), std::runtime_error);
+}
+
+TEST_CASE("catalog: a table with an array in a key is of format 9, which no other table's record is", "[sql][catalog][array]") {
+  auto array_table = [](bool in_primary_key, bool in_index) {
+    auto t = rich_table();
+    auto& c = t.columns.back();
+    c.sql = SqlType{SqlKind::TextArray};
+    c.type = PhysType::TextArray;
+    c.nullable = !in_primary_key;
+    if (in_primary_key) t.pk_col_ids.push_back(c.id);
+    if (in_index) t.indexes.push_back({13, "by_array", false, {{c.id, true}}});
+    std::vector<ColumnDef> defs;
+    for (const auto& x : t.columns) defs.emplace_back(x.id, x.sql, x.nullable);
+    t.layout = make_layout(defs);
+    return t;
+  };
+  // A build that keys an array as bytes knows formats up to 8, and refuses 9.
+  for (auto [pk, index] : {std::pair{false, false}, {true, false}, {false, true}, {true, true}}) {
+    INFO(pk << index);
+    const auto rec = serialize_table(array_table(pk, index));
+    CHECK(rec[0] == std::byte{pk || index ? std::uint8_t{9} : std::uint8_t{8}});
+    CHECK(serialize_table(parse_table(rec)) == rec);
+    // The other format's number on the same record is refused.
+    auto other = rec;
+    other[0] = std::byte{pk || index ? std::uint8_t{8} : std::uint8_t{9}};
+    CHECK_THROWS_AS(parse_table(other), std::runtime_error);
+  }
 }
 
 TEST_CASE("catalog: a clock default trails its column's entry, and only a column of a type that takes it holds one",
@@ -386,7 +413,7 @@ TEST_CASE("catalog: a damaged or foreign-format record is refused", "[sql][catal
     INFO(int{f});
     CHECK(format(f).find("earlier SQL-layer build") != std::string::npos);
   }
-  CHECK(format(9).find("later SQL-layer build") != std::string::npos);
+  CHECK(format(10).find("later SQL-layer build") != std::string::npos);
 
   // Records that parse but break an invariant.
   auto broken = [](auto&& mutate) {

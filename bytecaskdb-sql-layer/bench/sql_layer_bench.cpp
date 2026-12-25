@@ -251,6 +251,7 @@ void print_record_bytes(const Catalog& cat) {
         }
         case PhysType::Num:
         case PhysType::Jsonb: break;  // no bench column is a NUMERIC of no precision or a jsonb
+        case PhysType::TextArray: break;  // no bench column is a NUMERIC of no precision or an array
       }
     }
     Bytes row, key;

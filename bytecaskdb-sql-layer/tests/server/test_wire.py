@@ -521,16 +521,12 @@ def test_an_error_discards_messages_up_to_sync(server):
 
 def test_a_row_limit_and_binary_parameters_of_other_types_are_refused(server):
     """A row limit stays 0A000; so does a binary parameter the client typed
-    as a type the server has no receive function for (uuid), or a jsonb
-    path's text[]."""
+    as a type the server has no receive function for (uuid)."""
     c = connect(server)
     table(c)
     c.send(parse("SELECT v FROM t WHERE k = $1"), bind(["1"]), execute(max_rows=1), SYNC)
     assert states(c.until_ready()) == ["0A000"]
     c.send(parse("SELECT v FROM t WHERE k = $1", types=[2950]), bind([bytes(16)], formats=[1]), SYNC)
-    assert states(c.until_ready()) == ["0A000"]
-    q(c, "CREATE TABLE jp (k INTEGER PRIMARY KEY, j JSONB)")
-    c.send(parse("SELECT k FROM jp WHERE j #> $1 IS NULL"), bind([b"\0" * 12], formats=[1]), SYNC)
     assert states(c.until_ready()) == ["0A000"]
 
 
@@ -626,7 +622,7 @@ def test_binary_results_and_parameters_of_an_enum(server):
 def test_binary_results_of_text_arrays(server):
     """A text[] or varchar(n)[] result in binary is array_send's: ndim,
     has-NULL, element OID, each dimension's length and lower bound, then
-    each element's length and bytes. A binary parameter of one is 0A000."""
+    each element's length and bytes."""
     def element(b: bytes) -> bytes:
         return struct.pack("!i", len(b)) + b
 
@@ -638,8 +634,48 @@ def test_binary_results_of_text_arrays(server):
         [struct.pack("!iiiii", 1, 1, 25, 3, 1) + element(b"a") + struct.pack("!i", -1) + element(b"b c"),
          struct.pack("!iiiii", 1, 0, 1043, 1, 1) + element(b"x")],
         [struct.pack("!iii", 0, 0, 25), None]]
-    c.send(parse("INSERT INTO arr (k, t) VALUES (3, $1)"), bind([b"\0" * 12], formats=[1]), execute(), SYNC)
-    assert states(c.until_ready()) == ["0A000"]
+
+
+def test_binary_parameters_of_text_arrays(server):
+    """A text[] or varchar[] parameter in binary is read as array_recv reads
+    it, typed by Parse or by its column, a jsonb path's included."""
+    def array(*elements, oid=25, ndim=1, flags=None, lower=1, count=None):
+        head = struct.pack("!iii", ndim, (None in elements) if flags is None else flags, oid)
+        dims = struct.pack("!ii", len(elements) if count is None else count, lower) * ndim
+        return head + dims + b"".join(
+            struct.pack("!i", -1) if e is None else struct.pack("!i", len(e)) + e for e in elements)
+
+    c = connect(server)
+    q(c, "CREATE TABLE ap (k INTEGER PRIMARY KEY, t TEXT[], v VARCHAR(3)[], j JSONB)")
+    insert = "INSERT INTO ap VALUES ($1, $2, $3, '{\"a\": {\"b\": 1}}')"
+    rows = [(1, array(b"a", None, b"b c", b""), array(b"xyz", oid=1043)), (2, array(ndim=0), None)]
+    for types in ([], [23, 1009, 1015]):
+        for k, t, v in rows:
+            c.send(parse(insert, types=types), bind([struct.pack("!i", k), t, v], formats=[1]), execute(), SYNC)
+            assert states(c.until_ready()) == []
+        assert data(q(c, "SELECT k, t, v FROM ap ORDER BY k")) == [["1", '{a,NULL,"b c",""}', "{xyz}"], ["2", "{}", None]]
+        q(c, "DELETE FROM ap")
+    c.send(parse(insert), bind([struct.pack("!i", 1), rows[0][1], None], formats=[1]), execute(), SYNC)
+    assert states(c.until_ready()) == []
+    for sql in ("SELECT k FROM ap WHERE t = $1", "SELECT k FROM ap WHERE $1::text[] = t"):
+        c.send(parse(sql), bind([rows[0][1]], formats=[1]), execute(), SYNC)
+        assert data(c.until_ready()) == [["1"]], sql
+    c.send(parse("SELECT j #>> $1 FROM ap"), bind([array(b"a", b"b")], formats=[1]), execute(), SYNC)
+    assert data(c.until_ready()) == [["1"]]
+    for raw, state in ((array(b"a", oid=23), "42804"),              # int4 elements
+                       (array(b"a", oid=1043), "42804"),            # varchar's, for a text[]
+                       (array(b"a", ndim=2), "0A000"),
+                       (array(b"a", lower=0), "0A000"),
+                       (array(b"a", ndim=7), "54000"),
+                       (array(b"a", flags=2), "22P03"),
+                       (array(b"a\0"), "22021"),
+                       (array(b"\xff"), "22021"),
+                       (array(b"a", count=2), "08P01"),
+                       (array(b"a")[:-1], "22P03"),               # an element past the end
+                       (array(count=-1), "54000"),
+                       (array(b"a") + b"x", "22P03")):
+        c.send(parse("SELECT k FROM ap WHERE t = $1"), bind([raw], formats=[1]), execute(), SYNC)
+        assert states(c.until_ready()) == [state], raw
 
 
 def test_binary_parameters_are_read_by_the_client_s_type(server):

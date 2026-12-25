@@ -104,16 +104,26 @@ are for one row format, and its table's keys are in one key format, so a
 change to either is a new record format. Format 7 is the one of
 `types_design.md`, *Row format* and *Key encoding*: fixed columns and
 `SMALLINT`, `INTEGER` and `DATE` key parts at their declared widths, the
-8-byte row header (#780). Every table record is written as 7. Formats 1 to
+8-byte row header (#780). Format 8 is 7 with the table's schema, and
+format 9 is 8 for a table that has an array in its primary key or in an
+index (`arrays_design.md`): the build before array keys knew the column
+type but wrote its key part as text, so the format, not the type, keeps it
+out. A record of format 8 with such a key, or of 9 without one, is corrupt.
+A table record is written as 9 or 8, whichever its keys are. Formats 1 to
 6 laid every fixed column and integer key part out as 8 bytes under a
 12-byte row header; a build refuses them ("written by an earlier SQL-layer
 build, whose row and key formats this build does not read"), so a database
 from before #780 does not open and none of its rows or keys is decoded as
 format 7's. There is no migration: such a database is reloaded.
 
+**A table's foreign keys** trail its record, after the schema of format 8,
+only where it has some (`foreign_keys_design.md`, *The catalog record*); a
+build from before them refuses such a record (trailing bytes).
+
 **A record that does not parse is refused at load**, with the table's id:
 a truncated field, a type kind or tag outside its set, a physical type that
-disagrees with the SQL type, a key or index column that is not a column of
+disagrees with the SQL type, a foreign key whose parent key does not exist,
+a key or index column that is not a column of
 the table or appears twice, a layout that fails the row format's invariants, trailing bytes
 after the last field, a hidden column that is not the whole primary key, a
 BIGINT, nameless and without a default, or that an index names, or a second
@@ -587,6 +597,12 @@ still reads the version it runs on. The range a scan reads is recorded for
 `SERIALIZABLE` like any other; no commit writes those keys, so it never
 conflicts. `table_catalog` is the database's name, which the API gives each
 context (`bc_ctx_set_database`).
+
+**`unnest`'s relations.** The ids from `Table::kUnnestBase` up are the
+relations a statement reads `unnest(array)` through (`arrays_design.md`,
+*How each form is planned*). They have no name to find them by, so nothing
+lists them, and their rows come from the statement's array instead of the
+catalog.
 
 **What they list.** `tables`: every table (`BASE TABLE`) and view (`VIEW`)
 of the catalog, and the two system relations (`VIEW`, schema
@@ -1435,10 +1451,10 @@ minimally: `INSERT` is the only write through a view the layer has
   PG 17 checks after the row and its index entries: a row that is both a
   duplicate and outside the view is 23505 (PG 17), and a `CHECK`
   constraint (23514) and `NOT NULL` (23502) come first too. The
-  statement's error undoes its writes, as any error does. Foreign keys are
-  not enforced yet; when #657 enforces them, 44000 must still come before
-  23503 (PG 17: a row both outside the view and violating a foreign key
-  gave 44000).
+  statement's error undoes its writes, as any error does. A foreign key is
+  checked at the end of the statement, so 44000 comes before 23503, as in
+  PG 17 (a row both outside the view and violating a foreign key gave
+  44000).
 - **Its cost** is one evaluation of each checked `WHERE` per row written
   through the view.
 - #678 must apply the same checks when it builds `UPDATE` of a view (PG 17

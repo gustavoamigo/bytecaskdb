@@ -24,6 +24,7 @@ import bytecask_sql
 SQLSTATE = {
     "unique": "23505",
     "not_null": "23502",
+    "foreign_key": "23503",
     "cardinality": "21000",  # a scalar subquery of more than one row
 }
 
@@ -64,6 +65,7 @@ BINDER_STATES = frozenset(
         "22003",  # a literal operand past DECIMAL's digits, as a stored value past its column
         "42830",  # a FOREIGN KEY no unique key of the referenced table matches
         "42712",  # two FROM names alike, a USING alias among them
+        "2BP01",  # DROP of a table or index a FOREIGN KEY depends on
     }
 )
 
@@ -326,13 +328,16 @@ FLOAT4_OID = 700
 BC_E_DATA = 16  # bc_plan.h's bc_error_code: a value a call cannot take or make
 
 
-def jsonb_as_text(conn):
-    """Loads jsonb as its text on `conn`, the form the layer returns and the
-    model keeps (docs/jsonb_design.md, *One form for a jsonb value at each
-    boundary*), where psycopg would load a Python value. Returns conn."""
+def edge_text(conn):
+    """Loads jsonb and text[] as their text on `conn`, the form the layer
+    returns and the model keeps (docs/jsonb_design.md, *One form for a jsonb
+    value at each boundary*), where psycopg would load a Python value.
+    Returns conn."""
     from psycopg.types.string import TextLoader
 
-    conn.adapters.register_loader("jsonb", TextLoader)
+    types = conn.adapters.types
+    for oid in (types["jsonb"].oid, types["text"].array_oid, types["varchar"].array_oid):
+        conn.adapters.register_loader(oid, TextLoader)
     return conn
 
 

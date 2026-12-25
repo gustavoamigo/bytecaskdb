@@ -108,6 +108,12 @@ void bc_ctx_begin_frame(bc_ctx* cx, const bc_params* params, bc_budget budget);
 // executions; "" until set.
 void bc_ctx_set_database(bc_ctx* cx, std::string_view database);
 
+// Whether the context's statements enforce foreign keys, from its next
+// statement until set again; on for a new context. Off is PostgreSQL's
+// session_replication_role = replica (docs/foreign_keys_design.md,
+// *Who checks, and when*): writes queue nothing, and nothing is checked.
+void bc_ctx_set_foreign_keys(bc_ctx* cx, bool check);
+
 // The transaction's private plans (docs/transaction_design.md, *Mechanism:
 // plans compiled against the transaction's catalog). The API compiles them
 // against the catalog the transaction pinned, which bc_txn_pinned_catalog
@@ -225,6 +231,7 @@ export using ::bc_proc;
 export using ::bc_proc_fn;
 export using ::bc_ctx_begin_frame;
 export using ::bc_ctx_set_database;
+export using ::bc_ctx_set_foreign_keys;
 export using ::bc_ctx_affected;
 export using ::bc_txn_pinned_catalog;
 export using ::bc_txn_first_statement;
@@ -286,8 +293,11 @@ inline constexpr std::uint64_t kRowEntryBytes = 152;
 inline constexpr std::uint64_t kCursorEntryBytes = 424;
 inline constexpr std::uint64_t kGroupEntryBytes = 136;
 inline constexpr std::uint64_t kAggSlotBytes = 48;
-// Beside its bytes, each MIN or MAX of text an aggregate holds.
+// Beside its bytes, each MIN or MAX of text or of an array, and each
+// array_agg's elements, an aggregate holds.
 inline constexpr std::uint64_t kAggHeldBytes = 80;
+// The least an element of an array_agg is among them: its two lengths.
+inline constexpr std::uint64_t kCollectedBytes = 8;
 inline constexpr std::uint64_t kSortEntryBytes = 128;
 inline constexpr std::uint64_t kHashEntryBytes = 240;
 inline constexpr std::uint64_t kHashIterEntryBytes = 32;
@@ -432,6 +442,7 @@ auto decode_row(const RowLayout& layout, BytesView row) -> std::expected<std::ve
       case PhysType::Bool: out.emplace_back(v.boolean()); break;
       case PhysType::Bytes:
       case PhysType::Num:
+      case PhysType::TextArray:
       case PhysType::Jsonb: out.emplace_back(Bytes(v.bytes.begin(), v.bytes.end())); break;  // a result's jsonb is its text
     }
   }
@@ -468,6 +479,7 @@ auto plan_api_symbols() -> std::span<const ApiSymbol> {
       {"bc_param_bool", fn_addr(bc_param_bool)},
       {"bc_param_bytes", fn_addr(bc_param_bytes)},
       {"bc_param_jsonb", fn_addr(bc_param_jsonb)},
+      {"bc_param_tarr", fn_addr(bc_param_tarr)},
       {"bc_param_null", fn_addr(bc_param_null)},
       {"bc_emit_begin", fn_addr(bc_emit_begin)},
       {"bc_emit_i64", fn_addr(bc_emit_i64)},
@@ -476,6 +488,7 @@ auto plan_api_symbols() -> std::span<const ApiSymbol> {
       {"bc_emit_bytes", fn_addr(bc_emit_bytes)},
       {"bc_emit_num", fn_addr(bc_emit_num)},
       {"bc_emit_jsonb", fn_addr(bc_emit_jsonb)},
+      {"bc_emit_tarr", fn_addr(bc_emit_tarr)},
       {"bc_emit_null", fn_addr(bc_emit_null)},
       {"bc_emit_col", fn_addr(bc_emit_col)},
       {"bc_emit_key_part", fn_addr(bc_emit_key_part)},
@@ -510,6 +523,21 @@ auto plan_api_symbols() -> std::span<const ApiSymbol> {
       {"bc_jsonb_path_add", fn_addr(bc_jsonb_path_add)},
       {"bc_jsonb_path", fn_addr(bc_jsonb_path)},
       {"bc_jsonb_cmp", fn_addr(bc_jsonb_cmp)},
+      {"bc_tarr_cmp", fn_addr(bc_tarr_cmp)},
+      {"bc_tarr_in", fn_addr(bc_tarr_in)},
+      {"bc_tarr_text", fn_addr(bc_tarr_text)},
+      {"bc_tarr_build", fn_addr(bc_tarr_build)},
+      {"bc_tarr_any", fn_addr(bc_tarr_any)},
+      {"bc_tarr_concat", fn_addr(bc_tarr_concat)},
+      {"bc_tarr_contains", fn_addr(bc_tarr_contains)},
+      {"bc_tarr_overlaps", fn_addr(bc_tarr_overlaps)},
+      {"bc_tarr_element", fn_addr(bc_tarr_element)},
+      {"bc_tarr_length", fn_addr(bc_tarr_length)},
+      {"bc_tarr_position", fn_addr(bc_tarr_position)},
+      {"bc_tarr_remove", fn_addr(bc_tarr_remove)},
+      {"bc_tarr_replace", fn_addr(bc_tarr_replace)},
+      {"bc_tarr_join", fn_addr(bc_tarr_join)},
+      {"bc_tarr_split", fn_addr(bc_tarr_split)},
       {"bc_jsonb_path_text", fn_addr(bc_jsonb_path_text)},
       {"bc_jsonb_typeof", fn_addr(bc_jsonb_typeof)},
       {"bc_jsonb_array_length", fn_addr(bc_jsonb_array_length)},
@@ -564,6 +592,7 @@ auto plan_api_symbols() -> std::span<const ApiSymbol> {
       {"bc_ilike", fn_addr(bc_ilike)},
       {"bc_like_escape", fn_addr(bc_like_escape)},
       {"bc_sub_begin", fn_addr(bc_sub_begin)},
+      {"bc_sub_elements", fn_addr(bc_sub_elements)},
       {"bc_sub_end", fn_addr(bc_sub_end)},
       {"bc_sub_arg_null", fn_addr(bc_sub_arg_null)},
       {"bc_sub_arg_i64", fn_addr(bc_sub_arg_i64)},
@@ -571,17 +600,20 @@ auto plan_api_symbols() -> std::span<const ApiSymbol> {
       {"bc_sub_arg_bool", fn_addr(bc_sub_arg_bool)},
       {"bc_sub_arg_bytes", fn_addr(bc_sub_arg_bytes)},
       {"bc_sub_arg_jsonb", fn_addr(bc_sub_arg_jsonb)},
+      {"bc_sub_arg_tarr", fn_addr(bc_sub_arg_tarr)},
       {"bc_sub_has_i64", fn_addr(bc_sub_has_i64)},
       {"bc_sub_has_f64", fn_addr(bc_sub_has_f64)},
       {"bc_sub_has_bool", fn_addr(bc_sub_has_bool)},
       {"bc_sub_has_bytes", fn_addr(bc_sub_has_bytes)},
       {"bc_sub_has_jsonb", fn_addr(bc_sub_has_jsonb)},
+      {"bc_sub_has_tarr", fn_addr(bc_sub_has_tarr)},
       {"bc_null_row", fn_addr(bc_null_row)},
       {"bc_key_begin", fn_addr(bc_key_begin)},
       {"bc_key_i64", fn_addr(bc_key_i64)},
       {"bc_key_f64", fn_addr(bc_key_f64)},
       {"bc_key_bool", fn_addr(bc_key_bool)},
       {"bc_key_bytes", fn_addr(bc_key_bytes)},
+      {"bc_key_tarr", fn_addr(bc_key_tarr)},
       {"bc_key_null", fn_addr(bc_key_null)},
       {"bc_key_param", fn_addr(bc_key_param)},
       {"bc_key_end", fn_addr(bc_key_end)},
@@ -594,6 +626,7 @@ auto plan_api_symbols() -> std::span<const ApiSymbol> {
       {"bc_sort_key_bool", fn_addr(bc_sort_key_bool)},
       {"bc_sort_key_bytes", fn_addr(bc_sort_key_bytes)},
       {"bc_sort_key_jsonb", fn_addr(bc_sort_key_jsonb)},
+      {"bc_sort_key_tarr", fn_addr(bc_sort_key_tarr)},
       {"bc_sort_key_null", fn_addr(bc_sort_key_null)},
       {"bc_sort_key_col", fn_addr(bc_sort_key_col)},
       {"bc_sort_key_end", fn_addr(bc_sort_key_end)},
@@ -609,6 +642,7 @@ auto plan_api_symbols() -> std::span<const ApiSymbol> {
       {"bc_key_part_f64", fn_addr(bc_key_part_f64)},
       {"bc_key_part_bool", fn_addr(bc_key_part_bool)},
       {"bc_key_part_bytes", fn_addr(bc_key_part_bytes)},
+      {"bc_key_part_tarr", fn_addr(bc_key_part_tarr)},
       {"bc_key_part_null", fn_addr(bc_key_part_null)},
       {"bc_sort_key_part_i64", fn_addr(bc_sort_key_part_i64)},
       {"bc_sort_key_part_f64", fn_addr(bc_sort_key_part_f64)},
@@ -622,6 +656,7 @@ auto plan_api_symbols() -> std::span<const ApiSymbol> {
       {"bc_col_bool", fn_addr(bc_col_bool)},
       {"bc_col_bytes", fn_addr(bc_col_bytes)},
       {"bc_col_jsonb", fn_addr(bc_col_jsonb)},
+      {"bc_col_tarr", fn_addr(bc_col_tarr)},
       {"bc_col_key", fn_addr(bc_col_key)},
       {"bc_row_key", fn_addr(bc_row_key)},
       {"bc_row_begin", fn_addr(bc_row_begin)},
@@ -631,6 +666,7 @@ auto plan_api_symbols() -> std::span<const ApiSymbol> {
       {"bc_row_set_bool", fn_addr(bc_row_set_bool)},
       {"bc_row_set_bytes", fn_addr(bc_row_set_bytes)},
       {"bc_row_set_jsonb", fn_addr(bc_row_set_jsonb)},
+      {"bc_row_set_tarr", fn_addr(bc_row_set_tarr)},
       {"bc_row_set_null", fn_addr(bc_row_set_null)},
       {"bc_row_set_param", fn_addr(bc_row_set_param)},
       {"bc_row_end", fn_addr(bc_row_end)},
@@ -655,6 +691,11 @@ auto plan_api_symbols() -> std::span<const ApiSymbol> {
       {"bc_agg_min_bytes", fn_addr(bc_agg_min_bytes)},
       {"bc_agg_max_bytes", fn_addr(bc_agg_max_bytes)},
       {"bc_agg_bytes", fn_addr(bc_agg_bytes)},
+      {"bc_agg_min_tarr", fn_addr(bc_agg_min_tarr)},
+      {"bc_agg_max_tarr", fn_addr(bc_agg_max_tarr)},
+      {"bc_agg_tarr", fn_addr(bc_agg_tarr)},
+      {"bc_agg_collect", fn_addr(bc_agg_collect)},
+      {"bc_agg_collected", fn_addr(bc_agg_collected)},
       {"bc_agg_count", fn_addr(bc_agg_count)},
       {"bc_agg_next", fn_addr(bc_agg_next)},
       {"bc_agg_clear", fn_addr(bc_agg_clear)},

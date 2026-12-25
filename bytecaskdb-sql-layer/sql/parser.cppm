@@ -162,15 +162,13 @@ auto relation(const PgQuery__RangeVar* rv) -> ObjectName {
 }
 
 // A FROM item's alias: "" for none.
-auto table_alias(const PgQuery__RangeVar* rv) -> std::string {
-  return rv->alias == nullptr ? "" : rv->alias->aliasname;
-}
+auto table_alias(const PgQuery__Alias* alias) -> std::string { return alias == nullptr ? "" : alias->aliasname; }
 
 // The names a FROM item's alias gives its first columns (t AS x (a, b)).
-auto table_column_aliases(const PgQuery__RangeVar* rv) -> std::vector<std::string> {
+auto table_column_aliases(const PgQuery__Alias* alias) -> std::vector<std::string> {
   std::vector<std::string> out;
-  if (rv->alias == nullptr) return out;
-  for (std::size_t i = 0; i < rv->alias->n_colnames; ++i) out.push_back(str(rv->alias->colnames[i]));
+  if (alias == nullptr) return out;
+  for (std::size_t i = 0; i < alias->n_colnames; ++i) out.push_back(str(alias->colnames[i]));
   return out;
 }
 
@@ -178,7 +176,7 @@ auto table_column_aliases(const PgQuery__RangeVar* rv) -> std::vector<std::strin
 // CREATE PROCEDURE argument (its FunctionParameter path).
 // Column: a column definition's, which may be a one-dimensional array of a
 // built-in type (`text[]`, `varchar(n)[]`), named with "[]" appended.
-enum class TypeNameUse { Quoted, ProcedureArgument, Column };
+enum class TypeNameUse { Quoted, ProcedureArgument, Column, Cast };
 
 // The SQL spellings PostgreSQL's grammar turns into pg_catalog's types:
 // none of them is a type of pg_catalog itself (pg_catalog.integer is 42704).
@@ -225,7 +223,7 @@ auto type_ast(const PgQuery__TypeName* tn, std::string name, std::int32_t pos, T
   if (tn == nullptr || tn->n_names == 0 || tn->setof || tn->pct_type) reject("type not supported", pos);
   auto schema = type_schema(tn, use);
   // A user schema's type is refused by the binder, its schema first.
-  auto array = use == TypeNameUse::Column && tn->n_array_bounds == 1 && schema.empty();
+  auto array = (use == TypeNameUse::Column || use == TypeNameUse::Cast) && tn->n_array_bounds == 1 && schema.empty();
   if (tn->n_array_bounds != 0 && schema.empty() && !array) reject("type not supported", pos);
   ColumnDefAst out;
   out.type_schema = std::move(schema);
@@ -318,6 +316,20 @@ auto operand(const PgQuery__Node* n) -> Expr {
   return e;
 }
 
+// An ORDER BY key's direction and NULLS FIRST or LAST, none where not written.
+struct SortOrder {
+  bool desc;
+  std::optional<bool> nulls_first;
+};
+
+auto sort_order(const PgQuery__SortBy* key, std::int32_t pos) -> SortOrder {
+  if (key->sortby_dir == PG_QUERY__SORT_BY_DIR__SORTBY_USING) reject("ORDER BY ... USING is not supported", pos);
+  std::optional<bool> nulls_first;
+  if (key->sortby_nulls == PG_QUERY__SORT_BY_NULLS__SORTBY_NULLS_FIRST) nulls_first = true;
+  if (key->sortby_nulls == PG_QUERY__SORT_BY_NULLS__SORTBY_NULLS_LAST) nulls_first = false;
+  return {key->sortby_dir == PG_QUERY__SORT_BY_DIR__SORTBY_DESC, nulls_first};
+}
+
 auto expr(const PgQuery__Node* n) -> Expr {
   if (n == nullptr) reject("expected an expression", -1);
   // if-chains, not switches: libpg_query's node enum has 268 values.
@@ -371,11 +383,21 @@ auto expr(const PgQuery__Node* n) -> Expr {
       e.rhs = std::make_unique<Expr>(operand(a->rexpr));
       return e;
     }
-    // jsonb's accessors, the binder's to resolve (docs/jsonb_design.md,
+    // jsonb's accessors and the array operators, the binder's to resolve (docs/jsonb_design.md,
     // *Operator resolution for jsonb, with unknown literals and parameters*).
-    if ((op == "||" || op == "%" || is_jsonb_operator(op)) && a->lexpr != nullptr) {
+    if ((op == "||" || op == "%" || op == "&&" || is_jsonb_operator(op)) && a->lexpr != nullptr) {
       Expr e{Expr::Kind::Func, {}, 0, nullptr, nullptr, a->location};
       e.func = op;
+      e.args.push_back(operand(a->lexpr));
+      e.args.push_back(operand(a->rexpr));
+      return e;
+    }
+    // x op ANY (array) and x op ALL (array), as a Func "any" or "all".
+    if (a->kind == PG_QUERY__A__EXPR__KIND__AEXPR_OP_ANY || a->kind == PG_QUERY__A__EXPR__KIND__AEXPR_OP_ALL) {
+      auto all = a->kind == PG_QUERY__A__EXPR__KIND__AEXPR_OP_ALL;
+      Expr e{Expr::Kind::Func, {}, 0, nullptr, nullptr, a->location};
+      e.func = all ? "all" : "any";
+      e.cmp = value_compare(str(a->name[a->n_name - 1]), a->location);
       e.args.push_back(operand(a->lexpr));
       e.args.push_back(operand(a->rexpr));
       return e;
@@ -407,9 +429,9 @@ auto expr(const PgQuery__Node* n) -> Expr {
     // (EXTRACT's unit a string constant first).
     static constexpr std::array kStringFunctions{"upper",        "lower",         "substring", "btrim",  "ltrim",  "rtrim",
                                                  "position",     "char_length",   "character_length", "octet_length", "overlay",
-                                                 "to_timestamp", "substr", "random", "abs", "extract"};
+                                                 "to_timestamp", "substr", "random", "abs", "extract", "unnest"};
     auto plain = std::ranges::find(kStringFunctions, name) != kStringFunctions.end() ||
-                 std::ranges::find(kJsonbFunctions, name) != kJsonbFunctions.end();
+                 std::ranges::find(kJsonbFunctions, name) != kJsonbFunctions.end() || std::ranges::contains(ast::kArrayFunctions, name);
     if (plain &&
         (f->n_funcname == 1 || (f->n_funcname == 2 && str(f->funcname[0]) == "pg_catalog"))) {
       if (f->agg_star || f->agg_distinct || f->n_agg_order != 0 || f->agg_filter != nullptr || f->over != nullptr ||
@@ -436,14 +458,17 @@ auto expr(const PgQuery__Node* n) -> Expr {
       e.constant = -1;
       return e;
     }
-    auto known = name == "count" || name == "sum" || name == "min" || name == "max" || name == "avg";
+    auto known = name == "count" || name == "sum" || name == "min" || name == "max" || name == "avg" ||
+                 name == "array_agg";
     if (!known || (f->n_funcname == 2 && str(f->funcname[0]) != "pg_catalog") || f->n_funcname > 2) {
       reject("function " + name + " is not supported", f->location);
     }
     auto refuse = [&] [[noreturn]] {
-      reject("only COUNT(*), and COUNT, SUM, MIN, MAX and AVG of one argument, ALL or DISTINCT, are supported", f->location);
+      reject("only COUNT(*), COUNT, SUM, MIN, MAX and AVG of one argument, ALL or DISTINCT, and ARRAY_AGG of one, with an "
+             "ORDER BY or not, are supported",
+             f->location);
     };
-    if (f->n_agg_order != 0 || f->agg_filter != nullptr ||
+    if ((f->n_agg_order != 0 && name != "array_agg") || f->agg_filter != nullptr ||
         f->over != nullptr || f->agg_within_group || f->func_variadic) {
       refuse();
     }
@@ -452,7 +477,8 @@ auto expr(const PgQuery__Node* n) -> Expr {
            : name == "sum" ? Expr::Fn::Sum
            : name == "min" ? Expr::Fn::Min
            : name == "max" ? Expr::Fn::Max
-                           : Expr::Fn::Avg;
+           : name == "avg" ? Expr::Fn::Avg
+                           : Expr::Fn::ArrayAgg;
     e.distinct = f->agg_distinct;
     if (f->agg_star && e.fn == Expr::Fn::Count) {
       e.star = true;
@@ -460,6 +486,27 @@ auto expr(const PgQuery__Node* n) -> Expr {
     }
     if (f->agg_star || f->n_args != 1) refuse();
     e.args.push_back(operand(f->args[0]));
+    // An integer here is a constant, never a select-list position.
+    for (std::size_t i = 0; i < f->n_agg_order; ++i) {
+      const auto* key = f->agg_order[i]->sort_by;
+      e.args.push_back(operand(key->node));
+      const auto o = sort_order(key, e.args.back().pos);
+      e.order.push_back({o.desc, o.nulls_first.value_or(o.desc)});
+    }
+    return e;
+  }
+  // a[i], as a Func "subscript".
+  if (n->node_case == PG_QUERY__NODE__NODE_A_INDIRECTION) {
+    const auto* s = n->a_indirection;
+    Expr e{Expr::Kind::Func, {}, 0, nullptr, nullptr, -1};
+    e.func = "subscript";
+    e.args.push_back(operand(s->arg));
+    e.pos = e.args[0].pos;
+    if (s->indirection[0]->node_case != PG_QUERY__NODE__NODE_A_INDICES) reject("a field of a composite value is not supported", e.pos);
+    const auto* at = s->indirection[0]->a_indices;
+    if (at->is_slice) reject("an array slice is not supported yet", e.pos, kFeatureNotSupported);
+    if (s->n_indirection != 1) reject("more than one subscript is not supported yet", e.pos, kFeatureNotSupported);
+    e.args.push_back(operand(at->uidx));
     return e;
   }
   if (n->node_case == PG_QUERY__NODE__NODE_A_CONST) return literal_expr(literal(n));
@@ -550,17 +597,7 @@ auto expr(const PgQuery__Node* n) -> Expr {
   }
   if (n->node_case == PG_QUERY__NODE__NODE_TYPE_CAST) {
     const auto* c = n->type_cast;
-    // x::text[]: the binder takes one only as a jsonb path
-    // (docs/jsonb_design.md, *Path arguments*), as the cast type "text[]".
-    if (const auto* tn = c->type_name; tn != nullptr && tn->n_array_bounds == 1 && tn->n_typmods == 0 && !tn->setof &&
-                                       !tn->pct_type && str(tn->names[tn->n_names - 1]) == "text" &&
-                                       (tn->n_names == 1 || (tn->n_names == 2 && str(tn->names[0]) == "pg_catalog"))) {
-      Expr e{Expr::Kind::Cast, {}, 0, nullptr, nullptr, c->location};
-      e.cast_type = "text[]";
-      e.rhs = std::make_unique<Expr>(operand(c->arg));
-      return e;
-    }
-    auto type = type_ast(c->type_name, "", c->location);
+    auto type = type_ast(c->type_name, "", c->location, TypeNameUse::Cast);
     if (snapshot_text(c, type)) {
       Expr e{Expr::Kind::Clock, {}, 0, nullptr, nullptr, c->arg->func_call->location};
       e.func = "pg_current_snapshot";
@@ -575,8 +612,7 @@ auto expr(const PgQuery__Node* n) -> Expr {
     e.rhs = std::make_unique<Expr>(operand(c->arg));
     return e;
   }
-  // ARRAY[…]: the binder takes one only as a jsonb path (docs/jsonb_design.md,
-  // *Path arguments*), as a Func "array" of its elements.
+  // ARRAY[…], as a Func "array" of its elements.
   if (n->node_case == PG_QUERY__NODE__NODE_A_ARRAY_EXPR) {
     const auto* a = n->a_array_expr;
     Expr e{Expr::Kind::Func, {}, 0, nullptr, nullptr, a->location};
@@ -853,10 +889,10 @@ auto predicate(const PgQuery__Node* n, const std::string& clause, std::int32_t p
       if (a->n_name == 1 && str(a->name[0]) == "<>") return negated(std::move(c));  // NOT IN
       return c;
     }
-    case PG_QUERY__A__EXPR__KIND__AEXPR_NULLIF: return standing(expr(n));
-    case PG_QUERY__A__EXPR__KIND__A_EXPR_KIND_UNDEFINED:
+    case PG_QUERY__A__EXPR__KIND__AEXPR_NULLIF:
     case PG_QUERY__A__EXPR__KIND__AEXPR_OP_ANY:
-    case PG_QUERY__A__EXPR__KIND__AEXPR_OP_ALL:
+    case PG_QUERY__A__EXPR__KIND__AEXPR_OP_ALL: return standing(expr(n));
+    case PG_QUERY__A__EXPR__KIND__A_EXPR_KIND_UNDEFINED:
     case PG_QUERY__A__EXPR__KIND__AEXPR_DISTINCT:
     case PG_QUERY__A__EXPR__KIND__AEXPR_NOT_DISTINCT:
     case PG_QUERY__A__EXPR__KIND__AEXPR_SIMILAR:
@@ -919,24 +955,27 @@ void plain_unique(const PgQuery__Constraint* c) {
 }
 
 // A FOREIGN KEY as it is accepted: MATCH SIMPLE, NO ACTION or RESTRICT on
-// DELETE and UPDATE, not deferred. Not enforced, so an action it would take
-// is refused rather than ignored.
+// DELETE and UPDATE, or CASCADE on DELETE, not deferred
+// (docs/foreign_keys_design.md). An action the runtime does not take is
+// refused rather than ignored.
 auto foreign_key(const PgQuery__Constraint* c) -> ForeignKeyAst {
-  auto action = [&](const char* a, std::string_view on) {
+  auto action = [&](const char* a, std::string_view on, bool cascade) -> std::uint8_t {
     auto v = std::string_view{a == nullptr ? "" : a};
-    if (v.empty() || v == "a" || v == "r") return;
+    if (v.empty() || v == "a") return 0;
+    if (v == "r") return 1;
+    if (v == "c" && cascade) return 2;
     auto what = v == "c" ? "CASCADE" : v == "n" ? "SET NULL" : v == "d" ? "SET DEFAULT" : "this action";
     reject("ON " + std::string{on} + " " + what + " is not supported", c->location);
   };
-  action(c->fk_del_action, "DELETE");
-  action(c->fk_upd_action, "UPDATE");
+  auto on_delete = action(c->fk_del_action, "DELETE", true);
+  auto on_update = action(c->fk_upd_action, "UPDATE", false);
   if (!empty(c->fk_matchtype) && std::string_view{c->fk_matchtype} != "s") {
     reject("MATCH FULL and MATCH PARTIAL are not supported", c->location);
   }
   if (c->deferrable || c->initdeferred || c->skip_validation || c->n_fk_del_set_cols != 0) {
     reject("a FOREIGN KEY that is DEFERRABLE, NOT VALID or sets columns is not supported", c->location);
   }
-  ForeignKeyAst f{c->conname, {}, relation(c->pktable), {}, c->location};
+  ForeignKeyAst f{c->conname, {}, relation(c->pktable), {}, c->location, on_delete, on_update};
   for (std::size_t k = 0; k < c->n_fk_attrs; ++k) f.columns.push_back(str(c->fk_attrs[k]));
   for (std::size_t k = 0; k < c->n_pk_attrs; ++k) f.ref_columns.push_back(str(c->pk_attrs[k]));
   return f;
@@ -987,6 +1026,7 @@ auto column_def(const PgQuery__ColumnDef* cd, int& primary_keys, std::string_vie
     const auto* c = cd->constraints[k]->constraint;
     if (c->contype == PG_QUERY__CONSTR_TYPE__CONSTR_PRIMARY) {
       col.primary_key = true;
+      col.pk_name = c->conname;
       ++primary_keys;
     } else if (c->contype == PG_QUERY__CONSTR_TYPE__CONSTR_NOTNULL) {
       col.not_null = true;
@@ -1002,7 +1042,7 @@ auto column_def(const PgQuery__ColumnDef* cd, int& primary_keys, std::string_vie
       } else if (d->node_case == PG_QUERY__NODE__NODE_TYPE_CAST && d->type_cast->arg != nullptr &&
                  d->type_cast->arg->node_case == PG_QUERY__NODE__NODE_A_CONST) {
         // c::T: the constant, and the type the binder reads it as.
-        auto type = type_ast(d->type_cast->type_name, "", d->type_cast->location);
+        auto type = type_ast(d->type_cast->type_name, "", d->type_cast->location, TypeNameUse::Cast);
         col.default_value = literal(d->type_cast->arg);
         col.default_cast = std::move(type.type);
         col.default_cast_typmods = std::move(type.typmods);
@@ -1063,6 +1103,7 @@ auto create_table(const PgQuery__CreateStmt* s, std::int32_t pos, std::string_vi
         if (c->contype != PG_QUERY__CONSTR_TYPE__CONSTR_PRIMARY) reject("table constraint not supported", c->location);
         ++primary_keys;
         at_most_one(c->location);
+        t.pk_name = c->conname;
         for (std::size_t k = 0; k < c->n_keys; ++k) t.pk.push_back(str(c->keys[k]));
         continue;
       }
@@ -1668,8 +1709,16 @@ void requalify(Compare& c, const Names& n) {
   for (auto& a : c.args) requalify(a, n);
 }
 
-// A select item's output name: its AS name, or an unaliased column's name.
-auto output_name(const Expr& t) -> std::string { return t.alias.empty() && t.kind == Expr::Kind::Column ? t.column : t.alias; }
+// A select item's output name: its AS name, or the name of the column that
+// it is, casts or subscripts (PostgreSQL's FigureColname).
+auto output_name(const Expr& t) -> std::string {
+  if (!t.alias.empty()) return t.alias;
+  const auto* e = &t;
+  while (e->kind == Expr::Kind::Cast || (e->kind == Expr::Kind::Func && e->func == "subscript")) {
+    e = e->kind == Expr::Kind::Cast ? e->rhs.get() : &e->args[0];
+  }
+  return e->kind == Expr::Kind::Column ? e->column : "";
+}
 
 // Whether unqualified column `name` of sel is the column `qualified` names,
 // as PostgreSQL 17 compares them. Where a USING or NATURAL join merges the
@@ -1743,7 +1792,7 @@ auto output_item(const Select& sel, const std::string& name, const char* clause,
 }
 
 // An unqualified ORDER BY name of a plain SELECT is an output name first, as
-// PostgreSQL reads it: an item's AS name, or an unaliased column's name. It
+// PostgreSQL reads it: an item's AS name, or its column's name (output_name). It
 // orders by that item's expression, which hides any input column of the
 // name; only a name no item has is an input column. Two items of the name
 // are 42702 unless they are one: the same column, or expressions written
@@ -1868,7 +1917,7 @@ auto same_schema(std::string_view a, std::string_view b) -> bool {
 void resolve_schema_qualifier(Expr& e, std::span<const FromItem> items, bool nested) {
   if (!e.schema.empty()) {
     auto named = [&](const FromItem& item) { return item.table.name == e.table && same_schema(item.table.schema, e.schema); };
-    if (std::ranges::any_of(items, [&](const FromItem& item) { return item.alias.empty() && named(item); })) {
+    if (std::ranges::any_of(items, [&](const FromItem& item) { return item.alias.empty() && !item.unnest && named(item); })) {
       e.schema.clear();
     } else {
       // In a subquery the name may be an enclosing query's item, which
@@ -2024,12 +2073,9 @@ auto order_items(const PgQuery__SelectStmt* s, std::int32_t pos) -> std::vector<
       // PostgreSQL orders by the whole row; the layer has no row values.
       if (key.kind == Expr::Kind::Star) reject("ORDER BY a whole row (table.*) is not supported yet", key.pos);
     }
-    if (sb->sortby_dir == PG_QUERY__SORT_BY_DIR__SORTBY_USING) reject("ORDER BY ... USING is not supported", key.pos);
-    std::optional<bool> nulls_first;
-    if (sb->sortby_nulls == PG_QUERY__SORT_BY_NULLS__SORTBY_NULLS_FIRST) nulls_first = true;
-    if (sb->sortby_nulls == PG_QUERY__SORT_BY_NULLS__SORTBY_NULLS_LAST) nulls_first = false;
     auto at = key.pos;
-    out.push_back({std::move(key), position, sb->sortby_dir == PG_QUERY__SORT_BY_DIR__SORTBY_DESC, at, nulls_first});
+    const auto order = sort_order(sb, at);
+    out.push_back({std::move(key), position, order.desc, at, order.nulls_first});
   }
   return out;
 }
@@ -2082,14 +2128,89 @@ auto set_operation(const PgQuery__SelectStmt* s, std::int32_t pos, bool nested) 
 constexpr std::size_t kMaxFrom = 32;
 
 // A FROM item that is a table, with its alias.
+auto is_unnest(const Expr& e) -> bool { return e.kind == Expr::Kind::Func && e.func == "unnest"; }
+
+// The FROM item of an unnest call, to be named by its alias.
+auto unnest_item(Expr call) -> FromItem {
+  if (call.args.size() != 1) {
+    reject(call.args.empty() ? "function unnest() does not exist" : "unnest of more than one array is not supported yet", call.pos,
+           call.args.empty() ? kUndefinedFunction : kFeatureNotSupported);
+  }
+  FromItem item;
+  item.pos = call.pos;
+  item.unnest = std::make_shared<const Expr>(std::move(call.args[0]));
+  return item;
+}
+
 auto from_item(const PgQuery__RangeVar* rv) -> FromItem {
   FromItem item;
   item.table = from_relation(rv);
-  item.alias = table_alias(rv);
+  item.alias = table_alias(rv->alias);
   item.written = item.alias.empty() ? item.table.name : item.alias;
-  item.column_aliases = table_column_aliases(rv);
+  item.column_aliases = table_column_aliases(rv->alias);
   item.pos = rv->location;
   return item;
+}
+
+// unnest(array) [WITH ORDINALITY] [AS] alias (columns): the one function FROM
+// takes. LATERAL changes nothing for an array of no column, the only one the
+// binder takes.
+auto from_item(const PgQuery__RangeFunction* rf, std::int32_t pos) -> FromItem {
+  if (rf->is_rowsfrom) reject("ROWS FROM is not supported yet", pos, kFeatureNotSupported);
+  if (rf->n_coldeflist != 0) reject("a column definition list is not supported yet", pos, kFeatureNotSupported);
+  const auto* written = rf->functions[0]->list->items[0];
+  auto call = expr(written);
+  if (!is_unnest(call)) reject("a function in FROM other than unnest is not supported yet", call.pos, kFeatureNotSupported);
+  auto item = unnest_item(std::move(call));
+  item.table.name = rf->alias == nullptr ? "unnest" : table_alias(rf->alias);
+  item.written = item.table.name;
+  item.column_aliases = table_column_aliases(rf->alias);
+  item.ordinality = rf->ordinality;
+  return item;
+}
+
+// The FROM item a table or a function is; nullopt for a join or a subquery.
+auto from_leaf(const PgQuery__Node* n, std::int32_t pos) -> std::optional<FromItem> {
+  if (n == nullptr) return std::nullopt;
+  if (n->node_case == PG_QUERY__NODE__NODE_RANGE_VAR) return from_item(n->range_var);
+  if (n->node_case == PG_QUERY__NODE__NODE_RANGE_FUNCTION) return from_item(n->range_function, pos);
+  return std::nullopt;
+}
+
+// SELECT unnest(array), … without FROM reads the array's elements as rows,
+// each beside the other items: SELECT u, … FROM unnest(array) u, `u` a name no
+// statement can write, so nothing but the item itself reads it. The array may
+// be cast in the item: unnest(…)::integer.
+void unnest_in_select_list(Select& sel) {
+  Expr* call = nullptr;
+  Expr* item = nullptr;
+  std::function<bool(const Expr&)> aggregate = [&](const Expr& e) {
+    return e.kind == Expr::Kind::Aggregate || (e.lhs && aggregate(*e.lhs)) || (e.rhs && aggregate(*e.rhs)) ||
+           std::ranges::any_of(e.args, aggregate);
+  };
+  for (auto& target : sel.targets) {
+    if (target.kind == Expr::Kind::Star) return;  // of no table: the binder's error
+    auto* e = &target;
+    while (e->kind == Expr::Kind::Cast) e = e->rhs.get();
+    if (!is_unnest(*e)) continue;
+    if (call != nullptr) reject("more than one unnest in a select list is not supported yet", e->pos, kFeatureNotSupported);
+    call = e;
+    item = &target;
+  }
+  if (call == nullptr) return;
+  if (!sel.group_by.empty() || !sel.having.empty() || std::ranges::any_of(sel.targets, aggregate)) {
+    reject("unnest in the select list of an aggregated query is not supported yet", call->pos, kFeatureNotSupported);
+  }
+  if (item->alias.empty()) item->alias = "unnest";
+  Expr element{Expr::Kind::Column, "", 0, nullptr, nullptr, call->pos};
+  element.alias = call->alias;
+  auto from = unnest_item(std::move(*call));
+  using namespace std::string_literals;
+  from.table.name = "unnest\0"s;  // no identifier holds a NUL byte
+  from.written = "unnest";
+  element.column = from.table.name;
+  *call = std::move(element);
+  sel.from.push_back(std::move(from));
 }
 
 // Each conjunct of an ON, and what it is made of, sees the FROM items from
@@ -2111,25 +2232,26 @@ void scope_on(Compare& c, std::uint32_t first) {
 // `whole` says the tree is.
 void join_items(const PgQuery__Node* n, std::int32_t pos, std::vector<FromItem>& items, std::vector<Compare>& on,
                 std::uint32_t first, bool nested, bool whole) {
-  if (n != nullptr && n->node_case == PG_QUERY__NODE__NODE_RANGE_VAR) {
-    items.push_back(from_item(n->range_var));
+  if (auto item = from_leaf(n, pos)) {
+    items.push_back(std::move(*item));
     return;
   }
   const auto* j = n != nullptr && n->node_case == PG_QUERY__NODE__NODE_JOIN_EXPR ? n->join_expr : nullptr;
   // The join has no position of its own; report the table it joins.
   const auto* r = j != nullptr ? j->rarg : nullptr;
-  auto at = r != nullptr && r->node_case == PG_QUERY__NODE__NODE_RANGE_VAR ? r->range_var->location : pos;
   if (j == nullptr) reject("SELECT reads tables", pos);
   auto kind = j->jointype == PG_QUERY__JOIN_TYPE__JOIN_LEFT    ? JoinKind::Left
               : j->jointype == PG_QUERY__JOIN_TYPE__JOIN_RIGHT ? JoinKind::Right
               : j->jointype == PG_QUERY__JOIN_TYPE__JOIN_FULL  ? JoinKind::Full
                                                                : JoinKind::Inner;
-  auto table = r != nullptr && r->node_case == PG_QUERY__NODE__NODE_RANGE_VAR;
+  auto right = from_leaf(r, pos);
+  auto table = right.has_value();
+  auto at = table ? right->pos : pos;
   auto join = r != nullptr && r->node_case == PG_QUERY__NODE__NODE_JOIN_EXPR;
   // A FULL JOIN is the union of two plans of its two tables (the binder),
   // so it is the whole FROM: never in a chain, in parentheses or after a
   // comma (#712).
-  auto two_tables = j->larg != nullptr && j->larg->node_case == PG_QUERY__NODE__NODE_RANGE_VAR && table;
+  auto two_tables = j->larg != nullptr && j->larg->node_case != PG_QUERY__NODE__NODE_JOIN_EXPR && table;
   if (kind == JoinKind::Full && !(whole && two_tables && j->alias == nullptr)) {
     reject("a FULL JOIN that is not the whole FROM of two tables is not supported yet", at);
   }
@@ -2148,7 +2270,7 @@ void join_items(const PgQuery__Node* n, std::int32_t pos, std::vector<FromItem>&
   if (join) {
     join_items(r, pos, items, on, static_cast<std::uint32_t>(items.size()), true, false);
   } else {
-    auto item = from_item(r->range_var);
+    auto& item = *right;
     item.kind = kind;
     item.join_from = first;
     item.natural = j->is_natural;
@@ -2180,8 +2302,9 @@ auto select(const PgQuery__SelectStmt* s, std::int32_t pos, bool into_taken, boo
       join_items(from, pos, items, on, static_cast<std::uint32_t>(items.size()), false, s->n_from_clause == 1);
       continue;
     }
-    if (from->node_case != PG_QUERY__NODE__NODE_RANGE_VAR) reject("SELECT reads tables", pos);
-    items.push_back(from_item(from->range_var));
+    auto item = from_leaf(from, pos);
+    if (!item) reject("SELECT reads tables", pos);
+    items.push_back(std::move(*item));
   }
   if (items.size() > kMaxFrom) {
     reject("joins of more than " + std::to_string(kMaxFrom) + " tables are not supported", items[kMaxFrom].pos,
@@ -2233,6 +2356,7 @@ auto select(const PgQuery__SelectStmt* s, std::int32_t pos, bool into_taken, boo
   where(s->where_clause, sel.where);
   group_items(s, sel, pos);
   where(s->having_clause, sel.having, "HAVING", pos);
+  if (sel.from.empty()) unnest_in_select_list(sel);
   resolve_output_names(sel);
   resolve_positions(sel);
   resolve_aliases(sel, nested);

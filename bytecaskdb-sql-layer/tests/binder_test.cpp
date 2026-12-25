@@ -942,7 +942,7 @@ TEST_CASE("binder: LIKE of a text column, its pattern TEXT, its escape one chara
   CHECK(like("v LIKE 'a%' ESCAPE $1").args.size() == 3);
 }
 
-TEST_CASE("binder: a FOREIGN KEY is checked against the referenced table's keys, then not kept", "[sql][binder][catalog]") {
+TEST_CASE("binder: a FOREIGN KEY is checked against the referenced table's keys, then kept", "[sql][binder][catalog]") {
   sql_test::Fixture f;
   for (auto ddl : {"CREATE TABLE p (k INTEGER PRIMARY KEY, a INTEGER NOT NULL, b INTEGER NOT NULL, s TEXT, UNIQUE (a, b))",
                    "CREATE TABLE n (a INTEGER)"}) {
@@ -985,19 +985,22 @@ TEST_CASE("binder: a FOREIGN KEY is checked against the referenced table's keys,
       {3, 3}, {4, 3}, {5, 3}, {6, 3}, {0, 4}, {1, 4}, {2, 4}, {3, 4}, {4, 4}, {5, 4}, {6, 4}, {0, 5},
       {1, 5}, {2, 5}, {5, 5}, {6, 5}, {0, 6}, {1, 6}, {2, 6}, {5, 6}, {6, 6}, {7, 7}, {8, 7}, {7, 8},
       {8, 8}, {9, 9}, {10, 10}, {11, 11}, {12, 11}, {11, 12}, {12, 12}, {13, 13}};
+  // Of those, the pairs whose values the layer compares; the rest are 0A000.
+  const std::set<std::pair<std::size_t, std::size_t>> enforced{
+      {0, 0}, {1, 0}, {2, 0}, {0, 1}, {1, 1}, {2, 1}, {0, 2}, {1, 2}, {2, 2}, {3, 3}, {4, 4}, {5, 5},
+      {6, 6}, {7, 7}, {8, 7}, {7, 8}, {8, 8}, {9, 9}, {10, 10}, {11, 11}, {12, 12}, {13, 13}};
   for (std::size_t key = 0; key < types.size(); ++key) {
     sql_test::Fixture g;
     g.ddl(std::get<Ddl>(bind_sql(g.cat(), "CREATE TABLE k (v " + types[key] + " PRIMARY KEY)").stmt));
     for (std::size_t col = 0; col < types.size(); ++col) {
       INFO(types[col] << " REFERENCES " << types[key]);
-      auto taken = true;
+      std::string got = "bound";
       try {
         (void)bind_sql(g.cat(), "CREATE TABLE c (x " + types[col] + " REFERENCES k)");
       } catch (const ast::SqlError& e) {
-        CHECK(std::string{e.sqlstate()} == "42804");
-        taken = false;
+        got = e.sqlstate();
       }
-      CHECK(taken == takes.contains({col, key}));
+      CHECK(got == (enforced.contains({col, key}) ? "bound" : takes.contains({col, key}) ? "0A000" : "42804"));
     }
   }
   // A table may reference itself, by the keys it is created with.
@@ -1005,9 +1008,26 @@ TEST_CASE("binder: a FOREIGN KEY is checked against the referenced table's keys,
   CHECK(state("CREATE TABLE c (id INT, up INT REFERENCES c (id))") ==
         "42830 there is no unique constraint matching given keys for referenced table \"c\"");
   CHECK(state("ALTER TABLE n ADD COLUMN x INT REFERENCES p").starts_with("42601"));
-  // Not kept: the DDL is the table's, as it would be without it.
-  auto ddl = std::get<CreateTableDdl>(std::get<Ddl>(bind_sql(cat, "CREATE TABLE c (x INT REFERENCES p)").stmt));
+  CHECK(state("CREATE TABLE c (x INT REFERENCES p (k) ON DELETE CASCADE ON UPDATE RESTRICT)") == "bound");
+  {
+    sql_test::Fixture g;  // PostgreSQL takes it; the layer does not compare an integer with a real yet
+    g.ddl(std::get<Ddl>(bind_sql(g.cat(), "CREATE TABLE q (v REAL PRIMARY KEY)").stmt));
+    std::string got;
+    try {
+      (void)bind_sql(g.cat(), "CREATE TABLE c (x INT REFERENCES q)");
+    } catch (const ast::SqlError& e) {
+      got = std::string{e.sqlstate()} + " " + e.what();
+    }
+    CHECK(got == "0A000 a foreign key from type integer to type real is not supported yet");
+  }
+  // Kept in the DDL, with its parent and actions, and no index of its own.
+  auto ddl = std::get<CreateTableDdl>(
+      std::get<Ddl>(bind_sql(cat, "CREATE TABLE c (x INT, y INT, FOREIGN KEY (x, y) REFERENCES p (b, a) ON DELETE CASCADE)").stmt));
   CHECK(ddl.unique.empty());
+  REQUIRE(ddl.foreign_keys.size() == 1);
+  const auto& fk = ddl.foreign_keys[0];
+  CHECK((fk.columns == std::vector<std::string>{"x", "y"} && fk.ref_columns == std::vector<std::string>{"b", "a"}));
+  CHECK((fk.parent.name == "p" && fk.on_delete == FkAction::Cascade && fk.on_update == FkAction::NoAction));
 }
 
 TEST_CASE("binder: DDL types, defaults and the drop and alter forms", "[sql][binder][catalog]") {
@@ -2313,9 +2333,9 @@ TEST_CASE("binder: $n::T in a value types $n as T; a SELECT without FROM binds a
   // first use and casts it; the layer refuses (a known difference).
   CHECK(state("SELECT $1::integer FROM t WHERE id = $1") ==
         "42601 parameter $1 is compared with id (bigint) and combined with $1 (integer)");
-  CHECK(state("SELECT $1::numeric(5, 2)") == "42601 a cast of a parameter to DECIMAL, VARCHAR(n) or CHAR(n) is not supported yet");
-  CHECK(state("SELECT $1::varchar(3)") == "42601 a cast of a parameter to DECIMAL, VARCHAR(n) or CHAR(n) is not supported yet");
-  CHECK(state("SELECT $1::char(3)") == "42601 a cast of a parameter to DECIMAL, VARCHAR(n) or CHAR(n) is not supported yet");
+  CHECK(state("SELECT $1::numeric(5, 2)") == "42601 a cast of a parameter to DECIMAL, VARCHAR(n), CHAR(n) or VARCHAR(n)[] is not supported yet");
+  CHECK(state("SELECT $1::varchar(3)") == "42601 a cast of a parameter to DECIMAL, VARCHAR(n), CHAR(n) or VARCHAR(n)[] is not supported yet");
+  CHECK(state("SELECT $1::char(3)") == "42601 a cast of a parameter to DECIMAL, VARCHAR(n), CHAR(n) or VARCHAR(n)[] is not supported yet");
   // A SELECT without FROM: a column anywhere in it is of no table.
   CHECK(state("SELECT x + 1") == "42703 column \"x\" does not exist");
   CHECK(state("SELECT 1, abs(x)") == "42703 column \"x\" does not exist");
@@ -2556,7 +2576,7 @@ TEST_CASE("binder: an expression in a WHERE or ON is the select list's, a BOOLEA
   CHECK(state("SELECT k FROM ex WHERE a + 1 IN (SELECT x FROM ey)") ==
         "42601 IN, ANY or ALL of a subquery of other than a column is not supported yet");
   CHECK(state("SELECT k FROM ex WHERE d > $1::numeric(5,1)") ==
-        "42601 a cast of a parameter to DECIMAL, VARCHAR(n) or CHAR(n) is not supported yet");
+        "42601 a cast of a parameter to DECIMAL, VARCHAR(n), CHAR(n) or VARCHAR(n)[] is not supported yet");
   CHECK(rejected(cat, "SELECT k FROM ex WHERE greatest(a, 1) > 1") == std::pair<std::string, std::int32_t>{"expression not supported", 23});
 }
 

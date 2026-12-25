@@ -1593,6 +1593,27 @@ TEST_CASE("embedded API: a structure of groups compiled while its table was smal
   }
 }
 
+TEST_CASE("embedded API: a count of groups that hold values beside their slots streams before they pass the budget",
+          "[sql][api][group][memory][array]") {
+  sql_test::TempDir dir{"api_group_held_budget"};
+  auto db = Database::open(dir.path(), {.statement_memory_bytes = 64u << 10});
+  db->execute("CREATE TABLE g (k BIGINT PRIMARY KEY, a BIGINT, s TEXT)");
+  db->execute("CREATE INDEX g_a ON g (a)");
+  for (std::int64_t k = 1; k <= 10; ++k) db->execute("INSERT INTO g VALUES ($1, $1, '')", {k});
+  std::vector<std::string> grouped;
+  for (const std::string having : {"array_agg(s) = '{x}'", "max(s) = 'x'", "max(s) = 'x' AND array_agg(s) = '{x}'"}) {
+    grouped.push_back("SELECT a FROM g WHERE k <= $1 GROUP BY a HAVING " + having);
+    CHECK(db->prepare(grouped.back()).plan_source().find("bc_count_range") != std::string::npos);
+  }
+  for (std::int64_t k = 11; k <= 400; ++k) db->execute("INSERT INTO g VALUES ($1, $1, '')", {k});
+  // An empty text is the least a group holds. The structure's groups fit up
+  // to 140 or 200 rows, and to 220 or 270 for a count that leaves out what is
+  // held beside the slots.
+  for (std::int64_t k = 210; k <= 400; ++k) {
+    for (const auto& sql : grouped) CHECK(db->execute(sql, {k}).rows.empty());
+  }
+}
+
 TEST_CASE("embedded API: a GROUP BY or DISTINCT of an expression of many groups is 54000 past the budget (#904 G1)",
           "[sql][api][group][memory]") {
   sql_test::TempDir dir{"api_group_expr_budget"};

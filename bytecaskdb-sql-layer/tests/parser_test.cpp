@@ -108,7 +108,7 @@ TEST_CASE("parser: the seven statements of the prototype", "[sql][parser]") {
   }
 }
 
-TEST_CASE("parser: REFERENCES and FOREIGN KEY, NO ACTION or RESTRICT only, in the order written", "[sql][parser]") {
+TEST_CASE("parser: REFERENCES and FOREIGN KEY, ON DELETE CASCADE, NO ACTION or RESTRICT, in the order written", "[sql][parser]") {
   auto t = std::get<CreateTable>(parse("CREATE TABLE c (a INT REFERENCES p (x), b INT CONSTRAINT bp REFERENCES p, "
                                        "CONSTRAINT ab FOREIGN KEY (a, b) REFERENCES q (y, x) ON DELETE NO ACTION "
                                        "ON UPDATE RESTRICT)"));
@@ -120,7 +120,10 @@ TEST_CASE("parser: REFERENCES and FOREIGN KEY, NO ACTION or RESTRICT only, in th
   CHECK((f[2].name == "ab" && f[2].columns == std::vector<std::string>{"a", "b"} && f[2].table == ObjectName{"", "q"} &&
          f[2].ref_columns == std::vector<std::string>{"y", "x"}));
   CHECK(t.columns[0].references.empty());  // moved to the table's list
-  for (auto sql : {"CREATE TABLE c (a INT REFERENCES p ON DELETE CASCADE)", "CREATE TABLE c (a INT REFERENCES p ON UPDATE SET NULL)",
+  CHECK((f[2].on_delete == 0 && f[2].on_update == 1));
+  auto c = std::get<CreateTable>(parse("CREATE TABLE c (a INT REFERENCES p ON DELETE CASCADE ON UPDATE NO ACTION)"));
+  CHECK((c.foreign_keys.at(0).on_delete == 2 && c.foreign_keys[0].on_update == 0));
+  for (auto sql : {"CREATE TABLE c (a INT REFERENCES p ON UPDATE CASCADE)", "CREATE TABLE c (a INT REFERENCES p ON UPDATE SET NULL)",
                    "CREATE TABLE c (a INT REFERENCES p ON DELETE SET DEFAULT)", "CREATE TABLE c (a INT REFERENCES p MATCH FULL)",
                    "CREATE TABLE c (a INT REFERENCES p DEFERRABLE)",
                    "CREATE TABLE c (a INT, FOREIGN KEY (a) REFERENCES p INITIALLY DEFERRED)"}) {

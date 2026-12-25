@@ -13,6 +13,8 @@
 // name the id reaches the file through a DataFile, so none is left when the
 // id is reused: a location (file id, offset) still names one record for as
 // long as anything can hold it (docs/bytecask_design.md, *File id reuse*).
+// The pool is one open DB's: a state from before a reopen names other files by
+// the same ids (EngineState::same_open).
 //
 // A FileId also carries a serial that is never reused in the process. Caches
 // that outlive the files they describe — the buffer pool's frames and the

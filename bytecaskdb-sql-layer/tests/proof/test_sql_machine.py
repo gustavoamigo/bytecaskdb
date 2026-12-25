@@ -73,6 +73,7 @@ import collections
 import copy
 import dataclasses
 import decimal
+import itertools
 import math
 import os
 import random
@@ -429,7 +430,7 @@ class Sides:
         import psycopg
 
         self.wire_server = server
-        self.wire = o.jsonb_as_text(psycopg.connect(server.dsn(), autocommit=True, prepare_threshold=None))
+        self.wire = o.edge_text(psycopg.connect(server.dsn(), autocommit=True, prepare_threshold=None))
 
     def stop_wire(self) -> None:
         if self.wire is not None:
@@ -2310,6 +2311,7 @@ def test_jsonb_comparison_order_and_groups_agree_with_postgresql_on_both_targets
                     "SELECT k FROM j2 WHERE v IN (SELECT w FROM j2) ORDER BY k",
                     "SELECT k FROM j2 WHERE v > ALL (SELECT w FROM j2 WHERE w IS NOT NULL) ORDER BY k",
                     "SELECT v FROM j2 GROUP BY v HAVING count(*) > 1 ORDER BY v",
+                    "SELECT jsonb_build_array(v), count(*) FROM j2 GROUP BY jsonb_build_array(v) ORDER BY 1",
                     "SELECT max(v) FROM j2", "SELECT k FROM j2 WHERE v = 'x'::text", "SELECT k FROM j2 WHERE v = 'x'"]:
             m.both(sql)
         assert o.run_pg(m.pg.conn, "DROP TABLE j2").error is None
@@ -2365,6 +2367,113 @@ def test_the_jsonb_operators_and_functions_agree_with_postgresql_on_both_targets
         assert m.both("UPDATE j4 SET v = v || $1 WHERE k = 1 AND NOT v ? $2", ['["u"]', "u"]).error is None
         m.both("SELECT k, v FROM j4 ORDER BY k")
         assert o.run_pg(m.pg.conn, "DROP TABLE j4").error is None
+    finally:
+        m.teardown()
+
+
+def test_text_array_comparison_order_and_groups_agree_with_postgresql_on_both_targets(c_dsn):
+    """text[]'s comparison and order (docs/arrays_design.md, stage 1): = <> <
+    <= > >=, IN, BETWEEN, NULLIF, ORDER BY, GROUP BY, DISTINCT, COUNT(DISTINCT),
+    UNION, INTERSECT, EXCEPT and subqueries, of columns, casts, ARRAY[...],
+    parameters and literals drawn from a seeded generator, in PostgreSQL 17's
+    array order in a C database (by element, NULL last, a prefix first); and,
+    stage 2, ANY and ALL of a parameter's array and of a row's; and, stage 3,
+    unnest of a parameter, alone and joined with a table; and, stage 4, the
+    array operators and functions of columns and parameters; and, stage 5,
+    arrays as a primary key and in indexes, MIN, MAX and array_agg. Each
+    result and each SQLSTATE is PostgreSQL 17's, embedded and over the wire."""
+    import random
+
+    m = keyless_machine(c_dsn)()
+    try:
+        assert m.both("CREATE TABLE a1 (k BIGINT PRIMARY KEY, v text[], w text[], c varchar(3)[], s TEXT)").error is None
+        elements = ["a", "b", "ab", "B", "NULL", '""', '"NULL"', "\u00e9", '"a b"', '"a,b"', '"q\\"x"', '"\\\\"', "1", '"\x01"']
+        rng = random.Random(20261225)
+
+        def array(limit=3):
+            return "{" + ",".join(rng.choice(elements) for _ in range(rng.randint(0, limit))) + "}"
+
+        for k in range(40):
+            v, w = (None if rng.random() < 0.1 else array() for _ in range(2))
+            c = None if k % 9 == 0 else "{" + ",".join(rng.choice(["a", "b", "ab", "NULL", '""']) for _ in range(k % 4)) + "}"
+            sql = "INSERT INTO a1 (k, v, w, c, s) VALUES ($1, $2, $3, $4, $5)"
+            assert m.both(sql, [k, v, w, c, rng.choice(["a", "b", "", None])]).error is None, (k, v, w, c)
+        ops = ["=", "<>", "<", "<=", ">", ">="]
+        for _ in range(30):
+            a, b = array(2), array(2)
+            for sql, ps in [
+                ("SELECT k FROM a1 WHERE v = $1 ORDER BY k", [a]),
+                ("SELECT k FROM a1 WHERE v < $1 OR w >= $2 ORDER BY k", [a, b]),
+                ("SELECT k FROM a1 WHERE v IN ($1, $2) ORDER BY k", [a, b]),
+                ("SELECT k FROM a1 WHERE v NOT IN ($1, $2) ORDER BY k", [a, b]),
+                ("SELECT k FROM a1 WHERE v BETWEEN $1 AND $2 ORDER BY k", [a, b]),
+                ("SELECT k, nullif(v, $1) FROM a1 ORDER BY k", [a]),
+                ("SELECT $1::text[] = $2::text[], $1::text[] < $2::text[], $1::text[]::varchar(1)[]", [a, b]),
+                ("SELECT k FROM a1 WHERE v > ARRAY[$1, s] ORDER BY k", ["a"]),
+                *((f"SELECT k FROM a1 WHERE s {op} {all_or_any} ($1) ORDER BY k", [a]) for op in ops for all_or_any in ("ANY", "ALL")),
+                ("SELECT unnest($1::text[])", [a]),
+                ("SELECT e, n FROM unnest($1::text[]) WITH ORDINALITY u (e, n) ORDER BY e DESC, n", [a]),
+                ("SELECT k, n FROM unnest($1::text[]) WITH ORDINALITY u (e, n) JOIN a1 ON s = e ORDER BY k, n", [a]),
+                ("SELECT n, k FROM unnest($1::text[]) WITH ORDINALITY u (e, n) LEFT JOIN a1 ON s = e ORDER BY n, k", [a]),
+                ("SELECT k FROM a1 WHERE s NOT IN (SELECT unnest($1::text[])) ORDER BY k", [a]),
+                ("SELECT x, count(*) FROM unnest($1::text[]) x JOIN unnest($2::text[]) y ON x < y GROUP BY x ORDER BY x", [a, b]),
+                ("SELECT k, v @> $1, v <@ $1, v && $1, $1 || v, v || w, v || s, s || v FROM a1 ORDER BY k", [a]),
+                ("SELECT k FROM a1 WHERE v && $1 AND NOT w @> $2 ORDER BY k", [a, b]),
+                ("SELECT k, v[$1], c[$1], cardinality(v), array_length(v, 1), array_position(v, s) FROM a1 ORDER BY k", [rng.randint(-1, 4)]),
+                ("SELECT k, array_remove(v, $1), array_replace(v, $1, s), array_replace(v, s, $1) FROM a1 ORDER BY k",
+                 [rng.choice(["a", "ab", "", "NULL", None])]),
+                ("SELECT k, array_to_string(v, $1), array_to_string(v, $1, s), string_to_array(array_to_string(v, $1), $1, $2) FROM a1 ORDER BY k",
+                 [rng.choice([",", "", "a", " ", None]), rng.choice(["a", "", None])]),
+                *((f"SELECT k, s {op} ANY (v), $1 {op} ALL (c), s {op} ALL ($2) FROM a1 ORDER BY k", ["b", b]) for op in ops),
+            ]:
+                m.both(sql, ps)
+        for sql in ["SELECT k, v = w, v <> w, v < w, v <= w, v > w, v >= w FROM a1 ORDER BY k",
+                    "SELECT k FROM a1 ORDER BY v, k", "SELECT k FROM a1 ORDER BY v DESC NULLS LAST, w, k",
+                    "SELECT k FROM a1 ORDER BY v DESC, k LIMIT 5", "SELECT k FROM a1 ORDER BY c, k",
+                    "SELECT v, count(*) FROM a1 GROUP BY v ORDER BY v", "SELECT c, count(*), min(k) FROM a1 GROUP BY c ORDER BY c",
+                    "SELECT w, count(*), count(DISTINCT v) FROM a1 GROUP BY w ORDER BY w DESC",
+                    "SELECT DISTINCT v FROM a1 ORDER BY v", "SELECT count(DISTINCT v), count(DISTINCT c) FROM a1",
+                    "SELECT v FROM a1 UNION SELECT w FROM a1 ORDER BY 1", "SELECT v FROM a1 INTERSECT SELECT w FROM a1 ORDER BY 1",
+                    "SELECT v FROM a1 EXCEPT SELECT w FROM a1 ORDER BY 1",
+                    "SELECT ARRAY[s, 'x'], count(*) FROM a1 GROUP BY ARRAY[s, 'x'] ORDER BY 1",
+                    "SELECT a.k, b.k FROM a1 a JOIN a1 b ON a.v = b.w ORDER BY 1, 2",
+                    "SELECT k FROM a1 WHERE v IN (SELECT w FROM a1) ORDER BY k",
+                    "SELECT k, ARRAY[s, 'x', NULL], ARRAY[k, 1]::text[], v::text, w::varchar(1)[] FROM a1 ORDER BY k",
+                    "SELECT k, coalesce(v, w, '{none}'), CASE WHEN k < 9 THEN v ELSE w END FROM a1 ORDER BY k",
+                    "SELECT k, v::text::text[] = v, s::text[] FROM a1 WHERE s = 'zz' ORDER BY k",
+                    "SELECT s::text[] FROM a1", "SELECT k FROM a1 WHERE v = 'x'::text", "SELECT k FROM a1 WHERE v = 'x'",
+                    "SELECT k FROM a1 WHERE v = c", "SELECT k FROM a1 WHERE v = c::text[] ORDER BY k",
+                    "INSERT INTO a1 (k, c) VALUES (99, '{abcd}')", "SELECT ARRAY[]"]:
+            m.both(sql)
+        # The same arrays as keys: equality, ranges and orders read by them.
+        assert m.both("CREATE TABLE a2 (v text[], c varchar(3)[], k BIGINT, PRIMARY KEY (v, k))").error is None
+        assert m.both("CREATE INDEX a2_c ON a2 (c DESC, k)").error is None
+        for k in range(60):
+            c = None if k % 9 == 0 else "{" + ",".join(rng.choice(["a", "b", "ab", "NULL", '""']) for _ in range(k % 4)) + "}"
+            m.both("INSERT INTO a2 VALUES ($1, $2, $3)", [array(), c, k % 40])
+        m.both("CREATE INDEX a2_vc ON a2 (v, c)")
+        for _ in range(30):
+            a, b = array(2), array(2)
+            for sql, ps in [
+                ("SELECT v, k FROM a2 WHERE v = $1 ORDER BY k", [a]),
+                ("SELECT v, k FROM a2 WHERE v >= $1 AND v < $2 ORDER BY v DESC, k DESC", [a, b]),
+                ("SELECT c, k FROM a2 WHERE c = $1 ORDER BY k", [a]),
+                ("SELECT c, k FROM a2 WHERE c <= $1 ORDER BY c DESC, k", [a]),
+                ("SELECT min(v), max(v), min(c), max(c), count(*) FROM a2 WHERE v > $1", [a]),
+                ("UPDATE a2 SET v = v || $1::text[] WHERE v = $2", ["{b}", a]),
+                ("DELETE FROM a2 WHERE v = $1", [b]),
+            ]:
+                m.both(sql, ps)
+        for sql in ["SELECT v, c, k FROM a2 ORDER BY v, k", "SELECT c, k FROM a2 ORDER BY c DESC, k", "SELECT c, k FROM a2 ORDER BY c, k",
+                    "SELECT v, count(*) FROM a2 GROUP BY v ORDER BY v", "SELECT a1.k, a2.k FROM a1 JOIN a2 ON a1.w = a2.v ORDER BY 1, 2",
+                    "SELECT c, min(v), max(v) FROM a2 GROUP BY c ORDER BY c",
+                    "SELECT array_agg(s ORDER BY k), array_agg(DISTINCT s), array_agg(DISTINCT s ORDER BY s DESC) FROM a1",
+                    "SELECT array_agg(s ORDER BY v DESC, w NULLS FIRST, k) FROM a1",
+                    "SELECT s, array_agg(k::text ORDER BY v, k DESC) FROM a1 GROUP BY s ORDER BY s",
+                    "SELECT v, array_agg(DISTINCT s ORDER BY s NULLS FIRST), count(DISTINCT s) FROM a1 GROUP BY v ORDER BY v",
+                    "SELECT array_agg(s) FROM a1 WHERE k < 0"]:
+            assert m.both(sql).error is None, sql
+        assert o.run_pg(m.pg.conn, "DROP TABLE a1, a2").error is None
     finally:
         m.teardown()
 
@@ -2787,11 +2896,10 @@ def test_correlated_subqueries_agree_with_postgresql(dsn):
         m.teardown()
 
 
-def test_a_foreign_key_is_checked_when_created_and_not_enforced(dsn):
+def test_a_foreign_key_is_checked_when_created_and_enforced(dsn):
     """REFERENCES and FOREIGN KEY: created where PostgreSQL creates them,
-    refused with its SQLSTATE where it refuses them; then not enforced, a
-    row the parent does not hold written (frontend_design.md, *Known
-    differences*)."""
+    refused with its SQLSTATE where it refuses them, then enforced at the
+    end of each statement as PostgreSQL enforces them (foreign_keys_design.md)."""
     m = fixed(dsn)
     try:
         assert m.both("CREATE TABLE p (k INTEGER PRIMARY KEY, a INTEGER NOT NULL, b INTEGER NOT NULL, UNIQUE (a, b))").error is None
@@ -2799,6 +2907,7 @@ def test_a_foreign_key_is_checked_when_created_and_not_enforced(dsn):
         for sql in ("CREATE TABLE c (x BIGINT REFERENCES p (k))",
                     "CREATE TABLE c (x SMALLINT CONSTRAINT cx REFERENCES p ON DELETE NO ACTION ON UPDATE RESTRICT)",
                     "CREATE TABLE c (x INT, y INT, FOREIGN KEY (x, y) REFERENCES p (b, a) ON UPDATE NO ACTION)",
+                    "CREATE TABLE c (x INT REFERENCES p ON DELETE CASCADE)",
                     "CREATE TABLE c (id INT PRIMARY KEY, up INT REFERENCES c)"):
             assert m.both(sql).error is None
             assert m.both("DROP TABLE c").error is None
@@ -2810,9 +2919,17 @@ def test_a_foreign_key_is_checked_when_created_and_not_enforced(dsn):
                            ("CREATE TABLE c (x TEXT REFERENCES p)", "42804")):
             assert m.both(sql).error == state, sql
         assert m.both("CREATE TABLE c (x INT REFERENCES p)").error is None
-        assert m.layer("INSERT INTO c VALUES (9)").error is None  # no p row 9: not enforced
-        with pytest.raises(psycopg.errors.ForeignKeyViolation):  # 23503
-            m.pg.conn.execute("INSERT INTO c VALUES (9)")
+        assert m.both("INSERT INTO p VALUES (1, 1, 1), (2, 2, 2)").error is None
+        for sql, state in (("INSERT INTO c VALUES (9)", "23503"),
+                           ("INSERT INTO c VALUES (1), (NULL)", None),
+                           ("UPDATE c SET x = 9", "23503"),
+                           ("DELETE FROM p WHERE k = 1", "23503"),
+                           ("UPDATE p SET k = 3 WHERE k = 1", "23503"),
+                           ("UPDATE p SET k = 3 WHERE k = 2", None),
+                           ("DROP TABLE p", "2BP01"),
+                           ("DELETE FROM c", None),
+                           ("DELETE FROM p", None)):
+            assert m.both(sql).error == state, sql
         for t in ("c", "n", "p"):
             assert m.both(f"DROP TABLE {t}").error is None
     finally:
@@ -3246,6 +3363,48 @@ def test_order_by_places_nulls_as_postgresql(dsn):
         # Only t0_ix1 leads with c1; its part is DESC.
         m.select("t0", ["c1"], [("c1", ">", "a")], [("c1", False)])
         m.check()
+    finally:
+        m.teardown()
+
+
+def test_each_value_is_a_constant_or_a_parameter_in_every_clause(dsn):
+    """Each value of a statement written as a constant and as a $n, in every
+    combination, the $n numbered as written and in reverse: whichever clause
+    names a $n, it is that parameter, never one of the constants."""
+    statements = [
+        ("SELECT k, k + {} FROM t0 WHERE s <> {} AND k < {} ORDER BY s = {} DESC, (k + {}) % 2, k", (5, "c", 4, "b", 1)),
+        ("SELECT g, count(*) FROM t0 WHERE s <> {} GROUP BY g HAVING count(*) > {} ORDER BY g", ("a", 0)),
+        ("SELECT t0.k, t1.k FROM t0 LEFT JOIN t1 ON t0.k = t1.k AND t1.s <> {} WHERE t0.s <> {} "
+         "ORDER BY t1.s = {} DESC NULLS LAST, t0.k", ("z", "b", "c")),
+        ("SELECT t0.k, t1.k FROM t0 FULL JOIN t1 ON t0.k = t1.k WHERE coalesce(t0.s, 'n') <> {} "
+         "ORDER BY coalesce(t1.s, 'n') = {} DESC, t0.k", ("b", "d")),
+        ("SELECT k FROM t0 WHERE k IN (SELECT k FROM t1 WHERE s <> {} ORDER BY s = {} DESC, k LIMIT 1) AND s <> {} "
+         "ORDER BY s = {} DESC, k", ("a", "c", "b", "c")),
+        ("SELECT k FROM t0 WHERE s <> {} ORDER BY (SELECT k FROM t1 WHERE s = {}), s = {} DESC, k", ("a", "c", "c")),
+        ("(SELECT k FROM t0 WHERE s <> {} ORDER BY s = {} DESC, k LIMIT 1) UNION ALL "
+         "(SELECT k FROM t1 WHERE s <> {} ORDER BY s = {} DESC, k LIMIT 1) ORDER BY 1", ("c", "b", "z", "d")),
+        ("INSERT INTO t2 SELECT k, s FROM t0 WHERE s <> {} ORDER BY s = {} DESC, k LIMIT 1 RETURNING k, s", ("c", "b")),
+    ]
+    m = fixed(dsn)
+    try:
+        m.both("CREATE TABLE t0 (k INTEGER PRIMARY KEY, s TEXT, g INTEGER)")
+        m.both("CREATE TABLE t1 (k INTEGER PRIMARY KEY, s TEXT)")
+        m.both("CREATE TABLE t2 (k INTEGER, s TEXT)")
+        m.both("INSERT INTO t0 VALUES (1, 'a', 1), (2, 'b', 1), (3, 'c', 2)")
+        m.both("INSERT INTO t1 VALUES (1, 'a'), (3, 'c'), (4, 'd')")
+        for sql, values in statements:
+            for as_parameter in itertools.product((False, True), repeat=len(values)):
+                count = sum(as_parameter)
+                for reverse in (False, True) if count > 1 else (False,):
+                    params, texts = [], []
+                    for value, parameter in zip(values, as_parameter):
+                        if parameter:
+                            params.append(value)
+                            texts.append(f"${count + 1 - len(params) if reverse else len(params)}")
+                        else:
+                            texts.append(str(value) if isinstance(value, int) else f"'{value}'")
+                    out = m.both(sql.format(*texts), params[::-1] if reverse else params)
+                    assert out.error is None, f"{sql.format(*texts)}: {out.error} ({out.detail})"
     finally:
         m.teardown()
 

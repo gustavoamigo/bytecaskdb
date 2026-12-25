@@ -48,23 +48,26 @@ kind the transformer doesn't take is refused with its position.
   operator class `text_pattern_ops` or `varchar_pattern_ops`, which changes
   nothing; any other expression or operator class, and a collation, is
   refused (`catalog_design.md`, *Expression indexes*). `REFERENCES` on a column and `FOREIGN KEY … REFERENCES`
-  on the table, named or not, `ON DELETE` and `ON UPDATE` `NO ACTION` or
-  `RESTRICT`, are checked as PostgreSQL checks them when it creates them:
-  the referenced table and columns exist, and are its primary key (the
-  default) or a unique index's columns in any order, of types it compares
-  (an INTEGER references a DECIMAL or a REAL key, not the reverse), with
-  its SQLSTATE where they are not. Then nothing is kept: the constraint is
-  not enforced (*Known differences*). `CASCADE`, `SET NULL`, `SET DEFAULT`,
-  `MATCH FULL` and `PARTIAL`, `DEFERRABLE` and `NOT VALID` are refused.
+  on the table, named or not, `ON DELETE` `NO ACTION`, `RESTRICT` or
+  `CASCADE` and `ON UPDATE` `NO ACTION` or `RESTRICT`, are checked as
+  PostgreSQL checks them when it creates them: the referenced table and
+  columns exist, and are its primary key (the default) or a unique index's
+  columns in any order, of types it compares (an INTEGER references a
+  DECIMAL or a REAL key, not the reverse), with its SQLSTATE where they are
+  not. Of those, a pair of types whose encodings differ (an INTEGER to a
+  REAL key) is 0A000. Then the key is kept and enforced at the end of each
+  statement (`foreign_keys_design.md`). `ON UPDATE CASCADE`, `SET NULL`,
+  `SET DEFAULT`, `MATCH FULL` and `PARTIAL`, `DEFERRABLE` and `NOT VALID`
+  are refused.
   A column's `DEFAULT` is a constant, the clock, a session function, or a
   constant cast to a type, as `pg_dump` writes every string default
   (`''::character varying`, `NULL::character varying`, `'0'::bigint`,
-  `'{}'::jsonb`): the constant is read as the cast's type by its input
+  `'{}'::jsonb`, `'{}'::text[]`): the constant is read as the cast's type by its input
   function, so `''::bigint` is 22P02 at the DDL as in PostgreSQL, then
   assigned to the column, checked as a plain constant `DEFAULT` is (*Known
   differences*, a `DEFAULT` outside its column's type). The cast is taken
   where it keeps the value's class: a string type to a string type, an
-  integer type to an integer type, a type to itself, jsonb to jsonb. A
+  integer type to an integer type, a type to itself, jsonb to jsonb, an array to an array. A
   string cast for a column outside the strings is PostgreSQL's 42804; any
   other pair PostgreSQL assigns (`1::bigint` for a text column,
   `'1.5'::numeric(3,1)` for an integer one) is refused (0A000), not built
@@ -714,7 +717,7 @@ evaluated on each row a plan reads, never a key's bound.
   carries the value as that text. NULL over no rows.
 - `MIN` and `MAX` are of the column's type, but as below for strings,
   and NULL over no rows. They
-  take a numeric, temporal or string value.
+  take a numeric, temporal or string value, or an array.
   - Of `TEXT`, `VARCHAR` and `NAME` they are `text`, PostgreSQL's
     `max(text)`; of a `CHAR(n)` column `character` of no length, printed
     padded to `n` (*MIN and MAX of text*, #904). Values compare bytewise,
@@ -725,6 +728,10 @@ evaluated on each row a plan reads, never a key's bound.
   - `SUM`, `AVG`, `MIN` and `MAX` of a `REAL` column are refused (42601):
     PostgreSQL's `SUM` and `MIN` of one are `real`, summed in single
     precision.
+
+- `ARRAY_AGG` of a text or varchar value is a `text[]` or `varchar[]` of
+  the group's values, NULLs too, and NULL over no rows. It alone takes an
+  `ORDER BY` inside its call (`arrays_design.md`, *Semantics matched*).
 
 **`SELECT DISTINCT`** is a `GROUP BY` of the selected items, columns or
 expressions (*SELECT DISTINCT and aggregates of DISTINCT values of an
@@ -1438,6 +1445,9 @@ plan never holds one: each becomes a parameter the API binds after the
 statement's own (`bound::Bound::fixed`), which no client is told of or
 sends. A plan is compiled for its text, so the values are the text's; a
 recompile after a DDL folds them again, to the types they meet then.
+The statement's own are every `$n` it is written with, in any clause of any
+of its queries (`ast::each_operand`): a `$n` the count missed would read a
+constant's value, so a use of one past it is an internal error.
 
 **Typed as PostgreSQL types them.**
 - An integer literal is `integer`, or `bigint` past it. A number with a
@@ -2300,7 +2310,7 @@ row is one PR; P1a alone unblocks jsonb stage 3's `->>` in a `WHERE`.
   layer has no expression indexes. Results agree.
 - `random()` in a filter, `abs($1)` of an untyped parameter, a float in an
   expression, `expr IN (SELECT …)`, `GREATEST`, `LEAST`, `IS DISTINCT
-  FROM`, `= ANY(array)`: refused (above).
+  FROM`: refused (above).
 
 #### Owner's decisions on stage P
 
@@ -2653,7 +2663,7 @@ internal error (XX000). Found while building it:
 | of a `CHAR(n)` to other than text, `varchar` or `name` | 0A000 | PG's I/O cast reads the padded text, which the layer does not hold (as built) |
 | of a value to `VARCHAR(n)` or `CHAR(n)` | 42601, as a constant's is today | PG truncates and pads; open question 3 |
 | of a REAL or DOUBLE PRECISION to text | 42601, as a constant's is today (`cast_typed`, :1460) | the layer's float text is not `float8out`'s; open question 4 |
-| to `text[]`, `varchar[]` or any array | as today (*ARRAY[ARRAY[…]] and casts to text[]*) | not a type the layer has |
+| to an array of other than `text` or `varchar(n)` | 0A000 | not a type the layer has (`arrays_design.md`) |
 | of a value to a domain | as today | no such type |
 | of a text value computed per row to an enum | 0A000 | an enum's labels are the binder's; a literal or a `$n` cast to one is read as it (`types_design.md`, *Enums*) |
 
@@ -2744,8 +2754,11 @@ keys stay columns, so nothing below the binder changed.
 - An unaliased item's output name is PG 17's FigureColname
   (`Binder::figure_colname`): `SELECT count(*) … GROUP BY count` is 42803,
   `SELECT upper(b) … GROUP BY upper` 42601 until G1, as PG names them; a
-  scalar subquery item is named by its column. `ORDER BY` still matches
-  only an `AS` name or an unaliased column (unchanged here).
+  scalar subquery item is named by its column. `ORDER BY` matches an `AS`
+  name or the name of an unaliased column, cast or subscripted too
+  (`SELECT s::int … ORDER BY s` orders by the integer, `SELECT a[2] … ORDER
+  BY a` by the element, as PG); a function's or an aggregate's name is not
+  matched (42703, #917).
 - Two items of a name, an unqualified column and a qualified one, are one
   item only where PG 17's two references are one column
   (`unqualified_is`, `sql/parser.cppm`): a `USING` column is the merged
@@ -3219,9 +3232,9 @@ As built (M1):
 
 #### ARRAY[ARRAY[…]] and casts to text[]
 
-A `text[]` is a jsonb path only, never a value, column or result (owner's
-decision Q2, `jsonb_design.md`, *Path arguments*). A general array type is
-#889's tier-4 item and stays out of #904. PG 17, each run:
+One dimension is built, as a value of its own (`arrays_design.md`):
+`ARRAY[…]`, casts to `text[]` and `varchar(n)[]`, and any array where a
+jsonb path goes. What is below on more dimensions is not. PG 17, each run:
 
 - `j #> '{{a},{b}}'`, `j #> ARRAY[ARRAY['a'],ARRAY['b']]` and `j #>
   ARRAY[['a'],['b']]` read the 2-D path flat: `1`.
@@ -3786,7 +3799,9 @@ fail on them.
   same type in both uses runs.
 - **`VARCHAR` without a length is `TEXT`, and described as `text` (OID
   25).** PostgreSQL describes it as `varchar` (OID 1043). The values and
-  their comparisons are the same; only the type a client is told differs:
+  their comparisons are the same, but for an `ARRAY[…]` of such a column,
+  which is a `text[]` and does not compare with a `varchar[]`
+  (`arrays_design.md`, *Semantics matched*); the type a client is told differs:
   a column declared `VARCHAR`, a constant cast to it (`'a'::varchar`), and
   a parameter cast to it (`SELECT $1::varchar`, the parameter and the
   column both 25). A `VARCHAR(n)` is described as PostgreSQL describes it.
@@ -3864,12 +3879,13 @@ fail on them.
   it, and the constraint with it. PostgreSQL refuses (2BP01: the constraint
   requires the index) and drops it only with its table or `ALTER TABLE …
   DROP CONSTRAINT`.
-- **A FOREIGN KEY is not enforced.** It is checked when its table is
-  created, then dropped: a row whose key no parent row holds is written,
-  a parent row with children can be deleted or have its key changed, and
-  the parent table or the index it references can be dropped. PostgreSQL
-  refuses each (23503, 2BP01). The owner postponed enforcement, as several
-  databases have shipped without it; its design is in #657.
+- **A foreign key race is 40001.** Commit-time guards decide a child
+  insert racing its parent's delete, where PostgreSQL makes the second
+  writer wait on a row lock. A key with no child index guards the whole
+  child table, so a parent delete also conflicts with any concurrent write
+  to it. A key between types PostgreSQL compares but whose encodings
+  differ is 0A000, and `DROP SCHEMA … CASCADE` that would drop a key of a
+  table outside the schema is 0A000 (`foreign_keys_design.md`).
 - **Strings compare bytewise, as `COLLATE "C"`**, constants as columns
   do, and `MIN` and `MAX` of text order so: `'B' < 'a'` is true. PostgreSQL orders them by the database's
   collation, under which `'a' < 'B'` may be true instead. The layer has one
@@ -3939,10 +3955,11 @@ implemented (`functional_testing_design.md`).
 - **Arrays are partial.** A column of `text[]` or `varchar(n)[]` is
   written and returned as PostgreSQL's array text (`types_design.md`,
   *Arrays*). Refused (0A000): arrays of other types or of more than one
-  dimension, dimension decoration, comparing, ordering, grouping,
-  aggregating, casting or keying one, a parameter of one in binary format;
-  `ARRAY[…]` but as a jsonb path, `= ANY (array)`, `unnest` and the other
-  array functions are not built.
+  dimension, dimension decoration, slices, and `unnest` of an array read from a column, of several arrays, in
+  a view or in a procedure. `ARRAY_AGG` of other than a text value, its
+  `FILTER`, `STRING_AGG`, an `ORDER BY` inside another aggregate and the
+  functions of an array's bounds are not built (`arrays_design.md`,
+  *Semantics matched*).
 - **`TIME WITH TIME ZONE` is partial.** The type, its order, keys,
   `CURRENT_TIME` and the casts of constants are built (`types_design.md`,
   *TIME WITH TIME ZONE*). Refused: a precision under 6
@@ -3983,8 +4000,9 @@ implemented (`functional_testing_design.md`).
   and `RESET` are read by PostgreSQL's grammar (`ast::parse_variable`, a
   syntax error PostgreSQL's 42601), and the server keeps
   `transaction_isolation`, `transaction_read_only`,
-  `transaction_deferrable`, their three `default_transaction_…` defaults
-  and `client_encoding` (`server_design.md`, *Run-time parameters*). Any
+  `transaction_deferrable`, their three `default_transaction_…` defaults,
+  `session_replication_role` and `client_encoding` (`server_design.md`,
+  *Run-time parameters*). Any
   other parameter (`search_path`, #871, `TIME ZONE`, …), `SHOW ALL` and
   `SET … FROM CURRENT` are refused (0A000); PostgreSQL sets them.
 - **Transactional DDL never waits.** A `Transaction`, and over the wire

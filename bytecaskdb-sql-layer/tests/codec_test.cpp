@@ -23,6 +23,7 @@
 #include <random>
 #include <span>
 #include <stdexcept>
+#include <string>
 #include <string_view>
 #include <vector>
 
@@ -36,6 +37,7 @@ using OptI64 = std::optional<std::int64_t>;
 using OptF64 = std::optional<double>;
 using OptBool = std::optional<bool>;
 using OptBytes = std::optional<Bytes>;
+using Elements = std::vector<std::optional<std::string>>;  // an array's
 
 constexpr auto kNaN = std::numeric_limits<double>::quiet_NaN();
 constexpr auto kInf = std::numeric_limits<double>::infinity();
@@ -94,6 +96,35 @@ auto bytes_order(const Bytes& a, const Bytes& b) -> std::strong_ordering {
       [](std::byte x, std::byte y) { return std::to_integer<int>(x) <=> std::to_integer<int>(y); });
 }
 
+// PostgreSQL's array order: element by element, a NULL one last, a prefix first.
+auto array_order(const Elements& a, const Elements& b) -> std::strong_ordering {
+  for (std::size_t i = 0; i < std::min(a.size(), b.size()); ++i) {
+    if (!a[i] || !b[i]) {
+      if (a[i].has_value() != b[i].has_value()) return b[i].has_value() <=> a[i].has_value();
+      continue;
+    }
+    const auto o = a[i]->compare(*b[i]) <=> 0;  // by char_traits<char>, bytes unsigned
+    if (std::is_neq(o)) return o;
+  }
+  return a.size() <=> b.size();
+}
+
+// An array as array_out text with every element quoted.
+auto quoted_array(const Elements& elements) -> std::string {
+  std::string out = "{";
+  for (const auto& e : elements) {
+    if (out.size() > 1) out += ',';
+    if (!e) {
+      out += "NULL";
+      continue;
+    }
+    out += '"';
+    for (auto c : *e) out += (c == '"' || c == '\\' ? "\\" : "") + std::string{c};
+    out += '"';
+  }
+  return out + "}";
+}
+
 // Nulls first, then by value: the order an ASC part must reproduce.
 template <typename T>
 auto typed_order(const std::optional<T>& a, const std::optional<T>& b) -> std::strong_ordering {
@@ -102,6 +133,8 @@ auto typed_order(const std::optional<T>& a, const std::optional<T>& b) -> std::s
     return bytes_order(*a, *b);
   } else if constexpr (std::is_same_v<T, double>) {
     return f64_order(*a, *b);
+  } else if constexpr (std::is_same_v<T, Elements>) {
+    return array_order(*a, *b);
   } else {
     return *a <=> *b;
   }
@@ -130,6 +163,8 @@ void put(Bytes& out, const std::optional<T>& v, KeyPart part) {
     key_put_f64(out, *v, part);
   } else if constexpr (std::is_same_v<T, bool>) {
     key_put_bool(out, *v, part);
+  } else if constexpr (std::is_same_v<T, Elements>) {
+    CHECK(key_put_text_array(out, quoted_array(*v), part));
   } else {
     key_put_bytes(out, *v, part);
   }
@@ -143,6 +178,8 @@ auto read(KeyReader& r, KeyPart part) -> std::optional<T> {
     return r.read_f64(part);
   } else if constexpr (std::is_same_v<T, bool>) {
     return r.read_bool(part);
+  } else if constexpr (std::is_same_v<T, Elements>) {
+    return r.read_text_array(part);
   } else {
     return r.read_bytes(part);
   }
@@ -272,6 +309,37 @@ TEST_CASE("key codec: bytes parts order by value, a prefix first", "[sql][codec]
   CHECK(memcmp_order(a, a0) == std::strong_ordering::less);
 }
 
+TEST_CASE("key codec: array parts order by element, a NULL last, and round-trip", "[sql][codec][array]") {
+  check_single_part<Elements>(PhysType::TextArray, [](std::mt19937_64& rng) {
+    static constexpr std::array<std::string_view, 9> kElements{"", "a", "ab", "b", "\x01", "\x10", "0", "\xff", "q\"\\,"};
+    Elements out(rng() % 4);
+    for (auto& e : out) {
+      if (rng() % 4 != 0) e = kElements[rng() % kElements.size()];
+    }
+    return out;
+  }, 46);
+  // The end sorts below an element's tag whatever part follows it.
+  Bytes a, ab;
+  CHECK(key_put_text_array(a, "{a}", {PhysType::TextArray}));
+  CHECK(key_put_i64(a, -1, {PhysType::I64}));
+  CHECK(key_put_text_array(ab, "{a,\"\"}", {PhysType::TextArray}));
+  CHECK(key_put_i64(ab, std::numeric_limits<std::int64_t>::min(), {PhysType::I64}));
+  CHECK(memcmp_order(a, ab) == std::strong_ordering::less);
+  // Elements are counted by their tags, not by bytes of theirs that are alike.
+  for (const KeyPart part : {KeyPart{PhysType::TextArray}, KeyPart{PhysType::TextArray, true, true}}) {
+    for (const auto& [text, n] : {std::pair{"{}", 0u}, {"{0000}", 1u}, {"{\" 0\",NULL,\"\",\x10}", 4u}}) {
+      INFO(text);
+      Bytes key;
+      CHECK(key_put_text_array(key, text, part));
+      CHECK(KeyReader{key}.count_text_array(part) == n);
+    }
+  }
+  // Text that is no array's writes nothing.
+  Bytes none{std::byte{7}};
+  CHECK_FALSE(key_put_text_array(none, "{a", {PhysType::TextArray, true, true}));
+  CHECK(none == Bytes{std::byte{7}});
+}
+
 TEST_CASE("key codec: composite keys order part by part, nulls first (last under DESC)", "[sql][codec]") {
   std::mt19937_64 rng{7};
   for (int i = 0; i < 5000; ++i) {
@@ -329,7 +397,8 @@ TEST_CASE("key codec: malformed keys are reported, not over-read", "[sql][codec]
                     KeyPart{PhysType::I64, false, false, 4}, KeyPart{PhysType::F64, true, true},
                     KeyPart{PhysType::F64, true, false, 4},
                     KeyPart{PhysType::Bool, true, false}, KeyPart{PhysType::Bytes, true, true},
-                    KeyPart{PhysType::Bytes, false, false}}) {
+                    KeyPart{PhysType::Bytes, false, false}, KeyPart{PhysType::TextArray, true, true},
+                    KeyPart{PhysType::TextArray, false, false}}) {
     Bytes k;
     switch (part.type) {
       case PhysType::I64: CHECK(key_put_i64(k, -5, part)); break;
@@ -338,6 +407,7 @@ TEST_CASE("key codec: malformed keys are reported, not over-read", "[sql][codec]
       case PhysType::Bytes: key_put_bytes(k, Bytes{std::byte{1}, std::byte{0}, std::byte{2}}, part); break;
       case PhysType::Num: FAIL("no key part is a NUMERIC"); break;
       case PhysType::Jsonb: FAIL("no key part is a jsonb"); break;
+      case PhysType::TextArray: CHECK(key_put_text_array(k, "{a,NULL,\"\"}", part)); break;
     }
     for (std::size_t n = 0; n < k.size(); ++n) {
       KeyReader r{BytesView{k}.first(n)};
@@ -882,6 +952,7 @@ TEST_CASE("row format: fixed columns take their declared widths and hold their t
         case PhysType::Bytes:
         case PhysType::Num:
         case PhysType::Jsonb: break;
+        case PhysType::TextArray: break;
       }
     }
     Bytes row;

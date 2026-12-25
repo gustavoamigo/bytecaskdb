@@ -20,6 +20,7 @@ module;
 #include <functional>
 #include <memory>
 #include <optional>
+#include <span>
 #include <stdexcept>
 #include <string>
 #include <utility>
@@ -265,6 +266,9 @@ struct Filter {
     case Expr::Kind::Extract:
     case Expr::Kind::Cast:
     case Expr::Kind::Jsonb:
+    case Expr::Kind::Array:
+    case Expr::Kind::ArrayAny:
+    case Expr::Kind::ArrayFn:
     case Expr::Kind::GroupKey:
     case Expr::Kind::Mod:
     case Expr::Kind::Neg:
@@ -307,6 +311,9 @@ struct Filter {
     case Expr::Kind::Extract:
     case Expr::Kind::Cast:
     case Expr::Kind::Jsonb:
+    case Expr::Kind::Array:
+    case Expr::Kind::ArrayAny:
+    case Expr::Kind::ArrayFn:
     case Expr::Kind::GroupKey:
     case Expr::Kind::Mod:
     case Expr::Kind::Neg:
@@ -455,12 +462,22 @@ struct GroupAggregate {
 // two arguments written alike (equal Exprs) are one.
 struct GroupLayout {
   std::uint32_t slots{1};
+  std::uint32_t beside{0};     // the aggregates held_beside
+  std::uint32_t collected{0};  // the array_aggs of them
   std::vector<std::optional<std::uint32_t>> key_slot;  // per column: its slot, or nullopt for one read from a held row
   std::vector<std::uint32_t> agg_slot;                 // per aggregate
   std::vector<std::uint32_t> held;                     // the tables whose first row each group holds
   std::vector<Expr> distinct;                          // each DISTINCT aggregate's argument, once
   std::vector<std::uint32_t> expr_slot;                // per expression key
 };
+
+// Whether the aggregate's value is held beside its slot, in a stream in its
+// holder: a MIN or MAX of text or of an array, or an array_agg.
+[[nodiscard]] auto held_beside(const Expr& a) -> bool {
+  if (a.fn == Expr::Fn::ArrayAgg) return true;
+  return (a.fn == Expr::Fn::Min || a.fn == Expr::Fn::Max) &&
+         (a.args[0].phys() == PhysType::Bytes || a.args[0].phys() == PhysType::TextArray);
+}
 
 [[nodiscard]] auto group_layout(const std::vector<ColumnRef>& columns, const std::vector<Expr>& aggs,
                                 const std::vector<Expr>& exprs = {}) -> GroupLayout {
@@ -482,8 +499,10 @@ struct GroupLayout {
       continue;
     }
     l.agg_slot.push_back(l.slots);
+    l.beside += held_beside(a) ? 1 : 0;
+    l.collected += a.fn == Expr::Fn::ArrayAgg ? 1 : 0;
     l.slots += a.fn == Expr::Fn::Avg ? 2 : 1;
-    if (a.distinct && std::ranges::find(l.distinct, a.args[0]) == l.distinct.end()) l.distinct.push_back(a.args[0]);
+    if (logical::keyed_distinct(a) && std::ranges::find(l.distinct, a.args[0]) == l.distinct.end()) l.distinct.push_back(a.args[0]);
   }
   return l;
 }
@@ -621,6 +640,9 @@ template <typename T>
     case Expr::Kind::Extract:
     case Expr::Kind::Cast:
     case Expr::Kind::Jsonb:
+    case Expr::Kind::Array:
+    case Expr::Kind::ArrayAny:
+    case Expr::Kind::ArrayFn:
     case Expr::Kind::Mod:
     case Expr::Kind::Neg:
     case Expr::Kind::Abs:
@@ -686,6 +708,7 @@ struct Sub {
   SqlType type{};
   std::uint32_t param{0};
   std::vector<logical::Subquery::Arg> args;
+  bool elements{false};  // folded: each row's text[]'s elements
 };
 
 struct Plan {
@@ -819,7 +842,11 @@ private:
     for (const auto& s : p_.subs) {
       if (!s.plan || !s.plan->subs.empty()) broken("a subquery with no plan, or one of its own");
       auto n = logical::Subquery::params(s.kind);
-      if (std::uint64_t{s.param} + n > p_.param_types.size()) broken("a subquery's parameters past the statement's");
+      if (s.kind == logical::Subquery::Kind::Unnest) {
+        if (!Table::unnest(s.param) || phys_type(s.type) != PhysType::TextArray || !s.args.empty()) {
+          broken("an unnest of other than a row-independent array, or of no unnest relation");
+        }
+      } else if (std::uint64_t{s.param} + n > p_.param_types.size()) broken("a subquery's parameters past the statement's");
       // An argument is a parameter of its own, of its column's type: a
       // conjunct's run sets it from the row in hand.
       for (const auto& a : s.args) {
@@ -906,19 +933,46 @@ private:
   // keyed by its row's part, an expression by its evaluated value; neither
   // may be of a type no sort key holds.
   void argument(const Expr& a) const {
+    if (a.fn == Expr::Fn::ArrayAgg) {
+      collected(a);
+      return;
+    }
     if (a.args.size() > 1) broken("an aggregate call of more than one argument");
+    if (!a.order.empty()) broken("an ORDER BY in other than an array_agg");
     if (a.args.empty()) return;
     if (a.distinct && !sortable(a.args[0].phys())) broken("an aggregate of DISTINCT values no sort key holds");
     if (a.distinct && a.args[0].kind != Expr::Kind::Column && a.args[0].type.kind == SqlKind::Char) {
       broken("an aggregate of DISTINCT values of a CHAR expression");
     }
-    // MIN and MAX fold an int64_t, a double or bytes (bc_agg_min_bytes).
+    // MIN and MAX fold an int64_t, a double, bytes (bc_agg_min_bytes) or an array.
     const auto t = a.args[0].phys();
-    if ((a.fn == Expr::Fn::Min || a.fn == Expr::Fn::Max) && t != PhysType::I64 && t != PhysType::F64 && t != PhysType::Bytes) {
-      broken("MIN or MAX of other than an integer, a double or bytes");
+    if ((a.fn == Expr::Fn::Min || a.fn == Expr::Fn::Max) && t != PhysType::I64 && t != PhysType::F64 && t != PhysType::Bytes &&
+        t != PhysType::TextArray) {
+      broken("MIN or MAX of other than an integer, a double, bytes or an array");
     }
     value(a.args[0]);
     params(a.args[0]);
+  }
+
+  // An array_agg's value, a text, and its ORDER BY keys, each of a type a sort
+  // key holds. Its DISTINCT values are told apart by those keys, so each is
+  // the value.
+  void collected(const Expr& a) const {
+    if (a.args.empty() || a.order.size() != a.args.size() - 1) broken("an array_agg without a value, or a key without its order");
+    if (a.phys() != PhysType::TextArray || a.args[0].phys() != PhysType::Bytes) broken("an array_agg of other than text");
+    const auto keys = std::span{a.args}.subspan(1);
+    if (a.distinct && (keys.empty() || !std::ranges::all_of(keys, [&](const Expr& k) { return k == a.args[0]; }))) {
+      broken("an array_agg of DISTINCT values ordered by other than its value");
+    }
+    for (const auto& k : keys) {
+      if (!sortable(k.phys()) || (k.kind != Expr::Kind::Column && k.type.kind == SqlKind::Char)) {
+        broken("an array_agg ordered by a value no sort key holds");
+      }
+    }
+    for (const auto& x : a.args) {
+      value(x);
+      params(x);
+    }
   }
 
   // An UPDATE's SET list, or ON CONFLICT DO UPDATE's: each column of
@@ -1021,6 +1075,20 @@ private:
         break;
       }
       case Expr::Kind::Jsonb: jsonb_value(e); break;
+      case Expr::Kind::ArrayFn: array_function(e); break;
+      case Expr::Kind::ArrayAny:
+        operands(2, 2);
+        if (e.type.kind != SqlKind::Boolean || e.args[0].phys() != PhysType::Bytes || e.args[1].phys() != PhysType::TextArray) {
+          broken("an ANY of other than a text and an array of them");
+        }
+        break;
+      case Expr::Kind::Array:
+        operands(1, e.args.size());
+        if (e.phys() != PhysType::TextArray) broken("an ARRAY of other than an array type");
+        for (const auto& a : e.args) {
+          if (a.phys() != PhysType::Bytes) broken("an ARRAY element that is not text");
+        }
+        break;
       case Expr::Kind::And:
       case Expr::Kind::Or: operands(2, e.args.size()); break;
       case Expr::Kind::Coalesce: operands(2, e.args.size()); break;
@@ -1176,6 +1244,30 @@ private:
     if (!ok || e.phys() != result) broken("a jsonb accessor or function of operands codegen does not print");
   }
 
+  // An array function's result and operands, each of the type its call takes.
+  void array_function(const Expr& e) const {
+    using A = Expr::Array;
+    using P = PhysType;
+    auto takes = [&](PhysType result, std::initializer_list<PhysType> operands) {
+      return e.phys() == result && std::ranges::equal(e.args, operands, {}, &Expr::phys);
+    };
+    auto ok = false;
+    switch (e.array) {
+      case A::Contains:
+      case A::Overlaps: ok = takes(P::Bool, {P::TextArray, P::TextArray}); break;
+      case A::Concat: ok = takes(P::TextArray, {P::TextArray, P::TextArray}); break;
+      case A::Element: ok = takes(P::Bytes, {P::TextArray, P::I64}); break;
+      case A::Length: ok = takes(P::I64, {P::TextArray, P::I64}); break;
+      case A::Cardinality: ok = takes(P::I64, {P::TextArray}); break;
+      case A::Position: ok = takes(P::I64, {P::TextArray, P::Bytes}); break;
+      case A::Remove: ok = takes(P::TextArray, {P::TextArray, P::Bytes}); break;
+      case A::Replace: ok = takes(P::TextArray, {P::TextArray, P::Bytes, P::Bytes}); break;
+      case A::Join: ok = takes(P::Bytes, {P::TextArray, P::Bytes, P::Bytes}); break;
+      case A::Split: ok = takes(P::TextArray, {P::Bytes, P::Bytes, P::Bytes}); break;
+    }
+    if (!ok) broken("an array function of operands codegen does not print");
+  }
+
   // IN of a subquery: of a column of its subquery's set's type.
   void in_set(const Expr& e) const {
     auto i = static_cast<std::size_t>(e.constant);
@@ -1281,6 +1373,9 @@ private:
       case Expr::Kind::Extract:
       case Expr::Kind::Cast:
       case Expr::Kind::Jsonb:
+      case Expr::Kind::Array:
+      case Expr::Kind::ArrayAny:
+      case Expr::Kind::ArrayFn:
       case Expr::Kind::GroupKey:
       case Expr::Kind::Mod:
       case Expr::Kind::Neg:
@@ -1923,7 +2018,7 @@ private:
               if ((a.fn != Expr::Fn::Count || a.distinct) && a.args.empty()) broken("an aggregate call with no argument");
               argument(a);
               std::vector<ColumnRef> cols;
-              if (!a.args.empty()) logical::columns_of(a.args[0], cols);
+              logical::columns_of(a, cols);
               for (const auto& c : cols) {
                 if (!of_input(c)) broken("an aggregate's argument outside its input's tables");
                 held_above(*op.input, c);
