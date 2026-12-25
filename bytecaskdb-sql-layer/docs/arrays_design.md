@@ -201,7 +201,7 @@ index holding an array. *Decisions for the owner*, Q2.
   a plan's first loop, not NULL-extended, and not sorted or grouped by text
   (#833, #834).
 - **`SELECT unnest(arr), …` without `FROM`** is rewritten by the parser to
-  `SELECT u, … FROM unnest(arr) u`, `u` a name no statement can write. The
+  `SELECT u, … FROM unnest(arr) u`, `u` a name no statement can write (it holds a NUL byte). The
   call may be cast. Two calls (PostgreSQL pads the shorter with NULLs), a
   call inside another expression, beside an aggregate or in a query with a
   `FROM` are 0A000.

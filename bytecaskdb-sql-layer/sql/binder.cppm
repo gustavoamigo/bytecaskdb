@@ -6708,6 +6708,7 @@ public:
     copy->name = item.table.name;
     const auto names = item.unnest_columns();
     for (std::size_t i = 0; i < names.size(); ++i) copy->columns[i].name = names[i];
+    refuse_repeated_names(*copy, item, pos);
     instances_.push_back(std::move(copy));
     return instances_.back().get();
   }
@@ -6771,8 +6772,14 @@ public:
       if (c.hidden || next == item.column_aliases.end()) continue;
       c.name = *next++;
     }
-    if (std::ranges::any_of(copy.columns, [&](const Column& c) {
-          return !c.hidden && std::ranges::count_if(copy.columns, [&](const Column& d) { return !d.hidden && d.name == c.name; }) > 1;
+    refuse_repeated_names(copy, item, pos);
+  }
+
+  // Two columns of a FROM item under one name, which PostgreSQL takes as
+  // long as nothing names them: a column is found here by its name.
+  static void refuse_repeated_names(const Table& t, const ast::FromItem& item, std::int32_t pos) {
+    if (std::ranges::any_of(t.columns, [&](const Column& c) {
+          return !c.hidden && std::ranges::count_if(t.columns, [&](const Column& d) { return !d.hidden && d.name == c.name; }) > 1;
         })) {
       throw SqlError{"column name specified more than once in the alias of \"" + item.name() + "\"", pos, kDuplicateColumn};
     }

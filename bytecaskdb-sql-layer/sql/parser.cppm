@@ -2161,7 +2161,8 @@ void unnest_in_select_list(Select& sel) {
   Expr element{Expr::Kind::Column, "", 0, nullptr, nullptr, call->pos};
   element.alias = call->alias;
   auto from = unnest_item(std::move(*call));
-  from.table.name = "unnest()";
+  using namespace std::string_literals;
+  from.table.name = "unnest\0"s;  // no identifier holds a NUL byte
   from.written = "unnest";
   element.column = from.table.name;
   *call = std::move(element);
