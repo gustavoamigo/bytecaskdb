@@ -235,14 +235,19 @@ struct Setting {
 // default_transaction_isolation, default_transaction_read_only and
 // default_transaction_deferrable: what a block or an autocommit statement
 // starts with when its BEGIN names no mode.
+// session_replication_role, kept here for its transactional SET LOCAL: origin,
+// replica or local, the strings themselves. Replica turns foreign keys off
+// (ExecutionOptions::check_foreign_keys).
 struct TransactionDefaults {
   Setting<IsolationLevel> isolation{IsolationLevel::ReadCommitted, {}};
   Setting<bool> read_only{false, {}};
   Setting<bool> deferrable{false, {}};
+  Setting<std::string_view> replication_role{"origin", {}};
   void end_block() {
     isolation.local.reset();
     read_only.local.reset();
     deferrable.local.reset();
+    replication_role.local.reset();
   }
 };
 
@@ -648,6 +653,7 @@ constexpr std::string_view kTransactionDeferrable = "transaction_deferrable";
 constexpr std::string_view kDefaultIsolation = "default_transaction_isolation";
 constexpr std::string_view kDefaultReadOnly = "default_transaction_read_only";
 constexpr std::string_view kDefaultDeferrable = "default_transaction_deferrable";
+constexpr std::string_view kReplicationRole = "session_replication_role";
 
 // A parameter's name as PostgreSQL's lookup matches it: any case, so that a
 // quoted "Transaction_Isolation" is transaction_isolation. An error names the
@@ -660,7 +666,7 @@ auto session_variable(const ast::VariableStatement& v) -> bool {
   if (v.kind == Kind::Other) return false;
   const auto key = parameter_key(v.name);
   for (auto name : {kTransactionIsolation, kTransactionReadOnly, kTransactionDeferrable, kDefaultIsolation,
-                    kDefaultReadOnly, kDefaultDeferrable}) {
+                    kDefaultReadOnly, kDefaultDeferrable, kReplicationRole}) {
     if (key == name) return true;
   }
   return v.kind == Kind::Show && (key == "client_encoding" || fixed_setting(key) != nullptr);
@@ -683,6 +689,19 @@ auto isolation_value(const std::string& name, const std::string& value) -> Isola
   }
   throw SessionError("invalid value for parameter \"" + name + "\": \"" + value + "\"", "22023",
                      "Available values: serializable, repeatable read, read committed, read uncommitted.");
+}
+
+// session_replication_role's value, matched as PostgreSQL's enum parameter
+// matches it: any case, nothing else. Every session is a superuser, so any
+// may set it (TransactionOptions::user).
+auto replication_role_value(const std::string& name, const std::string& value) -> std::string_view {
+  std::string lower;
+  for (auto c : value) lower.push_back(static_cast<char>(std::tolower(static_cast<unsigned char>(c))));
+  for (std::string_view role : {"origin", "replica", "local"}) {
+    if (lower == role) return role;
+  }
+  throw SessionError("invalid value for parameter \"" + name + "\": \"" + value + "\"", "22023",
+                     "Available values: origin, replica, local.");
 }
 
 // A Boolean, as PostgreSQL's parse_bool reads it: a prefix of true, false,
@@ -1218,8 +1237,11 @@ private:
   // block is its own transaction.
   auto run_options() -> ExecutionOptions {
     auto now = std::chrono::steady_clock::now();
-    ExecutionOptions opts{
-        .deadline = {}, .cancel = &cancel_, .user = user_, .isolation = api_isolation(defaults_.isolation.value())};
+    ExecutionOptions opts{.deadline = {},
+                          .cancel = &cancel_,
+                          .user = user_,
+                          .isolation = api_isolation(defaults_.isolation.value()),
+                          .check_foreign_keys = defaults_.replication_role.value() != "replica"};
     txn_deadline_ = {};
     if (cfg_.statement_timeout.count() > 0) opts.deadline = now + cfg_.statement_timeout;
     if (cfg_.transaction_timeout.count() > 0) {
@@ -1771,6 +1793,7 @@ private:
       defaults_.isolation.set(IsolationLevel::ReadCommitted);
       defaults_.read_only.set(false);
       defaults_.deferrable.set(false);
+      defaults_.replication_role.set("origin");
       return "RESET";
     }
     const auto tag = v.kind == Kind::Reset ? "RESET" : "SET";
@@ -1807,6 +1830,8 @@ private:
       apply(defaults_.isolation, given ? isolation_value(v.name, one_value(v)) : IsolationLevel::ReadCommitted);
     } else if (key == kDefaultReadOnly) {
       apply(defaults_.read_only, given && bool_value(v.name, one_value(v)));
+    } else if (key == kReplicationRole) {
+      apply(defaults_.replication_role, given ? replication_role_value(v.name, one_value(v)) : std::string_view{"origin"});
     } else {
       apply(defaults_.deferrable, given && bool_value(v.name, one_value(v)));
     }
@@ -1834,6 +1859,8 @@ private:
       value = on_off(defaults_.read_only.value());
     } else if (key == kDefaultDeferrable) {
       value = on_off(defaults_.deferrable.value());
+    } else if (key == kReplicationRole) {
+      value = std::string{defaults_.replication_role.value()};
     } else if (key == "client_encoding") {
       value = encoding_;
     } else {

@@ -269,8 +269,6 @@
 
 - name: a FOREIGN KEY constraint
   features: [E141-04]
-  # a FOREIGN KEY is accepted, not enforced
-  unimplemented: true
   setup:
     - CREATE TABLE r (id INTEGER PRIMARY KEY)
     - CREATE TABLE f (id INTEGER PRIMARY KEY, r INTEGER REFERENCES r (id))
