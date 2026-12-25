@@ -1,0 +1,17 @@
+A conflict with a delete waits for the entry it rests on, the latest of the
+head, and not for the flush that publishes the delete: up to two flushes.
+Guarded-by: "pipeline: a conflict with a delete waits for that delete's flush and not for the next one"
+
+diff --git a/bytecaskdb/db_commit.cpp b/bytecaskdb/db_commit.cpp
+index 9740e0b..0255eaa 100644
+--- a/bytecaskdb/db_commit.cpp
++++ b/bytecaskdb/db_commit.cpp
+@@ -786,7 +786,7 @@ void DB::settle_unappended(const EngineSlot &slot) const {
+         slot.result ? verdict == TransientEngineState::Verdict::Holds
+                     : verdict == TransientEngineState::Verdict::Conflict;
+     if (same) return;
+-    asked = published->next_seq;
++    asked = slot.rests_on;
+     wait_published(asked);
+   }
+ }
