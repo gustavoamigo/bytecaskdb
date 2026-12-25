@@ -1,7 +1,7 @@
 /* SPDX-License-Identifier: MIT
    Copyright (c) 2026 Gustavo Amigo
 
-   bc_plan.h — the plan API of docs/plan_api_design.md (revision 30). A plan is
+   bc_plan.h — the plan API of docs/plan_api_design.md (revision 31). A plan is
    a function in a restricted subset of C that calls these functions and
    nothing else. Declarations are the document's, verbatim; bc_db, bc_catalog
    and bc_params are opaque here and built by the runtime
@@ -527,12 +527,39 @@ int      bc_jsonb_cmp(bc_ctx *, bc_jsonb a, bc_jsonb b);
    bc_tarr_any    x op ANY (a), x NULL where x_null: 1 where an element e
                   makes x op e true (enum bc_any_op, bytewise), else -1 for
                   NULL where an element is NULL, or x is and a has one, else 0.
+   bc_tarr_concat   a's elements, then b's.
+   bc_tarr_contains a @> b: each of b's elements is one of a's. A NULL
+                  element is none, so false for a b with one.
+   bc_tarr_overlaps a && b: some element of a, not NULL, is one of b's.
+   bc_tarr_element  a[i], i from 1: false for NULL, past the array's ends or
+                  of a NULL element.
+   bc_tarr_length   how many elements.
+   bc_tarr_position the first position, from 1, of e, or of a NULL where
+                  e_null; 0 for none.
+   bc_tarr_remove, bc_tarr_replace: a without each element equal to e, or
+                  with `to` in its place; a NULL equals a NULL.
+   bc_tarr_join     array_to_string: the elements with `separator` between, a
+                  NULL one as null_text, or skipped where null_null.
+   bc_tarr_split    string_to_array: s cut at each separator, a part equal to
+                  null_text a NULL; into characters where separator_null;
+                  whole for an empty one; no element for an empty s.
+   An operand beside a flag (x_null) is not read where it is true.
    A stored array that is no array_out text is BC_E_CORRUPT. */
 bc_tarr  bc_tarr_in(bc_ctx *, bc_view text, uint32_t length);
 bc_view  bc_tarr_text(bc_ctx *, bc_tarr);
 bc_tarr  bc_tarr_build(bc_ctx *, uint32_t n, const bc_view *elements, const bool *nulls);
 int      bc_tarr_cmp(bc_ctx *, bc_tarr a, bc_tarr b);
 int32_t  bc_tarr_any(bc_ctx *, int32_t op, bool x_null, bc_view x, bc_tarr a);
+bc_tarr  bc_tarr_concat(bc_ctx *, bc_tarr a, bc_tarr b);
+bool     bc_tarr_contains(bc_ctx *, bc_tarr a, bc_tarr b);
+bool     bc_tarr_overlaps(bc_ctx *, bc_tarr a, bc_tarr b);
+bool     bc_tarr_element(bc_ctx *, bc_tarr a, int64_t i, bc_view *out);
+int64_t  bc_tarr_length(bc_ctx *, bc_tarr a);
+int64_t  bc_tarr_position(bc_ctx *, bc_tarr a, bool e_null, bc_view e);
+bc_tarr  bc_tarr_remove(bc_ctx *, bc_tarr a, bool e_null, bc_view e);
+bc_tarr  bc_tarr_replace(bc_ctx *, bc_tarr a, bool e_null, bc_view e, bool to_null, bc_view to);
+bc_view  bc_tarr_join(bc_ctx *, bc_tarr a, bc_view separator, bool null_null, bc_view null_text);
+bc_tarr  bc_tarr_split(bc_ctx *, bc_view s, bool separator_null, bc_view separator, bool null_null, bc_view null_text);
 /* Casts computed per row (docs/planner_design.md, *Plan API calls for runtime
    casts*), each over the same functions the binder folds a constant's cast
    with (sql/text.cppm), so a constant, a parameter and a row's value cast

@@ -662,3 +662,267 @@
       error: "0A000"
   teardown:
     - DROP TABLE r15
+
+- name: an element of an array by its subscript
+  features: [pg:text-array]
+  ordered: true
+  setup:
+    - CREATE TABLE r16 (k INTEGER PRIMARY KEY, a TEXT[], v VARCHAR(3)[], i INTEGER, s TEXT, b BIGINT, n NUMERIC(5,2))
+    - INSERT INTO r16 VALUES (1, '{a,NULL,b,a}', '{x,y}', 3, 'b', 2, 1.6), (2, '{}', '{}', 1, 'a', 1, 0), (3, NULL, NULL, NULL, NULL, NULL, NULL), (4, '{"a b",c}', '{b}', 2, 'c', 99999999999, 2.4)
+  steps:
+    - sql: SELECT a[1], a[i], a[0], a[-1], a[9], a[NULL], v[2] FROM r16 ORDER BY k
+      expected:
+        - [a, b, null, null, null, null, y]
+        - [null, null, null, null, null, null, null]
+        - [null, null, null, null, null, null, null]
+        - [a b, c, null, null, null, null, null]
+    - sql: SELECT a['1'], a[1.6], a[n], a[$1] FROM r16 ORDER BY k
+      params: [2]
+      expected:
+        - [a, null, null, null]
+        - [null, null, null, null]
+        - [null, null, null, null]
+        - [a b, c, c, c]
+    - sql: SELECT a[b] FROM r16 WHERE k = 1
+      expected: [[null]]
+    - sql: SELECT a[b] FROM r16 WHERE k = 4
+      error: "22003"
+    - sql: SELECT (ARRAY['p', 'q'])[2], ('{a,b}'::text[])[1], (string_to_array('a-b', '-'))[2]
+      expected: [[q, a, b]]
+    - sql: SELECT k FROM r16 WHERE a[1] = 'a' OR a[2] = s ORDER BY k
+      expected: [[1], [4]]
+    - sql: SELECT a[1], count(*) FROM r16 GROUP BY a[1] ORDER BY a[1]
+      expected: [[a, 1], [a b, 1], [null, 2]]
+    - sql: SELECT k FROM r16 ORDER BY a[1] DESC NULLS LAST, k
+      expected: [[4], [1], [2], [3]]
+    - sql: SELECT coalesce(a[1], 'none'), upper(v[1]), max(k) FROM r16 GROUP BY 1, 2 ORDER BY 1
+      expected: [[a, X, 1], [a b, B, 4], [none, null, 3]]
+    - sql: SELECT a['x'] FROM r16
+      error: "22P02"
+    - sql: SELECT a[s] FROM r16
+      error: "42804"
+    - sql: SELECT s[1] FROM r16
+      error: "42804"
+    - sql: SELECT ('{a}')[1]
+      error: "42804"
+  teardown:
+    - DROP TABLE r16
+
+- name: arrays containing and overlapping another
+  features: [pg:text-array]
+  ordered: true
+  setup:
+    - CREATE TABLE r17 (k INTEGER PRIMARY KEY, a TEXT[], v VARCHAR(3)[], s TEXT)
+    - INSERT INTO r17 VALUES (1, '{a,NULL,b,a}', '{x,y}', 'b'), (2, '{}', '{}', 'a'), (3, NULL, NULL, NULL), (4, '{"a b",c}', '{b}', 'c')
+  steps:
+    - sql: SELECT a @> '{a}', a @> '{}', a @> '{NULL}', a @> a, '{b,a}' <@ a, a <@ '{a,b,c,"a b"}' FROM r17 ORDER BY k
+      expected:
+        - [t, t, f, f, t, f]
+        - [f, t, f, t, f, t]
+        - [null, null, null, null, null, null]
+        - [f, t, f, t, f, t]
+    - sql: SELECT a && '{b,q}', a && '{NULL}', a && '{}', a @> NULL, NULL && a, a && a FROM r17 ORDER BY k
+      expected:
+        - [t, f, f, null, null, t]
+        - [f, f, f, null, null, f]
+        - [null, null, null, null, null, null]
+        - [f, f, f, null, null, t]
+    - sql: SELECT k FROM r17 WHERE a @> ARRAY[s] ORDER BY k
+      expected: [[1], [4]]
+    - sql: SELECT k FROM r17 WHERE a && $1 AND NOT v @> $2 ORDER BY k
+      params: ['{c,b}', '{x}']
+      expected: [[4]]
+    - sql: SELECT l.k, r.k FROM r17 l JOIN r17 r ON l.a && r.a ORDER BY 1, 2
+      expected: [[1, 1], [4, 4]]
+    - sql: SELECT a @> v FROM r17
+      error: "42883"
+    - sql: SELECT a && v FROM r17
+      error: "42883"
+    - sql: SELECT a @> s FROM r17
+      error: "42883"
+    - sql: SELECT s && a FROM r17
+      error: "42883"
+    - sql: SELECT a @> 'q' FROM r17
+      error: "22P02"
+    - sql: SELECT '{a}' && '{a}'
+      error: "42725"
+    - sql: SELECT k && k FROM r17
+      error: "42883"
+  teardown:
+    - DROP TABLE r17
+
+- name: arrays concatenated and appended to
+  features: [pg:text-array]
+  ordered: true
+  setup:
+    - CREATE TABLE r18 (k INTEGER PRIMARY KEY, a TEXT[], v VARCHAR(3)[], s TEXT, c CHAR(3))
+    - INSERT INTO r18 VALUES (1, '{a,NULL}', '{x,y}', 'b', 'q'), (2, '{}', '{}', '', ''), (3, NULL, NULL, NULL, NULL), (4, '{"a b",c}', '{b}', 'N ULL', 'b')
+  steps:
+    - sql: SELECT a || '{q}', a || s, s || a, a || a, a || v, v || a, v || s FROM r18 ORDER BY k
+      expected:
+        - ["{a,NULL,q}", "{a,NULL,b}", "{b,a,NULL}", "{a,NULL,a,NULL}", "{a,NULL,x,y}", "{x,y,a,NULL}", "{x,y,b}"]
+        - ["{q}", "{\"\"}", "{\"\"}", "{}", "{}", "{}", "{\"\"}"]
+        - ["{q}", "{NULL}", "{NULL}", null, null, null, "{NULL}"]
+        - ["{\"a b\",c,q}", "{\"a b\",c,\"N ULL\"}", "{\"N ULL\",\"a b\",c}", "{\"a b\",c,\"a b\",c}", "{\"a b\",c,b}", "{b,\"a b\",c}", "{b,\"N ULL\"}"]
+    - sql: SELECT a || NULL, NULL || a, a || NULL::text, NULL::text[] || s, NULL::text[] || NULL::text[], a || c FROM r18 ORDER BY k
+      expected:
+        - ["{a,NULL}", "{a,NULL}", "{a,NULL,NULL}", "{b}", null, "{a,NULL,q}"]
+        - ["{}", "{}", "{NULL}", "{\"\"}", null, "{\"\"}"]
+        - [null, null, "{NULL}", "{NULL}", null, "{NULL}"]
+        - ["{\"a b\",c}", "{\"a b\",c}", "{\"a b\",c,NULL}", "{\"N ULL\"}", null, "{\"a b\",c,b}"]
+    - sql: SELECT array_append(a, 'q'), array_append(a, NULL), array_append(v, s), array_prepend(s, v), array_cat(a, v), array_cat(a, NULL) FROM r18 ORDER BY k
+      expected:
+        - ["{a,NULL,q}", "{a,NULL,NULL}", "{x,y,b}", "{b,x,y}", "{a,NULL,x,y}", "{a,NULL}"]
+        - ["{q}", "{NULL}", "{\"\"}", "{\"\"}", "{}", "{}"]
+        - ["{q}", "{NULL}", "{NULL}", "{NULL}", null, null]
+        - ["{\"a b\",c,q}", "{\"a b\",c,NULL}", "{b,\"N ULL\"}", "{\"N ULL\",b}", "{\"a b\",c,b}", "{\"a b\",c}"]
+    - sql: SELECT array_append(NULL, 'b'), array_append('{a}', 'b'), array_prepend('a', '{b}'), array_cat('{a}', '{b}'), 'z'::text || ARRAY['p'], '{a}' || '{a}'
+      expected: [["{b}", "{a,b}", "{a,b}", "{a,b}", "{z,p}", "{a}{a}"]]
+    - sql: SELECT 'z' || ARRAY['p']
+      error: "22P02"
+    - sql: SELECT k FROM r18 WHERE a || 'z'::text = $1 ORDER BY k
+      params: ['{z}']
+      expected: [[2], [3]]
+    - sql: SELECT a || s, count(*) FROM r18 GROUP BY a || s ORDER BY 1
+      expected: [["{\"\"}", 1], ["{a,NULL,b}", 1], ["{\"a b\",c,\"N ULL\"}", 1], ["{NULL}", 1]]
+    - sql: SELECT coalesce(a, '{}') || s || a FROM r18 ORDER BY k
+      expected: [["{a,NULL,b,a,NULL}"], ["{\"\"}"], ["{NULL}"], ["{\"a b\",c,\"N ULL\",\"a b\",c}"]]
+    - sql: UPDATE r18 SET a = array_append(a, $1), v = v || s WHERE k < 3
+      params: ['new']
+      rowcount: 2
+    - sql: UPDATE r18 SET v = array_append(v, 'long')
+      error: "22001"
+    - sql: SELECT a, v FROM r18 ORDER BY k
+      expected: [["{a,NULL,new}", "{x,y,b}"], ["{new}", "{\"\"}"], [null, null], ["{\"a b\",c}", "{b}"]]
+    - sql: SELECT a || 'q' FROM r18
+      error: "22P02"
+    - sql: SELECT a || k FROM r18
+      error: "42883"
+    - sql: SELECT array_append(a, k) FROM r18
+      error: "42883"
+    - sql: SELECT array_append(s, 'a') FROM r18
+      error: "42883"
+    - sql: SELECT array_append(a) FROM r18
+      error: "42883"
+  teardown:
+    - DROP TABLE r18
+
+- name: the length, position, removal and replacement of an array's elements
+  features: [pg:text-array]
+  ordered: true
+  setup:
+    - CREATE TABLE r19 (k INTEGER PRIMARY KEY, a TEXT[], v VARCHAR(3)[], s TEXT)
+    - INSERT INTO r19 VALUES (1, '{a,NULL,b,a}', '{x,y}', 'b'), (2, '{}', '{}', 'a'), (3, NULL, NULL, NULL), (4, '{"a b",c}', '{b}', 'c')
+  steps:
+    - sql: SELECT array_length(a, 1), array_length(a, 2), array_length(a, 0), array_length(a, NULL), cardinality(a), array_length(v, 1) FROM r19 ORDER BY k
+      expected:
+        - [4, null, null, null, 4, 2]
+        - [null, null, null, null, 0, null]
+        - [null, null, null, null, null, null]
+        - [2, null, null, null, 2, 1]
+    - sql: SELECT array_position(a, 'a'), array_position(a, NULL), array_position(a, 'zz'), array_position(a, s), array_position(v, $1) FROM r19 ORDER BY k
+      params: ['y']
+      expected:
+        - [1, 2, null, 3, 2]
+        - [null, null, null, null, null]
+        - [null, null, null, null, null]
+        - [null, null, null, 2, null]
+    - sql: SELECT array_remove(a, 'a'), array_remove(a, NULL), array_remove(a, s), array_remove(v, 'x') FROM r19 ORDER BY k
+      expected:
+        - ["{NULL,b}", "{a,b,a}", "{a,NULL,a}", "{y}"]
+        - ["{}", "{}", "{}", "{}"]
+        - [null, null, null, null]
+        - ["{\"a b\",c}", "{\"a b\",c}", "{\"a b\"}", "{b}"]
+    - sql: SELECT array_replace(a, 'a', 'z'), array_replace(a, NULL, 'n'), array_replace(a, 'a', NULL), array_replace(a, s, '') FROM r19 ORDER BY k
+      expected:
+        - ["{z,NULL,b,z}", "{a,n,b,a}", "{NULL,NULL,b,NULL}", "{a,NULL,\"\",a}"]
+        - ["{}", "{}", "{}", "{}"]
+        - [null, null, null, null]
+        - ["{\"a b\",c}", "{\"a b\",c}", "{\"a b\",c}", "{\"a b\",\"\"}"]
+    - sql: SELECT sum(cardinality(a)), max(array_length(a, 1)) FROM r19
+      expected: [[6, 4]]
+    - sql: SELECT k FROM r19 WHERE array_length(a, 1) > 1 AND array_position(a, 'c') IS NULL
+      expected: [[1]]
+    - sql: SELECT array_length(a, 1), count(*) FROM r19 GROUP BY array_length(a, 1) ORDER BY 1 NULLS FIRST
+      expected: [[null, 2], [2, 1], [4, 1]]
+    - sql: UPDATE r19 SET a = array_remove(a, 'a'), s = a[1] WHERE a @> '{a}'
+      rowcount: 1
+    - sql: SELECT a, s FROM r19 WHERE k = 1
+      expected: [["{NULL,b}", a]]
+    - sql: SELECT array_length(s, 1) FROM r19
+      error: "42883"
+    - sql: SELECT array_length(a) FROM r19
+      error: "42883"
+    - sql: SELECT array_length('{a}', 1)
+      error: "42804"
+    - sql: SELECT cardinality('{a}')
+      error: "42804"
+    - sql: SELECT array_remove(a, 1) FROM r19
+      error: "42883"
+  teardown:
+    - DROP TABLE r19
+
+- name: array_to_string and string_to_array
+  features: [pg:text-array]
+  ordered: true
+  setup:
+    - CREATE TABLE r20 (k INTEGER PRIMARY KEY, a TEXT[], s TEXT)
+    - INSERT INTO r20 VALUES (1, '{a,NULL,b}', 'a,b,,c'), (2, '{}', ''), (3, NULL, NULL), (4, '{"a b",c}', 'é,NULL')
+  steps:
+    - sql: SELECT array_to_string(a, ','), array_to_string(a, ',', '*'), array_to_string(a, NULL), array_to_string(a, ',', NULL), array_to_string(a, '') FROM r20 ORDER BY k
+      expected:
+        - ['a,b', 'a,*,b', null, 'a,b', ab]
+        - ["", "", null, "", ""]
+        - [null, null, null, null, null]
+        - ['a b,c', 'a b,c', null, 'a b,c', a bc]
+    - sql: SELECT string_to_array(s, ','), string_to_array(s, ',', ''), string_to_array(s, NULL), string_to_array(s, ''), string_to_array(s, NULL, 'a') FROM r20 ORDER BY k
+      expected:
+        - ["{a,b,\"\",c}", "{a,b,NULL,c}", "{a,\",\",b,\",\",\",\",c}", "{\"a,b,,c\"}", "{NULL,\",\",b,\",\",\",\",c}"]
+        - ["{}", "{}", "{}", "{}", "{}"]
+        - [null, null, null, null, null]
+        - ["{é,\"NULL\"}", "{é,\"NULL\"}", "{é,\",\",N,U,L,L}", "{\"é,NULL\"}", "{é,\",\",N,U,L,L}"]
+    - sql: SELECT string_to_array('aXXbXXX', 'XX'), string_to_array('', NULL), string_to_array('', ''), string_to_array('b', '', 'b'), string_to_array(NULL, ',')
+      expected: [["{a,b,X}", "{}", "{}", "{NULL}", null]]
+    - sql: SELECT k FROM r20 WHERE s = ANY (string_to_array($1, ';')) ORDER BY k
+      params: ['x;a,b,,c;']
+      expected: [[1], [2]]
+    - sql: SELECT x FROM unnest(string_to_array($1, ',')) AS x ORDER BY x
+      params: ['b,a']
+      expected: [[a], [b]]
+    - sql: UPDATE r20 SET a = string_to_array(s, ',') WHERE k = 1
+      rowcount: 1
+    - sql: SELECT array_to_string(a, '-') || '!' FROM r20 ORDER BY k
+      expected: [[a-b--c!], ["!"], [null], [a b-c!]]
+    - sql: SELECT array_to_string(k, ',') FROM r20
+      error: "42883"
+    - sql: SELECT string_to_array(k, ',') FROM r20
+      error: "42883"
+    - sql: SELECT array_to_string('{a}', ',')
+      error: "42804"
+    - sql: SELECT string_to_array('a', 'b', 'c', 'd')
+      error: "42883"
+  teardown:
+    - DROP TABLE r20
+
+- name: array functions in a check and in a view
+  features: [pg:text-array]
+  ordered: true
+  setup:
+    - CREATE TABLE r21 (k INTEGER PRIMARY KEY, a TEXT[] CHECK (cardinality(a) > 0 AND a <@ '{x,y}'))
+    - CREATE VIEW v21 AS SELECT k, a[1] AS f, a || 'v'::text AS g, array_to_string(a, '/') AS h FROM r21
+  steps:
+    - sql: INSERT INTO r21 VALUES (1, '{x}'), (2, '{y,x}'), (3, NULL)
+      rowcount: 3
+    - sql: INSERT INTO r21 VALUES (4, '{}')
+      error: "23514"
+    - sql: INSERT INTO r21 VALUES (4, '{z}')
+      error: "23514"
+    - sql: UPDATE r21 SET a = a || 'z'::text
+      error: "23514"
+    - sql: SELECT * FROM v21 WHERE f IN ('x', 'y') ORDER BY k
+      expected: [[1, x, "{x,v}", x], [2, y, "{y,x,v}", y/x]]
+    - sql: SELECT g[2], h FROM v21 ORDER BY k
+      expected: [[v, x], [x, y/x], [null, null]]
+  teardown:
+    - DROP VIEW v21
+    - DROP TABLE r21

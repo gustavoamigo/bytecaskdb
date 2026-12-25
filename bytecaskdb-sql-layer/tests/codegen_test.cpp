@@ -477,6 +477,24 @@ TEST_CASE("codegen: ANY of an array the same for every row is read once, before 
   CHECK(has(generate(f.cat(), "SELECT s <> ALL($1) FROM w"), "bc_tarr_any(cx, BC_ANY_EQ, "));
 }
 
+TEST_CASE("codegen: an array function is a call of its operands, a split parameter read once for ANY", "[sql][codegen][array]") {
+  sql_test::Fixture f;
+  using bytecask::sql::SqlKind;
+  using bytecask::sql::SqlType;
+  f.ddl(CreateTableDdl{{kPublicSchema, "w"},
+                       {sql_test::Fixture::col("k", PhysType::I64, false), {"s", SqlType{SqlKind::Text}, true, {}, {}}, {"a", SqlType{SqlKind::TextArray}, true, {}, {}}},
+                       {"k"}});
+  auto has = [](const GeneratedPlan& p, std::string_view s) { return p.source.find(s) != std::string::npos; };
+  // <@ is @> with its operands swapped.
+  CHECK(has(generate(f.cat(), "SELECT k FROM w WHERE $1 <@ a"), "bc_tarr_contains(cx, bc_col_tarr("));
+  CHECK(has(generate(f.cat(), "SELECT k FROM w WHERE a @> $1"), "bc_tarr_contains(cx, bc_col_tarr("));
+  CHECK(has(generate(f.cat(), "SELECT array_append(a, s) FROM w"), "bc_tarr_concat(cx, "));
+  auto split = generate(f.cat(), "SELECT k FROM w WHERE s = ANY(string_to_array($1, ','))");
+  CHECK(has(split, "bc_sub_elements(cx);"));
+  CHECK(has(split, "bc_sub_has_bytes(cx, 0, "));
+  CHECK_FALSE(has(split, "bc_tarr_any"));
+}
+
 TEST_CASE("codegen: unnest fills its relation before the plan, and joins a table by its key", "[sql][codegen][array]") {
   sql_test::Fixture f;
   f.ddl(CreateTableDdl{{kPublicSchema, "w"}, {{"s", bytecask::sql::SqlType{bytecask::sql::SqlKind::Text}, false, {}, {}}, sql_test::Fixture::col("k", PhysType::I64, false)}, {"s"}});

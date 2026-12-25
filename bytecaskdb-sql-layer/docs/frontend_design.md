@@ -3939,10 +3939,10 @@ implemented (`functional_testing_design.md`).
 - **Arrays are partial.** A column of `text[]` or `varchar(n)[]` is
   written and returned as PostgreSQL's array text (`types_design.md`,
   *Arrays*). Refused (0A000): arrays of other types or of more than one
-  dimension, dimension decoration, a key part, `MIN` and `MAX` of one, and
-  `||`, and `unnest` of an array read from a column, of several arrays, in
-  a view or in a procedure. The other array functions are not built. They
-  follow in stages (`arrays_design.md`).
+  dimension, dimension decoration, a key part, `MIN` and `MAX` of one,
+  slices, and `unnest` of an array read from a column, of several arrays, in
+  a view or in a procedure. `ARRAY_AGG` and the functions of an array's
+  bounds are not built (`arrays_design.md`, *Semantics matched*).
 - **`TIME WITH TIME ZONE` is partial.** The type, its order, keys,
   `CURRENT_TIME` and the casts of constants are built (`types_design.md`,
   *TIME WITH TIME ZONE*). Refused: a precision under 6

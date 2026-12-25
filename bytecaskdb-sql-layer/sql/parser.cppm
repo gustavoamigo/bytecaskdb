@@ -369,9 +369,9 @@ auto expr(const PgQuery__Node* n) -> Expr {
       e.rhs = std::make_unique<Expr>(operand(a->rexpr));
       return e;
     }
-    // jsonb's accessors, the binder's to resolve (docs/jsonb_design.md,
+    // jsonb's accessors and the array operators, the binder's to resolve (docs/jsonb_design.md,
     // *Operator resolution for jsonb, with unknown literals and parameters*).
-    if ((op == "||" || op == "%" || is_jsonb_operator(op)) && a->lexpr != nullptr) {
+    if ((op == "||" || op == "%" || op == "&&" || is_jsonb_operator(op)) && a->lexpr != nullptr) {
       Expr e{Expr::Kind::Func, {}, 0, nullptr, nullptr, a->location};
       e.func = op;
       e.args.push_back(operand(a->lexpr));
@@ -417,7 +417,7 @@ auto expr(const PgQuery__Node* n) -> Expr {
                                                  "position",     "char_length",   "character_length", "octet_length", "overlay",
                                                  "to_timestamp", "substr", "random", "abs", "extract", "unnest"};
     auto plain = std::ranges::find(kStringFunctions, name) != kStringFunctions.end() ||
-                 std::ranges::find(kJsonbFunctions, name) != kJsonbFunctions.end();
+                 std::ranges::find(kJsonbFunctions, name) != kJsonbFunctions.end() || std::ranges::contains(ast::kArrayFunctions, name);
     if (plain &&
         (f->n_funcname == 1 || (f->n_funcname == 2 && str(f->funcname[0]) == "pg_catalog"))) {
       if (f->agg_star || f->agg_distinct || f->n_agg_order != 0 || f->agg_filter != nullptr || f->over != nullptr ||
@@ -468,6 +468,20 @@ auto expr(const PgQuery__Node* n) -> Expr {
     }
     if (f->agg_star || f->n_args != 1) refuse();
     e.args.push_back(operand(f->args[0]));
+    return e;
+  }
+  // a[i], as a Func "subscript".
+  if (n->node_case == PG_QUERY__NODE__NODE_A_INDIRECTION) {
+    const auto* s = n->a_indirection;
+    Expr e{Expr::Kind::Func, {}, 0, nullptr, nullptr, -1};
+    e.func = "subscript";
+    e.args.push_back(operand(s->arg));
+    e.pos = e.args[0].pos;
+    if (s->indirection[0]->node_case != PG_QUERY__NODE__NODE_A_INDICES) reject("a field of a composite value is not supported", e.pos);
+    const auto* at = s->indirection[0]->a_indices;
+    if (at->is_slice) reject("an array slice is not supported yet", e.pos, kFeatureNotSupported);
+    if (s->n_indirection != 1) reject("more than one subscript is not supported yet", e.pos, kFeatureNotSupported);
+    e.args.push_back(operand(at->uidx));
     return e;
   }
   if (n->node_case == PG_QUERY__NODE__NODE_A_CONST) return literal_expr(literal(n));

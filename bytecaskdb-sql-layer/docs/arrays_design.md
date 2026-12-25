@@ -1,7 +1,7 @@
 # Queries over text arrays
 
 Status: **approved by the owner on 2026-12-25, as recommended under
-*Decisions for the owner*; stages 1 to 3 built** (plan API revision 30). It
+*Decisions for the owner*; stages 1 to 4 built** (plan API revision 31). It
 follows #945 (Mattermost plan phase 2f), which stores and returns
 `text[]` and `varchar(n)[]` columns and refuses everything else an array
 does (`types_design.md`, *Arrays*). This document covers what comes next:
@@ -92,8 +92,22 @@ element. An `ARRAY` of elements of another type is 0A000.
 | `array_to_string(a, sep [, null_text])` | elements joined; NULL elements skipped without `null_text` |
 | `string_to_array(s, sep [, null_text])` | PG's splitting, including `sep` NULL (one element per character) and `''` (one element) |
 
-Slices (`a[1:2]`), `array_dims`, `array_lower`, `array_upper` and
-multi-dimension forms are refused (0A000) until other dimensions are.
+Their arguments resolve as PG's do. An untyped literal or `$n` beside an
+array is an array for `||`, `@>`, `<@` and `&&` (so `a || 'x'` is 22P02),
+and an element where the function takes one. `@>`, `<@` and `&&` take two
+arrays of one type: `text[]` with `varchar[]` is 42883. `||`,
+`array_append`, `array_prepend`, `array_cat`, `array_position`,
+`array_remove` and `array_replace` mix the two, their result's elements
+the first typed argument's. An element of a `varchar(n)[]` is a
+`varchar(n)`. A subscript of another number type is cast to `integer`.
+
+Slices (`a[1:2]`), a second subscript, `array_position` with a start, a
+subscript of a jsonb, and a `CHAR(n)` or `NAME` element beside a
+`varchar[]` or before a `text[]` are 0A000. `array_dims`, `array_ndims`,
+`array_lower`, `array_upper`, `array_positions` and `trim_array` are not
+built. An array function is not folded, so it is no `DEFAULT` and no value
+of an `INSERT … VALUES`; an `UPDATE`'s `SET` and an `INSERT … SELECT` take
+one.
 
 **`unnest(arr)`** gives one row per element, NULL elements included, none
 for `'{}'` or NULL; `WITH ORDINALITY` adds the position. Built here: in
@@ -180,6 +194,16 @@ index holding an array. *Decisions for the owner*, Q2.
 - **Any other `ANY` or `ALL`** (`arr` read from the row, `x` an expression,
   in a select list, inside a subquery): one call per row, `bc_tarr_any`,
   which reads the elements and gives the three-valued result above.
+- **The operators and functions** are one logical expression,
+  `ArrayFn`, with the function in `logical::Expr::Array`, and one call per
+  row each. The binder reduces the forms: `a <@ b` is `b @> a`, and
+  `array_append`, `array_prepend`, `array_cat` and every `||` are the
+  concatenation of two arrays, an element beside one an `ARRAY[e]`.
+  `@>`, `<@` and `||` are an array's where an operand is written as an array
+  (`written_array`: a column, a cast, `ARRAY[…]`, a function giving one)
+  and none is a jsonb. A function of parameters and constants alone is
+  row-independent, so `x = ANY(string_to_array($1, ','))` fills the set
+  once and `unnest(string_to_array($1, ','))` works.
 - **`unnest` of a row-independent array** is a system relation
   (`catalog_design.md`, *System relations*) that no name finds: columns
   `unnest`, `ordinality` where it is asked for, and a hidden row id, the

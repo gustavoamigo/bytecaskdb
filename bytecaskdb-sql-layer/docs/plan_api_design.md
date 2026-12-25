@@ -1,6 +1,8 @@
 # Plan API: a physical algebra for generated plans
 
-Status: **built**, revision 30 (revision 30 with `BC_SUB_UNNEST`, the rows
+Status: **built**, revision 31 (revision 31 with the array operators and
+functions, `bc_tarr_concat` to `bc_tarr_split` (*Text arrays in the plan
+API* below); revision 30 with `BC_SUB_UNNEST`, the rows
 of `unnest` (*Text arrays in the plan API* below); revision 29 with
 `bc_tarr_any` and `bc_sub_elements`, `ANY` and `ALL` of an array (*Text
 arrays in the plan API* below); revision 28 with text arrays, `bc_tarr` and
@@ -813,6 +815,16 @@ bc_view bc_tarr_text(bc_ctx *, bc_tarr);
 bc_tarr bc_tarr_build(bc_ctx *, uint32_t n, const bc_view *elements, const bool *nulls);
 int     bc_tarr_cmp(bc_ctx *, bc_tarr a, bc_tarr b);
 int32_t bc_tarr_any(bc_ctx *, int32_t op, bool x_null, bc_view x, bc_tarr a);
+bc_tarr bc_tarr_concat(bc_ctx *, bc_tarr a, bc_tarr b);
+bool    bc_tarr_contains(bc_ctx *, bc_tarr a, bc_tarr b);
+bool    bc_tarr_overlaps(bc_ctx *, bc_tarr a, bc_tarr b);
+bool    bc_tarr_element(bc_ctx *, bc_tarr a, int64_t i, bc_view *out);
+int64_t bc_tarr_length(bc_ctx *, bc_tarr a);
+int64_t bc_tarr_position(bc_ctx *, bc_tarr a, bool e_null, bc_view e);
+bc_tarr bc_tarr_remove(bc_ctx *, bc_tarr a, bool e_null, bc_view e);
+bc_tarr bc_tarr_replace(bc_ctx *, bc_tarr a, bool e_null, bc_view e, bool to_null, bc_view to);
+bc_view bc_tarr_join(bc_ctx *, bc_tarr a, bc_view separator, bool null_null, bc_view null_text);
+bc_tarr bc_tarr_split(bc_ctx *, bc_view s, bool separator_null, bc_view separator, bool null_null, bc_view null_text);
 void    bc_sub_elements(bc_ctx *);
 void    bc_sort_key_tarr(bc_ctx *, bc_sort_key, bc_tarr, uint32_t dir, uint32_t nulls);
 void    bc_row_set_tarr(bc_ctx *, bc_row, uint32_t col, bc_tarr);
@@ -829,6 +841,13 @@ bool    bc_sub_has_tarr(bc_ctx *, uint32_t sub, bc_tarr);
 | `bc_tarr_build` | `ARRAY[…]`: n elements, `nulls[i]` a NULL one. |
 | `bc_tarr_cmp` | -1, 0 or 1, `memcmp` of the two array sort keys, which `bc_sort_key_tarr` writes, so `ORDER BY`, `GROUP BY` and `=` agree. A stored value that is no `array_out` text is `BC_E_CORRUPT`. |
 | `bc_tarr_any` | `x op ANY (a)`, `op` a `bc_any_op`, `x` NULL where `x_null`: 1 where an element makes it true, else -1 (NULL) where an element is NULL, or `x` is and `a` is not empty, else 0. Elements compare bytewise. |
+| `bc_tarr_concat` | `a \|\| b`: the elements of a, then b's. |
+| `bc_tarr_contains`, `bc_tarr_overlaps` | `a @> b` and `a && b`. A NULL element matches none, so `a @> b` is false for a `b` with one. The searched array's elements are sorted, so a call costs (n + m) log n. |
+| `bc_tarr_element` | `a[i]`, `i` from 1: false for NULL, outside the array or of a NULL element, and `out` is then not written. |
+| `bc_tarr_length`, `bc_tarr_position` | How many elements; the first position, from 1, of `e`, 0 for none. |
+| `bc_tarr_remove`, `bc_tarr_replace` | The array without each element equal to `e`, or with `to` in its place. |
+| `bc_tarr_join`, `bc_tarr_split` | `array_to_string` and `string_to_array`. |
+| An operand beside a flag (`x_null`, `e_null`, …) | It is NULL, and not read, where the flag is true. A NULL `e` equals a NULL element. |
 | `bc_sub_elements` | Right after `bc_sub_begin` of a `BC_SUB_SET` or `BC_SUB_BOUNDS` of `BC_T_BYTES`: each row emitted is an array, and its elements are what is folded, a NULL array as one NULL. Anywhere else it is `BC_E_HANDLE`. |
 | `bc_sub_begin` of `BC_SUB_UNNEST` | `unnest`: its `param` is no parameter but the id of an unnest relation (`arrays_design.md`, *How each form is planned*), its type `BC_T_TEXT_ARRAY`. The one row emitted is the array, and `bc_sub_end` makes its elements the relation's rows, none for NULL or no row, a second row `BC_E_CARDINALITY`. They are charged and live until reset. Reading the relation before, filling it twice, or another id or type is `BC_E_HANDLE`. |
 | `bc_row_set_tarr` | A row's array column; an element past a `varchar(n)[]`'s n is `BC_C_RANGE`. |
