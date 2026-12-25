@@ -1,7 +1,7 @@
 # Queries over text arrays
 
 Status: **approved by the owner on 2026-12-25, as recommended under
-*Decisions for the owner*; stage 1 built** (plan API revision 28). It
+*Decisions for the owner*; stages 1 and 2 built** (plan API revision 29). It
 follows #945 (Mattermost plan phase 2f), which stores and returns
 `text[]` and `varchar(n)[]` columns and refuses everything else an array
 does (`types_design.md`, *Arrays*). This document covers what comes next:
@@ -21,7 +21,7 @@ from the elements; the same encoding is a stored key part, so an array can
 be a primary key, `UNIQUE` or index column. `x = ANY(arr)` and `x <> ALL(arr)`
 over a row-independent array (a parameter, a constant) fill the runtime set
 that `IN (SELECT …)` already uses, so each row costs one set lookup;
-over a column, a loop over its elements. `unnest` of a row-independent
+over a column, each row's elements are read. `unnest` of a row-independent
 array is a derived relation, which the layer already reads; `unnest` of a
 column (a lateral function scan) waits for the leaf jsonb's set-returning
 functions need. GIN indexes are not built.
@@ -60,9 +60,12 @@ anything else is 42883 `operator does not exist: text[] = integer`.
 NULL when none is and `x` or some element is NULL, false otherwise and for
 `'{}'`; a NULL array gives NULL. `x op ALL (arr)` is `NOT (x op' ANY arr)`
 with `op'` the negation of `op`, and true for `'{}'`. An untyped literal
-or parameter on the right is typed as an array of `x`'s type, so
-`id = ANY($1)` with `id varchar(26)` takes `$1` as `varchar[]` (OID 1015).
-`x = ANY(arr)` with `x` not text is 42883, as in PG.
+or parameter on the right is `text[]` for an `x` of `text` or
+`varchar(n)`, so `id = ANY($1)` with `id varchar(26)` takes `$1` as
+`text[]` (OID 1009); beside an `x` of any other type it is an array of that
+type, 0A000 until such arrays exist. `x = ANY(arr)` with `x` not a string
+is 42883, and something other than an array on the right 42809, as in PG.
+`CHAR(n)` beside a `varchar[]`, which PG compares as `bpchar`, is 0A000.
 
 **Constructors and casts.** `ARRAY[e, …]` of text, varchar, unknown
 literals and parameters is an array of its first typed element's type, so
@@ -168,17 +171,20 @@ index holding an array. *Decisions for the owner*, Q2.
   lists, joins on an array** build the sort key where text builds its
   bytes (`bc_sort_key_tarr`, `bc_tarr_cmp`), and `uncompared` stops
   listing `TextArray`.
-- **`x = ANY(arr)` and `x <> ALL(arr)`, row-independent `arr`.** The binder
-  writes them as the subquery *Set* predicate (`planner_design.md`,
-  *Subqueries*): `x InSet S`, with S's two flags (an element was NULL; the
-  array was non-empty). The set is filled once, before the plan runs, from
-  the array's elements instead of a subquery's rows (`bc_set_fill_tarr`).
-  So each row costs one hash lookup however long the array is. It is a
+- **`x op ANY(arr)` and `x op ALL(arr)`, a conjunct over a column `x` of
+  `text` or `varchar(n)`, row-independent `arr`.** The binder writes them
+  as `x op ANY (SELECT arr)`, a subquery whose rows are arrays and whose
+  elements are what is folded (`logical::Subquery::elements`,
+  `bc_sub_elements`): `=` tests the *Set*, any other operator the *Bounds*
+  (`planner_design.md`, *Subqueries*), with the two flags (an element was
+  NULL; the array was non-empty). A NULL array folds as one NULL, which
+  makes the result NULL. It runs once, before the plan's rows, so each row
+  costs one set lookup, or one comparison, however long the array is. It is a
   filter, not a key lookup; using it to probe a key per element is #659's
   work for `IN (SELECT …)` and serves both once built.
-- **Other `op ANY`/`ALL`, or `arr` read from the row.** A loop over the
-  elements in the generated C (`bc_tarr_len`, `bc_tarr_elem`), with the
-  three-valued rule above.
+- **Any other `ANY` or `ALL`** (`arr` read from the row, `x` an expression,
+  in a select list, inside a subquery): one call per row, `bc_tarr_any`,
+  which reads the elements and gives the three-valued result above.
 - **`unnest` of a row-independent array** is a derived relation
   (`planner_design.md`, *Derived relations*) whose plan is a loop over the
   elements: a leaf `ArrayRows(arr, ordinality)` in place of a view's

@@ -70,7 +70,7 @@ struct ColumnRef {
 // expressions) only.
 struct Expr {
   enum class Kind { Column, Param, Const, Add, Sub, Mul, Div, Compare, Aggregate, And, Or, Not, IsNull, Like, Truth, InSet, Case, Coalesce,
-                    Concat, Substr, Random, Mod, Neg, Abs, TextFn, Extract, Cast, Jsonb, Array, GroupKey };
+                    Concat, Substr, Random, Mod, Neg, Abs, TextFn, Extract, Cast, Jsonb, Array, ArrayAny, GroupKey };
   enum class Fn { Count, Sum, Min, Max, Avg };
   // TextFn's function: PostgreSQL's of the same name, over UTF-8 text.
   enum class Text { Upper, Lower, CharLength, OctetLength, Btrim, Ltrim, Rtrim, Position };
@@ -123,7 +123,9 @@ struct Expr {
                                 // and null_value_treatment, a text; ToJsonb: one value of any type but
                                 // CHAR(n); BuildArray, BuildObject: up to 100 such values, keys and values
                                 // alternating for BuildObject; Array (ARRAY[…]): its elements, one or more
-                                // text values; GroupKey: none
+                                // text values; ArrayAny (x op ANY (array)): x, a text value, and the
+                                // text[], `constant` the operator, an ast::ValueCompare, BOOLEAN;
+                                // GroupKey: none
 
   [[nodiscard]] auto phys() const -> PhysType { return phys_type(type); }
 
@@ -448,6 +450,9 @@ template <typename T>
 // table, each a hidden parameter of its own (an Arg): it runs again for
 // each outer row that reaches the conjunct testing it, those parameters
 // set from that row first (docs/planner_design.md, *Subqueries*).
+// `elements`: its rows are text[]s and what is folded is their elements, a
+// NULL array as one NULL, `type` the elements': x op ANY (array) of an
+// array the same for every row (docs/arrays_design.md).
 struct Subquery {
   enum class Kind { Value, Exists, Bounds, Set };
   struct Arg {
@@ -459,6 +464,7 @@ struct Subquery {
   SqlType type{};  // its column's; Exists: none it reads
   std::uint32_t param{0};
   std::vector<Arg> args;
+  bool elements{false};
   [[nodiscard]] auto correlated() const -> bool { return !args.empty(); }
   // How many hidden parameters it sets from `param` on.
   [[nodiscard]] static auto params(Kind k) -> std::uint32_t { return k == Kind::Bounds ? 4u : k == Kind::Set ? 2u : 1u; }

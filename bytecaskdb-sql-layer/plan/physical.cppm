@@ -266,6 +266,7 @@ struct Filter {
     case Expr::Kind::Cast:
     case Expr::Kind::Jsonb:
     case Expr::Kind::Array:
+    case Expr::Kind::ArrayAny:
     case Expr::Kind::GroupKey:
     case Expr::Kind::Mod:
     case Expr::Kind::Neg:
@@ -309,6 +310,7 @@ struct Filter {
     case Expr::Kind::Cast:
     case Expr::Kind::Jsonb:
     case Expr::Kind::Array:
+    case Expr::Kind::ArrayAny:
     case Expr::Kind::GroupKey:
     case Expr::Kind::Mod:
     case Expr::Kind::Neg:
@@ -624,6 +626,7 @@ template <typename T>
     case Expr::Kind::Cast:
     case Expr::Kind::Jsonb:
     case Expr::Kind::Array:
+    case Expr::Kind::ArrayAny:
     case Expr::Kind::Mod:
     case Expr::Kind::Neg:
     case Expr::Kind::Abs:
@@ -689,6 +692,7 @@ struct Sub {
   SqlType type{};
   std::uint32_t param{0};
   std::vector<logical::Subquery::Arg> args;
+  bool elements{false};  // folded: each row's text[]'s elements
 };
 
 struct Plan {
@@ -1024,6 +1028,12 @@ private:
         break;
       }
       case Expr::Kind::Jsonb: jsonb_value(e); break;
+      case Expr::Kind::ArrayAny:
+        operands(2, 2);
+        if (e.type.kind != SqlKind::Boolean || e.args[0].phys() != PhysType::Bytes || e.args[1].phys() != PhysType::TextArray) {
+          broken("an ANY of other than a text and an array of them");
+        }
+        break;
       case Expr::Kind::Array:
         operands(1, e.args.size());
         if (e.phys() != PhysType::TextArray) broken("an ARRAY of other than an array type");
@@ -1292,6 +1302,7 @@ private:
       case Expr::Kind::Cast:
       case Expr::Kind::Jsonb:
       case Expr::Kind::Array:
+      case Expr::Kind::ArrayAny:
       case Expr::Kind::GroupKey:
       case Expr::Kind::Mod:
       case Expr::Kind::Neg:

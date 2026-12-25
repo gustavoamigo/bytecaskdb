@@ -597,6 +597,7 @@ public:
     const auto& s = w_.p().subs[i];
     w_.line("bc_sub_begin(cx, " + std::to_string(i) + ", " + sub_kind(s.kind) + ", " + type_code(s) + ", " +
             std::to_string(s.param) + ");");
+    if (s.elements) w_.line("bc_sub_elements(cx);");
     w_.line(w_.sub(i) + "(cx);");
     w_.line("bc_sub_end(cx);");
   }
@@ -919,6 +920,7 @@ private:
       case Expr::Kind::Cast:
       case Expr::Kind::Jsonb:
       case Expr::Kind::Array:
+      case Expr::Kind::ArrayAny:
       case Expr::Kind::GroupKey:
       case Expr::Kind::Mod:
       case Expr::Kind::Neg:
@@ -970,6 +972,7 @@ private:
       case Expr::Kind::Cast:
       case Expr::Kind::Jsonb:
       case Expr::Kind::Array:
+      case Expr::Kind::ArrayAny:
       case Expr::Kind::GroupKey:
       case Expr::Kind::Mod:
       case Expr::Kind::Neg:
@@ -1759,6 +1762,7 @@ private:
       case Expr::Kind::Cast: return eval_cast(e);
       case Expr::Kind::Jsonb: return eval_jsonb(e);
       case Expr::Kind::Array: return eval_array(e);
+      case Expr::Kind::ArrayAny: return eval_array_any(e);
       case Expr::Kind::Random: {
         auto lo = eval(e.args[0]);
         auto hi = eval(e.args[1]);
@@ -1866,6 +1870,7 @@ private:
       case Expr::Kind::Cast:
       case Expr::Kind::Jsonb:
       case Expr::Kind::Array:
+      case Expr::Kind::ArrayAny:
       case Expr::Kind::GroupKey:
       case Expr::Kind::Random:
       case Expr::Kind::Mod:
@@ -2116,6 +2121,42 @@ private:
     }
     w_.line("v" + id + " = bc_tarr_build(cx, " + count + ", ea" + id + ", ez" + id + ");");
     return {"", "v" + id, PhysType::TextArray};
+  }
+
+  // x op ANY (array): bc_tarr_any's three values, -1 for NULL. A NULL array
+  // is NULL; a NULL x is false of an empty array, so the call takes it.
+  auto eval_array_any(const Expr& e) -> Val {
+    auto x = eval(e.args[0]);
+    auto a = eval(e.args[1]);
+    auto id = "v" + std::to_string(exprs_++);
+    auto call = [&](const std::string& null, const std::string& value) {
+      w_.line(id + " = bc_tarr_any(cx, " + any_op(static_cast<ast::ValueCompare>(e.constant)) + ", " + null + ", " + value + ", " + a.value + ");");
+    };
+    w_.line("int32_t " + id + " = -1;");
+    if (!a.null.empty()) w_.open("if (" + is_not(a.null) + ")");
+    if (x.null.empty()) {
+      call("0", x.value);
+    } else {
+      w_.open("if (" + x.null + ")");
+      call("1", "bc_empty(cx)");
+      w_.otherwise();
+      call("0", x.value);
+      w_.close();
+    }
+    if (!a.null.empty()) w_.close();
+    return {"(" + id + " < 0)", "(" + id + " > 0)", PhysType::Bool};
+  }
+
+  static auto any_op(ast::ValueCompare op) -> std::string {
+    switch (op) {
+      case ast::ValueCompare::Eq: return "BC_ANY_EQ";
+      case ast::ValueCompare::Ne: return "BC_ANY_NE";
+      case ast::ValueCompare::Lt: return "BC_ANY_LT";
+      case ast::ValueCompare::Le: return "BC_ANY_LE";
+      case ast::ValueCompare::Gt: return "BC_ANY_GT";
+      case ast::ValueCompare::Ge: return "BC_ANY_GE";
+    }
+    return "BC_ANY_EQ";
   }
 
   // EXTRACT(field FROM x): the plan API's bc_extract, its field the
@@ -4182,7 +4223,7 @@ void attach_subqueries(physical::Plan& p, bound::Bound& b, const Catalog& cat, c
     for (const auto& c : sp.constants) {
       if (std::ranges::none_of(p.constants, [&](const auto& d) { return d.name == c.name; })) p.constants.push_back(c);
     }
-    p.subs.push_back({std::make_shared<const physical::Plan>(std::move(sp)), s.kind, s.type, s.param, s.args});
+    p.subs.push_back({std::make_shared<const physical::Plan>(std::move(sp)), s.kind, s.type, s.param, s.args, s.elements});
   }
 }
 

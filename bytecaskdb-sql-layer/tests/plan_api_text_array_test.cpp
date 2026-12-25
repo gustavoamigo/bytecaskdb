@@ -1,9 +1,10 @@
 // SPDX-License-Identifier: MIT
 // Copyright (c) 2026 Gustavo Amigo
 //
-// The text array calls of plan API revision 28 (docs/arrays_design.md):
+// The text array calls (docs/arrays_design.md): of plan API revision 28,
 // bc_param_tarr, bc_col_tarr, bc_row_set_tarr, bc_tarr_in, bc_tarr_text,
-// bc_tarr_build, bc_tarr_cmp and bc_emit_tarr. A call given a handle of
+// bc_tarr_build, bc_tarr_cmp and bc_emit_tarr; of 29, bc_tarr_any and
+// bc_sub_elements. A call given a handle of
 // another form is BC_E_HANDLE, a handle dies with its row's step, a damaged
 // stored value is BC_E_CORRUPT where it is compared, and a budget sweep
 // gives 54000 or the whole result.
@@ -106,11 +107,68 @@ void compare(bc_ctx* cx) {
   bc_emit_end(cx);
 }
 
+// SELECT $1 <op> ANY ($2) for each operator, as its three values.
+void any_all_ops(bc_ctx* cx) {
+  bool null = bc_param_null(cx, 0);
+  bc_view x = null ? bc_empty(cx) : bc_param_bytes(cx, 0);
+  for (std::int32_t op = BC_ANY_EQ; op <= BC_ANY_GE; ++op) {
+    bc_emit_begin(cx);
+    bc_emit_i64(cx, bc_tarr_any(cx, op, null, x, bc_param_tarr(cx, 1)));
+    bc_emit_end(cx);
+  }
+}
+void any_unknown_op(bc_ctx* cx) { (void)bc_tarr_any(cx, 6, false, bc_param_bytes(cx, 0), bc_param_tarr(cx, 1)); }
+
+// $1 IN and $1 = the largest and the smallest of $2's elements, its flags in
+// parameters 2 on.
+void set_of_elements(bc_ctx* cx) {
+  bc_sub_begin(cx, 0, BC_SUB_SET, BC_T_BYTES, 2);
+  bc_sub_elements(cx);
+  bc_emit_begin(cx);
+  if (bc_param_null(cx, 1)) bc_emit_null(cx);
+  else bc_emit_tarr(cx, bc_param_tarr(cx, 1));
+  bc_emit_end(cx);
+  bc_sub_end(cx);
+  bc_emit_begin(cx);
+  bc_emit_i64(cx, (bc_sub_has_bytes(cx, 0, bc_param_bytes(cx, 0)) ? 1 : 0) + (bc_param_null(cx, 2) ? 2 : 0) + (bc_param_bool(cx, 3) ? 4 : 0));
+  bc_emit_end(cx);
+}
+void bounds_of_elements(bc_ctx* cx) {
+  bc_sub_begin(cx, 0, BC_SUB_BOUNDS, BC_T_BYTES, 2);
+  bc_sub_elements(cx);
+  emit(cx, bc_param_tarr(cx, 1));
+  bc_sub_end(cx);
+  bc_emit_begin(cx);
+  bc_emit_bytes(cx, bc_param_bytes(cx, 2));
+  bc_emit_end(cx);
+  bc_emit_begin(cx);
+  bc_emit_bytes(cx, bc_param_bytes(cx, 3));
+  bc_emit_end(cx);
+}
+// bc_sub_elements outside a subquery, of a kind that keeps no element, and
+// after a row.
+void elements_alone(bc_ctx* cx) { bc_sub_elements(cx); }
+void elements_of_value(bc_ctx* cx) {
+  bc_sub_begin(cx, 0, BC_SUB_VALUE, BC_T_BYTES, 2);
+  bc_sub_elements(cx);
+}
+void elements_after_a_row(bc_ctx* cx) {
+  bc_sub_begin(cx, 0, BC_SUB_SET, BC_T_BYTES, 2);
+  bc_emit_begin(cx);
+  bc_emit_bytes(cx, bc_param_bytes(cx, 0));
+  bc_emit_end(cx);
+  bc_sub_elements(cx);
+}
+
 // The order of a stored a and '{a}'.
 void compare_stored(bc_ctx* cx) {
   bc_tarr p = bc_param_tarr(cx, 0);
   bc_cursor c = bc_scan_open(cx, g_at, bc_empty(cx), bc_empty(cx), BC_SCAN_FORWARD);
   while (bc_scan_next(cx, c)) bc_tarr_cmp(cx, bc_col_tarr(cx, bc_scan_row(cx, c), kACol), p);
+}
+void any_of_stored(bc_ctx* cx) {
+  bc_cursor c = bc_scan_open(cx, g_at, bc_empty(cx), bc_empty(cx), BC_SCAN_FORWARD);
+  while (bc_scan_next(cx, c)) (void)bc_tarr_any(cx, BC_ANY_EQ, false, bc_param_bytes(cx, 0), bc_col_tarr(cx, bc_scan_row(cx, c), kACol));
 }
 
 // Forged handles, and calls of another type's on an array column.
@@ -198,6 +256,47 @@ TEST_CASE("plan API text arrays: stored, read, cast, built and compared", "[sql]
   CHECK(order("{NULL}", "{NULL}") == 0);
 }
 
+TEST_CASE("plan API text arrays: ANY of an array, and a subquery's rows folded by their elements", "[sql][algebra][array]") {
+  Fixture f;
+  using V = std::vector<std::int64_t>;
+  // =, <>, <, <=, >, >= in order.
+  auto any = [&](bc_value x, const char* array) {
+    REQUIRE(run(f, any_all_ops, {std::move(x), bytes(array)}, kIntRow) == BC_COMMITTED);
+    V out;
+    for (const auto& r : f.results(kIntRow)) out.push_back(std::get<std::int64_t>(r[0]));
+    return out;
+  };
+  CHECK(any(bytes("b"), "{a,b}") == V{1, 1, 0, 1, 1, 1});
+  CHECK(any(bytes("b"), "{b}") == V{1, 0, 0, 1, 0, 1});
+  CHECK(any(bytes("b"), "{NULL,a}") == V{-1, 1, -1, -1, 1, 1});
+  CHECK(any(bytes("NULL"), "{NULL}") == V(6, -1));
+  CHECK(any(bytes("NULL"), "{\"NULL\"}") == V{1, 0, 0, 1, 0, 1});
+  CHECK(any(bytes("\xc3\xa9"), "{z}") == V{0, 1, 0, 0, 1, 1});  // as unsigned bytes
+  CHECK(any(bytes("b"), "{}") == V(6, 0));
+  CHECK(any(bc_value{}, "{a}") == V(6, -1));
+  CHECK(any(bc_value{}, "{}") == V(6, 0));
+
+  // Bit 0: in the set; bit 1: a NULL was seen; bit 2: an element was.
+  auto in_set = [&](const char* x, bc_value array) {
+    REQUIRE(run(f, set_of_elements, {bytes(x), std::move(array), bc_value{}, bc_value{}}, kIntRow) == BC_COMMITTED);
+    return std::get<std::int64_t>(f.results(kIntRow)[0][0]);
+  };
+  CHECK(in_set("a", bytes("{b,a,a}")) == 5);
+  CHECK(in_set("c", bytes("{b,NULL}")) == 6);
+  CHECK(in_set("a", bytes("{}")) == 0);
+  CHECK(in_set("a", bc_value{}) == 6);
+  REQUIRE(run(f, bounds_of_elements, {bytes(""), bytes("{b,NULL,c,a}"), bc_value{}, bc_value{}, bc_value{}, bc_value{}}, kBytesRow) ==
+          BC_COMMITTED);
+  auto bounds = f.results(kBytesRow);
+  CHECK(text(bounds[0][0]) == "c");
+  CHECK(text(bounds[1][0]) == "a");
+
+  for (auto* plan : {any_unknown_op, elements_alone, elements_of_value, elements_after_a_row}) {
+    CHECK(run(f, plan, {bytes("a"), bytes("{a}"), bc_value{}, bc_value{}}) == BC_FAILED);
+    CHECK(bc_error(f.cx) == BC_E_HANDLE);
+  }
+}
+
 TEST_CASE("plan API text arrays: a handle of another form, or past its row's step, is BC_E_HANDLE", "[sql][algebra][array]") {
   Fixture f;
   make_at(f);
@@ -224,6 +323,8 @@ TEST_CASE("plan API text arrays: a stored value that is no array_out text is BC_
     put_raw(f, 1, bytes(damaged));
     CHECK(run(f, compare_stored, {bytes("{a}")}) == BC_FAILED);
     CHECK(bc_error(f.cx) == BC_E_CORRUPT);
+    CHECK(run(f, any_of_stored, {bytes("a")}) == BC_FAILED);
+    CHECK(bc_error(f.cx) == BC_E_CORRUPT);
   }
 }
 
@@ -233,15 +334,15 @@ TEST_CASE("plan API text arrays: a budget sweep gives 54000 or the whole result"
   std::string big = "{";
   for (int i = 0; i < 200; ++i) big += (i == 0 ? "\"" : ",\"") + std::string(40, ' ') + "\"";
   big += "}";
-  for (auto* plan : {param_cut, param_text, build, compare}) {
+  for (auto* plan : {param_cut, param_text, build, compare, any_all_ops, set_of_elements}) {
     auto limits = 0;
     std::span<const PhysType> result = plan == param_text ? std::span<const PhysType>{kBytesRow}
-                                       : plan == compare  ? std::span<const PhysType>{kIntRow}
+                                       : plan == compare || plan == any_all_ops || plan == set_of_elements ? std::span<const PhysType>{kIntRow}
                                                           : std::span<const PhysType>{kArrayRow};
     for (std::uint64_t max = 1;; max += 509) {  // 0 is no budget
       bc_budget budget{};
       budget.max_bytes = max;
-      if (run(f, plan, {bytes(big), bytes(big)}, result, budget) == BC_COMMITTED) break;
+      if (run(f, plan, {bytes(big), bytes(big), bc_value{}, bc_value{}}, result, budget) == BC_COMMITTED) break;
       REQUIRE(bc_error(f.cx) == BC_E_LIMIT);
       ++limits;
     }

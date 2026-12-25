@@ -857,6 +857,11 @@ auto leftmost(const ast::Expr& e) -> std::int32_t {
   return out;
 }
 
+// x op ANY (array) or x op ALL (array), as the parser writes them.
+auto is_array_any(const ast::Expr& e) -> bool {
+  return e.kind == ast::Expr::Kind::Func && (e.func == "any" || e.func == "all");
+}
+
 auto is_constant(const ast::Expr& e) -> bool {
   using K = ast::Expr::Kind;
   switch (e.kind) {
@@ -877,7 +882,8 @@ auto is_constant(const ast::Expr& e) -> bool {
     case K::And:
     case K::Or:
     // random(lo, hi) draws anew at each evaluation: never folded.
-    case K::Func: return e.func != "random" && std::ranges::all_of(e.args, is_constant);
+    // Nor is x op ANY (array): bound over its constants, as of any values.
+    case K::Func: return e.func != "random" && !is_array_any(e) && std::ranges::all_of(e.args, is_constant);
     case K::Case:
       return (!e.lhs || is_constant(*e.lhs)) && (!e.rhs || is_constant(*e.rhs)) && std::ranges::all_of(e.args, is_constant);
     case K::Column:
@@ -2210,7 +2216,7 @@ auto is_jsonb_function4(std::string_view name) -> bool {
 }
 
 // An operator's name in an expression: its column is ?column?.
-auto is_operator_name(std::string_view f) -> bool { return f == "||" || f == "%" || is_jsonb_accessor(f) || is_jsonb_operator4(f); }
+auto is_operator_name(std::string_view f) -> bool { return f == "||" || f == "%" || f == "any" || f == "all" || is_jsonb_accessor(f) || is_jsonb_operator4(f); }
 
 // What an argument is read as: a jsonb, a text, a path (text[]), a
 // BOOLEAN, an integer, or any type to_jsonb converts.
@@ -3519,7 +3525,8 @@ public:
   // statement's plan (logical::Subquery), its values in hidden parameters
   // after the constants': its index and first parameter. One level deep,
   // not FOR UPDATE; of one column, but for EXISTS, whose rows are counted
-  // and taken one at most. A correlated one (correlation, below) takes
+  // and taken one at most. `elements`: of text[]s, whose elements are the
+  // rows (logical::Subquery). A correlated one (correlation, below) takes
   // each outer column it reads as a hidden parameter of its own, an
   // argument set from the outer row before each run.
   struct BoundSubquery {
@@ -3528,7 +3535,7 @@ public:
     SqlType type;
     std::string name;
   };
-  auto subquery(const ast::Select& written, logical::Subquery::Kind kind, std::int32_t pos) -> BoundSubquery {
+  auto subquery(const ast::Select& written, logical::Subquery::Kind kind, std::int32_t pos, bool elements = false) -> BoundSubquery {
     if (depth_ > 0) not_yet("a subquery inside a subquery", pos);
     if (written.for_update) not_yet("FOR UPDATE in a subquery", pos);
     // A GROUP BY output name is the subquery's item, never a column of the
@@ -3561,7 +3568,7 @@ public:
     } else {
       const auto& outs = outputs_of(*root);
       if (outs.size() != 1) throw SqlError{"subquery must return only one column", pos};
-      type = outs[0].expr.type;
+      type = elements ? SqlType{SqlKind::Text} : outs[0].expr.type;
       // AVG's or a NUMERIC column's: compared or matched where a subquery
       // stands, which a NUMERIC is not yet.
       if (uncompared(type.kind)) refuse_numeric("a subquery of a NUMERIC value", pos);
@@ -3586,7 +3593,7 @@ public:
         break;
     }
     auto index = bytecask::sql::narrow<std::uint32_t>(subqueries_.size());
-    subqueries_.push_back({std::move(root), kind, type, first, std::move(args)});
+    subqueries_.push_back({std::move(root), kind, type, first, std::move(args), elements});
     return {index, first, type, name};
   }
 
@@ -3762,8 +3769,9 @@ public:
   // x op ANY (subquery), x a column, three-valued as PostgreSQL's: true
   // where a row's value makes x op it true; else NULL where a row is NULL,
   // or x is and a row exists; else false, over no rows too. = ANY tests the
-  // subquery's set; every other operator its bounds.
-  auto any_of(const logical::Expr& x, const Column& c, ast::ValueCompare op, const ast::Select& q, std::int32_t pos)
+  // subquery's set; every other operator its bounds. `elements`: of the
+  // elements of the subquery's array.
+  auto any_of(const logical::Expr& x, const Column& c, ast::ValueCompare op, const ast::Select& q, std::int32_t pos, bool elements = false)
       -> logical::Expr {
     using K = logical::Expr::Kind;
     auto truth = [](std::uint32_t p) {
@@ -3774,14 +3782,14 @@ public:
     logical::Expr core;
     std::uint32_t flags = 0;
     if (op == ast::ValueCompare::Eq) {
-      auto s = subquery(q, logical::Subquery::Kind::Set, pos);
+      auto s = subquery(q, logical::Subquery::Kind::Set, pos, elements);
       comparable(s.type, c, value_op_text(op), pos);
       core = logical::expr(K::InSet, SqlType{SqlKind::Boolean});
       core.args.push_back(x);
       core.constant = s.index;
       flags = s.param;
     } else {
-      auto s = subquery(q, logical::Subquery::Kind::Bounds, pos);
+      auto s = subquery(q, logical::Subquery::Kind::Bounds, pos, elements);
       comparable(s.type, c, value_op_text(op), pos);
       auto hi = logical::param(s.param, subquery_param_type(s.type, c));
       auto lo = logical::param(s.param + 1, subquery_param_type(s.type, c));
@@ -3907,7 +3915,9 @@ public:
         case K::Cast: return true;
         // A NULL element is the path's; jsonb_set_lax and the build
         // functions read their NULL arguments.
-        case K::Array: return false;
+        case K::Array:
+        // False of an empty array, whatever its other operand.
+        case K::ArrayAny: return false;
         case K::Jsonb:
           return x.jsonb != logical::Expr::Jsonb::PathArray && x.jsonb != logical::Expr::Jsonb::SetLax &&
                  x.jsonb != logical::Expr::Jsonb::BuildArray && x.jsonb != logical::Expr::Jsonb::BuildObject;
@@ -4087,6 +4097,80 @@ public:
     return out;
   }
 
+  // x op ANY (array), and x op ALL (array) as NOT (x op' ANY), op' its
+  // negation, evaluated on each row by reading the array's elements
+  // (docs/arrays_design.md, *How each form is planned*). An untyped array is
+  // of x's type, an untyped x of the elements'.
+  auto array_any(const ast::Expr& e, const Resolve& resolve) -> logical::Expr {
+    auto all = e.func == "all";
+    auto untyped_x = untyped(e.args[0]);
+    auto x = value(e.args[0], resolve, Peer{SqlType{SqlKind::Text}, nullptr, nullptr, Use::Operand});
+    if (untyped(e.args[1]) && !array_element(x.type)) refuse_element(x.type, e.args[1].pos);
+    auto a = value(e.args[1], resolve, Peer{SqlType{SqlKind::TextArray}, nullptr, nullptr, Use::Operand});
+    if (a.type.kind != SqlKind::TextArray) {
+      throw SqlError{"op ANY/ALL (array) requires array on right side", e.pos, kWrongObjectType};
+    }
+    auto varchar = a.type.length != 0;
+    if (!untyped_x && (!holds_string(x.type) || x.type.kind == SqlKind::Jsonb)) {
+      throw SqlError{"operator does not exist: " + pg_type_name(x.type) + " " + std::string{value_op_text(e.cmp)} + " " +
+                         pg_type_name(SqlType{varchar ? SqlKind::Varchar : SqlKind::Text}),
+                     e.pos, kUndefinedFunction}
+          .with_notes("", "No operator matches the given name and argument types. You might need to add explicit type casts.");
+    }
+    // Beside a varchar, PostgreSQL compares a CHAR(n) as bpchar, ignoring
+    // the elements' trailing spaces.
+    if (x.type.kind == SqlKind::Char && varchar) not_supported("CHAR(n) compared with the elements of a varchar[]", e.pos);
+    if (null_const(a)) return null_boolean();
+    auto out = logical::expr(logical::Expr::Kind::ArrayAny, SqlType{SqlKind::Boolean});
+    out.constant = static_cast<std::int64_t>(all ? negation(e.cmp) : e.cmp);
+    out.args.push_back(std::move(x));
+    out.args.push_back(std::move(a));
+    return all ? logical::predicate_of(logical::Expr::Kind::Not, {std::move(out)}) : out;
+  }
+
+  static auto untyped(const ast::Expr& x) -> bool {
+    return x.kind == ast::Expr::Kind::Param || (is_constant(x) && fold(x).unknown);
+  }
+
+  auto null_boolean() -> logical::Expr {
+    auto out = fixed(std::monostate{}, SqlType{SqlKind::Boolean});
+    null_consts_.push_back(out.param);
+    return out;
+  }
+
+  // Whether e, x op ANY (array) or ALL, is a predicate a subquery's set or
+  // bounds answer: x a text column, and the array a $n, a string literal or
+  // an array written of them, the same for every row, so its elements are
+  // read once, before the plan's rows, and each row costs one lookup. Not in
+  // an index's predicate, which is evaluated for a row, with no plan's start.
+  auto array_as_rows(const ast::Expr& e, const Resolve& resolve) const -> bool {
+    if (!arrays_as_rows_ || depth_ > 0 || e.args[0].kind != ast::Expr::Kind::Column || !array_element(resolve(e.args[0]).second->sql)) return false;
+    std::function<bool(const ast::Expr&)> fixed_value = [&](const ast::Expr& a) {
+      if (a.kind == ast::Expr::Kind::Param || is_constant(a)) return true;
+      if (a.kind == ast::Expr::Kind::Cast) return fixed_value(*a.rhs);
+      return a.kind == ast::Expr::Kind::Func && a.func == "array" && std::ranges::all_of(a.args, fixed_value);
+    };
+    const auto& a = e.args[1];
+    if (!fixed_value(a)) return false;
+    if (untyped(a)) return !is_constant(a) || !std::holds_alternative<std::monostate>(fold(a).value);
+    return (a.kind == ast::Expr::Kind::Cast && a.cast_type.ends_with("[]")) ||
+           (a.kind == ast::Expr::Kind::Func && a.func == "array");
+  }
+
+  // The array of array_as_rows as the rows of a subquery, SELECT array.
+  static auto array_rows(const ast::Expr& array) -> ast::Select {
+    ast::Select q;
+    auto written = ast::clone(array);
+    if (untyped(array)) {
+      ast::Expr cast{ast::Expr::Kind::Cast, {}, 0, nullptr, nullptr, array.pos};
+      cast.cast_type = "text[]";
+      cast.rhs = std::make_unique<ast::Expr>(std::move(written));
+      written = std::move(cast);
+    }
+    q.targets.push_back(std::move(written));
+    return q;
+  }
+
   auto function_value(const ast::Expr& e, const Resolve& resolve) -> logical::Expr {
     if (is_jsonb_accessor(e.func)) return jsonb_accessor(e, resolve);
     if (e.func == "jsonb_typeof" || e.func == "jsonb_array_length") return jsonb_function(e, resolve);
@@ -4096,6 +4180,7 @@ public:
       return jsonb_call(e.func, is_jsonb_operator4(e.func), std::move(args), e.pos);
     }
     if (e.func == "array") return array_value(e, resolve);
+    if (is_array_any(e)) return array_any(e, resolve);
     auto texty = [](SqlType t) { return holds_string(t); };
     auto exact = [](SqlType t) {
       return t.kind == SqlKind::SmallInt || t.kind == SqlKind::Integer || t.kind == SqlKind::BigInt || t.kind == SqlKind::Decimal;
@@ -5152,7 +5237,10 @@ public:
       throw SqlError{"syntax error in the index predicate " + text, -1};
     }
     if (select_param_count(*q) != 0) throw SqlError{"there is no parameter $1", -1, kUndefinedParameter};
-    return where(t, q->where);
+    arrays_as_rows_ = false;
+    auto out = where(t, q->where);
+    arrays_as_rows_ = true;
+    return out;
   }
 
   // Each partial index of `t`, in its index order, with its predicate as
@@ -6061,15 +6149,9 @@ public:
         e.args.push_back(logical::param(s.param, SqlType{SqlKind::Boolean}));
         return e;
       }
-      case K::Quantified: {
+      case K::Quantified:
         if (w.lhs.kind != ast::Expr::Kind::Column) not_yet("IN, ANY or ALL of a subquery of other than a column", w.pos);
-        auto [t, c] = resolve(w.lhs);
-        auto x = logical::column_of(t->id, *c);
-        if (!w.all) return any_of(x, *c, w.quantified, *w.subquery, w.pos);
-        std::vector<logical::Expr> one;
-        one.push_back(any_of(x, *c, negation(w.quantified), *w.subquery, w.pos));
-        return logical::predicate_of(logical::Expr::Kind::Not, std::move(one));
-      }
+        return quantified(w.lhs, w.quantified, w.all, *w.subquery, w.pos, false, resolve);
       case K::And: return tree(logical::Expr::Kind::And);
       case K::Or: return tree(logical::Expr::Kind::Or);
       case K::Not:
@@ -6080,6 +6162,9 @@ public:
       case K::Const: return logical::constant(w.truth.value_or(false) ? 1 : 0, SqlType{SqlKind::Boolean});
       // A BOOLEAN standing alone; a $n is one, as PostgreSQL types it.
       case K::Value: {
+        if (is_array_any(w.lhs) && array_as_rows(w.lhs, resolve)) {
+          return quantified(w.lhs.args[0], w.lhs.cmp, w.lhs.func == "all", array_rows(w.lhs.args[1]), w.lhs.pos, true, resolve);
+        }
         auto v = value(w.lhs, resolve, Peer{SqlType{SqlKind::Boolean}, nullptr, nullptr, Use::Compared});
         if (v.type.kind != SqlKind::Boolean) {
           throw SqlError{"argument of " + w.arg_of + " must be type boolean, not type " + pg_type_name(v.type), leftmost(w.lhs),
@@ -6089,6 +6174,17 @@ public:
       }
     }
     std::unreachable();
+  }
+
+  // Column `col` op ANY or ALL of q's rows, or of their elements (any_of).
+  auto quantified(const ast::Expr& col, ast::ValueCompare op, bool all, const ast::Select& q, std::int32_t pos, bool elements,
+                  const Resolve& resolve) -> logical::Expr {
+    auto [t, c] = resolve(col);
+    auto x = logical::column_of(t->id, *c);
+    if (!all) return any_of(x, *c, op, q, pos, elements);
+    std::vector<logical::Expr> one;
+    one.push_back(any_of(x, *c, negation(op), q, pos, elements));
+    return logical::predicate_of(logical::Expr::Kind::Not, std::move(one));
   }
 
   // Whether predicate c holds a NULL constant.
@@ -7994,6 +8090,7 @@ private:
   std::vector<SqlType> fixed_sql_;
   std::vector<ClockSlot> clocks_;
   std::vector<logical::Subquery> subqueries_;  // in the order bound; InSet names one by its index
+  bool arrays_as_rows_{true};                  // whether ANY of an array may be a subquery (array_as_rows)
   int depth_{0};                               // inside a subquery: one more is refused
   std::vector<const Table*> scope_;            // the tables of the query being bound
   // The correlated subquery being bound (correlation): its query, the outer

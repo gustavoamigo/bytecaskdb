@@ -241,12 +241,12 @@ elements' n, 0 for `TEXT`, `kVarcharElements` for a `VARCHAR` without one.
 - **In a plan** it is `PhysType::TextArray`, a `bc_tarr`, which no text
   call takes: its text's byte order is not PostgreSQL's array order. It
   compares, orders, groups and joins by its array sort key, is cast to and
-  from text, and is built by `ARRAY[…]` (`arrays_design.md`, *Semantics
+  from text, is built by `ARRAY[…]`, and is searched by `ANY` and `ALL` (`arrays_design.md`, *Semantics
   matched*). An array where a jsonb path goes is read as one.
 - **Not yet** (`arrays_design.md`, *Stages*). More than one dimension,
   dimension decoration (`'[1:2]={a,b}'`) and arrays of other types are
   0A000, and so are an array key part, `MIN` and `MAX` of an array and `||`.
-  `ANY (array)`, `unnest`, subscripts and the array functions are not built.
+  `unnest`, subscripts and the array functions are not built.
 
 ## CHAR(n)
 

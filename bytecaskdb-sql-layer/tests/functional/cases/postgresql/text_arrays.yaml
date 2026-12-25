@@ -323,6 +323,192 @@
   teardown:
     - DROP TABLE r9
 
+- name: a value against ANY and ALL of an array the same for every row
+  features: [pg:text-array]
+  ordered: true
+  setup:
+    - CREATE TABLE r10 (id INTEGER PRIMARY KEY, v VARCHAR(4), s TEXT)
+    - INSERT INTO r10 VALUES (1, 'a', 'x'), (2, 'b', NULL), (3, 'ab', ''), (4, NULL, 'NULL'), (5, 'c', 'z')
+  steps:
+    - sql: SELECT id FROM r10 WHERE v = ANY($1) ORDER BY id
+      params: ['{a,c,abcdef}']
+      expected: [[1], [5]]
+    - sql: SELECT id FROM r10 WHERE v = ANY($1) ORDER BY id
+      params: ['{}']
+      expected: []
+    - sql: SELECT id FROM r10 WHERE v = ANY($1) ORDER BY id
+      params: [null]
+      expected: []
+    - sql: SELECT id FROM r10 WHERE NOT v = ANY($1) ORDER BY id
+      params: ['{a,NULL}']
+      expected: []
+    - sql: SELECT id FROM r10 WHERE v <> ALL($1) ORDER BY id
+      params: ['{a,c}']
+      expected: [[2], [3]]
+    - sql: SELECT id FROM r10 WHERE v <> ALL($1) ORDER BY id
+      params: ['{}']
+      expected: [[1], [2], [3], [4], [5]]
+    - sql: SELECT id FROM r10 WHERE v <> ALL($1) ORDER BY id
+      params: ['{a,NULL}']
+      expected: []
+    - sql: SELECT id FROM r10 WHERE v <> ALL($1) ORDER BY id
+      params: [null]
+      expected: []
+    - sql: SELECT id FROM r10 WHERE s = ANY('{x,NULL,"NULL",""}') ORDER BY id
+      expected: [[1], [3], [4]]
+    - sql: SELECT id FROM r10 WHERE s = ANY($1::text[]) AND v = ANY(ARRAY['a', $2]) ORDER BY id
+      params: ['{x,z}', c]
+      expected: [[1], [5]]
+    - sql: SELECT id FROM r10 WHERE v < ANY('{b,ab}') ORDER BY id
+      expected: [[1], [3]]
+    - sql: SELECT id FROM r10 WHERE v >= ALL('{b,ab}') ORDER BY id
+      expected: [[2], [5]]
+    - sql: SELECT id FROM r10 WHERE v <> ANY('{b,b}') ORDER BY id
+      expected: [[1], [3], [5]]
+    - sql: SELECT id FROM r10 WHERE v = ALL('{b,b}') ORDER BY id
+      expected: [[2]]
+    - sql: SELECT id FROM r10 WHERE v > ANY('{}') OR v <= ALL('{}') ORDER BY id
+      expected: [[1], [2], [3], [4], [5]]
+    - sql: SELECT id FROM r10 WHERE id > 1 AND (v = ANY('{a,b}') OR s = ANY('{z}')) ORDER BY id
+      expected: [[2], [5]]
+    - sql: SELECT id FROM r10 WHERE (v = ANY('{a}')) IS NULL ORDER BY id
+      expected: [[4]]
+    - sql: SELECT count(*) FROM r10 WHERE id = 3 AND v = ANY('{ab}')
+      expected: [[1]]
+    - sql: SELECT x.id, y.id FROM r10 x JOIN r10 y ON x.id = y.id AND x.v = ANY('{a,b}') WHERE y.id < 5 ORDER BY 1
+      expected: [[1, 1], [2, 2]]
+    - sql: SELECT x.id, y.id FROM r10 x LEFT JOIN r10 y ON x.id = y.id AND y.v = ANY('{a,b}') ORDER BY 1
+      expected: [[1, 1], [2, 2], [3, null], [4, null], [5, null]]
+    - sql: SELECT id FROM r10 WHERE id IN (SELECT id FROM r10 WHERE v = ANY('{a,c}')) ORDER BY id
+      expected: [[1], [5]]
+    - sql: SELECT id FROM r10 WHERE id < 3 AND v = ANY('{a}') UNION ALL SELECT id FROM r10 WHERE v = ANY('{c}') ORDER BY 1
+      expected: [[1], [5]]
+    - sql: UPDATE r10 SET s = 'new' WHERE v = ANY($1)
+      params: ['{a,b}']
+      rowcount: 2
+    - sql: DELETE FROM r10 WHERE v = ANY($1) AND s <> ALL('{new}')
+      params: ['{a,c}']
+      rowcount: 1
+    - sql: SELECT id, s FROM r10 ORDER BY id
+      expected: [[1, new], [2, new], [3, ""], [4, "NULL"]]
+    - sql: SELECT id FROM r10 WHERE v = ANY('ab')
+      error: "22P02"
+    - sql: SELECT id FROM r10 WHERE v = ANY(s)
+      error: "42809"
+    - sql: SELECT id FROM r10 WHERE v = ANY(1)
+      error: "42809"
+    - sql: SELECT id FROM r10 WHERE id = ANY('{a}'::text[])
+      error: "42883"
+  teardown:
+    - DROP TABLE r10
+
+- name: a value against ANY and ALL of a row's array
+  features: [pg:text-array]
+  ordered: true
+  setup:
+    - CREATE TABLE r11 (id INTEGER PRIMARY KEY, s TEXT, c CHAR(3), n NAME, a TEXT[], w VARCHAR(3)[])
+    - >-
+      INSERT INTO r11 VALUES (1, 'a', 'a', 'a', '{a,b}', '{b}'), (2, 'b', 'b', 'b', '{a,NULL}', '{}'),
+      (3, NULL, NULL, NULL, '{}', NULL), (4, 'NULL', 'x', 'x', '{NULL,"NULL"}', '{x}'), (5, 'z', 'z', 'z', NULL, '{y,z}'),
+      (6, NULL, 'q', 'q', '{q}', '{NULL}')
+  steps:
+    - sql: SELECT id FROM r11 WHERE s = ANY(a) ORDER BY id
+      expected: [[1], [4]]
+    - sql: SELECT id FROM r11 WHERE $1 = ANY(a) ORDER BY id
+      params: [a]
+      expected: [[1], [2]]
+    - sql: SELECT id FROM r11 WHERE 'z' = ANY(w) ORDER BY id
+      expected: [[5]]
+    - sql: SELECT id FROM r11 WHERE 'a' <> ALL(a) ORDER BY id
+      expected: [[3], [6]]
+    - sql: SELECT id, s = ANY(a), s <> ALL(a), s = ANY(w), s = ALL(a), s <> ANY(a) FROM r11 ORDER BY id
+      expected:
+        - [1, t, f, f, f, t]
+        - [2, null, null, f, f, t]
+        - [3, f, t, null, t, f]
+        - [4, t, f, f, null, null]
+        - [5, null, null, t, null, null]
+        - [6, null, null, null, null, null]
+    - sql: SELECT id, s < ANY(a), s <= ANY(a), s > ANY(a), s >= ANY(a), s < ALL(a), s <= ALL(a), s > ALL(a), s >= ALL(a) FROM r11 ORDER BY id
+      expected:
+        - [1, t, t, f, t, f, t, f, f]
+        - [2, null, null, t, t, f, f, null, null]
+        - [3, f, f, f, f, t, t, t, t]
+        - [4, null, t, null, t, f, null, f, null]
+        - [5, null, null, null, null, null, null, null, null]
+        - [6, null, null, null, null, null, null, null, null]
+    - sql: SELECT id, c = ANY(a), n = ANY(a), n = ANY(w), upper(s) = ANY(a), (s || '') = ANY(a) FROM r11 ORDER BY id
+      expected:
+        - [1, t, t, f, f, t]
+        - [2, null, null, f, null, null]
+        - [3, f, f, null, f, f]
+        - [4, null, null, t, t, t]
+        - [5, null, null, t, null, null]
+        - [6, t, t, null, null, null]
+    - sql: SELECT id, s = ANY($1), $2 = ANY(a), 'b' = ANY(ARRAY[s, 'c']), NULL = ANY(a), s = ANY(NULL) FROM r11 ORDER BY id
+      params: ['{a,b}', b]
+      expected:
+        - [1, t, t, f, null, null]
+        - [2, t, null, t, null, null]
+        - [3, null, f, null, f, null]
+        - [4, f, null, f, null, null]
+        - [5, f, null, f, null, null]
+        - [6, null, f, null, null, null]
+    - sql: SELECT id, CASE WHEN s = ANY(a) THEN 'in' ELSE 'out' END, coalesce(s = ANY(a), false) FROM r11 ORDER BY id
+      expected:
+        - [1, in, t]
+        - [2, out, f]
+        - [3, out, f]
+        - [4, in, t]
+        - [5, out, f]
+        - [6, out, f]
+    - sql: SELECT s = ANY(a), count(*) FROM r11 GROUP BY s = ANY(a) ORDER BY 1
+      expected: [[f, 1], [t, 2], [null, 3]]
+    - sql: SELECT id FROM r11 ORDER BY s = ANY(a), id
+      expected: [[3], [1], [4], [2], [5], [6]]
+    - sql: SELECT count(*) FROM r11 WHERE NOT ('a' = ANY(a))
+      expected: [[2]]
+    - sql: SELECT x.id, y.id FROM r11 x JOIN r11 y ON x.s = ANY(y.a) ORDER BY 1, 2
+      expected: [[1, 1], [1, 2], [2, 1], [4, 4]]
+    - sql: UPDATE r11 SET n = 'hit' WHERE s = ANY(a)
+      rowcount: 2
+    - sql: SELECT id FROM r11 WHERE n = ANY('{hit}'::text[]) ORDER BY id
+      expected: [[1], [4]]
+    - sql: SELECT 'a' = ANY('{a}'), 'a' = ANY(ARRAY['b', NULL]), 'a' <> ALL('{b}'), NULL = ANY('{}'::text[]), $1 = ANY($2)
+      params: [k, '{j,k}']
+      expected: [[t, null, t, f, t]]
+    - sql: SELECT a = ANY(a) FROM r11
+      error: "42883"
+    - sql: SELECT id = ANY(a) FROM r11
+      error: "42883"
+    - sql: SELECT s = ANY(s) FROM r11
+      error: "42809"
+  teardown:
+    - DROP TABLE r11
+
+- name: ANY and ALL of an array in a CHECK constraint and a view
+  features: [pg:text-array]
+  ordered: true
+  setup:
+    - >-
+      CREATE TABLE r12 (id INTEGER PRIMARY KEY, s TEXT, a TEXT[],
+      CONSTRAINT kinds CHECK (s = ANY (ARRAY['x'::text, 'y'::text, 'z'::text])), CHECK ('no' <> ALL (a)))
+    - CREATE VIEW w12 AS SELECT id, s FROM r12 WHERE s = ANY ('{x,y}'::text[])
+  steps:
+    - sql: INSERT INTO r12 VALUES (1, 'x', '{p}'), (2, 'y', NULL), (3, 'z', '{}'), (4, NULL, '{q,NULL}')
+      rowcount: 4
+    - sql: INSERT INTO r12 VALUES (5, 'w', NULL)
+      error: "23514"
+    - sql: INSERT INTO r12 VALUES (5, 'x', '{yes,no}')
+      error: "23514"
+    - sql: SELECT id, s FROM w12 ORDER BY id
+      expected: [[1, x], [2, y]]
+    - sql: SELECT id FROM w12 WHERE s <> ALL ('{y}')
+      expected: [[1]]
+  teardown:
+    - DROP VIEW w12
+    - DROP TABLE r12
+
 - name: which of text[] and varchar[] an ARRAY, a CASE and a NULLIF are
   features: [pg:text-array]
   ordered: true
@@ -385,6 +571,30 @@
       error: "42804"
   teardown:
     - DROP TABLE r42
+
+- name: a partial index over ANY of an array, as pg_dump writes IN
+  features: [pg:text-array]
+  ordered: true
+  setup:
+    - CREATE TABLE r44 (k INTEGER PRIMARY KEY, a TEXT, b TEXT)
+    - CREATE UNIQUE INDEX r44_b ON r44 (b) WHERE (a = ANY (ARRAY['x'::text, 'y'::text]))
+    - CREATE INDEX r44_n ON r44 (b) WHERE a <> ALL ('{x,z}') OR b IS NULL
+    - INSERT INTO r44 VALUES (1, 'x', 'one'), (2, 'z', 'one'), (3, NULL, 'one'), (4, 'y', 'two')
+  steps:
+    - sql: INSERT INTO r44 VALUES (5, 'y', 'one')
+      error: "23505"
+    - sql: UPDATE r44 SET a = 'y' WHERE k = 2
+      error: "23505"
+    - sql: INSERT INTO r44 VALUES (5, 'w', 'two')
+      rowcount: 1
+    - sql: SELECT k FROM r44 WHERE a = ANY (ARRAY['x'::text, 'y'::text]) AND b >= 'a' ORDER BY k
+      expected: [[1], [4]]
+    - sql: SELECT k FROM r44 WHERE (a <> ALL ('{x,z}') OR b IS NULL) AND b = 'two' ORDER BY k
+      expected: [[4], [5]]
+    - sql: CREATE INDEX r44_s ON r44 (b) WHERE a = ANY (SELECT a FROM r44)
+      error: "0A000"
+  teardown:
+    - DROP TABLE r44
 
 - name: NULLIF of a literal and an array is an array
   features: [pg:text-array]

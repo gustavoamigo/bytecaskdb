@@ -4503,6 +4503,21 @@ TEST_CASE("embedded API: an array parameter is any array_in text, checked before
   CHECK(state("UPDATE r SET t = w", {}) == "ran");
 }
 
+TEST_CASE("embedded API: a procedure's statements and conditions test ANY of an array", "[sql][api][array]") {
+  sql_test::TempDir dir{"api_array_procedure"};
+  auto db = Database::open(dir.path());
+  (void)db->execute("CREATE TABLE r (id INTEGER PRIMARY KEY, s TEXT, a TEXT[])");
+  (void)db->execute("INSERT INTO r VALUES (1, 'x', '{p}'), (2, 'y', '{p,q}'), (3, 'x', '{q}')");
+  (void)db->execute(R"(CREATE PROCEDURE p(k TEXT, INOUT n INTEGER) LANGUAGE plpgsql AS $$
+    BEGIN
+      UPDATE r SET s = 'z' WHERE s = ANY ('{x}') AND k = ANY (a);
+      IF k = ANY (ARRAY['p', 'q']) THEN n := n + 1; END IF;
+    END $$)");
+  CHECK(db->call("p", {bytes("p"), i(0)}).rows == Grid{{i(1)}});
+  CHECK(db->call("p", {bytes("w"), i(0)}).rows == Grid{{i(0)}});
+  CHECK(ids(db->execute("SELECT id FROM r WHERE s = 'z'")) == std::vector<std::int64_t>{1});
+}
+
 // docs/planner_design.md, *Partial indexes*.
 TEST_CASE("embedded API: a partial index is scanned only by a statement whose WHERE contains its predicate",
           "[sql][api][partial]") {
