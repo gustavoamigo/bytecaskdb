@@ -38,6 +38,7 @@
 #include <filesystem>
 #include <format>
 #include <map>
+#include <memory>
 #include <mutex>
 #include <optional>
 #include <random>
@@ -130,9 +131,23 @@ auto names_in(const Model &m, const Op &op, bool planned,
   return false;
 }
 
-auto random_range(std::mt19937_64 &rng) -> std::pair<std::string, std::string> {
+// The keys a run writes and draws its bounds from: kKeys, or with `many` a
+// few hundred more between "b" and "b0", so that a range spans tree nodes the
+// snapshot and the head share, and a write lands in one of them.
+auto key_set(bool many) -> std::vector<std::string> {
+  std::vector<std::string> keys;
+  for (const auto k : kKeys) keys.emplace_back(k);
+  if (many) {
+    for (int i = 0; i < 600; ++i) keys.push_back(std::format("b\x01{:03}", i));
+  }
+  std::ranges::sort(keys);
+  return keys;
+}
+
+auto random_range(std::mt19937_64 &rng, const std::vector<std::string> &keys)
+    -> std::pair<std::string, std::string> {
   std::vector<std::string> bounds{""};
-  for (const auto k : kKeys) bounds.emplace_back(k);
+  bounds.insert(bounds.end(), keys.begin(), keys.end());
   bounds.emplace_back("f");
   std::uniform_int_distribution<std::size_t> pick{0, bounds.size() - 1};
   for (;;) {
@@ -142,13 +157,24 @@ auto random_range(std::mt19937_64 &rng) -> std::pair<std::string, std::string> {
   }
 }
 
-auto random_op(std::mt19937_64 &rng) -> Op {
+// The range a random del_range names. Among many keys it is short: one over
+// half of them would leave few for the rounds after it.
+auto random_delete(std::mt19937_64 &rng, const std::vector<std::string> &keys)
+    -> std::pair<std::string, std::string> {
+  if (keys.size() <= kKeys.size()) return random_range(rng, keys);
+  const auto at = std::uniform_int_distribution<std::size_t>{
+      0, keys.size() - 9}(rng);
+  const auto n = std::uniform_int_distribution<std::size_t>{1, 8}(rng);
+  return {keys[at], keys[at + n]};
+}
+
+auto random_op(std::mt19937_64 &rng, const std::vector<std::string> &keys) -> Op {
   std::uniform_int_distribution<int> kind{0, 9};
-  std::uniform_int_distribution<std::size_t> key{0, kKeys.size() - 1};
+  std::uniform_int_distribution<std::size_t> key{0, keys.size() - 1};
   const auto k = kind(rng);
-  if (k < 6) return {OpKind::Put, std::string{kKeys[key(rng)]}, {}};
-  if (k < 8) return {OpKind::Del, std::string{kKeys[key(rng)]}, {}};
-  auto [from, to] = random_range(rng);
+  if (k < 6) return {OpKind::Put, keys[key(rng)], {}};
+  if (k < 8) return {OpKind::Del, keys[key(rng)], {}};
+  auto [from, to] = random_delete(rng, keys);
   return {OpKind::DelRange, from, to};
 }
 
@@ -273,13 +299,23 @@ struct Counts {
 };
 
 void run_rounds(Placement placement, PlanBase base, std::uint64_t seed,
-                int rounds, Counts &counts) {
+                int rounds, Counts &counts, bool many = false) {
   TempDir td;
+  const auto keys = key_set(many);
   // Small files so vacuum has sealed files to relocate keys out of.
-  auto db = bytecask::DB::open(td.path / "db", {.max_file_bytes = 512});
+  auto db = bytecask::DB::open(td.path / "db", {.max_file_bytes = many ? 16384u : 512u});
   std::mt19937_64 rng{seed};
   Model model;
   std::uint64_t version = 0;
+  if (many) {
+    bytecask::WritePlan fill;
+    for (const auto &k : keys) {
+      const Op op{OpKind::Put, k, {}};
+      apply(model, op, version);
+      add_to_plan(fill, op, version);
+    }
+    REQUIRE(db.apply_batch({.sync = false}, std::move(fill)).has_value());
+  }
 
   for (int round = 0; round < rounds; ++round) {
     INFO(std::format("placement {} base {} seed {} round {}",
@@ -287,7 +323,7 @@ void run_rounds(Placement placement, PlanBase base, std::uint64_t seed,
 
     // Background history the snapshot sees.
     for (int i = std::uniform_int_distribution<int>{0, 3}(rng); i > 0; --i) {
-      const auto op = random_op(rng);
+      const auto op = random_op(rng, keys);
       apply(model, op, version);
       write(db, op, version, false);
     }
@@ -295,9 +331,12 @@ void run_rounds(Placement placement, PlanBase base, std::uint64_t seed,
     auto snap = db.snapshot();
     const auto snap_model = model;
 
-    const auto [from, to] = random_range(rng);
-    const auto shape = static_cast<PlanShape>(
-        std::uniform_int_distribution<int>{0, 2}(rng));
+    const auto [from, to] = random_range(rng, keys);
+    // A planned del_range over many keys would empty the tree.
+    const auto shape =
+        many ? PlanShape::Guard
+             : static_cast<PlanShape>(
+                   std::uniform_int_distribution<int>{0, 2}(rng));
     auto plan = base == PlanBase::Snapshot
                     ? bytecask::WritePlan{std::move(snap)}
                     : bytecask::WritePlan{snap.sequence(), snap.marker()};
@@ -313,7 +352,7 @@ void run_rounds(Placement placement, PlanBase base, std::uint64_t seed,
     std::vector<std::pair<Op, std::uint64_t>> ops;
     bool removed_in_range = false;
     for (int i = 0; i < n; ++i) {
-      auto op = random_op(rng);
+      auto op = random_op(rng, keys);
       // A del of an absent key writes nothing, so there is no fdatasync to
       // fail: the resume placement's last write is never a del.
       if (placement == Placement::Resume && i == n - 1 && op.kind == OpKind::Del)
@@ -415,4 +454,126 @@ TEST_CASE("range conflicts match a model of the key range",
   // The rule the bases differ on was reached.
   CHECK(counts.removal_only > 0);
   if (placement == Placement::Vacuum) CHECK(counts.vacuumed > 0);
+}
+
+TEST_CASE("range conflicts match a model of a range that spans many tree nodes",
+          "[model][range_conflict][guards]") {
+#ifdef __EMSCRIPTEN__
+  const auto placement =
+      GENERATE(Placement::Published, Placement::Vacuum, Placement::Resume);
+#else
+  const auto placement = GENERATE(Placement::Published, Placement::SameGroup,
+                                  Placement::Vacuum, Placement::Resume);
+#endif
+  const auto base = GENERATE(PlanBase::Snapshot, PlanBase::Sequence);
+  Counts counts;
+  for (std::uint64_t seed = 1; seed <= 2; ++seed)
+    run_rounds(placement, base, seed, 100, counts, true);
+  INFO(std::format("{} {}: {} conflicts, {} commits, {} vacuums",
+                   placement_name(placement), base_name(base), counts.conflicts,
+                   counts.commits, counts.vacuumed));
+  CHECK(counts.conflicts > 0);
+  CHECK(counts.commits > 0);
+  if (placement == Placement::Vacuum) CHECK(counts.vacuumed > 0);
+}
+
+// A guard over a large range costs the nodes written since the snapshot, not
+// the keys in the range: no writer waits on the write lock while a plan reads
+// them all.
+TEST_CASE("a range guard over many keys reads a few of them",
+          "[range_conflict][guards]") {
+  TempDir td;
+  auto db = bytecask::DB::open(
+      td.path / "db", {.io_backend = bytecask::IoBackend::BufferPool,
+                       .buffer_pool = {.capacity_bytes = 256 * 1024 * 1024}});
+  bytecask::WritePlan fill;
+  for (int i = 0; i < 20'000; ++i)
+    fill.put(to_bytes(std::format("c{:05}", i)), to_bytes("v"));
+  REQUIRE(db.apply_batch({.sync = false}, std::move(fill)).has_value());
+  // Buffer-pool hits count the key directory's record reads.
+  const auto hits = [&] { return db.stats().at("bytecask.pool_hits"); };
+
+  const auto guard_all = [&](std::string_view written) {
+    bytecask::WritePlan plan{db.snapshot()};
+    plan.ensure_range_unchanged(to_bytes("c"), to_bytes("d"));
+    plan.put(to_bytes("a"), to_bytes("v"));
+    if (!written.empty()) db.put({.sync = false}, to_bytes(written), to_bytes("w"));
+    const auto before = hits();
+    const auto result = db.apply_batch({.sync = false}, std::move(plan));
+    return std::pair{result.has_value(), hits() - before};
+  };
+  // Nothing written; a neighbour of the range; and its last key, which a walk
+  // from the front reaches last.
+  const auto [quiet, quiet_reads] = guard_all("");
+  CHECK(quiet);
+  CHECK(quiet_reads < 200);
+  const auto [near, near_reads] = guard_all("b");
+  CHECK(near);
+  CHECK(near_reads < 200);
+  const auto [last, last_reads] = guard_all("c19999");
+  CHECK_FALSE(last);
+  CHECK(last_reads < 200);
+}
+
+// CONTRACT.md, "A clone is the same view": a snapshot survives a close and a
+// reopen, and a plan built from it is checked as before. open() gives out file
+// ids afresh, so the location a key had in the snapshot can name a later
+// record of it: a check by location alone takes the change for none.
+TEST_CASE("a plan on a snapshot from before a reopen sees what changed since",
+          "[range_conflict][guards][snapshot][close]") {
+  const auto location = [](const auto &state, std::string_view key) {
+    const auto e = bytecask::kd_get(state->key_dir, to_bytes(key), state->kd_ctx());
+    REQUIRE(e);
+    return std::pair{e->file_id(), e->file_offset()};
+  };
+  const std::string value(44, 'x');  // each record fills a file: k is at offset 0
+  const bytecask::Options opts{.max_file_bytes = 60};
+  // Ids follow the files' names, whose order within a millisecond is not the
+  // order they were written in, so set it up until the two locations meet.
+  std::optional<TempDir> td;
+  std::optional<bytecask::Snapshot> snap;
+  std::unique_ptr<bytecask::DB> db;
+  for (int attempt = 0;; ++attempt) {
+    REQUIRE(attempt < 200);
+    db.reset();
+    snap.reset();
+    td.emplace();
+    const auto dir = td->path / "db";
+    std::pair<std::uint32_t, std::uint64_t> before;
+    {
+      auto first = bytecask::DB::open(dir, opts);
+      (void)first.put({.sync = false}, to_bytes("a"), to_bytes(value));
+      (void)first.put({.sync = false}, to_bytes("k"), to_bytes("1" + value));
+      before = location(first.engine_state(), "k");
+      snap.emplace(first.snapshot());
+      (void)first.put({.sync = false}, to_bytes("k"), to_bytes("2" + value));
+      while (first.vacuum({.fragmentation_threshold = 0.0})) {}
+      first.close();
+    }
+    // DB does not move, so make_unique cannot take what open returns.
+    db.reset(new bytecask::DB(bytecask::DB::open(dir, opts)));
+    if (location(db->engine_state(), "k") == before) break;
+  }
+
+  bytecask::WritePlan plan{std::move(*snap)};
+  bool changed = true;
+  SECTION("a range guard") {
+    plan.ensure_range_unchanged(to_bytes("k"), to_bytes("l"));
+    plan.put(to_bytes("z"), to_bytes("v"));
+  }
+  SECTION("a range delete") { plan.del_range(to_bytes("k"), to_bytes("l")); }
+  SECTION("a point guard") {
+    plan.ensure_unchanged(to_bytes("k"));
+    plan.put(to_bytes("z"), to_bytes("v"));
+  }
+  SECTION("a put") { plan.put(to_bytes("k"), to_bytes("mine")); }
+  SECTION("a delete") { plan.del(to_bytes("k")); }
+  SECTION("a key nobody wrote is still unchanged") {
+    changed = false;
+    plan.ensure_range_unchanged(to_bytes("a"), to_bytes("b"));
+    plan.put(to_bytes("a"), to_bytes("mine"));
+  }
+  const auto result = db->apply_batch({.sync = false}, std::move(plan));
+  CHECK(result.has_value() == !changed);
+  CHECK(db_contents(*db).at("k") == "2" + value);
 }

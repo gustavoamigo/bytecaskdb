@@ -382,7 +382,7 @@ The leaf size is a template parameter, in bytes, and the capacity follows from i
 - `fp(key[i])` describes the record at `loc[i]`, and that record is a `Put` whose key is `key[i]`.
 - `top` is the index §2.3 defines for the leaf's current entries. It is rebuilt after every change to the entries, and debug `validate()` recomputes and compares it.
 - Every `loc` in a published version names bytes already written to the data file. Every `loc` in the writer's transient names bytes written *or* bytes in the batch the writer is building (§2.5).
-- While any version can hold it, a `(file_id, offset)` pair names one record. A file id is reused only once nothing holds its file (`docs/bytecask_design.md`, *File id reuse*), so no version holding a location sees the id reused; files are append-only; `resume()` trims only bytes no version references and then seals the file. This is what makes location equality mean record equality, which the no-read operations in §3.4 rely on.
+- While any version can hold it, a `(file_id, offset)` pair names one record. A file id is reused only once nothing holds its file (`docs/bytecask_design.md`, *File id reuse*), so no version holding a location sees the id reused; files are append-only; `resume()` trims only bytes no version references and then seals the file. That holds among the versions of one open DB; `open` numbers the files afresh, so a version kept across a reopen is compared by key and sequence instead (`EngineState::same_open`). This is what makes location equality mean record equality, which the no-read operations in §3.4 rely on.
 - The `meta` words past `count` are zero or stale entries, never uninitialised: the fingerprint scan compares all of them before masking, so a fresh leaf zeroes them at allocation.
 
 ### 2.3. The top index
@@ -570,7 +570,7 @@ As built, the engine walks the range with a keyed iterator, which reads each key
 
 ### 4.6. Iteration
 
-`BlindBTreeIterator` is a bidirectional cursor over one version: a stack of `(node, index)` frames, advancing within a leaf and across leaves in memory, like the keyed tree's. It yields a `BlindRef`; `key(resolver)` reads the key of the current entry. A seek (`lower_bound`) costs one read (§3.3); `count_until(end)` counts entries between two cursors from the leaf counts, reading nothing, which is what `Snapshot::count_keys` uses.
+`BlindBTreeIterator` is a bidirectional cursor over one version: a stack of `(node, index)` frames, advancing within a leaf and across leaves in memory, like the keyed tree's. It yields a `BlindRef`; `key(resolver)` reads the key of the current entry. A seek (`lower_bound`) costs one read (§3.3); `count_until(end)` counts entries between two cursors from the leaf counts, reading nothing, which is what `Snapshot::count_keys` uses. `skip_shared(other)` moves two cursors over different versions past the largest node both hold and stand in at the same place, reading nothing: a range guard compares the snapshot with the head this way (`kd_first_change`).
 
 What the engine's iterators cost differs by what they yield:
 
@@ -637,6 +637,7 @@ Operations mutate the tree in place under the session's tag. A consumed or moved
 *   Satisfies `std::bidirectional_iterator` over `BlindRef`: `operator*` returns the current entry's location by value, `operator++` and `operator--` move within and across leaves in memory.
 *   `key(R &res)` reads the current entry's key; the span is the resolver's and lives until its next call.
 *   `count_until(end, limit)` counts entries up to `end`, by leaf counts, without visiting them.
+*   `before(o)` orders two iterators over one version, and `skip_shared(o)` moves two over different versions past a node they share. Neither reads.
 *   Compares equal to `std::default_sentinel` when exhausted, and to another iterator at the same position.
 
 The engine wraps it as `BlindKeyDirIter<Keyed>`: a keyed iterator yields `(key, KeyDirEntry)` and reads the record on every dereference; a value iterator yields a location and reads nothing. An iterator over a published state keeps its own handle on that state's file registry, so it can outlive the call that made it.
@@ -803,7 +804,7 @@ The engine reads a key's sequence from its record (§6.2). This is the design th
 | Use of `sequence()` today | Replacement |
 |---|---|
 | W-W check and `ensure_unchanged` (`engine_state.cpp`, validation) | Compare the **locations** the snapshot and the head resolve to. Equal means unchanged, by the location invariant: the same record, or the same neighbour in both, which means the key is absent in both. Different means a write, or vacuum moved the record: read both entry headers and compare sequences. |
-| Range guards and a range delete's conflict check | Walk the snapshot's and the head's leaves over `[from, to)` together. Identical leaf pointers are skipped whole, since the versions share them. A run whose locations match is unchanged. A mismatch reads headers, as above. |
+| Range guards and a range delete's conflict check | Walk the snapshot's and the head's leaves over `[from, to)` together. Identical leaf pointers are skipped whole, since the versions share them. A run whose locations match is unchanged. A mismatch reads headers, as above. Built (`kd_first_change`). |
 | `lost_to` on a conflict | Read the head entry's header. Conflicts are the slow path. |
 | Vacuum liveness (`vacuum_scan_and_copy`) | The record is live when the key resolves to `(source_file, entry_off)`. Vacuum holds the key, so the blind search lands on it if present, and location equality confirms it with no read. |
 | Vacuum remap (`apply_vacuum_move`) | Remap when the key still resolves to its old location. The mapping gains the old offset. No read. |
