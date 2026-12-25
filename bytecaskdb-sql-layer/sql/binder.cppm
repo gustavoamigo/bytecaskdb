@@ -4141,9 +4141,10 @@ public:
   // Whether e, x op ANY (array) or ALL, is a predicate a subquery's set or
   // bounds answer: x a text column, and the array a $n, a string literal or
   // an array written of them, the same for every row, so its elements are
-  // read once, before the plan's rows, and each row costs one lookup.
+  // read once, before the plan's rows, and each row costs one lookup. Not in
+  // an index's predicate, which is evaluated for a row, with no plan's start.
   auto array_as_rows(const ast::Expr& e, const Resolve& resolve) const -> bool {
-    if (depth_ > 0 || e.args[0].kind != ast::Expr::Kind::Column || !array_element(resolve(e.args[0]).second->sql)) return false;
+    if (!arrays_as_rows_ || depth_ > 0 || e.args[0].kind != ast::Expr::Kind::Column || !array_element(resolve(e.args[0]).second->sql)) return false;
     std::function<bool(const ast::Expr&)> fixed_value = [&](const ast::Expr& a) {
       if (a.kind == ast::Expr::Kind::Param || is_constant(a)) return true;
       if (a.kind == ast::Expr::Kind::Cast) return fixed_value(*a.rhs);
@@ -5229,7 +5230,10 @@ public:
       throw SqlError{"syntax error in the index predicate " + text, -1};
     }
     if (select_param_count(*q) != 0) throw SqlError{"there is no parameter $1", -1, kUndefinedParameter};
-    return where(t, q->where);
+    arrays_as_rows_ = false;
+    auto out = where(t, q->where);
+    arrays_as_rows_ = true;
+    return out;
   }
 
   // Each partial index of `t`, in its index order, with its predicate as
@@ -8079,6 +8083,7 @@ private:
   std::vector<SqlType> fixed_sql_;
   std::vector<ClockSlot> clocks_;
   std::vector<logical::Subquery> subqueries_;  // in the order bound; InSet names one by its index
+  bool arrays_as_rows_{true};                  // whether ANY of an array may be a subquery (array_as_rows)
   int depth_{0};                               // inside a subquery: one more is refused
   std::vector<const Table*> scope_;            // the tables of the query being bound
   // The correlated subquery being bound (correlation): its query, the outer

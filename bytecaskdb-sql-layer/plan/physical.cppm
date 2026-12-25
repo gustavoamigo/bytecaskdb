@@ -1033,7 +1033,6 @@ private:
         if (e.type.kind != SqlKind::Boolean || e.args[0].phys() != PhysType::Bytes || e.args[1].phys() != PhysType::TextArray) {
           broken("an ANY of other than a text and an array of them");
         }
-        for (const auto& a : e.args) value(a);
         break;
       case Expr::Kind::Array:
         operands(1, e.args.size());
