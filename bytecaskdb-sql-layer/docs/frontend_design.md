@@ -2747,8 +2747,11 @@ keys stay columns, so nothing below the binder changed.
 - An unaliased item's output name is PG 17's FigureColname
   (`Binder::figure_colname`): `SELECT count(*) … GROUP BY count` is 42803,
   `SELECT upper(b) … GROUP BY upper` 42601 until G1, as PG names them; a
-  scalar subquery item is named by its column. `ORDER BY` still matches
-  only an `AS` name or an unaliased column (unchanged here).
+  scalar subquery item is named by its column. `ORDER BY` matches an `AS`
+  name or the name of an unaliased column, cast or subscripted too
+  (`SELECT s::int … ORDER BY s` orders by the integer, `SELECT a[2] … ORDER
+  BY a` by the element, as PG); a function's or an aggregate's name is not
+  matched (42703, #917).
 - Two items of a name, an unqualified column and a qualified one, are one
   item only where PG 17's two references are one column
   (`unqualified_is`, `sql/parser.cppm`): a `USING` column is the merged

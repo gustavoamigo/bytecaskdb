@@ -1226,7 +1226,6 @@ private:
       case A::Split: ok = takes(P::TextArray, {P::Bytes, P::Bytes, P::Bytes}); break;
     }
     if (!ok) broken("an array function of operands codegen does not print");
-    for (const auto& a : e.args) value(a);
   }
 
   // IN of a subquery: of a column of its subquery's set's type.

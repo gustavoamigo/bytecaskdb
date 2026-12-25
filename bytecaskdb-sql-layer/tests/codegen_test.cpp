@@ -497,6 +497,14 @@ TEST_CASE("codegen: an array function is a call of its operands, a split paramet
   CHECK(has(split, "bc_sub_elements(cx);"));
   CHECK(has(split, "bc_sub_has_bytes(cx, 0, "));
   CHECK_FALSE(has(split, "bc_tarr_any"));
+  // Each level is checked once: twice each, 60 of them would not end.
+  std::string chain = "a";
+  std::string nested = "a";
+  for (int i = 0; i < 60; ++i) {
+    chain += " || 'x'::text";
+    nested = "array_append(" + nested + ", 'x')";
+  }
+  CHECK(has(generate(f.cat(), "SELECT " + chain + ", " + nested + " FROM w"), "bc_tarr_concat(cx, "));
 }
 
 TEST_CASE("codegen: unnest fills its relation before the plan, and joins a table by its key", "[sql][codegen][array]") {

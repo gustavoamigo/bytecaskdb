@@ -1684,8 +1684,16 @@ void requalify(Compare& c, const Names& n) {
   for (auto& a : c.args) requalify(a, n);
 }
 
-// A select item's output name: its AS name, or an unaliased column's name.
-auto output_name(const Expr& t) -> std::string { return t.alias.empty() && t.kind == Expr::Kind::Column ? t.column : t.alias; }
+// A select item's output name: its AS name, or the name of the column that
+// it is, casts or subscripts (PostgreSQL's FigureColname).
+auto output_name(const Expr& t) -> std::string {
+  if (!t.alias.empty()) return t.alias;
+  const auto* e = &t;
+  while (e->kind == Expr::Kind::Cast || (e->kind == Expr::Kind::Func && e->func == "subscript")) {
+    e = e->kind == Expr::Kind::Cast ? e->rhs.get() : &e->args[0];
+  }
+  return e->kind == Expr::Kind::Column ? e->column : "";
+}
 
 // Whether unqualified column `name` of sel is the column `qualified` names,
 // as PostgreSQL 17 compares them. Where a USING or NATURAL join merges the
@@ -1759,7 +1767,7 @@ auto output_item(const Select& sel, const std::string& name, const char* clause,
 }
 
 // An unqualified ORDER BY name of a plain SELECT is an output name first, as
-// PostgreSQL reads it: an item's AS name, or an unaliased column's name. It
+// PostgreSQL reads it: an item's AS name, or its column's name (output_name). It
 // orders by that item's expression, which hides any input column of the
 // name; only a name no item has is an input column. Two items of the name
 // are 42702 unless they are one: the same column, or expressions written
