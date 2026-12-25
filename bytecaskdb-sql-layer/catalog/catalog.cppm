@@ -1702,7 +1702,7 @@ auto sql_type_name(SqlType t) -> std::string {
     case SqlKind::Numeric: return "numeric";
     case SqlKind::Jsonb: return "jsonb";
     case SqlKind::Enum: return t.enum_type != nullptr ? t.enum_type->name : "enum";
-    case SqlKind::TextArray: 
+    case SqlKind::TextArray:
       return t.length == 0 ? "text[]" : t.length == kVarcharElements ? "varchar[]" : "varchar(" + std::to_string(t.length) + ")[]";
   }
   return "?";
