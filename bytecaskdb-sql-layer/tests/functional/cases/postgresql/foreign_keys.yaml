@@ -1,0 +1,566 @@
+# Foreign keys (docs/foreign_keys_design.md): a child row needs its parent,
+# a parent with children is not deleted or rekeyed under NO ACTION and
+# RESTRICT, ON DELETE CASCADE deletes the children, every action at the end
+# of the statement, and DROP of what a key needs is refused.
+
+- name: a child row needs its parent, a NULL key needs none
+  features: [E141-04]
+  setup:
+    - CREATE TABLE fk_p (id INTEGER PRIMARY KEY)
+    - CREATE TABLE fk_c (id INTEGER PRIMARY KEY, pid INTEGER REFERENCES fk_p)
+  steps:
+    - sql: INSERT INTO fk_p VALUES ($1)
+      params: [1]
+      rowcount: 1
+    - sql: INSERT INTO fk_c VALUES ($1, $2)
+      params: [1, 1]
+      rowcount: 1
+    - sql: INSERT INTO fk_c VALUES ($1, $2)
+      params: [2, 9]
+      error: "23503"
+    - sql: INSERT INTO fk_c VALUES ($1, $2)
+      params: [3, null]
+      rowcount: 1
+    - sql: UPDATE fk_c SET pid = $1 WHERE id = $2
+      params: [9, 1]
+      error: "23503"
+    - sql: UPDATE fk_c SET pid = $1 WHERE id = $2
+      params: [null, 1]
+      rowcount: 1
+    - sql: SELECT id, pid FROM fk_c ORDER BY id
+      expected: [[1, null], [3, null]]
+  teardown:
+    - DROP TABLE fk_c
+    - DROP TABLE fk_p
+
+- name: a parent with children is not deleted or rekeyed under NO ACTION
+  features: [E141-04]
+  setup:
+    - CREATE TABLE fk_p (id INTEGER PRIMARY KEY, v INTEGER)
+    - CREATE TABLE fk_c (id INTEGER PRIMARY KEY, pid INTEGER REFERENCES fk_p)
+    - INSERT INTO fk_p VALUES (1, 0), (2, 0)
+    - INSERT INTO fk_c VALUES (1, 1)
+  steps:
+    - sql: DELETE FROM fk_p WHERE id = $1
+      params: [1]
+      error: "23503"
+    - sql: UPDATE fk_p SET id = $1 WHERE id = $2
+      params: [5, 1]
+      error: "23503"
+    - sql: UPDATE fk_p SET v = $1 WHERE id = $2
+      params: [7, 1]
+      rowcount: 1
+    - sql: DELETE FROM fk_p WHERE id = $1
+      params: [2]
+      rowcount: 1
+    - sql: DELETE FROM fk_p
+      error: "23503"
+    - sql: SELECT id, v FROM fk_p ORDER BY id
+      expected: [[1, 7]]
+  teardown:
+    - DROP TABLE fk_c
+    - DROP TABLE fk_p
+
+- name: a foreign key referencing a unique key, its columns in another order
+  features: [E141-04, E141-10]
+  setup:
+    - CREATE TABLE fk_p (id INTEGER PRIMARY KEY, a INTEGER, b TEXT, UNIQUE (a, b))
+    - CREATE TABLE fk_c (id INTEGER PRIMARY KEY, x TEXT, y INTEGER, FOREIGN KEY (x, y) REFERENCES fk_p (b, a))
+    - INSERT INTO fk_p VALUES (1, 10, 'k')
+  steps:
+    - sql: INSERT INTO fk_c VALUES ($1, $2, $3)
+      params: [1, k, 10]
+      rowcount: 1
+    - sql: INSERT INTO fk_c VALUES ($1, $2, $3)
+      params: [2, k, 11]
+      error: "23503"
+    - sql: INSERT INTO fk_c VALUES ($1, $2, $3)
+      params: [3, null, 11]
+      rowcount: 1
+    - sql: UPDATE fk_p SET b = $1 WHERE id = $2
+      params: [j, 1]
+      error: "23503"
+    - sql: DELETE FROM fk_c WHERE id = $1
+      params: [1]
+      rowcount: 1
+    - sql: UPDATE fk_p SET b = $1 WHERE id = $2
+      params: [j, 1]
+      rowcount: 1
+  teardown:
+    - DROP TABLE fk_c
+    - DROP TABLE fk_p
+
+- name: ON DELETE RESTRICT and ON UPDATE RESTRICT
+  features: [T191]
+  setup:
+    - CREATE TABLE fk_p (id INTEGER PRIMARY KEY)
+    - CREATE TABLE fk_c (id INTEGER PRIMARY KEY, pid INTEGER REFERENCES fk_p ON DELETE RESTRICT ON UPDATE RESTRICT)
+    - INSERT INTO fk_p VALUES (2), (3)
+    - INSERT INTO fk_c VALUES (1, 2)
+  steps:
+    - sql: DELETE FROM fk_p WHERE id = $1
+      params: [2]
+      error: "23503"
+    - sql: UPDATE fk_p SET id = id - $1
+      params: [1]
+      error: "23503"
+    - sql: DELETE FROM fk_c
+      rowcount: 1
+    - sql: UPDATE fk_p SET id = id - $1
+      params: [1]
+      rowcount: 2
+    - sql: SELECT id FROM fk_p ORDER BY id
+      expected: [[1], [2]]
+  teardown:
+    - DROP TABLE fk_c
+    - DROP TABLE fk_p
+
+- name: under NO ACTION one statement may take a parent key away and put it back
+  features: [E141-04]
+  setup:
+    - CREATE TABLE fk_p (id INTEGER PRIMARY KEY)
+    - CREATE TABLE fk_c (id INTEGER PRIMARY KEY, pid INTEGER REFERENCES fk_p)
+    - INSERT INTO fk_p VALUES (2), (3)
+    - INSERT INTO fk_c VALUES (1, 2)
+  steps:
+    - sql: UPDATE fk_p SET id = id - $1
+      params: [1]
+      rowcount: 2
+    - sql: SELECT id FROM fk_p ORDER BY id
+      expected: [[1], [2]]
+    - sql: UPDATE fk_p SET id = id - $1
+      params: [1]
+      error: "23503"
+  teardown:
+    - DROP TABLE fk_c
+    - DROP TABLE fk_p
+
+- name: ON DELETE CASCADE deletes the children, and theirs, three levels down
+  features: [F191]
+  setup:
+    - CREATE TABLE fk_a (id INTEGER PRIMARY KEY)
+    - CREATE TABLE fk_b (id INTEGER PRIMARY KEY, a_id INTEGER REFERENCES fk_a ON DELETE CASCADE)
+    - CREATE TABLE fk_c (id INTEGER PRIMARY KEY, b_id INTEGER REFERENCES fk_b ON DELETE CASCADE)
+    - CREATE INDEX fk_c_b ON fk_c (b_id)
+    - INSERT INTO fk_a VALUES (1), (2)
+    - INSERT INTO fk_b VALUES (10, 1), (11, 1), (12, 2)
+    - INSERT INTO fk_c VALUES (100, 10), (101, 11), (102, 12), (103, NULL)
+  steps:
+    - sql: DELETE FROM fk_a WHERE id = $1
+      params: [1]
+      rowcount: 1
+    - sql: SELECT id, a_id FROM fk_b ORDER BY id
+      expected: [[12, 2]]
+    - sql: SELECT id, b_id FROM fk_c ORDER BY id
+      expected: [[102, 12], [103, null]]
+    - sql: DELETE FROM fk_a
+      rowcount: 1
+    - sql: SELECT id, b_id FROM fk_c ORDER BY id
+      expected: [[103, null]]
+  teardown:
+    - DROP TABLE fk_c
+    - DROP TABLE fk_b
+    - DROP TABLE fk_a
+
+- name: a cascade that reaches a NO ACTION key with children fails as a whole
+  features: [F191]
+  setup:
+    - CREATE TABLE fk_a (id INTEGER PRIMARY KEY)
+    - CREATE TABLE fk_b (id INTEGER PRIMARY KEY, a_id INTEGER REFERENCES fk_a ON DELETE CASCADE)
+    - CREATE TABLE fk_c (id INTEGER PRIMARY KEY, b_id INTEGER REFERENCES fk_b)
+    - INSERT INTO fk_a VALUES (1)
+    - INSERT INTO fk_b VALUES (10, 1)
+    - INSERT INTO fk_c VALUES (100, 10)
+  steps:
+    - sql: DELETE FROM fk_a WHERE id = $1
+      params: [1]
+      error: "23503"
+    - sql: SELECT id FROM fk_b ORDER BY id
+      expected: [[10]]
+    - sql: DELETE FROM fk_c
+      rowcount: 1
+    - sql: DELETE FROM fk_a WHERE id = $1
+      params: [1]
+      rowcount: 1
+    - sql: SELECT id FROM fk_b ORDER BY id
+      expected: []
+  teardown:
+    - DROP TABLE fk_c
+    - DROP TABLE fk_b
+    - DROP TABLE fk_a
+
+- name: a parent delete gives the same result with a child index, without one, and after DROP INDEX of it
+  features: [F191]
+  setup:
+    - CREATE TABLE fk_p (id INTEGER PRIMARY KEY)
+    - CREATE TABLE fk_c (id INTEGER PRIMARY KEY, pid INTEGER REFERENCES fk_p ON DELETE CASCADE)
+    - CREATE TABLE fk_d (id INTEGER PRIMARY KEY, pid INTEGER REFERENCES fk_p)
+    - CREATE INDEX fk_c_pid ON fk_c (pid)
+    - CREATE INDEX fk_d_pid ON fk_d (pid)
+    - INSERT INTO fk_p VALUES (1), (2), (3), (4)
+    - INSERT INTO fk_c VALUES (1, 1), (2, 2), (3, 3), (4, 3)
+    - INSERT INTO fk_d VALUES (1, 4)
+  steps:
+    - sql: DELETE FROM fk_p WHERE id = $1
+      params: [1]
+      rowcount: 1
+    - sql: DELETE FROM fk_p WHERE id = $1
+      params: [4]
+      error: "23503"
+    - sql: DROP INDEX fk_c_pid
+    - sql: DROP INDEX fk_d_pid
+    - sql: DELETE FROM fk_p WHERE id = $1
+      params: [2]
+      rowcount: 1
+    - sql: DELETE FROM fk_p WHERE id = $1
+      params: [4]
+      error: "23503"
+    - sql: DELETE FROM fk_p WHERE id < $1
+      params: [4]
+      rowcount: 1
+    - sql: SELECT id, pid FROM fk_c ORDER BY id
+      expected: []
+    - sql: SELECT id FROM fk_p ORDER BY id
+      expected: [[4]]
+  teardown:
+    - DROP TABLE fk_d
+    - DROP TABLE fk_c
+    - DROP TABLE fk_p
+
+- name: a child key on the leading columns of the child's primary key
+  features: [F191]
+  setup:
+    - CREATE TABLE fk_p (id INTEGER PRIMARY KEY)
+    - CREATE TABLE fk_c (pid INTEGER REFERENCES fk_p ON DELETE CASCADE, n INTEGER, PRIMARY KEY (pid, n))
+    - INSERT INTO fk_p VALUES (1), (2)
+    - INSERT INTO fk_c VALUES (1, 1), (1, 2), (2, 1)
+  steps:
+    - sql: DELETE FROM fk_p WHERE id = $1
+      params: [1]
+      rowcount: 1
+    - sql: SELECT pid, n FROM fk_c ORDER BY pid, n
+      expected: [[2, 1]]
+  teardown:
+    - DROP TABLE fk_c
+    - DROP TABLE fk_p
+
+- name: the checks run at the end of the statement, so its rows may come in any order
+  features: [E141-04, F191]
+  setup:
+    - CREATE TABLE fk_t (id INTEGER PRIMARY KEY, parent INTEGER REFERENCES fk_t)
+    - CREATE TABLE fk_r (id INTEGER PRIMARY KEY, parent INTEGER REFERENCES fk_r ON DELETE RESTRICT)
+  steps:
+    - sql: INSERT INTO fk_t VALUES (2, 1), (1, NULL), (3, 2)
+      rowcount: 3
+    - sql: INSERT INTO fk_t VALUES (5, 4)
+      error: "23503"
+    - sql: DELETE FROM fk_t WHERE id = $1
+      params: [2]
+      error: "23503"
+    - sql: DELETE FROM fk_t
+      rowcount: 3
+    - sql: INSERT INTO fk_r VALUES (1, 1), (2, 1)
+      rowcount: 2
+    - sql: DELETE FROM fk_r WHERE id = $1
+      params: [1]
+      error: "23503"
+    - sql: DELETE FROM fk_r
+      rowcount: 2
+    - sql: SELECT count(*) FROM fk_r
+      expected: [[0]]
+  teardown:
+    - DROP TABLE fk_r
+    - DROP TABLE fk_t
+
+- name: a cycle of CASCADE keys ends
+  features: [F191]
+  setup:
+    - CREATE TABLE fk_t (id INTEGER PRIMARY KEY, parent INTEGER REFERENCES fk_t ON DELETE CASCADE)
+    - INSERT INTO fk_t VALUES (1, 3), (2, 1), (3, 2), (4, NULL), (5, 4)
+  steps:
+    - sql: DELETE FROM fk_t WHERE id = $1
+      params: [2]
+      rowcount: 1
+    - sql: SELECT id, parent FROM fk_t ORDER BY id
+      expected: [[4, null], [5, 4]]
+  teardown:
+    - DROP TABLE fk_t
+
+- name: a key of narrower integers than its parent's, and a parent's narrower than its child's
+  features: [T201]
+  setup:
+    - CREATE TABLE fk_p (id INTEGER PRIMARY KEY)
+    - CREATE TABLE fk_c (id INTEGER PRIMARY KEY, pid BIGINT REFERENCES fk_p ON DELETE CASCADE)
+    - CREATE TABLE fk_q (id BIGINT PRIMARY KEY)
+    - CREATE TABLE fk_d (id INTEGER PRIMARY KEY, qid SMALLINT REFERENCES fk_q)
+    - INSERT INTO fk_p VALUES (1)
+    - INSERT INTO fk_q VALUES (1), (5000000000)
+  steps:
+    - sql: INSERT INTO fk_c VALUES ($1, $2)
+      params: [1, 1]
+      rowcount: 1
+    - sql: INSERT INTO fk_c VALUES ($1, $2)
+      params: [2, 5000000000]
+      error: "23503"
+    - sql: INSERT INTO fk_d VALUES ($1, $2)
+      params: [1, 1]
+      rowcount: 1
+    - sql: DELETE FROM fk_q WHERE id = $1
+      params: [5000000000]
+      rowcount: 1
+    - sql: DELETE FROM fk_q WHERE id = $1
+      params: [1]
+      error: "23503"
+    - sql: DELETE FROM fk_p
+      rowcount: 1
+    - sql: SELECT count(*) FROM fk_c
+      expected: [[0]]
+  teardown:
+    - DROP TABLE fk_d
+    - DROP TABLE fk_q
+    - DROP TABLE fk_c
+    - DROP TABLE fk_p
+
+- name: a text key referenced from a varchar column
+  features: [T201]
+  setup:
+    - CREATE TABLE fk_p (k TEXT PRIMARY KEY)
+    - CREATE TABLE fk_c (id INTEGER PRIMARY KEY, k VARCHAR(10) REFERENCES fk_p)
+    - INSERT INTO fk_p VALUES ('a')
+  steps:
+    - sql: INSERT INTO fk_c VALUES ($1, $2)
+      params: [1, a]
+      rowcount: 1
+    - sql: INSERT INTO fk_c VALUES ($1, $2)
+      params: [2, b]
+      error: "23503"
+  teardown:
+    - DROP TABLE fk_c
+    - DROP TABLE fk_p
+
+- name: DROP of a referenced table or of the unique index a key references is refused
+  features: [E141-04]
+  setup:
+    - CREATE TABLE fk_p (id INTEGER PRIMARY KEY, u INTEGER)
+    - CREATE UNIQUE INDEX fk_p_u ON fk_p (u)
+    - CREATE TABLE fk_c (id INTEGER PRIMARY KEY, pid INTEGER REFERENCES fk_p, pu INTEGER REFERENCES fk_p (u))
+    - CREATE TABLE fk_s (id INTEGER PRIMARY KEY, parent INTEGER REFERENCES fk_s)
+  steps:
+    - sql: DROP TABLE fk_p
+      error: "2BP01"
+    - sql: DROP INDEX fk_p_u
+      error: "2BP01"
+    - sql: DROP TABLE fk_s
+    - sql: DROP TABLE fk_c
+    - sql: DROP INDEX fk_p_u
+    - sql: DROP TABLE fk_p
+  teardown: []
+
+- name: under session_replication_role replica no key is checked
+  features: [pg:session-replication-role]
+  setup:
+    - CREATE TABLE fk_p (id INTEGER PRIMARY KEY)
+    - CREATE TABLE fk_c (id INTEGER PRIMARY KEY, pid INTEGER REFERENCES fk_p ON DELETE CASCADE)
+    - INSERT INTO fk_p VALUES (1)
+    - INSERT INTO fk_c VALUES (1, 1)
+  steps:
+    - sql: SHOW session_replication_role
+      expected: [[origin]]
+    - sql: SET session_replication_role = replica
+    - sql: SHOW session_replication_role
+      expected: [[replica]]
+    - sql: INSERT INTO fk_c VALUES ($1, $2)
+      params: [2, 9]
+      rowcount: 1
+    - sql: DELETE FROM fk_p
+      rowcount: 1
+    - sql: SELECT id, pid FROM fk_c ORDER BY id
+      expected: [[1, 1], [2, 9]]
+    - sql: SET session_replication_role = local
+    - sql: INSERT INTO fk_c VALUES ($1, $2)
+      params: [3, 9]
+      error: "23503"
+    - sql: SET session_replication_role = bogus
+      error: "22023"
+    - sql: RESET session_replication_role
+    - sql: SHOW session_replication_role
+      expected: [[origin]]
+  teardown:
+    - DROP TABLE fk_c
+    - DROP TABLE fk_p
+
+- name: SET LOCAL session_replication_role lasts until the block ends
+  features: [pg:session-replication-role]
+  setup:
+    - CREATE TABLE fk_p (id INTEGER PRIMARY KEY)
+    - CREATE TABLE fk_c (id INTEGER PRIMARY KEY, pid INTEGER REFERENCES fk_p)
+  steps:
+    - sql: BEGIN
+    - sql: SET LOCAL session_replication_role = replica
+    - sql: INSERT INTO fk_c VALUES ($1, $2)
+      params: [1, 9]
+      rowcount: 1
+    - sql: COMMIT
+    - sql: SHOW session_replication_role
+      expected: [[origin]]
+    - sql: INSERT INTO fk_c VALUES ($1, $2)
+      params: [2, 9]
+      error: "23503"
+    - sql: SELECT id, pid FROM fk_c ORDER BY id
+      expected: [[1, 9]]
+  teardown:
+    - DROP TABLE fk_c
+    - DROP TABLE fk_p
+
+- name: a key naming one child column twice, with an index on that column
+  features: [E141-04]
+  setup:
+    - CREATE TABLE fk_p (x INTEGER, y INTEGER, PRIMARY KEY (x, y))
+    - CREATE TABLE fk_c (a INTEGER, b INTEGER, FOREIGN KEY (a, a) REFERENCES fk_p (x, y))
+    - CREATE INDEX fk_c_a ON fk_c (a)
+    - CREATE INDEX fk_c_ab ON fk_c (a, b)
+    - INSERT INTO fk_p VALUES (1, 1), (1, 2), (2, 2)
+    - INSERT INTO fk_c VALUES (1, 2)
+  steps:
+    - sql: DELETE FROM fk_p WHERE x = 1 AND y = 2
+      rowcount: 1
+    - sql: DELETE FROM fk_p WHERE x = 1 AND y = 1
+      error: "23503"
+    - sql: DELETE FROM fk_p WHERE x = 2
+      rowcount: 1
+    - sql: SELECT x, y FROM fk_p
+      expected: [[1, 1]]
+  teardown:
+    - DROP TABLE fk_c
+    - DROP TABLE fk_p
+
+- name: with no child index a NO ACTION key is not checked after a later CASCADE took its child
+  features: [E141-04]
+  setup:
+    - CREATE TABLE fk_p (id INTEGER PRIMARY KEY)
+    - CREATE TABLE fk_c (id INTEGER PRIMARY KEY, b INTEGER REFERENCES fk_p ON DELETE CASCADE, a INTEGER REFERENCES fk_p)
+    - INSERT INTO fk_p VALUES (1), (2)
+    - INSERT INTO fk_c VALUES (1, 2, 1)
+  steps:
+    - sql: DELETE FROM fk_p
+      error: "23503"
+    - sql: SELECT id, b, a FROM fk_c
+      expected: [[1, 2, 1]]
+    - sql: SELECT id FROM fk_p ORDER BY id
+      expected: [[1], [2]]
+  teardown:
+    - DROP TABLE fk_c
+    - DROP TABLE fk_p
+
+- name: with no child index a CASCADE takes a child before a later parent's NO ACTION key is checked
+  features: [E141-04]
+  setup:
+    - CREATE TABLE fk_p (id INTEGER PRIMARY KEY)
+    - CREATE TABLE fk_c (id INTEGER PRIMARY KEY, a INTEGER REFERENCES fk_p, b INTEGER REFERENCES fk_p ON DELETE CASCADE)
+    - INSERT INTO fk_p VALUES (1), (2)
+    - INSERT INTO fk_c VALUES (1, 2, 1)
+  steps:
+    - sql: DELETE FROM fk_p
+      rowcount: 2
+    - sql: SELECT id, a, b FROM fk_c
+      expected: []
+  teardown:
+    - DROP TABLE fk_c
+    - DROP TABLE fk_p
+
+- name: a constraint name is taken by its own table's constraints only
+  features: [E141-04]
+  setup:
+    - CREATE TABLE fk_p (id INTEGER PRIMARY KEY)
+    - CREATE TABLE fk_c (id INTEGER PRIMARY KEY, x INTEGER, CONSTRAINT fk_user FOREIGN KEY (x) REFERENCES fk_p)
+  steps:
+    - sql: CREATE TABLE fk_d (id INTEGER PRIMARY KEY, x INTEGER, CONSTRAINT fk_user FOREIGN KEY (x) REFERENCES fk_p)
+    - sql: CREATE TABLE fk_e (x INTEGER, CONSTRAINT n FOREIGN KEY (x) REFERENCES fk_p, CONSTRAINT n FOREIGN KEY (x) REFERENCES fk_p)
+      error: "42710"
+    - sql: CREATE TABLE fk_e (x INTEGER, CONSTRAINT n UNIQUE (x), CONSTRAINT n FOREIGN KEY (x) REFERENCES fk_p)
+      error: "42710"
+    - sql: CREATE TABLE fk_e (x INTEGER, CONSTRAINT n PRIMARY KEY (x), CONSTRAINT n FOREIGN KEY (x) REFERENCES fk_p)
+      error: "42710"
+    - sql: CREATE TABLE fk_e (x INTEGER PRIMARY KEY, CONSTRAINT fk_e_pkey FOREIGN KEY (x) REFERENCES fk_p)
+      error: "42710"
+  teardown:
+    - DROP TABLE fk_d
+    - DROP TABLE fk_c
+    - DROP TABLE fk_p
+
+- name: with no child index a CASCADE of several parents deletes every child of each
+  features: [T191]
+  setup:
+    - CREATE TABLE fk_p (id INTEGER PRIMARY KEY)
+    - CREATE TABLE fk_c (id INTEGER PRIMARY KEY, pid INTEGER REFERENCES fk_p ON DELETE CASCADE)
+    - INSERT INTO fk_p VALUES (1), (2), (3), (4)
+    - INSERT INTO fk_c VALUES (1, 1), (2, 2), (3, 2), (4, 3), (5, 3), (6, 3), (7, 4), (8, 2)
+  steps:
+    - sql: DELETE FROM fk_p WHERE id <= 3
+      rowcount: 3
+    - sql: SELECT id, pid FROM fk_c ORDER BY id
+      expected: [[7, 4]]
+  teardown:
+    - DROP TABLE fk_c
+    - DROP TABLE fk_p
+
+- name: a composite key with a NULL part references nothing, whatever its other parts
+  features: [E141-04]
+  setup:
+    - CREATE TABLE fk_p (a SMALLINT, b INTEGER, PRIMARY KEY (a, b))
+    - CREATE TABLE fk_c (id INTEGER PRIMARY KEY, a BIGINT, b INTEGER, FOREIGN KEY (a, b) REFERENCES fk_p)
+  steps:
+    - sql: INSERT INTO fk_c VALUES (1, 100000, NULL)
+      rowcount: 1
+    - sql: INSERT INTO fk_c VALUES (2, 100000, 1)
+      error: "23503"
+  teardown:
+    - DROP TABLE fk_c
+    - DROP TABLE fk_p
+
+- name: an orphan loaded under replica, too wide for its parent's key, can change its other columns
+  features: [pg:session-replication-role]
+  setup:
+    - CREATE TABLE fk_p (id SMALLINT PRIMARY KEY)
+    - CREATE TABLE fk_c (id INTEGER PRIMARY KEY, pid BIGINT REFERENCES fk_p, v INTEGER)
+    - SET session_replication_role = replica
+    - INSERT INTO fk_c VALUES (1, 100000, 0)
+    - SET session_replication_role = origin
+  steps:
+    - sql: UPDATE fk_c SET v = 1
+      rowcount: 1
+    - sql: UPDATE fk_c SET pid = 100001
+      error: "23503"
+  teardown:
+    - DROP TABLE fk_c
+    - DROP TABLE fk_p
+
+- name: an orphan's key is checked again when its too wide part moves to the other column
+  features: [pg:session-replication-role]
+  setup:
+    - CREATE TABLE fk_p (a SMALLINT, b SMALLINT, PRIMARY KEY (a, b))
+    - CREATE TABLE fk_c (id INTEGER PRIMARY KEY, a BIGINT, b BIGINT, FOREIGN KEY (a, b) REFERENCES fk_p)
+    - SET session_replication_role = replica
+    - INSERT INTO fk_c VALUES (1, 360569449495069701, -28108)
+    - SET session_replication_role = origin
+  steps:
+    - sql: UPDATE fk_c SET a = -32763, b = 283686952309300
+      error: "23503"
+  teardown:
+    - DROP TABLE fk_c
+    - DROP TABLE fk_p
+
+- name: DROP of a referenced table an open cursor reads is refused for the key
+  features: [E141-04]
+  setup:
+    - CREATE TABLE fk_p (id INTEGER PRIMARY KEY)
+    - CREATE TABLE fk_c (id INTEGER PRIMARY KEY, pid INTEGER REFERENCES fk_p)
+  steps:
+    - sql: BEGIN
+    - sql: DECLARE cur CURSOR FOR SELECT id FROM fk_p
+    - sql: DROP TABLE fk_p
+      error: "2BP01"
+    - sql: ROLLBACK
+  teardown:
+    - DROP TABLE fk_c
+    - DROP TABLE fk_p

@@ -2089,3 +2089,5 @@ pg:expression-index:
   description: indexes on lower(column), with the operator classes text_pattern_ops and varchar_pattern_ops, kept and checked on insert, update and delete (docs/catalog_design.md, *Expression indexes*)
 pg:text-array:
   description: array columns of text and varchar(n), read and written as array_in and array_out read and write them (docs/types_design.md, *Arrays*)
+pg:session-replication-role:
+  description: SET [LOCAL] session_replication_role, whose replica turns foreign keys off, as loaders that disable referential integrity use it
