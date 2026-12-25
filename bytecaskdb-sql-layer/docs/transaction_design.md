@@ -1678,6 +1678,8 @@ No `engine_bench` workload submits a range guard, so none runs the new preparati
    - (b) Allow read-only SERIALIZABLE transactions there, and narrow the SERIALIZABLE row: strict on the leader, serializable as of the applied sequence on a follower.
 
    **Recommendation: (a).** It is PG 17's behaviour, and it keeps one guarantee, strict serializability, wherever SERIALIZABLE runs.
+
+   On a node of a cluster it will not be refused (owner's decision, 2026-12-25; not built): the node catches up with the leader first, so the guarantee stays strict (`cluster_design.md`, *SERIALIZABLE on every node*).
 6. **The writer-section cost of SERIALIZABLE range writers.** Decided with stage 1's writer-p99 numbers, before stage 2 ships:
    - (a) Stage 3 (prefix-range preparation outside the section) lands before stage 2.
    - (b) A per-transaction cap on the keys its in-section ranges may cover, 54000 past it, lands with stage 2.
