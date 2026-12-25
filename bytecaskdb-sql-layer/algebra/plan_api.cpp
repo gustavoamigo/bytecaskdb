@@ -6564,12 +6564,8 @@ auto made_tarr(bc_ctx* cx, std::uint64_t held, Make&& make) -> bc_tarr {
 // The array of a key's part, the reader on it: its handle, the step's, or
 // the empty one for a NULL part.
 auto tarr_of_key(bc_ctx* cx, KeyReader reader, KeyPart part) -> bc_tarr {
-  // An element takes a zero byte of the key, or a NULL one a 0x02.
-  const auto rest = reader.rest();
-  const auto flip = part.desc ? std::byte{0xFF} : std::byte{0};
-  const auto n = static_cast<std::uint64_t>(
-      std::ranges::count_if(rest, [&](std::byte b) { return (b ^ flip) == std::byte{0} || (b ^ flip) == std::byte{2}; }));
-  return made_tarr(cx, 4 * std::uint64_t{rest.size()} + n * kArrayElementBytes * 2, [&]() -> std::optional<std::string> {
+  const auto n = std::uint64_t{reader.count_text_array(part)};
+  return made_tarr(cx, 4 * std::uint64_t{reader.rest().size()} + (n + 1) * kArrayElementBytes * 2, [&]() -> std::optional<std::string> {
     auto elements = reader.read_text_array(part);
     if (elements) return sqlt::text_array_out(*elements);
     if (!reader.ok()) cx->fail(BC_E_CORRUPT, "unparseable key");

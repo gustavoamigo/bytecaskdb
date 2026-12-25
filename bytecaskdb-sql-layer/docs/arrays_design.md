@@ -168,14 +168,14 @@ giving `TextArray` the new physical type changes nothing on disk. A
 The elements' bytes, in order, each tagged, then an end tag:
 
 ```
-end of array : 0x00
-element      : 0x01, its bytes, 0x00
-NULL element : 0x02
+end of array : 0x10
+element      : 0x20, its bytes, 0x00
+NULL element : 0x30
 ```
 
-- **Order.** `memcmp` order is `array_cmp`'s: the end tag (0x00) is below
-  every element, so a prefix sorts first; a NULL (0x02) is above every
-  element (0x01); within an element, its terminating 0x00 is below every
+- **Order.** `memcmp` order is `array_cmp`'s: the end tag (0x10) is below
+  every element, so a prefix sorts first; a NULL (0x30) is above every
+  element (0x20); within an element, its terminating 0x00 is below every
   continuation byte, so `a` < `ab`, and bytes compare as the `C` collation
   does. Byte equality is `array_eq`.
 - **Prefix-free.** An element holds no NUL byte (text refuses 0x00 on
@@ -183,6 +183,11 @@ NULL element : 0x02
   `BC_E_CORRUPT`), so its one 0x00 ends it and the end tag is unambiguous.
   The key concatenates with other parts and inverts for `DESC`, as every
   key part does (`types_design.md`, *Key encoding*).
+- **Room.** PG places an array of another lower bound or of more dimensions
+  just before or after the plain array of the same elements
+  (`[0:1]={a,b}` < `{a,b}` < `{{a,b}}` < `{a,b,""}`). A later build can
+  give such an array an end tag of its own, below 0x10 or between it and
+  0x20, and leave every key already stored as it is.
 - **Size.** At most twice the `array_out` text's length: an element's
   key is its bytes plus two, and its text is at least its bytes plus one
   separator or brace, two quotes for an empty element, four letters for a
@@ -331,8 +336,9 @@ not compared") is narrowed stage by stage.
   choice, a binary layout, makes long arrays cheaper and rewrites the
   stored format.
 - **Q2. Index key format: the array sort key above?** Recommended: yes.
-  It is the only encoding whose byte order is PG's array order and that
-  decodes back to the value. Costly to change once indexes hold it.
+  Its byte order is PG's array order and it decodes back to the value.
+  Costly to change once indexes hold it, so its tags leave room for arrays
+  of other bounds and dimensions (owner, 2026-12-25).
 - **Q3. `unnest` of a column (lateral) later, with jsonb's set-returning
   functions in one function-scan design?** Recommended: yes. `unnest($1)`
   of a parameter covers the driver patterns now.

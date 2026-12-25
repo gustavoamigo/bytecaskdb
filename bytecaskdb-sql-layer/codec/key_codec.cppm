@@ -149,7 +149,7 @@ void key_put_f64(Bytes& out, double v, KeyPart part);
 void key_put_bool(Bytes& out, bool v, KeyPart part);
 void key_put_bytes(Bytes& out, BytesView v, KeyPart part);
 // The array sort key (docs/arrays_design.md) of an array_out text, written to
-// `out`: each element 0x01, its bytes, 0x00, a NULL one 0x02, then 0x00. Its
+// `out`: each element 0x20, its bytes, 0x00, a NULL one 0x30, then 0x10. Its
 // memcmp order is array_cmp's and its byte equality array_eq's. The bytes
 // written, at most text_array_sort_key_bound's; nullopt for text array_out
 // does not write, or an element holding a NUL. It allocates nothing.
@@ -181,6 +181,9 @@ public:
   [[nodiscard]] auto read_bytes(KeyPart part) -> std::optional<Bytes>;
   // An array part's elements, a NULL one as nullopt.
   [[nodiscard]] auto read_text_array(KeyPart part) -> std::optional<std::vector<std::optional<std::string>>>;
+  // How many elements read_text_array would give, reading none into memory:
+  // those before the damage for a key it does not parse.
+  [[nodiscard]] auto count_text_array(KeyPart part) const -> std::size_t;
   // Skips one part, null or not; false if the key is malformed.
   [[nodiscard]] auto skip(KeyPart part) -> bool;
 
@@ -218,10 +221,13 @@ constexpr std::byte kSortNullLast{0x02};
 constexpr std::byte kEscape{0xFF};
 constexpr std::byte kInvert{0xFF};
 // The array sort key's: its end, below what starts an element, and a NULL
-// element above every other, as array_cmp orders them.
-constexpr std::byte kArrayEnd{0x00};
-constexpr std::byte kArrayElement{0x01};
-constexpr std::byte kArrayNull{0x02};
+// element above every other, as array_cmp orders them. The values between
+// them are left for arrays of other bounds and dimensions, which array_cmp
+// places just before or after the array of the same elements
+// (docs/arrays_design.md, *The array sort key*).
+constexpr std::byte kArrayEnd{0x10};
+constexpr std::byte kArrayElement{0x20};
+constexpr std::byte kArrayNull{0x30};
 constexpr auto kSignBit = std::uint64_t{1} << 63;
 constexpr auto kCanonicalNaN = std::uint64_t{0x7FF8'0000'0000'0000};
 
@@ -516,6 +522,18 @@ auto KeyReader::read_text_array(KeyPart part) -> std::optional<std::vector<std::
   }
   ok_ = false;
   return std::nullopt;
+}
+
+auto KeyReader::count_text_array(KeyPart part) const -> std::size_t {
+  auto r = *this;
+  std::size_t n = 0;
+  if (!r.read_marker(part)) return n;
+  for (auto b = r.next_byte(part.desc); b == kArrayNull || b == kArrayElement; b = r.next_byte(part.desc)) {
+    ++n;
+    if (b == kArrayNull) continue;
+    for (auto c = r.next_byte(part.desc); c && c != std::byte{0};) c = r.next_byte(part.desc);
+  }
+  return n;
 }
 
 auto KeyReader::skip(KeyPart part) -> bool {

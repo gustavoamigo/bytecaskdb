@@ -311,7 +311,7 @@ TEST_CASE("key codec: bytes parts order by value, a prefix first", "[sql][codec]
 
 TEST_CASE("key codec: array parts order by element, a NULL last, and round-trip", "[sql][codec][array]") {
   check_single_part<Elements>(PhysType::TextArray, [](std::mt19937_64& rng) {
-    static constexpr std::array<std::string_view, 8> kElements{"", "a", "ab", "b", "\x01", "\x02", "\xff", "q\"\\,"};
+    static constexpr std::array<std::string_view, 9> kElements{"", "a", "ab", "b", "\x01", "\x10", "0", "\xff", "q\"\\,"};
     Elements out(rng() % 4);
     for (auto& e : out) {
       if (rng() % 4 != 0) e = kElements[rng() % kElements.size()];
@@ -325,6 +325,15 @@ TEST_CASE("key codec: array parts order by element, a NULL last, and round-trip"
   CHECK(key_put_text_array(ab, "{a,\"\"}", {PhysType::TextArray}));
   CHECK(key_put_i64(ab, std::numeric_limits<std::int64_t>::min(), {PhysType::I64}));
   CHECK(memcmp_order(a, ab) == std::strong_ordering::less);
+  // Elements are counted by their tags, not by bytes of theirs that are alike.
+  for (const KeyPart part : {KeyPart{PhysType::TextArray}, KeyPart{PhysType::TextArray, true, true}}) {
+    for (const auto& [text, n] : {std::pair{"{}", 0u}, {"{0000}", 1u}, {"{\" 0\",NULL,\"\",\x10}", 4u}}) {
+      INFO(text);
+      Bytes key;
+      CHECK(key_put_text_array(key, text, part));
+      CHECK(KeyReader{key}.count_text_array(part) == n);
+    }
+  }
   // Text that is no array's writes nothing.
   Bytes none{std::byte{7}};
   CHECK_FALSE(key_put_text_array(none, "{a", {PhysType::TextArray, true, true}));
