@@ -82,6 +82,8 @@ auto params_for(const Statement& s) -> std::vector<Value> {
       case PhysType::Num: FAIL("no parameter is a NUMERIC"); break;
       case PhysType::Jsonb: FAIL("no parameter is a jsonb"); break;
       case PhysType::TextArray: FAIL("no parameter is an array"); break;
+      case PhysType::TsVector:
+      case PhysType::TsQuery: FAIL("no parameter is a search value"); break;
     }
   }
   return out;

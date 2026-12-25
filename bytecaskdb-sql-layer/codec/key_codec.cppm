@@ -45,8 +45,11 @@ inline constexpr std::size_t kMaxKeyBytes = 65535;
 // row's variable region: never a key's part, and in a plan a bc_jsonb, a
 // handle of its own. TextArray is a text[] or varchar(n)[] as its array_out
 // text (docs/arrays_design.md), in a plan a bc_tarr: a key's part, a sort
-// key's, a table's or an index's, by its array sort key.
-enum class PhysType : std::uint8_t { I64 = 1, F64 = 2, Bool = 3, Bytes = 4, Num = 5, Jsonb = 6, TextArray = 7 };
+// key's, a table's or an index's, by its array sort key. TsVector and TsQuery
+// are PostgreSQL's text search types (docs/text_search_design.md), as their
+// text outside a plan and a bc_tsv and a bc_tsq in one: carried and emitted,
+// never a column's, compared or ordered.
+enum class PhysType : std::uint8_t { I64 = 1, F64 = 2, Bool = 3, Bytes = 4, Num = 5, Jsonb = 6, TextArray = 7, TsVector = 8, TsQuery = 9 };
 
 // Whether a column of this type lives in a row's fixed region. Every
 // predicate on PhysType is an exhaustive switch, so a new type cannot fall
@@ -59,7 +62,9 @@ enum class PhysType : std::uint8_t { I64 = 1, F64 = 2, Bool = 3, Bytes = 4, Num 
     case PhysType::Bytes:
     case PhysType::Num:
     case PhysType::Jsonb:
-    case PhysType::TextArray: return false;
+    case PhysType::TextArray:
+    case PhysType::TsVector:
+    case PhysType::TsQuery: return false;
   }
   return false;
 }
@@ -74,7 +79,9 @@ enum class PhysType : std::uint8_t { I64 = 1, F64 = 2, Bool = 3, Bytes = 4, Num 
     case PhysType::Bytes:
     case PhysType::TextArray: return true;
     case PhysType::Num:
-    case PhysType::Jsonb: return false;
+    case PhysType::Jsonb:
+    case PhysType::TsVector:
+    case PhysType::TsQuery: return false;
   }
   return false;
 }
@@ -91,7 +98,9 @@ enum class PhysType : std::uint8_t { I64 = 1, F64 = 2, Bool = 3, Bytes = 4, Num 
     case PhysType::Bytes:
     case PhysType::Jsonb:
     case PhysType::TextArray: return true;
-    case PhysType::Num: return false;
+    case PhysType::Num:
+    case PhysType::TsVector:
+    case PhysType::TsQuery: return false;
   }
   return false;
 }
@@ -120,7 +129,9 @@ struct KeyPart {
     case PhysType::Bytes:
     case PhysType::Num:
     case PhysType::Jsonb:
-    case PhysType::TextArray: return false;
+    case PhysType::TextArray:
+    case PhysType::TsVector:
+    case PhysType::TsQuery: return false;
   }
   return false;
 }
@@ -545,6 +556,8 @@ auto KeyReader::skip(KeyPart part) -> bool {
     case PhysType::Num: throw std::logic_error("a key part that is a NUMERIC");
     case PhysType::Jsonb: throw std::logic_error("a key part that is a jsonb");
     case PhysType::TextArray: (void)read_text_array(part); break;
+    case PhysType::TsVector:
+    case PhysType::TsQuery: throw std::logic_error("a key part that is a text search value");
   }
   return ok_;
 }

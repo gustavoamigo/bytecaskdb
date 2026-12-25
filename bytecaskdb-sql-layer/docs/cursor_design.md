@@ -203,6 +203,7 @@ parameters and clock values. Read from the runtime (`algebra/plan_api.cpp`):
 | Choice points | Yes: they test `bc_count_range` of the frozen view against a threshold printed in the plan. |
 | Time | The plan cannot see the clock; `CURRENT_DATE` and kin are hidden parameters filled before the run (`frontend_design.md`, *The time*). Pinned below. |
 | Randomness, addresses, threads | None in a plan. |
+| Notices | A text search's come again with the rows that raised them: a `FETCH` leaves out the ones an earlier `FETCH` gave. |
 | Errors | An error at row 7,000 recurs at row 7,000: the same rows are computed. A work budget or deadline is not a property of the data; a replay that exhausts one fails the `FETCH`, it never returns different rows. |
 
 So no plan shape needs refusing or an order forced. The property is a fact

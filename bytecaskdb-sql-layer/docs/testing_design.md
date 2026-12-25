@@ -83,6 +83,9 @@ every rule, the invariants are checked.
   `c_dsn` fixture, which runs the oracle in a C database (made from
   `template0` when the oracle's own does not sort bytewise, as the
   `postgres` image's en_US.utf8 does not).
+  Text search splits a document by the database's character classes, so
+  `test_text_search.py` takes `c_utf8_dsn`, a `C.UTF-8` database made the
+  same way.
   A REAL comes from PostgreSQL as the shortest text naming its float; the
   oracle packs it back to that float, which is what the layer stores. A
   lookup by a SMALLINT, INTEGER or REAL key casts `$n` to the column's type
@@ -266,6 +269,17 @@ One New-Order in twenty names an item that does not exist and rolls back.
 Every statement's result and every table after the run must agree.
 The schema is read from `tests/tprocc_schema.cppm`, its one definition.
 
+**Text search** (`test_text_search.py`) is random documents, queries and
+casts on both sides, with no machine: each of the 29 configurations over the
+five functions and `@@`, documents built of what PostgreSQL's parser tells
+apart (addresses, URLs, numbers, markup, scripts), text cast to `tsvector` and
+`tsquery`, and searches of a table. Results compare as text, errors by
+SQLSTATE. PostgreSQL is `postgres:17.12` in CI, the release the analyzer's
+files come from; the two are raised together. `fuzz_sql_tsearch` holds the
+analyzer's C library to its own property on any bytes, one
+`tsearch_test.cpp` also runs over seeded mutations: a value whose text and
+binary forms read back as it, or an error.
+
 Fixed cases are plain pytest functions at the end of the file. They call
 the machine's steps in a set order. Every failure Hypothesis finds is
 committed as one.
@@ -284,7 +298,7 @@ PYTHONPATH=bytecaskdb-sql-layer/python \
 - **Each test** gets a database directory and a PostgreSQL schema of its own.
 - **`HYPOTHESIS_PROFILE=ci`** is derandomized, with a fixed seed and a
   bounded budget. `sql-layer.yml` runs it on every pull request, against a
-  PostgreSQL 17 service container.
+  PostgreSQL 17.12 service container.
 - **The default profile, `dev`,** explores.
 
 ## Sanitizers

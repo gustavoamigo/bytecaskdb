@@ -159,9 +159,10 @@ auto to_python(const sql::Value& v, sql::SqlType t) -> nb::object {
   if (const auto* b = std::get_if<sql::Bytes>(&v)) {
     // A NUMERIC: its text (sql::Rows).
     if (t.kind == sql::SqlKind::Numeric) return nb::borrow(decimal_type)(nb::str(bytes_view(*b).data(), b->size()));
-    // A jsonb or an array: its text, at every edge (sql::Rows).
+    // A jsonb, an array, a tsvector or a tsquery: its text, at every edge (sql::Rows).
     if (t.kind == sql::SqlKind::Text || t.kind == sql::SqlKind::Varchar || t.kind == sql::SqlKind::Char ||
-        t.kind == sql::SqlKind::Name || t.kind == sql::SqlKind::Jsonb || t.kind == sql::SqlKind::TextArray) {
+        t.kind == sql::SqlKind::Name || t.kind == sql::SqlKind::Jsonb || t.kind == sql::SqlKind::TextArray ||
+        t.kind == sql::SqlKind::TsVector || t.kind == sql::SqlKind::TsQuery) {
       auto s = bytes_view(*b);
       auto* o = PyUnicode_DecodeUTF8(s.data(), std::ssize(s), "strict");
       if (o == nullptr) throw nb::python_error();  // stored bytes that are not UTF-8: UnicodeDecodeError

@@ -57,6 +57,7 @@ import bytecask.sql.api;
 import bytecask.sql.parser;
 import bytecask.sql.pg_wire;
 import bytecask.sql.pg_text;
+import bytecask.sql.tsearch;
 
 export namespace bytecask::sql::pg {
 
@@ -1020,6 +1021,8 @@ public:
       }
       if (skip_to_sync_ && in.type != 'S') continue;
       Body body{in.body};
+      // What Parse, Bind and DECLARE compute of a search ends as a run does.
+      const auto search = db_.bound_search(run_options());
       switch (in.type) {
         case 'Q':
           simple(body);
@@ -1183,18 +1186,23 @@ private:
     } catch (const ProtocolError& e) {
       error("08P01", e.what());
     } catch (const ast::SqlError& e) {
+      if (past_txn_deadline(e)) return;
       send_fields('E', "ERROR", sqlstate(e), e.what(), e.pos() < 0 ? 0 : char_position(text, e.pos()), e.detail(), e.hint(),
                   e.context());
     } catch (const std::exception& e) {
-      // A statement stopped by its transaction's deadline ends the session,
-      // as PostgreSQL's transaction_timeout does; otherwise 57014 is a
-      // cancel or the statement timeout, and the session goes on.
-      if (sqlstate(e) == "57014" && txn_deadline_passed()) {
-        fatal("25P04", "terminating connection due to transaction timeout");
-        return;
-      }
+      if (past_txn_deadline(e)) return;
       send_fields('E', "ERROR", sqlstate(e), e.what(), 0, error_detail(e), error_hint(e), error_context(e));
     }
+  }
+
+  // A statement stopped by its transaction's deadline ends the session, as
+  // PostgreSQL's transaction_timeout does; otherwise 57014 is a cancel or
+  // the statement timeout, and the session goes on.
+  template <typename E>
+  auto past_txn_deadline(const E& e) -> bool {
+    if (sqlstate(e) != "57014" || !txn_deadline_passed()) return false;
+    fatal("25P04", "terminating connection due to transaction timeout");
+    return true;
   }
 
   // The open block's transaction, of the session's user: its level, and its
@@ -1317,17 +1325,26 @@ private:
 
   void data_rows(const Rows& r) {
     if (!r.rows.empty()) (void)result_format(0, r.types.size());  // the count, checked before any output
+    // The statement has run, and a write is committed: neither a cancel nor
+    // its memory budget stops the text search code that writes a value out.
+    const sql::tsearch::Scope unbounded{{}};
+    std::vector<std::optional<std::string>> values;
     for (const auto& row : r.rows) {
-      out_.begin('D');
-      out_.i16(static_cast<std::int16_t>(row.size()));
+      values.clear();
       for (std::size_t i = 0; i < row.size(); ++i) {
         if (std::holds_alternative<std::monostate>(row[i])) {
-          out_.i32(-1);
-          continue;
+          values.emplace_back();
+        } else {
+          values.emplace_back(result_format(i, row.size()) == 1 ? to_binary(row[i], r.types.at(i)) : to_text(row[i], r.types.at(i)));
         }
-        auto text = result_format(i, row.size()) == 1 ? to_binary(row[i], r.types.at(i)) : to_text(row[i], r.types.at(i));
-        out_.i32(static_cast<std::int32_t>(text.size()));
-        out_.bytes(text);
+      }
+      // Begun once nothing more can fail: after a message cut short the
+      // client could read none.
+      out_.begin('D');
+      out_.i16(static_cast<std::int16_t>(row.size()));
+      for (const auto& v : values) {
+        out_.i32(v ? static_cast<std::int32_t>(v->size()) : -1);
+        if (v) out_.bytes(*v);
       }
       out_.end();
       if (out_.size() > kFlushAt) flush();
@@ -2027,6 +2044,7 @@ private:
       }
       enter_statement(Command::Select);
       cursors_.emplace(d->name, SessionCursor{declare_cursor(*d, params), d->hold || !in_block_});
+      out.rows.notices = cursors_.at(d->name).cursor.describe().notices;
       out.tag = "DECLARE CURSOR";
     } else if (const auto* f = std::get_if<ast::FetchCursor>(&c)) {
       auto& cursor = find_cursor(f->name);
@@ -2111,6 +2129,7 @@ private:
             row_description(result_columns(reply.rows));
             data_rows(reply.rows);
           }
+          notices(reply.rows);
           complete(reply.tag);
           break;
         }
@@ -2280,12 +2299,8 @@ private:
         continue;
       }
       auto bytes = body.bytes(static_cast<std::size_t>(len));
-      if (code == 1) {
-        const auto client_type = at < p.client_types.size() ? p.client_types[at] : 0;
-        out.params.push_back(from_binary(bytes, infos[at], client_type));
-      } else {
-        out.params.push_back(from_text(bytes, infos[at]));
-      }
+      const auto client_type = at < p.client_types.size() ? p.client_types[at] : 0;
+      out.params.push_back(code == 1 ? from_binary(bytes, infos[at], client_type) : from_text(bytes, infos[at], client_type));
     }
     // Result formats, checked as PostgreSQL 17's PortalSetResultFormat does:
     // codes here, their count against the columns once they are known.
@@ -2452,6 +2467,7 @@ private:
       last_text_ = p.sql;
       auto reply = run_cursor(*p.cursor, portal.params);
       if (reply.returns_rows) data_rows(reply.rows);
+      notices(reply.rows);
       complete(reply.tag);
       return true;
     }
@@ -2586,6 +2602,7 @@ private:
       row_description(result_columns(rows));
       data_rows(rows);
     }
+    notices(rows);
     complete("CALL");
   }
 

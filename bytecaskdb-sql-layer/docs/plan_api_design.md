@@ -1,6 +1,8 @@
 # Plan API: a physical algebra for generated plans
 
-Status: **built**, revision 32 (revision 32 with arrays as key parts and in
+Status: **built**, revision 33 (revision 33 with text search, `bc_tsv` and
+`bc_tsq` and their calls (*Text search in the plan API* below), and
+`bc_translate`; revision 32 with arrays as key parts and in
 aggregates, `bc_key_tarr`, `bc_key_part_tarr`, `bc_agg_min_tarr`,
 `bc_agg_max_tarr`, `bc_agg_tarr`, `bc_agg_collect` and `bc_agg_collected`
 (*Keys*, *Reads* and *Ephemeral structures* below); revision 31 with the array operators and
@@ -855,6 +857,52 @@ bool    bc_sub_has_tarr(bc_ctx *, uint32_t sub, bc_tarr);
 | `bc_sub_begin` of `BC_SUB_UNNEST` | `unnest`: its `param` is no parameter but the id of an unnest relation (`arrays_design.md`, *How each form is planned*), its type `BC_T_TEXT_ARRAY`. The one row emitted is the array, and `bc_sub_end` makes its elements the relation's rows, none for NULL or no row, a second row `BC_E_CARDINALITY`. They are charged and live until reset. Reading the relation before, filling it twice, or another id or type is `BC_E_HANDLE`. |
 | `bc_row_set_tarr` | A row's array column; an element past a `varchar(n)[]`'s n is `BC_C_RANGE`. |
 | `bc_sub_arg_tarr`, `bc_sub_has_tarr` | A correlated subquery's argument, and membership of a set of arrays, by sort key. |
+
+### Text search in the plan API
+
+A `tsvector` is a `bc_tsv` and a `tsquery` a `bc_tsq`, each a handle of its
+own over the bytes PostgreSQL stores for the type (`text_search_design.md`,
+*Values and stored columns*): a handle of another kind given where one is
+taken is `BC_E_HANDLE`. A value lives as long as the step it was made in.
+Outside the plan it is text: a parameter's, a result's, a subquery's value
+and argument.
+
+```c
+bc_tsv  bc_param_tsv(bc_ctx *, uint32_t i);
+bc_tsq  bc_param_tsq(bc_ctx *, uint32_t i);
+bc_tsv  bc_tsv_of(bc_ctx *, uint32_t config, bc_view text);
+bc_tsq  bc_tsq_of(bc_ctx *, uint32_t from, uint32_t config, bc_view text);
+bc_tsv  bc_tsv_in(bc_ctx *, bc_view text);
+bc_tsq  bc_tsq_in(bc_ctx *, bc_view text, bool carried);
+bc_view bc_tsv_text(bc_ctx *, bc_tsv);
+bc_view bc_tsq_text(bc_ctx *, bc_tsq);
+bool    bc_ts_match(bc_ctx *, bc_tsv, bc_tsq);
+void    bc_emit_tsv(bc_ctx *, bc_tsv);
+void    bc_emit_tsq(bc_ctx *, bc_tsq);
+void    bc_sub_arg_tsv(bc_ctx *, uint32_t i, bc_tsv);
+void    bc_sub_arg_tsq(bc_ctx *, uint32_t i, bc_tsq);
+```
+
+| Call | What it does |
+|---|---|
+| `bc_tsv_of` | `to_tsvector(config, text)`. `config` is a number of the build's, which the binder gives; another is `BC_E_HANDLE`. |
+| `bc_tsq_of` | `to_tsquery` and its kin, by `from` (`enum bc_ts_query`). |
+| `bc_tsv_in`, `bc_tsq_in` | Text read as `tsvectorin` and `tsqueryin` read it. `carried`: the text of a value the plan made before and carried through a sorter or a subquery, so read with no NOTICE. |
+| `bc_tsv_text`, `bc_tsq_text` | Its text, as `tsvectorout` and `tsqueryout` write it. |
+| `bc_ts_match` | `tsvector @@ tsquery`. |
+| `bc_param_tsv`, `bc_param_tsq` | Parameter i's text, read once per execution, with no NOTICE: `Database` read it as it bound the parameter. |
+
+- **A query is made once.** The context keeps the last eight texts it made a
+  query from, with their values, of up to 64 KB each and charged to the
+  statement, so a query whose text no row changes is not parsed at every
+  row, and a scan holds no more for more rows. A document's vector is not
+  kept.
+- PostgreSQL's errors are `BC_E_DATA` with its SQLSTATE, and its NOTICEs the
+  statement's. What a call allocates counts towards the statement's memory
+  while it runs, and it ends when the statement is cancelled or its time is
+  up (`BC_E_BUDGET`).
+- The types have no equality yet: a set or the bounds of either is
+  `BC_L_PLAN`.
 
 ## Function reference
 

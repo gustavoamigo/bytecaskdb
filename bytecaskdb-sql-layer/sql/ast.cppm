@@ -72,6 +72,15 @@ public:
   // folded, when the statement is planned (1/0).
   [[nodiscard]] auto at_analysis() const noexcept -> bool { return at_analysis_; }
   void mark_at_analysis() noexcept { at_analysis_ = true; }
+  // Whether PostgreSQL raises it as it plans the statement, folding a
+  // constant: any other data exception, and an error marked, a text search
+  // function's, of any class.
+  [[nodiscard]] auto at_folding() const noexcept -> bool {
+    return constant_pos_ >= 0 || (sqlstate().starts_with("22") && !at_analysis_);
+  }
+  // `pos` is the constant's, for an error that is reported at none.
+  void mark_at_folding(std::int32_t pos) noexcept { constant_pos_ = pos; }
+  [[nodiscard]] auto constant_pos() const noexcept -> std::int32_t { return constant_pos_ >= 0 ? constant_pos_ : pos_; }
   // PostgreSQL's DETAIL, HINT and CONTEXT for the error, empty where it has
   // none. Shared, so copying the error cannot throw.
   [[nodiscard]] auto detail() const noexcept -> std::string_view { return notes_ ? std::string_view{notes_->detail} : ""; }
@@ -90,6 +99,7 @@ private:
   };
   std::int32_t pos_;
   SqlState sqlstate_;
+  std::int32_t constant_pos_{-1};
   bool at_analysis_{false};
   std::shared_ptr<const Notes> notes_;
 };

@@ -266,7 +266,9 @@ not NULL. A unique one checks uniqueness among those rows alone.
   predicate", and a clock reading (`LOCALTIMESTAMP`, `CURRENT_DATE`, …) or
   `random()` is 42P17 "functions in index predicate must be marked
   IMMUTABLE", since its value would differ between the write that adds an
-  entry and the one that removes it. A parameter is 42P02.
+  entry and the one that removes it. A text search is 0A000, since an index
+  can't say which release's analyzer chose its rows (`text_search_design.md`).
+  A parameter is 42P02.
 - **What it is not.** A partial unique index is no key a `FOREIGN KEY` may
   reference, as in PostgreSQL. `ON CONFLICT (cols)` infers one only with a
   `WHERE` that contains its predicate (`frontend_design.md`, *ON CONFLICT*).

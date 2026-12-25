@@ -550,8 +550,8 @@ column by its lower-case name.
   `UTF8`, `DateStyle` `ISO, MDY`, `IntervalStyle` `postgres`, `TimeZone`
   `UTC`, `integer_datetimes` `on`, `standard_conforming_strings` `on`,
   `max_identifier_length` `63`, `default_text_search_config`
-  `pg_catalog.english` (what `initdb` picks for an English locale; the
-  layer has no text search yet, so nothing reads it), `extra_float_digits`
+  `pg_catalog.english` (what `initdb` picks for an English locale, and
+  what a text search without a configuration uses), `extra_float_digits`
   (the session's, 1 unless startup asked for 2 or 3), `application_name`
   and `is_superuser` (`off`, as `ParameterStatus` reports it). The column is
   named by the parameter's own spelling, as PostgreSQL names it:
@@ -575,7 +575,9 @@ statement the session runs at `Execute`.
   the block's writes. So do `CREATE TABLE AS` and `SELECT … INTO`, whose
   query reads the block's writes.
 - Results: `RowDescription` (for a row-returning statement), one `DataRow`
-  per row, then `CommandComplete`. The tag comes from the statement's
+  per row, then `CommandComplete`. A row's values are converted before its
+  `DataRow` begins, and with no cancel or deadline: the statement has run and
+  its writes are committed, so sending them can no longer fail it. The tag comes from the statement's
   command (*What it uses from the embedded API*, 3):
   - `SELECT n`, where n is the row count;
   - `INSERT 0 n`, `UPDATE n` and `DELETE n`, where n is `Rows::affected`;
@@ -866,6 +868,8 @@ Each `SqlType` has an OID, a length and a modifier, as `pg_type` and
 | `TIME` | 1083 | 8 | -1 |
 | `TIME WITH TIME ZONE` | 1266 | 12 | -1 |
 | `jsonb` | 3802 | -1 | -1 |
+| `tsvector` | 3614 | -1 | -1 |
+| `tsquery` | 3615 | -1 | -1 |
 
 A parameter a jsonb path takes (`j #> $1`, `j ?| $1`, `jsonb_set(j, $1,
 v)`, `$1::text[]` beside a jsonb operator; `jsonb_design.md`, *Path
@@ -902,6 +906,8 @@ above:
   it, whatever OID the client gave, its 22P02 with PostgreSQL's DETAIL and
   CONTEXT (D and W) at `Bind`, where PostgreSQL refuses OIDs 25 and 1043
   with 42804;
+- `tsvector` and `tsquery` as `tsvectorout` and `tsqueryout` write them; a
+  parameter of either is read by its input function at `Bind`;
 - `bytea` as `\x` and lower-case hex;
 - text as its bytes;
 - `TIMESTAMP` as `YYYY-MM-DD HH:MM:SS`, then `.` and the fraction digits
@@ -988,6 +994,7 @@ function writes it:
 | `TIME WITH TIME ZONE` | microseconds, 8 bytes, then the zone in seconds west of UTC, 4 bytes |
 | `jsonb` | the version byte 1, then `jsonb_out`'s text |
 | an enum | the label's UTF-8 bytes (`enum_send`) |
+| `tsvector`, `tsquery` | `tsvectorsend`'s and `tsquerysend`'s (`text_search_design.md`) |
 | `text[]`, `varchar(n)[]` | `array_send`: dimensions, has-NULL flag and element OID, then each element's length and bytes (`types_design.md`, *Arrays*) |
 
 Each is computed from the value's text output, or from the integer the layer
@@ -1011,6 +1018,8 @@ decodes the bytes:
 - **`text[]` or `varchar[]`**, or none for a parameter of one, a jsonb
   path's included: `array_recv`'s form (`arrays_design.md`, *Binary
   format*).
+- **`tsvector` or `tsquery`**, or none for a parameter of one:
+  `tsvectorrecv`'s and `tsqueryrecv`'s form.
 - **Any other OID**: 0A000.
 
 The client's type and the layer's are then reconciled as PostgreSQL 17
@@ -1023,6 +1032,8 @@ coerces it:
   `float4` 6 (`0.1::float4` is 0.1, not 0.100000001); a `float4` into
   `float8` widens exactly; a `numeric` into an integer rounds half away
   from zero, and its NaN or an infinity is 0A000.
+- a string into `tsvector` or `tsquery`: its text, as the cast in the
+  statement reads it;
 - another pair is refused, as PostgreSQL's coercion is: 42804 (`text`
   into an integer, `jsonb` or `bytea`, a number into `boolean`), or 0A000
   where PostgreSQL would take it by an I/O cast only in an assignment (a
@@ -1078,8 +1089,9 @@ Each field is sent only where it is not empty, in PostgreSQL's order: `S`,
 `V`, `C`, `M`, `D`, `H`, `P`, `W` (`pg::put_error_fields`).
 
 Warnings are `NoticeResponse` with `S` `WARNING`. A statement's notices
-(`Rows::notices`: a DDL that `IF EXISTS` or `IF NOT EXISTS` skipped, and
-what `DROP SCHEMA … CASCADE` dropped) are `NoticeResponse` with `S`
+(`Rows::notices`: a DDL that `IF EXISTS` or `IF NOT EXISTS` skipped,
+what `DROP SCHEMA … CASCADE` dropped, and a text search's, those of
+`DECLARE`, `FETCH` and `CALL` among them) are `NoticeResponse` with `S`
 `NOTICE`, PostgreSQL's SQLSTATE and text, and `D` when the notice has a
 DETAIL (`Notice::detail`), sent
 before the statement's `CommandComplete` in both protocols.
@@ -1497,7 +1509,10 @@ No microbenchmarks: the gate's numbers are HammerDB's.
 
 - Parameter OIDs from the client are not used, but to read a binary jsonb
   parameter the client typed json (OID 114) as json's form
-  (`jsonb_design.md`, stage 1b).
+  (`jsonb_design.md`, stage 1b), and to refuse (0A000) one it typed
+  `tsvector` or `tsquery` that the statement reads as another type, or
+  `json` or `jsonb` that a text search reads as its text: PostgreSQL would
+  choose the function or operator by the client's type.
 - A binary parameter is read by the OID Parse gave it only when that names
   a type of fixed layout; otherwise it is read as the type the layer
   inferred, as a text parameter is. An `int8` parameter compared with an
@@ -1556,7 +1571,8 @@ No microbenchmarks: the gate's numbers are HammerDB's.
   `idle_in_transaction_session_timeout` is off by default. An open
   transaction holds a snapshot (`session_design.md`, *Bounds*).
 - A cancel or statement timeout is seen where a statement charges its reads,
-  every 64: a statement that reads fewer runs to its end.
+  every 64, and as a text search reads its document: a statement that does
+  neither runs to its end.
 - Cursors: `DECLARE` outside `BEGIN` is a hold cursor, where PostgreSQL says
   `25P01`; `WITH HOLD ... FOR UPDATE` and `BINARY` are `0A000`
   (`cursor_design.md`, *Known differences from PostgreSQL*).

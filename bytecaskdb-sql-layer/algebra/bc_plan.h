@@ -1,7 +1,7 @@
 /* SPDX-License-Identifier: MIT
    Copyright (c) 2026 Gustavo Amigo
 
-   bc_plan.h — the plan API of docs/plan_api_design.md (revision 32). A plan is
+   bc_plan.h — the plan API of docs/plan_api_design.md (revision 33). A plan is
    a function in a restricted subset of C that calls these functions and
    nothing else. Declarations are the document's, verbatim; bc_db, bc_catalog
    and bc_params are opaque here and built by the runtime
@@ -45,6 +45,11 @@ typedef struct { uint32_t i; uint64_t g; } bc_jsonb;
    none takes a bc_view: an array's bytes are not its order, and never meet a
    text call. bc_tarr_text gives its text. */
 typedef struct { uint32_t i; uint64_t g; } bc_tarr;
+/* A tsvector and a tsquery (docs/text_search_design.md): each a view of the
+   bytes PostgreSQL stores for it, tagged as its type, so that only bc_*tsv*
+   and bc_*tsq* calls, and bc_ts_match, take one. */
+typedef struct { uint32_t i; uint64_t g; } bc_tsv;
+typedef struct { uint32_t i; uint64_t g; } bc_tsq;
 
 typedef void (*bc_plan_fn)(bc_ctx *);               /* every plan has this signature */
 
@@ -185,7 +190,13 @@ typedef struct {
 /* BC_T_TEXT_ARRAY: a text[] or varchar(n)[], a bc_tarr; a key's part is
    its array sort key (bc_key_tarr). Read with bc_col_tarr, set with bc_row_set_tarr or
    bc_row_set_param, emitted as its array_out text. */
-enum bc_type { BC_T_I64 = 1, BC_T_F64 = 2, BC_T_BOOL = 3, BC_T_BYTES = 4, BC_T_NUM = 5, BC_T_JSONB = 6, BC_T_TEXT_ARRAY = 7 };
+/* BC_T_TSVECTOR, BC_T_TSQUERY: a tsvector, a bc_tsv, and a tsquery, a bc_tsq;
+   a result's or a subquery's, never a column's nor a key's part, emitted as
+   its text (tsvectorout's, tsqueryout's). */
+enum bc_type {
+  BC_T_I64 = 1, BC_T_F64 = 2, BC_T_BOOL = 3, BC_T_BYTES = 4, BC_T_NUM = 5, BC_T_JSONB = 6, BC_T_TEXT_ARRAY = 7,
+  BC_T_TSVECTOR = 8, BC_T_TSQUERY = 9
+};
 
 /* Runtime: creating, running and committing. Called by the server, never by a plan. */
 bc_ctx *bc_ctx_new(bc_db *db, const bc_catalog *cat);
@@ -336,6 +347,8 @@ bc_jsonb bc_param_jsonb(bc_ctx *, uint32_t i);   /* parameter i's text, parsed a
                                                     execution; lives until reset. Text that is no JSON is
                                                     BC_E_DATA (22P02, 22P05, 22003, 54001, 22021) */
 bc_tarr  bc_param_tarr(bc_ctx *, uint32_t i);    /* parameter i, an array_out text (the caller reads any other form) */
+bc_tsv   bc_param_tsv(bc_ctx *, uint32_t i);     /* parameter i's text, read as bc_tsv_in and bc_tsq_in read it, once */
+bc_tsq   bc_param_tsq(bc_ctx *, uint32_t i);     /* per execution; its errors are theirs, and it gives no NOTICE */
 
 void     bc_emit_begin(bc_ctx *);                     /* a row of the plan's result layout */
 void     bc_emit_i64(bc_ctx *, int64_t);
@@ -345,6 +358,8 @@ void     bc_emit_bytes(bc_ctx *, bc_view);
 void     bc_emit_num(bc_ctx *, bc_view);              /* a BC_T_NUM column: numeric text, as bc_num_quotient's */
 void     bc_emit_jsonb(bc_ctx *, bc_jsonb);           /* a BC_T_JSONB column: the value's text (jsonb_out's) */
 void     bc_emit_tarr(bc_ctx *, bc_tarr);             /* a BC_T_TEXT_ARRAY column */
+void     bc_emit_tsv(bc_ctx *, bc_tsv);               /* a BC_T_TSVECTOR column: the value's text */
+void     bc_emit_tsq(bc_ctx *, bc_tsq);               /* a BC_T_TSQUERY column: the value's text */
 void     bc_emit_null(bc_ctx *);
 void     bc_emit_col(bc_ctx *, bc_view row, uint32_t col);                /* the column, NULL as NULL; a jsonb's text */
 void     bc_emit_key_part(bc_ctx *, uint32_t table_or_index, bc_view key, uint32_t part);   /* not a DOUBLE part: BC_E_HANDLE */
@@ -560,6 +575,30 @@ bc_tarr  bc_tarr_remove(bc_ctx *, bc_tarr a, bool e_null, bc_view e);
 bc_tarr  bc_tarr_replace(bc_ctx *, bc_tarr a, bool e_null, bc_view e, bool to_null, bc_view to);
 bc_view  bc_tarr_join(bc_ctx *, bc_tarr a, bc_view separator, bool null_null, bc_view null_text);
 bc_tarr  bc_tarr_split(bc_ctx *, bc_view s, bool separator_null, bc_view separator, bool null_null, bc_view null_text);
+/* Text search (docs/text_search_design.md), by PostgreSQL's own code.
+   bc_tsv_of    to_tsvector(config, text).
+   bc_tsq_of    to_tsquery and its kin, by `from`.
+   bc_tsv_in    text read as tsvectorin reads it; bc_tsq_in, as tsqueryin.
+                `carried`: the text of a value a plan made before, so with no
+                NOTICE.
+                A query's text is parsed once while it stays the same: the
+                last few a statement read are kept.
+   bc_tsv_text  its text, as tsvectorout writes it; bc_tsq_text, tsqueryout.
+   bc_ts_match  tsvector @@ tsquery.
+   `config` is a configuration's number (sql/tsearch.cppm), the binder's to
+   give; another is BC_E_HANDLE. A value lives as long as the step it was made
+   in. What a call allocates counts towards the statement's memory while it
+   runs, and it stops when the statement is cancelled or its time is up.
+   PostgreSQL's errors are BC_E_DATA with its SQLSTATE (42601, 22023, 54000,
+   54001, 22021), and its NOTICEs the statement's. */
+enum bc_ts_query { BC_TS_TO = 1, BC_TS_PLAIN = 2, BC_TS_PHRASE = 3, BC_TS_WEB = 4 };
+bc_tsv   bc_tsv_of(bc_ctx *, uint32_t config, bc_view text);
+bc_tsq   bc_tsq_of(bc_ctx *, uint32_t from, uint32_t config, bc_view text);
+bc_tsv   bc_tsv_in(bc_ctx *, bc_view text);
+bc_tsq   bc_tsq_in(bc_ctx *, bc_view text, bool carried);
+bc_view  bc_tsv_text(bc_ctx *, bc_tsv);
+bc_view  bc_tsq_text(bc_ctx *, bc_tsq);
+bool     bc_ts_match(bc_ctx *, bc_tsv, bc_tsq);
 /* Casts computed per row (docs/planner_design.md, *Plan API calls for runtime
    casts*), each over the same functions the binder folds a constant's cast
    with (sql/text.cppm), so a constant, a parameter and a row's value cast
@@ -629,6 +668,8 @@ bc_view bc_trim(bc_ctx *, bc_view s, bc_view set, uint32_t how);
 int64_t bc_char_length(bc_ctx *, bc_view s);
 int64_t bc_octet_length(bc_ctx *, bc_view s);
 int64_t bc_position(bc_ctx *, bc_view s, bc_view needle);
+bc_view bc_translate(bc_ctx *, bc_view s, bc_view from, bc_view to);  /* each character of `from` made the one at its
+                                                                         place in `to`, or removed past its end */
 /* PostgreSQL 17's random(lo, hi): an integer drawn uniformly from lo to hi,
    both included; lo > hi is BC_E_ARITH, "lower bound must be less than or
    equal to upper bound" (22023). Not repeatable: each thread draws from its
@@ -796,6 +837,8 @@ void bc_sub_arg_bool(bc_ctx *, uint32_t i, bool);
 void bc_sub_arg_bytes(bc_ctx *, uint32_t i, bc_view);  /* copied */
 void bc_sub_arg_jsonb(bc_ctx *, uint32_t i, bc_jsonb);  /* as its text, which bc_param_jsonb reads back */
 void bc_sub_arg_tarr(bc_ctx *, uint32_t i, bc_tarr);  /* copied */
+void bc_sub_arg_tsv(bc_ctx *, uint32_t i, bc_tsv);  /* as its text, which bc_param_tsv and bc_param_tsq read back */
+void bc_sub_arg_tsq(bc_ctx *, uint32_t i, bc_tsq);
 bool bc_sub_has_i64(bc_ctx *, uint32_t sub, int64_t);   /* whether the BC_SUB_SET holds the value */
 bool bc_sub_has_f64(bc_ctx *, uint32_t sub, double);    /* -0.0 is 0.0, and NaN is one value, as PostgreSQL's = */
 bool bc_sub_has_bool(bc_ctx *, uint32_t sub, bool);

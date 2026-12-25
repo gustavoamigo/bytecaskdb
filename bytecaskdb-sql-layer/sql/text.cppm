@@ -16,6 +16,7 @@ module;
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
+#include <expected>
 #include <limits>
 #include <memory>
 #include <optional>
@@ -34,6 +35,7 @@ export module bytecask.sql.text;
 export import bytecask.sql.catalog;
 import bytecask.sql.numeric;
 import bytecask.sql.jsonb;
+import bytecask.sql.tsearch;
 
 export namespace bytecask::sql {
 
@@ -73,6 +75,9 @@ private:
 // range (a DECIMAL past its precision, a VARCHAR too long) is left to the
 // layer's range check, which reports it as PostgreSQL does. Throws TextError.
 [[nodiscard]] auto from_text(std::string_view text, SqlType t, bool assigned_only) -> Datum;
+
+// The tsvector or tsquery that reading one gave, or its failure as TextError.
+[[nodiscard]] auto search_value(std::expected<std::string, tsearch::Failure> made) -> Bytes;
 
 // PostgreSQL's AVG of an exact number, as numeric's text: its numeric_div
 // of the sum (the total at the argument's `scale`) by the count, the scale
@@ -183,6 +188,29 @@ inline auto trimmed(std::string_view s, std::string_view set, bool front, bool b
     e = i;
   }
   return std::string{s.substr(b, e - b)};
+}
+
+// s with each character of `from` replaced by the one at its place in `to`,
+// or removed where `to` is shorter. A character `from` holds twice is
+// replaced by its first.
+inline auto translated(std::string_view s, std::string_view from, std::string_view to) -> std::string {
+  std::string out;
+  out.reserve(s.size());
+  for (std::size_t i = 0; i < s.size(); i += utf8_width(s, i)) {
+    auto ch = s.substr(i, utf8_width(s, i));
+    std::size_t f = 0;
+    std::size_t t = 0;
+    while (f < from.size() && from.substr(f, utf8_width(from, f)) != ch) {
+      f += utf8_width(from, f);
+      if (t < to.size()) t += utf8_width(to, t);
+    }
+    if (f == from.size()) {
+      out += ch;
+    } else if (t < to.size()) {
+      out += to.substr(t, utf8_width(to, t));
+    }
+  }
+  return out;
 }
 
 inline auto ascii_case(std::string s, bool upper) -> std::string {
@@ -1222,12 +1250,20 @@ auto to_text(const Datum& v, SqlType t) -> std::string {
             case SqlKind::Name:
             case SqlKind::Numeric:
             case SqlKind::Jsonb:
-            case SqlKind::TextArray: return std::to_string(x);
+            case SqlKind::TextArray:
+            case SqlKind::TsVector:
+            case SqlKind::TsQuery: return std::to_string(x);
           }
           return std::to_string(x);
         }
       },
       v);
+}
+
+auto search_value(std::expected<std::string, tsearch::Failure> made) -> Bytes {
+  if (made) return text_bytes(*made);
+  auto& e = made.error();
+  throw TextError(e.message, e.state.view().data(), std::move(e.detail), "");
 }
 
 auto from_text(std::string_view text, SqlType t, bool assigned_only) -> Datum {
@@ -1259,6 +1295,9 @@ auto from_text(std::string_view text, SqlType t, bool assigned_only) -> Datum {
     case SqlKind::Enum: return enum_position(text, t);
     // Its array_out text; compared, varchar(n)[] is an array of any elements.
     case SqlKind::TextArray: return text_bytes(text_array_in(text, assigned_only ? t.length : 0));
+    // The text tsvectorout or tsqueryout writes.
+    case SqlKind::TsVector: return search_value(tsearch::vector(tsearch::VectorFrom::Text, {}, text, tsearch::Form::Text));
+    case SqlKind::TsQuery: return search_value(tsearch::query(tsearch::QueryFrom::Text, {}, text, tsearch::Form::Text));
   }
   return text_bytes(text);
 }
@@ -1655,7 +1694,10 @@ auto jsonb_scalar_text(const Datum& v, SqlType t, bool key) -> JsonbScalarText {
       case SqlKind::Numeric:
       case SqlKind::Char:
       case SqlKind::Name:
-      case SqlKind::Jsonb: break;
+      case SqlKind::Jsonb:
+      case SqlKind::TextArray:
+      case SqlKind::TsVector:
+      case SqlKind::TsQuery: break;
     }
   }
   auto text = to_text(v, t);
@@ -1696,7 +1738,9 @@ auto cast_kind(SqlType from, SqlType to) -> CastKind {
     case K::TimeTz: return f == K::Time || f == K::TimestampTz ? CastKind::Function : CastKind::None;
     case K::Bytea:
     case K::Jsonb:
-    case K::Enum: return CastKind::None;  // an enum's casts are text's, above
+    case K::Enum:
+    case K::TsVector:
+    case K::TsQuery: return CastKind::None;  // an enum's, a tsvector's and a tsquery's casts are text's, above
     // Between arrays: to one of no length the value, to varchar(n)[] each
     // element cut.
     case K::TextArray: return f != K::TextArray ? CastKind::None : to == unmodified_array(to) ? CastKind::Relabel : CastKind::Function;

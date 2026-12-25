@@ -29,6 +29,7 @@ module;
 #include <cstdint>
 #include <cstdio>
 #include <exception>
+#include <expected>
 #include <filesystem>
 #include <iterator>
 #include <algorithm>
@@ -64,6 +65,7 @@ export import bytecask.sql.procedure;
 import bytecask.sql.parser;
 import bytecask.sql.jsonb;
 import bytecask.sql.text;
+import bytecask.sql.tsearch;
 
 export namespace bytecask::sql {
 
@@ -80,12 +82,15 @@ using bytecask::DbDegraded;
 using bytecask::VacuumOptions;
 
 // What a statement reports besides its result, as PostgreSQL's NOTICE: a
-// DDL that IF EXISTS or IF NOT EXISTS skipped, or what DROP SCHEMA …
-// CASCADE dropped, with PostgreSQL's SQLSTATE, text and DETAIL ("" for none).
+// DDL that IF EXISTS or IF NOT EXISTS skipped, what DROP SCHEMA … CASCADE
+// dropped, or a search for stop words alone, with PostgreSQL's SQLSTATE,
+// text and DETAIL ("" for none). One that many rows raise is given once.
 struct Notice {
   std::string sqlstate;
   std::string message;
   std::string detail{};
+
+  friend auto operator==(const Notice&, const Notice&) -> bool = default;
 };
 
 struct Rows {
@@ -743,6 +748,8 @@ struct CursorState {
   // The plan's parameters as bound at open: the caller's, the statement's
   // constants and the clocks at the transaction's time.
   bc_params values;
+  std::vector<Notice> notices;  // what opening it reported
+  std::vector<Notice> fetched_notices;  // and what its fetches did, each once: a later one runs their rows again
   bc_overlay* overlay{nullptr};  // the transaction's writes as of open, released at close
   // Where the cursor stands: 0 before the first row, the row's number on a
   // row, `total + 1` after the last. `total` is the result's size once a run
@@ -943,7 +950,8 @@ public:
   // The next `k` rows, fewer at the end: fetch of a forward move. None for
   // k 0, without moving or running.
   auto fetch(std::uint64_t k, const ExecutionOptions& opts = {}) -> Rows;
-  // The columns and types of the rows, with none; runs nothing, moves nothing.
+  // The columns and types of the rows, with none, and what opening the
+  // cursor reported (Rows::notices); runs nothing, moves nothing.
   [[nodiscard]] auto describe() const -> Rows;
   // 0 before the first row, the row's number on a row, rows + 1 after the last.
   [[nodiscard]] auto position() const noexcept -> std::uint64_t { return s_ ? s_->position : 0; }
@@ -1397,6 +1405,11 @@ public:
     std::shared_lock<std::shared_mutex> lock{cache_mu_};
     return cache_.size();
   }
+  // While it is held, the text search that calls on this thread with no
+  // options of their own do (prepare, refit, a Transaction's open_cursor)
+  // ends as `opts` asks, 57014: PostgreSQL's parser takes time quadratic in
+  // the length of some texts.
+  [[nodiscard]] auto bound_search(const ExecutionOptions& opts) const -> tsearch::Scope { return tsearch::Scope{search_limits(opts)}; }
   // How many times a DML statement was compiled, first compiles included.
   [[nodiscard]] auto compilations() const -> std::uint64_t { return compilations_.load(); }
   // The live catalog: the version DDL last published.
@@ -1524,6 +1537,10 @@ private:
   // The same into `c`, a TxnPlan's; refuses DDL.
   void build_into(Compiled& c, const ast::Statement& ast, std::string_view sql, const Catalog& cat,
                   std::span<const SqlType> fixed);
+  // Both's halves: the statement bound, and its plan.
+  [[nodiscard]] auto bind_statement(const ast::Statement& ast, const Catalog& cat, std::span<const SqlType> fixed) const
+      -> bound::Bound;
+  void compile_bound(Compiled& c, bound::Bound bound, std::string_view sql, const Catalog& cat);
   // The cache's statement `s` at the live catalog (docs/transaction_design.md,
   // *Stages of transactional DDL*, stage 0): its plan when bound there, else
   // bound again with inferred types, swapped into it when its parameter
@@ -1610,6 +1627,12 @@ private:
                const ExecutionOptions& opts, WindowRows* window = nullptr, RowWindow range = {}) -> Rows;
   // The statement budget with a call's deadline and cancel flag.
   [[nodiscard]] auto budget_for(const ExecutionOptions& opts) const noexcept -> bc_budget;
+  // The same as the bounds of its text search.
+  [[nodiscard]] auto search_limits(const ExecutionOptions& opts) const noexcept -> tsearch::Limits;
+  // Those of the call in progress on this thread. One that takes no options
+  // (prepare, open_cursor) has none, but for bound_search's: then the
+  // budget's memory alone.
+  [[nodiscard]] auto callers_search_limits() const noexcept -> tsearch::Limits;
   // A window of a cursor's rows, run on its pinned plan, parameters and
   // overlay over the transaction's snapshot.
   auto run_pinned(bc_ctx* cx, bc_txn* txn, const CursorState& cursor, RowWindow range, WindowRows& out,
@@ -1621,7 +1644,8 @@ private:
     return {now_us, user, name_};
   }
   // Throws ParamError for parameters the plan does not take, and ExecError
-  // BC_C_RANGE for a value outside its parameter's SQL type.
+  // for a value its parameter's SQL type refuses (BC_C_RANGE for one outside
+  // it), or a search text its functions do.
   static void check_params(const Compiled& c, const std::vector<Value>& params);
   // Whether parameter i is an enum's, and its label as the position plan_params
   // passes (22P02 for a label the type does not have).
@@ -1633,7 +1657,7 @@ private:
   // its 63 bytes, then the statement's constants, with the time's and the
   // session's slots filled from `r`.
   static auto plan_params(const Compiled& c, const std::vector<Value>& params, const Reading& r) -> bc_params;
-  static auto results(bc_ctx* cx, const Compiled& c, Rows out) -> Rows;
+  static auto results(bc_ctx* cx, const Compiled& c, std::vector<Notice> notices) -> Rows;
   static auto padded(const std::vector<std::uint32_t>& pads, std::vector<Value> values) -> std::vector<Value>;
   // CREATE TABLE AS's query, of a constant whose folding threw `error`:
   // compiled at `cat` with each such constant NULL
@@ -2263,14 +2287,14 @@ auto Database::row_counts() const -> RowCounts {
 auto Database::stand_in(const ast::Statement& query, std::string_view sql, const Catalog& cat,
                         std::span<const SqlType> fixed, const ast::SqlError& error) -> std::shared_ptr<const Compiled> {
   ast::Statement copy = ast::clone(std::get<ast::Select>(query));
-  auto pos = error.pos();
+  auto pos = error.constant_pos();
   for (int tries = 0; tries < 64; ++tries) {  // a constant at a time: each has its own position
     if (!bound::null_failing_constant(std::get<ast::Select>(copy), pos)) return nullptr;
     try {
       return build_at(copy, sql, cat, fixed);
     } catch (const ast::SqlError& e) {
-      if (!e.sqlstate().starts_with("22") || e.at_analysis()) return nullptr;
-      pos = e.pos();
+      if (!e.at_folding()) return nullptr;
+      pos = e.constant_pos();
     }
   }
   return nullptr;
@@ -2304,33 +2328,33 @@ auto Database::build(const Statement& s) -> std::shared_ptr<const Compiled> {
 
 auto Database::build_at(const ast::Statement& ast, std::string_view sql, const Catalog& cat, std::span<const SqlType> fixed)
     -> std::shared_ptr<Compiled> {
-  auto bound = bound::bind(ast, cat, fixed);
+  auto bound = bind_statement(ast, cat, fixed);
   // DDL has no plan.
   if (std::holds_alternative<Ddl>(bound.stmt)) return nullptr;
   auto c = std::make_shared<Compiled>();
-  c->param_sql = std::move(bound.param_sql);
-  c->param_table = std::move(bound.param_table);
-  c->params = std::move(bound.params);
-  c->fixed = bound.fixed;  // copied: the search reads which constants are not NULL
-  c->clocks = std::move(bound.clocks);
-  c->views = std::move(bound.views);
-  c->key_columns = bound.key_columns;
-  c->key_table = bound.key_table;
-  c->key_params = bound.key_params;
-  c->plan = std::make_unique<GeneratedPlan>(generate_plan(std::move(bound), cat, std::string{sql}, row_counts(), budget_.max_bytes));
-  link(*c);
-  ++compilations_;
+  compile_bound(*c, std::move(bound), sql, cat);
   return c;
 }
 
 void Database::build_into(Compiled& c, const ast::Statement& ast, std::string_view sql, const Catalog& cat,
                           std::span<const SqlType> fixed) {
-  auto bound = bound::bind(ast, cat, fixed);
+  auto bound = bind_statement(ast, cat, fixed);
   if (std::holds_alternative<Ddl>(bound.stmt)) throw std::logic_error("a DDL has no plan");
+  compile_bound(c, std::move(bound), sql, cat);
+}
+
+auto Database::bind_statement(const ast::Statement& ast, const Catalog& cat, std::span<const SqlType> fixed) const -> bound::Bound {
+  // Its search constants are folded within the bounds of the call that
+  // compiles it.
+  const tsearch::Scope search{callers_search_limits()};
+  return bound::bind(ast, cat, fixed);
+}
+
+void Database::compile_bound(Compiled& c, bound::Bound bound, std::string_view sql, const Catalog& cat) {
   c.param_sql = std::move(bound.param_sql);
   c.param_table = std::move(bound.param_table);
   c.params = std::move(bound.params);
-  c.fixed = bound.fixed;
+  c.fixed = bound.fixed;  // copied: the search reads which constants are not NULL
   c.clocks = std::move(bound.clocks);
   c.views = std::move(bound.views);
   c.key_columns = bound.key_columns;
@@ -2537,7 +2561,7 @@ auto Database::prepare_locked(std::string_view sql, bool cursor_query) -> const 
       // NULL, for its parameters only: it never runs. One raised as the
       // query is analysed ('abc'::int), or one the stand-in cannot be found
       // for, is thrown now.
-      if (!e.sqlstate().starts_with("22") || e.at_analysis()) throw;
+      if (!e.at_folding()) throw;
       s->query_error_ = std::current_exception();
       q->compiled_ = stand_in(q->ast_, q->sql_, *live_->current(), {}, e);
       if (!q->compiled_) throw;
@@ -2560,6 +2584,7 @@ auto Database::execute(std::string_view sql, const std::vector<Value>& params, c
 
 auto Database::execute(std::string_view sql, const ResultCheck& check, const std::vector<Value>& params,
                        const ExecutionOptions& opts) -> Rows {
+  const tsearch::Scope search{search_limits(opts)};
   if (opts.isolation == Isolation::Serializable) {
     const Statement* ctas = nullptr;
     {
@@ -2607,6 +2632,7 @@ auto Database::execute(std::string_view sql, const ResultCheck& check, const std
 }
 
 auto Database::execute(const Statement& stmt, const std::vector<Value>& params, const ExecutionOptions& opts) -> Rows {
+  const tsearch::Scope search{search_limits(opts)};
   if (opts.isolation == Isolation::Serializable && stmt.query_ && stmt.owner_ == this) {
     return serializable_ctas(stmt, params, opts);
   }
@@ -2646,6 +2672,8 @@ auto notice_type_name(SqlKind k) -> std::string_view {
     case SqlKind::Timestamp: return "pg_catalog.timestamp";
     case SqlKind::TimestampTz: return "timestamptz";
     case SqlKind::Jsonb: return "jsonb";
+    case SqlKind::TsVector: return "tsvector";
+    case SqlKind::TsQuery: return "tsquery";
     case SqlKind::Enum:
     case SqlKind::TextArray: break;  // no procedure argument is one
   }
@@ -2939,6 +2967,7 @@ auto Database::create_table_as(const Statement& stmt, const std::vector<Value>& 
     ddl.columns = ctas_columns(ctas, c->columns, c->column_types);
     if (ctas.with_data) {
       auto rows = run_auto(cx, [&] { return query_plan(query); }, params, clock_now(), opts);
+      out.notices = std::move(rows.notices);
       ddl.columns = ctas_columns(ctas, rows.columns, rows.types);
       ddl.rows.reserve(rows.rows.size());
       for (auto& r : rows.rows) ddl.rows.push_back(ctas_row(ddl.columns, std::move(r)));
@@ -3001,6 +3030,30 @@ auto Database::enum_position(const Compiled& c, std::size_t i, const Bytes& labe
   }
 }
 
+namespace {
+[[noreturn]] void throw_search_failure(const tsearch::Failure& f) {
+  using Why = tsearch::Failure::Why;
+  switch (f.why) {
+    case Why::Interrupted: throw ExecError(f.message, BC_E_BUDGET);
+    case Why::Memory: throw ExecError(f.message, BC_E_LIMIT);
+    case Why::Error: break;
+  }
+  throw ExecError(f.message, BC_E_DATA, f.state.packed(), f.detail, f.hint);
+}
+
+// A tsvector's or a tsquery's text, read as PostgreSQL reads it when it
+// binds: its error comes whether or not a row reaches it. The plan reads it
+// again.
+void check_search_text(const ParamInfo& p, std::string_view text) {
+  constexpr auto simple = tsearch::Config::Simple;  // read from no document
+  auto checked = [](const std::expected<std::string, tsearch::Failure>& r) {
+    if (!r) throw_search_failure(r.error());
+  };
+  if (p.type.kind == SqlKind::TsVector) checked(tsearch::vector(tsearch::VectorFrom::Text, simple, text, tsearch::Form::Value));
+  if (p.type.kind == SqlKind::TsQuery) checked(tsearch::query(tsearch::QueryFrom::Text, simple, text, tsearch::Form::Value));
+}
+}  // namespace
+
 void Database::check_params(const Compiled& c, const std::vector<Value>& params) {
   const auto& types = c.plan->param_types;
   if (params.size() != types.size() - c.fixed.size()) {
@@ -3016,8 +3069,11 @@ void Database::check_params(const Compiled& c, const std::vector<Value>& params)
     }
     if (!datum_fits(params[i], types[i])) throw ParamError("parameter $" + std::to_string(i + 1) + " has the wrong type");
   }
-  for (std::size_t i = 0; i < params.size(); ++i) {
-    if (const auto* text = std::get_if<Bytes>(&params[i]); text != nullptr && array_param(c, i)) (void)array_text(i, *text);
+  for (std::size_t i = 0; i < params.size() && i < c.params.size(); ++i) {
+    const auto* text = std::get_if<Bytes>(&params[i]);
+    if (text == nullptr) continue;
+    if (array_param(c, i)) (void)array_text(i, *text);
+    check_search_text(c.params[i], {reinterpret_cast<const char*>(text->data()), text->size()});
   }
   // An UPDATE's SET values first, then the rest, as PostgreSQL folds a
   // statement's target list before its WHERE: of two out of range, the
@@ -3124,6 +3180,30 @@ auto Database::budget_for(const ExecutionOptions& opts) const noexcept -> bc_bud
   return b;
 }
 
+auto Database::search_limits(const ExecutionOptions& opts) const noexcept -> tsearch::Limits {
+  const auto b = budget_for(opts);
+  return {.max_bytes = b.max_bytes, .cancel = b.cancel, .deadline_ns = b.deadline_ns};
+}
+
+auto Database::callers_search_limits() const noexcept -> tsearch::Limits {
+  auto limits = tsearch::Scope::limits();
+  if (limits.max_bytes == 0) limits.max_bytes = budget_.max_bytes;
+  return limits;
+}
+
+namespace {
+// What compiling a plan reported, reported by a run of it, before its own.
+void add_notices(const GeneratedPlan& p) {
+  for (const auto& n : p.notices) tsearch::Scope::add(n);
+}
+
+auto take_notices(tsearch::Scope& search) -> std::vector<Notice> {
+  std::vector<Notice> out;
+  for (auto& n : search.take_notices()) out.push_back({std::move(n.sqlstate), std::move(n.message), std::move(n.detail)});
+  return out;
+}
+}  // namespace
+
 auto Database::run_auto(bc_ctx* cx, const std::function<std::shared_ptr<const Compiled>()>& plan,
                         const std::vector<Value>& params, std::int64_t now_us, const ExecutionOptions& opts) -> Rows {
   // The context reads the parameters through bp, filled once the plan that
@@ -3131,7 +3211,9 @@ auto Database::run_auto(bc_ctx* cx, const std::function<std::shared_ptr<const Co
   bc_params bp;
   auto budget = budget_for(opts);
   refuse_serializable_on_follower(opts.isolation, *db_);
+  tsearch::Scope search{search_limits(opts)};
   auto c = plan();
+  add_notices(*c->plan);
   check_params(*c, params);
   bp = plan_params(*c, params, reading(now_us, opts.user));
   bc_ctx_set_isolation(cx, runtime_isolation(opts.isolation));
@@ -3144,6 +3226,8 @@ auto Database::run_auto(bc_ctx* cx, const std::function<std::shared_ptr<const Co
   if (r == BC_FAILED && bc_error(cx) == BC_E_LAYOUT && bc_error_detail(cx) == BC_L_INCOMPATIBLE) {
     bc_ctx_reset(cx);
     c = plan();
+    (void)search.take_notices();  // the first plan's
+    add_notices(*c->plan);
     check_params(*c, params);
     bp = plan_params(*c, params, reading(now_us, opts.user));
     r = bc_execute(cx, c->code->fn(), &c->ref, &bp, budget, sync_commits_, kMaxRetries);
@@ -3157,11 +3241,13 @@ auto Database::run_auto(bc_ctx* cx, const std::function<std::shared_ptr<const Co
     throw_keeping_outcome(what, [](const std::string& m) { return ExecError::conflicted(m); });
   }
   if (r == BC_FAILED) throw_context_error(cx);
-  return results(cx, *c, Rows{});
+  return results(cx, *c, take_notices(search));
 }
 
 auto Database::run_txn(bc_ctx* cx, const Compiled& c, const std::vector<Value>& params, bc_txn* txn,
                        const Reading& r, const ExecutionOptions& opts, WindowRows* window, RowWindow range) -> Rows {
+  tsearch::Scope search{search_limits(opts)};
+  add_notices(*c.plan);
   check_params(c, params);
   auto bp = plan_params(c, params, r);
   bc_ctx_begin_txn(cx, txn, &bp, budget_for(opts));
@@ -3180,11 +3266,12 @@ auto Database::run_txn(bc_ctx* cx, const Compiled& c, const std::vector<Value>& 
     window->position = bc_ctx_emitted(cx);
     window->end = !bc_ctx_stopped(cx);
   }
-  return results(cx, c, Rows{});
+  return results(cx, c, take_notices(search));
 }
 
 auto Database::run_pinned(bc_ctx* cx, bc_txn* txn, const CursorState& cursor, RowWindow range, WindowRows& out,
                           const ExecutionOptions& opts) -> Rows {
+  tsearch::Scope search{search_limits(opts)};
   const auto& c = cursor.plan();
   auto bp = cursor.values;
   bc_ctx_begin_txn(cx, txn, &bp, budget_for(opts));
@@ -3196,11 +3283,12 @@ auto Database::run_pinned(bc_ctx* cx, bc_txn* txn, const CursorState& cursor, Ro
   if (!bc_txn_add(cx)) throw_context_error(cx);
   out.position = bc_ctx_emitted(cx);
   out.end = !bc_ctx_stopped(cx);
-  return results(cx, c, Rows{});
+  return results(cx, c, take_notices(search));
 }
 
 auto Database::run_held(const CursorState& cursor, RowWindow range, WindowRows& out, const ExecutionOptions& opts)
     -> Rows {
+  tsearch::Scope search{search_limits(opts)};
   const auto& c = cursor.plan();
   auto* cx = acquire_context();
   try {
@@ -3211,7 +3299,7 @@ auto Database::run_held(const CursorState& cursor, RowWindow range, WindowRows& 
     if (bc_error(cx) != BC_OK) throw_context_error(cx);
     out.position = bc_ctx_emitted(cx);
     out.end = !bc_ctx_stopped(cx);
-    auto rows = results(cx, c, Rows{});
+    auto rows = results(cx, c, take_notices(search));
     release_context(cx);
     return rows;
   } catch (...) {
@@ -3221,10 +3309,12 @@ auto Database::run_held(const CursorState& cursor, RowWindow range, WindowRows& 
   }
 }
 
-// The rows and count the statement the context ran left, decoded; the
-// context is reset either way.
-auto Database::results(bc_ctx* cx, const Compiled& c, Rows out) -> Rows {
+// The rows and count the statement the context ran left, decoded, and its
+// notices; the context is reset either way.
+auto Database::results(bc_ctx* cx, const Compiled& c, std::vector<Notice> notices) -> Rows {
   const auto& p = *c.plan;
+  Rows out;
+  out.notices = std::move(notices);
   out.affected = bc_ctx_affected(cx);
   if (p.returns_rows) {
     out.columns = c.columns;
@@ -3354,6 +3444,7 @@ void Database::build_procedure(CompiledProcedure& p, const Procedure& def, const
 auto Database::run_procedure(const CompiledProcedure& p, const Procedure& def, const std::vector<Value>& args,
                              TxnHandle& h, const ExecutionOptions& opts) -> Rows {
   const auto& gen = p.gen;
+  tsearch::Scope search{search_limits(opts)};  // the whole CALL's: its statements' notices are its own
   if (args.size() != def.args.size()) {
     throw ParamError("procedure " + def.name + " takes " + std::to_string(def.args.size()) + " arguments, got " +
                      std::to_string(args.size()));
@@ -3397,6 +3488,7 @@ auto Database::run_procedure(const CompiledProcedure& p, const Procedure& def, c
     }
     std::vector<Value> params;
     for (auto v : gen.stmts[k].param_vars) params.push_back(px.slots.values.at(v));
+    add_notices(*c.plan);
     check_params(c, params);
     bp = plan_params(c, params, reading(h.started_us, h.user));
     bc_ctx_begin_txn(sx, h.txn, &bp, budget);
@@ -3433,7 +3525,7 @@ auto Database::run_procedure(const CompiledProcedure& p, const Procedure& def, c
     const auto& c = *p.stmts.at(k);
     const auto& st = gen.stmts[k];
     if (!bc_txn_add(sx)) throw_context_error(sx);
-    auto rows = results(sx, c, Rows{});
+    auto rows = results(sx, c, {});  // its notices are the CALL's
     if (st.loop) {
       loops[k] = LoopRows{std::move(rows.rows), 0};  // FOUND is set when the loop ends
       return;
@@ -3471,6 +3563,7 @@ auto Database::run_procedure(const CompiledProcedure& p, const Procedure& def, c
   std::vector<std::uint32_t> pads;
   for (const auto& t : out.types) pads.push_back(t.kind == SqlKind::Char ? t.length : 0);
   if (!out.columns.empty()) out.rows.push_back(padded(pads, std::move(row)));
+  out.notices = take_notices(search);
   return out;
 }
 
@@ -3810,6 +3903,7 @@ void refuse_writes_read_only(const ast::Statement& parse) {
 
 auto Transaction::run_locked(const Target& t, const std::vector<Value>& params, const ExecutionOptions& opts,
                              WindowRows* window, RowWindow range, const CursorState* positioned) -> Rows {
+  const tsearch::Scope search{db_->search_limits(opts)};
   return as_statement([&] {
     auto parse = parse_of(t);
     if (!is_dml(*parse)) {
@@ -4046,7 +4140,7 @@ auto Transaction::create_table_as(const Target& t, const ast::CreateTableAs& cta
   } catch (const ast::SqlError& e) {
     // A data exception of folding a constant: PostgreSQL does not plan the
     // query of WITH NO DATA, as the autocommit statement says.
-    if (e.sqlstate().starts_with("22") && !e.at_analysis() && !ctas.with_data) {
+    if (e.at_folding() && !ctas.with_data) {
       throw FeatureNotSupported(std::string{"WITH NO DATA of a query whose constant raises an error is not supported"});
     }
     throw;
@@ -4056,6 +4150,7 @@ auto Transaction::create_table_as(const Target& t, const ast::CreateTableAs& cta
   ddl.columns = ctas_columns(ctas, c.columns, c.column_types);
   if (ctas.with_data) {
     auto rows = db_->run_txn(h.cx, c, params, h.txn, db_->reading(h.started_us, h.user), opts);
+    out.notices = std::move(rows.notices);
     ddl.rows.reserve(rows.rows.size());
     for (auto& r : rows.rows) ddl.rows.push_back(ctas_row(ddl.columns, std::move(r)));
   }
@@ -4087,7 +4182,7 @@ auto Transaction::refit_locked(const Target& t, std::shared_ptr<const PortalRead
           // parameters are still the statement's: a stand-in with that
           // constant NULL gives them, compiled at the transaction's catalog
           // and never kept, so the run folds the real query again.
-          if (!e.sqlstate().starts_with("22") || e.at_analysis()) throw;
+          if (!e.at_folding()) throw;
           std::vector<SqlType> fixed;
           if (t.held != nullptr) fixed = caller_types(*t.held->query_->compiled());
           const auto c = db_->stand_in(*query, t.sql, *bc_txn_catalog(h_->txn), fixed, e);
@@ -4309,7 +4404,10 @@ auto Transaction::open_locked(const Target& t, const std::vector<Value>& params,
       plan = plan_for(t);
     }
     const auto& c = plan.get();
+    tsearch::Scope search{db_->callers_search_limits()};
+    add_notices(*c.plan);
     Database::check_params(c, params);
+    state->notices = take_notices(search);
     state->values = Database::plan_params(c, params, db_->reading(h_->started_us, h_->user));
     state->compiled = plan;
     auto fail_from_txn = [&] {
@@ -4501,6 +4599,7 @@ auto Cursor::describe() const -> Rows {
   Rows none;
   none.columns = s_->plan().columns;
   none.types = s_->plan().column_types;
+  none.notices = s_->notices;
   return none;
 }
 
@@ -4532,6 +4631,8 @@ auto Cursor::fetch(CursorMove move, const ExecutionOptions& opts) -> Rows {
       auto out = run(RowWindow{plan.first - 1, plan.count});
       if (out.end) st.total = out.position;
       rows = std::move(out.rows);
+      std::erase_if(rows.notices, [&](const Notice& n) { return std::ranges::contains(st.fetched_notices, n); });
+      st.fetched_notices.insert(st.fetched_notices.end(), rows.notices.begin(), rows.notices.end());
       if (plan.reverse) std::ranges::reverse(rows.rows);
       new_key = take_keys(rows, st.plan().key_columns);
     } else {
@@ -4674,6 +4775,7 @@ auto Transaction::call(const QualifiedName& procedure, const std::vector<Value>&
 
 auto Transaction::call_locked(const QualifiedName& procedure, const std::vector<Value>& args, const ExecutionOptions& opts,
                               bool share) -> Rows {
+  const tsearch::Scope search{db_->search_limits(opts)};
   return as_statement([&] {
     for (auto attempt = 0;; ++attempt) {
       // The procedure as the transaction's catalog has it, compiled there.
@@ -4906,6 +5008,7 @@ auto Database::alternatives_for_testing(std::string_view sql, const std::vector<
     c.fixed = fixed;
     c.clocks = clocks;
     c.plan = std::make_unique<GeneratedPlan>(std::move(plan));
+    tsearch::Scope search{search_limits({})};
     check_params(c, params);
     link(c);
     auto* cx = acquire_context();
@@ -4914,7 +5017,7 @@ auto Database::alternatives_for_testing(std::string_view sql, const std::vector<
       auto r = bc_execute(cx, c.code->fn(), &c.ref, &bp, budget_, sync_commits_, kMaxRetries);
       if (r == BC_CONFLICT) throw ExecError::conflicted("conflict: a guard failed on every attempt");
       if (r == BC_FAILED) throw_context_error(cx);
-      out.push_back(results(cx, c, Rows{}));
+      out.push_back(results(cx, c, take_notices(search)));
       release_context(cx);
     } catch (...) {
       bc_ctx_reset(cx);

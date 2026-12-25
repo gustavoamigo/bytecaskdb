@@ -1,0 +1,408 @@
+// SPDX-License-Identifier: MIT
+// Copyright (c) 2026 Gustavo Amigo
+//
+// Text search values (sql/tsearch.cppm, docs/text_search_design.md): each
+// result recorded from PostgreSQL 17.12 in a C.UTF-8 database. The text,
+// binary and stored forms of both types and the way between them, errors
+// with their SQLSTATEs, notices kept once by the innermost Scope, and the
+// bounds of a call: memory, cancel, deadline and stack.
+
+#include <catch2/catch_test_macros.hpp>
+
+#include <pthread.h>
+#include <sys/resource.h>
+#include <sys/wait.h>
+#include <unistd.h>
+
+#include <chrono>
+#include <cstddef>
+#include <cstdint>
+#include <expected>
+#include <fstream>
+#include <initializer_list>
+#include <new>
+#include <random>
+#include <span>
+#include <string>
+#include <string_view>
+#include <thread>
+#include <utility>
+#include <vector>
+
+import bytecask.sql.sqlstate;
+import bytecask.sql.tsearch;
+
+#include "bytecaskdb-sql-layer/tests/fuzz/tsearch_properties.h"
+
+using namespace bytecask::sql;
+namespace ts = bytecask::sql::tsearch;
+using ts::Form;
+using ts::QueryFrom;
+using ts::VectorFrom;
+
+namespace {
+
+auto config(std::string_view name) -> ts::Config {
+  auto c = ts::config_named(name);
+  REQUIRE(c.has_value());
+  return *c;
+}
+
+auto document(std::string_view name, std::string_view text) -> std::string {
+  auto v = ts::vector(VectorFrom::Document, config(name), text, Form::Text);
+  REQUIRE(v.has_value());
+  return *v;
+}
+
+auto search(QueryFrom from, std::string_view text, std::string_view name = "english") -> std::string {
+  auto q = ts::query(from, config(name), text, Form::Text);
+  REQUIRE(q.has_value());
+  return *q;
+}
+
+auto hex(std::string_view bytes) -> std::string {
+  constexpr std::string_view kDigits = "0123456789abcdef";
+  std::string out;
+  for (auto b : std::as_bytes(std::span{bytes})) {
+    out += kDigits[std::to_integer<std::size_t>(b >> 4)];
+    out += kDigits[std::to_integer<std::size_t>(b & std::byte{15})];
+  }
+  return out;
+}
+
+auto matches(std::string_view vector, std::string_view query) -> bool {
+  auto v = ts::vector(VectorFrom::Text, ts::Config::Simple, vector, Form::Value);
+  auto q = ts::query(QueryFrom::Text, ts::Config::Simple, query, Form::Value);
+  REQUIRE(v.has_value());
+  REQUIRE(q.has_value());
+  auto r = ts::matches(*v, *q);
+  REQUIRE(r.has_value());
+  return *r;
+}
+
+// A document PostgreSQL's parser reads in time quadratic in its length.
+auto slow_document(int repeats) -> std::string {
+  std::string out;
+  for (int i = 0; i < repeats; ++i) out += "a_";
+  return out;
+}
+
+using Why = ts::Failure::Why;
+
+}  // namespace
+
+TEST_CASE("tsearch: the configurations are the 29 PostgreSQL installs", "[sql][tsearch]") {
+  auto known = 0;
+  for (int n = 0; n < 256; ++n) {
+    auto name = ts::config_name(static_cast<ts::Config>(n));
+    if (name.empty()) continue;
+    ++known;
+    CHECK(ts::config_named(name) == static_cast<ts::Config>(n));
+  }
+  CHECK(known == 29);
+  CHECK(ts::config_named("simple") == ts::Config::Simple);
+  for (const auto* other : {"", "English", "klingon", "pg_catalog.english"}) CHECK_FALSE(ts::config_named(other).has_value());
+}
+
+TEST_CASE("tsearch: a document's lexemes are PostgreSQL 17's", "[sql][tsearch]") {
+  CHECK(document("english", "The Fat Rats ate the cat's 2 mice at http://example.com/a?b, 10.5% café") ==
+        "'/a?b,':13 '10.5':14 '2':8 'ate':4 'café':15 'cat':6 'example.com':12 'example.com/a?b,':11 'fat':2 'mice':9 'rat':3");
+  CHECK(document("simple", "The Fat Rats") == "'fat':2 'rats':3 'the':1");
+  CHECK(document("german", "Die Häuser und die Bücher") == "'buch':5 'haus':2");
+  CHECK(document("russian", "Книги на столе") == "'книг':1 'стол':3");
+  CHECK(document("arabic", "الكتب في المكتبة") == "'في':2 'كتب':1 'مكتب':3");
+  // Under C.UTF-8 a curly quote is no letter, and É is lowered.
+  CHECK(document("english", "“quoted” words, it’s Bob’s CAFÉ") == "'bob':5 'café':7 'quot':1 'word':2");
+  CHECK(document("english", "").empty());
+  CHECK(document("english", "the of").empty());
+}
+
+TEST_CASE("tsearch: the five functions make PostgreSQL 17's queries", "[sql][tsearch]") {
+  CHECK(search(QueryFrom::To, "fat & (rats | !cat:*A) <-> mice") == "'fat' & ( 'rat' | !'cat':*A ) <-> 'mice'");
+  CHECK(search(QueryFrom::Plain, "The Fat & Rats") == "'fat' & 'rat'");
+  CHECK(search(QueryFrom::Phrase, "The Fat of the Rats") == "'fat' <3> 'rat'");
+  CHECK(search(QueryFrom::Web, "\"fat rat\" or cat -dog") == "'fat' <-> 'rat' | 'cat' & !'dog'");
+  CHECK(search(QueryFrom::Web, "the").empty());
+}
+
+TEST_CASE("tsearch: a value's text and binary forms are PostgreSQL 17's, and read back as it", "[sql][tsearch]") {
+  constexpr auto kSimple = ts::Config::Simple;
+  struct Case {
+    std::string_view in, text, binary;
+  };
+  for (const auto& c : {Case{"b a:1A", "'a':1A 'b'", "0000000261000001c00162000000"}, Case{"'a b':3A,1 c", "'a b':1,3A 'c'", ""},
+                        Case{"", "", "00000000"}}) {
+    INFO(c.in);
+    auto value = ts::vector(VectorFrom::Text, kSimple, c.in, Form::Value);
+    REQUIRE(value.has_value());
+    auto text = ts::vector(VectorFrom::Value, kSimple, *value, Form::Text);
+    auto binary = ts::vector(VectorFrom::Value, kSimple, *value, Form::Binary);
+    REQUIRE(text.has_value());
+    REQUIRE(binary.has_value());
+    CHECK(*text == c.text);
+    if (!c.binary.empty()) CHECK(hex(*binary) == c.binary);
+    CHECK(ts::vector(VectorFrom::Text, kSimple, *text, Form::Value).value_or("") == *value);
+    CHECK(ts::vector(VectorFrom::Binary, kSimple, *binary, Form::Value).value_or("") == *value);
+  }
+  for (const auto& c : {Case{"a:*B & !c", "'a':*B & !'c'", "000000040202020101000063000104016100"},
+                        Case{"a <3> b", "'a' <3> 'b'", "000000030204000301000062000100006100"}, Case{"", "", "00000000"}}) {
+    INFO(c.in);
+    auto value = ts::query(QueryFrom::Text, kSimple, c.in, Form::Value);
+    REQUIRE(value.has_value());
+    auto text = ts::query(QueryFrom::Value, kSimple, *value, Form::Text);
+    auto binary = ts::query(QueryFrom::Value, kSimple, *value, Form::Binary);
+    REQUIRE(text.has_value());
+    REQUIRE(binary.has_value());
+    CHECK(*text == c.text);
+    CHECK(hex(*binary) == c.binary);
+    CHECK(ts::query(QueryFrom::Text, kSimple, *text, Form::Value).value_or("") == *value);
+    // tsqueryrecv keeps its words in another order than tsqueryin, so the
+    // values may differ where the queries don't.
+    auto received = ts::query(QueryFrom::Binary, kSimple, *binary, Form::Value);
+    REQUIRE(received.has_value());
+    CHECK(ts::query(QueryFrom::Value, kSimple, *received, Form::Text).value_or("") == c.text);
+    CHECK(ts::query(QueryFrom::Value, kSimple, *received, Form::Binary).value_or("") == *binary);
+  }
+}
+
+TEST_CASE("tsearch: @@ of weights, prefixes, phrases and NOT is PostgreSQL 17's", "[sql][tsearch]") {
+  constexpr std::string_view kDoc = "'big':2A 'bigger' 'cat':1,5B 'dog':3";
+  for (const auto* yes : {"cat", "cat & dog", "cat | cow", "!cow", "big:A", "big:*", "ca:*B", "cat <-> big", "cat <2> dog",
+                          "dog <2> cat:B", "cat <-> (big | cow)", "!cow <-> dog"}) {
+    INFO(yes);
+    CHECK(matches(kDoc, yes));
+  }
+  for (const auto* no : {"cow", "cat & cow", "!cat", "big:B", "co:*", "big <-> cat", "cat <-> dog", "bigger <-> cat", ""}) {
+    INFO(no);
+    CHECK_FALSE(matches(kDoc, no));
+  }
+}
+
+TEST_CASE("tsearch: an error is PostgreSQL's, a value with its SQLSTATE", "[sql][tsearch]") {
+  auto failure = [](const std::expected<std::string, ts::Failure>& r) -> std::pair<std::string, std::string> {
+    REQUIRE_FALSE(r.has_value());
+    CHECK(r.error().why == Why::Error);
+    return {std::string{r.error().state.view()}, r.error().message};
+  };
+  using Error = std::pair<std::string, std::string>;
+  constexpr auto kSimple = ts::Config::Simple;
+  CHECK(failure(ts::vector(VectorFrom::Text, kSimple, "a:", Form::Text)) == Error{"42601", "syntax error in tsvector: \"a:\""});
+  CHECK(failure(ts::query(QueryFrom::Text, kSimple, "a &", Form::Text)) == Error{"42601", "no operand in tsquery: \"a &\""});
+  CHECK(failure(ts::query(QueryFrom::To, kSimple, "a b", Form::Text)) == Error{"42601", "syntax error in tsquery: \"a b\""});
+  CHECK(failure(ts::vector(VectorFrom::Text, kSimple, std::string(2048, 'x'), Form::Text)).first == "54000");
+  CHECK(failure(ts::vector(VectorFrom::Document, kSimple, "caf\xc3", Form::Text)) ==
+        Error{"22021", "invalid byte sequence for encoding \"UTF8\": 0xc3"});
+  using namespace std::string_view_literals;
+  CHECK(failure(ts::vector(VectorFrom::Document, kSimple, "a\0b"sv, Form::Text)).first == "22021");
+  // Binary forms no output function writes.
+  for (auto damaged : {""sv, "\0\0\0\1"sv, "\0\0\0\1a"sv, "\xff\xff\xff\xff"sv, "\0\0\0\1a\0\0\1"sv}) {
+    INFO(hex(damaged));
+    CHECK_FALSE(ts::vector(VectorFrom::Binary, kSimple, damaged, Form::Value).has_value());
+    CHECK_FALSE(ts::query(QueryFrom::Binary, kSimple, damaged, Form::Value).has_value());
+  }
+  // PostgreSQL adds up the distances around the word it drops, past what a
+  // query's text may hold: refused, so that every value has a text.
+  CHECK(search(QueryFrom::To, "cat <8000> the <8000> dog") == "'cat' <16000> 'dog'");
+  for (auto far : {"cat <9000> the <9000> dog", "cat <16384> the <16384> dog", "!(a | cat <9000> the <9000> dog)"}) {
+    CHECK(failure(ts::query(QueryFrom::To, config("english"), far, Form::Value)) ==
+          Error{"22023", "distance in phrase operator must be an integer value between zero and 16384 inclusive"});
+  }
+}
+
+TEST_CASE("tsearch: a query nested past its thread's stack is an error, whatever the stack's size", "[sql][tsearch]") {
+  struct Nested {
+    std::expected<std::string, ts::Failure> deep{}, shallow{};
+  };
+  constexpr auto kNest = [](void* out) -> void* {
+    auto nested = [](std::size_t levels) {
+      return ts::query(QueryFrom::Text, ts::Config::Simple, std::string(levels, '(') + "a" + std::string(levels, ')'), Form::Text);
+    };
+    *static_cast<Nested*>(out) = {nested(50'000), nested(50)};
+    return nullptr;
+  };
+  for (std::size_t kilobytes : {512u, 1024u, 8192u}) {
+    INFO(kilobytes);
+    Nested out;
+    pthread_attr_t attributes;
+    REQUIRE(pthread_attr_init(&attributes) == 0);
+    REQUIRE(pthread_attr_setstacksize(&attributes, kilobytes << 10) == 0);
+    pthread_t thread;
+    REQUIRE(pthread_create(&thread, &attributes, kNest, &out) == 0);
+    REQUIRE(pthread_join(thread, nullptr) == 0);
+    pthread_attr_destroy(&attributes);
+    REQUIRE_FALSE(out.deep.has_value());
+    CHECK(out.deep.error().state.view() == "54001");
+    CHECK(out.deep.error().message == "stack depth limit exceeded");
+    CHECK(out.shallow == "'a'");
+  }
+}
+
+// A sanitizer's own mappings leave no address space to limit.
+#if defined(__linux__) && !__has_feature(address_sanitizer) && !__has_feature(thread_sanitizer) && !__has_feature(memory_sanitizer)
+TEST_CASE("tsearch: memory the system refuses is std::bad_alloc, not the statement's bound", "[sql][tsearch]") {
+  const std::string text(64u << 20, 'x');
+  const auto child = fork();
+  REQUIRE(child >= 0);
+  if (child == 0) {
+    close(STDERR_FILENO);  // PostgreSQL's allocator writes its use there
+    // The child's address space, and 16 MB: less than a copy of the text.
+    std::size_t pages = 0;
+    std::ifstream{"/proc/self/statm"} >> pages;
+    const rlimit limit{.rlim_cur = pages * static_cast<std::size_t>(sysconf(_SC_PAGESIZE)) + (16u << 20), .rlim_max = RLIM_INFINITY};
+    auto status = setrlimit(RLIMIT_AS, &limit) == 0 ? 1 : 2;
+    try {
+      (void)ts::vector(VectorFrom::Document, ts::Config::Simple, text, Form::Text, {.max_bytes = 1u << 30});
+    } catch (const std::bad_alloc&) {
+      status = 0;
+    }
+    _exit(status);
+  }
+  auto status = -1;
+  REQUIRE(waitpid(child, &status, 0) == child);
+  CHECK(status == 0);
+}
+#endif
+
+TEST_CASE("tsearch: a notice is the innermost Scope's, once", "[sql][tsearch]") {
+  auto stop_words = [] { (void)ts::query(QueryFrom::Web, config("english"), "the", Form::Text); };
+  stop_words();  // no scope: dropped
+  ts::Scope outer{{}};
+  stop_words();
+  {
+    ts::Scope inner{{}};
+    (void)ts::query(QueryFrom::Text, ts::Config::Simple, "", Form::Text);
+    auto notices = inner.take_notices();
+    REQUIRE(notices.size() == 1);
+    CHECK(notices[0].message == "text-search query doesn't contain lexemes: \"\"");
+    CHECK(inner.take_notices().empty());
+  }
+  stop_words();
+  auto notices = outer.take_notices();
+  REQUIRE(notices.size() == 1);
+  CHECK(notices[0].sqlstate == "00000");
+  CHECK(notices[0].message == "text-search query contains only stop words or doesn't contain lexemes, ignored");
+  // A word past MAXSTRLEN is left out, and says so.
+  CHECK(document("simple", "a " + std::string(2048, 'x')) == "'a':1");
+  notices = outer.take_notices();
+  REQUIRE(notices.size() == 1);
+  CHECK(notices[0].sqlstate == "54000");
+  CHECK(notices[0].message == "word is too long to be indexed");
+  CHECK(notices[0].detail == "Words longer than 2047 characters are ignored.");
+}
+
+TEST_CASE("tsearch: a Scope keeps the first 64 KB of notices, however many different ones are raised", "[sql][tsearch]") {
+  ts::Scope scope{{}};
+  for (std::size_t blanks = 1; blanks < 1000; ++blanks) {
+    (void)ts::query(QueryFrom::Text, ts::Config::Simple, std::string(blanks, ' '), Form::Text);
+  }
+  auto notices = scope.take_notices();
+  REQUIRE(notices.size() > 100);
+  std::size_t held = 0;
+  for (std::size_t i = 0; i < notices.size(); ++i) {
+    CHECK(notices[i].message == "text-search query doesn't contain lexemes: \"" + std::string(i + 1, ' ') + "\"");
+    held += notices[i].message.size();
+  }
+  CHECK(held < 66'000);
+  // Taken, there is room again.
+  (void)ts::query(QueryFrom::Text, ts::Config::Simple, "", Form::Text);
+  CHECK(scope.take_notices().size() == 1);
+}
+
+TEST_CASE("tsearch: a call stops at its memory, its cancel flag and its deadline", "[sql][tsearch]") {
+  std::string words;
+  for (int i = 0; i < 20'000; ++i) words += "w" + std::to_string(i) + " ";
+  auto whole = document("simple", words);
+
+  // Every bound gives the whole result or a refusal that names it.
+  auto refused = 0;
+  std::uint64_t max = 1;
+  for (;; max *= 2) {
+    auto r = ts::vector(VectorFrom::Document, ts::Config::Simple, words, Form::Text, {.max_bytes = max});
+    if (r) {
+      CHECK(*r == whole);
+      break;
+    }
+    REQUIRE(r.error().why == Why::Memory);
+    CHECK(r.error().state.view() == "54000");
+    ++refused;
+  }
+  CHECK(refused > 10);
+  // `grow` is asked for more, and may refuse.
+  struct Ledger {
+    std::uint64_t granted{0}, most{0};
+    static auto grow(void* self, std::uint64_t wanted) noexcept -> std::uint64_t {
+      auto& l = *static_cast<Ledger*>(self);
+      if (wanted <= l.most) l.granted = wanted;
+      return l.granted;
+    }
+  };
+  Ledger roomy{.most = max}, tight{.most = max / 8};
+  auto grown = ts::vector(VectorFrom::Document, ts::Config::Simple, words, Form::Text, {.grow = &Ledger::grow, .arg = &roomy});
+  CHECK(grown.value_or("") == whole);
+  CHECK(roomy.granted >= whole.size());
+  auto stopped = ts::vector(VectorFrom::Document, ts::Config::Simple, words, Form::Text, {.grow = &Ledger::grow, .arg = &tight});
+  REQUIRE_FALSE(stopped.has_value());
+  CHECK(stopped.error().why == Why::Memory);
+
+  auto slow = slow_document(1'000'000);
+  std::uint8_t cancel = 1;
+  auto cancelled = ts::vector(VectorFrom::Document, ts::Config::Simple, slow, Form::Text, {.cancel = &cancel});
+  REQUIRE_FALSE(cancelled.has_value());
+  CHECK(cancelled.error().why == Why::Interrupted);
+  CHECK(cancelled.error().state.view() == "57014");
+  CHECK(cancelled.error().message == "canceling statement due to user request");
+
+  // While it runs, from another thread; its Scope's bounds are its own.
+  cancel = 0;
+  ts::Scope scope{{.cancel = &cancel}};
+  std::jthread other{[&] {
+    std::this_thread::sleep_for(std::chrono::milliseconds{20});
+    __atomic_store_n(&cancel, std::uint8_t{1}, __ATOMIC_RELAXED);
+  }};
+  auto midway = ts::vector(VectorFrom::Document, ts::Config::Simple, slow, Form::Text);
+  REQUIRE_FALSE(midway.has_value());
+  CHECK(midway.error().why == Why::Interrupted);
+
+  auto soon = std::chrono::steady_clock::now().time_since_epoch() + std::chrono::milliseconds{20};
+  auto late = ts::vector(VectorFrom::Document, ts::Config::Simple, slow, Form::Text,
+                         {.deadline_ns = static_cast<std::uint64_t>(std::chrono::nanoseconds{soon}.count())});
+  REQUIRE_FALSE(late.has_value());
+  CHECK(late.error().message == "canceling statement due to statement timeout");
+}
+
+TEST_CASE("tsearch fuzz property: mutated documents, queries and binary forms give a value that round-trips, or an error",
+          "[sql][tsearch]") {
+  // A deterministic slice of what fuzz_sql_tsearch runs open-ended.
+  std::mt19937_64 rng{933};
+  std::vector<std::string> seeds{"The Fat Rats' cheese-cakes at http://example.com/a?b=1 or jane@example.com, 10.5% café <b>x</b>",
+                                 "'fat':2A,5 'it''s':1 'x\\\\y':3B", "('fat' | !'cat':*AB) <-> mice & 'a b' <3> c",
+                                 "\"fat cats\" or -dogs \"unclosed", "Книги на столе 日本語 e\u0301"};
+  for (std::string_view text : {"a:1A,3 'b c':2 d", "x"}) {
+    seeds.push_back(ts::vector(VectorFrom::Text, ts::Config::Simple, text, Form::Binary).value_or(""));
+  }
+  for (std::string_view text : {"a:*B & !c <-> (d | e)", "x"}) {
+    seeds.push_back(ts::query(QueryFrom::Text, ts::Config::Simple, text, Form::Binary).value_or(""));
+  }
+  static constexpr char kRaw[] = "'\\:*&|!()<->-\"0123456789ABab \t\0\x01\x7f\xc3\xa9\xff";
+  static constexpr std::string_view kBytes{kRaw, sizeof kRaw - 1};
+  auto failures = 0;
+  for (const auto& seed : seeds) {
+    REQUIRE(tsearch_fuzz::holds(config("english"), seed));
+    for (int round = 0; round < 1500; ++round) {
+      auto s = seed;
+      for (auto edits = 1 + rng() % 4; edits-- > 0;) {
+        auto at = rng() % (s.size() + 1);
+        switch (rng() % 4) {
+          case 0: s.insert(at, 1, kBytes[rng() % kBytes.size()]); break;
+          case 1: s.erase(at, 1 + rng() % 3); break;
+          case 2: s.insert(at, s.substr(rng() % (s.size() + 1), rng() % 8)); break;
+          default:
+            if (at < s.size()) s[at] = static_cast<char>(rng() & 0xFF);
+            break;
+        }
+      }
+      if (!tsearch_fuzz::holds(static_cast<ts::Config>(1 + rng() % 29), s)) ++failures;
+    }
+  }
+  CHECK(failures == 0);
+}

@@ -250,8 +250,10 @@ void print_record_bytes(const Catalog& cat) {
           break;
         }
         case PhysType::Num:
-        case PhysType::Jsonb: break;  // no bench column is a NUMERIC of no precision or a jsonb
-        case PhysType::TextArray: break;  // no bench column is a NUMERIC of no precision or an array
+        case PhysType::Jsonb:
+        case PhysType::TextArray:
+        case PhysType::TsVector:
+        case PhysType::TsQuery: break;  // no bench column is one
       }
     }
     Bytes row, key;
