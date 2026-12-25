@@ -143,12 +143,12 @@ write guards the child table's catalog record, which `DROP INDEX` of the
 child index rewrites, and `CREATE TABLE` with a key writes the parent's
 record again, unchanged, which every write of the parent guards.
 
-**The writer stall.** The engine checks a range guard under its write lock
-when a write reached the range since the plan was made. With no child index
-that is a walk of the whole child table, and every writer of the database
-waits for it, once per attempt: 115 to 240 ms at worst for 100,000 child rows
-in a release build, while another session inserted children. An index on the
-child columns avoids it.
+**Without a child index,** the commit guards the whole child table. The
+engine checks that guard by comparing the snapshot's version of the table
+with the head's and skipping what they share
+(`docs/bytecask_design.md`, *Range deletion*), so other writers don't wait
+for a scan. The statement itself still reads the table once, so an index
+on the child columns is still worth having.
 
 **Switching checks off.** `ExecutionOptions::check_foreign_keys` (default
 on) skips the queue for an execution; the server sets it from
@@ -167,7 +167,7 @@ check makes, moved later, plus a lookup of the statement's own writes.
 - **Races are 40001**, as #657 chose: the commit-time guards decide them,
   where PostgreSQL makes the second writer wait (`FOR KEY SHARE`). Without
   a child index, a parent delete also conflicts with any concurrent write
-  to the child table, and stalls other writers (*Who checks, and when*).
+  to the child table.
 - **A parent committed after the snapshot** is not seen: in a transaction,
   a child insert naming it is 23503, and a retry of the statement in the
   same transaction gives the same. PostgreSQL's check reads the latest
