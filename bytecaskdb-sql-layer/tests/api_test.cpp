@@ -4506,11 +4506,31 @@ TEST_CASE("embedded API: an array keys a table, a unique index and a DESC one, a
   CHECK(column(*db, covered + " ORDER BY u", {bytes("{}")}) == Column{"{}", "{x}", "{NULL}"});
   // No key holds an array past the engine's limit: an insert fails, and a
   // join finds no row by it.
-  const auto big = "{" + std::string(70000, 'x') + "}";
-  CHECK(state(*db, "INSERT INTO r VALUES ($1, NULL, 1)", {bytes(big)}) == "54000");
   (void)db->execute("CREATE TABLE big (k INTEGER PRIMARY KEY, a TEXT[])");
-  (void)db->execute(db->prepare("INSERT INTO big VALUES (1, $1), (2, '{a}')"), {bytes(big)});
-  CHECK(column(*db, "SELECT n FROM big JOIN r ON r.a = big.a") == Column{"4"});
+  (void)db->execute("INSERT INTO big VALUES (0, '{a}')");
+  for (const std::int64_t size : {5000, 70000}) {
+    INFO(size);
+    const auto big = bytes("{" + std::string(static_cast<std::size_t>(size), 'x') + "}");
+    CHECK(state(*db, "INSERT INTO r VALUES ($1, NULL, 1)", {big}) == "54000");
+    CHECK(state(*db, "UPDATE r SET a = $1 WHERE n = 4", {big}) == "54000");
+    (void)db->execute(db->prepare("INSERT INTO big VALUES ($1, $2)"), {size, big});
+    CHECK(column(*db, "SELECT n FROM big JOIN r ON r.a = big.a") == Column{"4"});
+  }
+  // A foreign key's columns may be VARCHAR arrays of other lengths; the
+  // error shows the array.
+  (void)db->execute("CREATE TABLE p (t INTEGER, a VARCHAR(3)[], PRIMARY KEY (t, a))");
+  (void)db->execute("CREATE TABLE c (id INTEGER PRIMARY KEY, t INTEGER, a VARCHAR(5)[], FOREIGN KEY (a, t) REFERENCES p (a, t) ON DELETE CASCADE)");
+  (void)db->execute("INSERT INTO p VALUES (1, '{a,NULL}'), (1, '{b}'), (2, '{b}')");
+  (void)db->execute("INSERT INTO c VALUES (1, 1, '{a,NULL}'), (2, 1, '{b}'), (3, 2, '{b}')");
+  try {
+    (void)db->execute("INSERT INTO c VALUES (4, 2, '{a,NULL}')");
+    FAIL("a row of no parent is in");
+  } catch (const std::exception& e) {
+    CHECK(sqlstate(e) == "23503");
+    CHECK(std::string{e.what()}.find("(null") == std::string::npos);
+  }
+  (void)db->execute("DELETE FROM p WHERE t = 1 AND a = '{b}'");
+  CHECK(column(*db, "SELECT id FROM c ORDER BY id") == Column{"1", "3"});
 }
 
 TEST_CASE("embedded API: array_agg keeps NULLs, and orders by its own keys, grouped and streamed", "[sql][api][array]") {

@@ -3373,6 +3373,9 @@ auto references_type(SqlType fk, SqlType key) -> bool {
   if (is_float(key)) return is_integer(fk) || fk.kind == SqlKind::Decimal || is_float(fk);
   if (is_string(key)) return is_string(fk);
   if (is_date(key)) return is_date(fk);
+  // text[] and varchar[] have no equality of the two; varchar(n)[] of any
+  // lengths do.
+  if (fk.kind == SqlKind::TextArray && key.kind == SqlKind::TextArray) return (fk.length == 0) == (key.length == 0);
   return fk.kind == key.kind;
 }
 

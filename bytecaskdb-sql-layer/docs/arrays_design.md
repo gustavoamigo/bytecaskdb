@@ -135,7 +135,9 @@ greatest by the array order above, `varchar(n)[]`'s as `varchar[]`.
 `array_agg(x)` of a `text` or `varchar` value is the array of the group's
 values, NULLs included, and NULL over no rows. It takes `DISTINCT`, whose
 elements come in order with a NULL last, one NULL kept, and its own `ORDER
-BY` of any expressions with `DESC` and `NULLS FIRST`; beside `DISTINCT` that
+BY` with `DESC` and `NULLS FIRST`, its keys any expressions but a `NUMERIC`
+without a precision, a `CHAR(n)` expression other than a column (0A000) and
+an untyped `$n` (42601); beside `DISTINCT` that
 may name the argument alone (42P10). Without either, the elements come in
 the order the plan reads the rows, which PostgreSQL leaves open too. An
 untyped literal is 42725. `array_agg` of another type, arrays included, and
@@ -194,7 +196,10 @@ part is the sort key under the usual nullable marker. It decodes back to
 the elements, so a covering read rebuilds `array_out`'s text from the key
 without the row (`KeyReader::read_text_array`). This is the one choice here that is costly to reverse:
 once a key is written in this encoding, changing it means rewriting every
-index holding an array. *Decisions for the owner*, Q2.
+index holding an array. *Decisions for the owner*, Q2. A table with such a
+key has a catalog record of a format of its own (`catalog_design.md`,
+*Serialization*), so a build that knows array columns but not array keys
+refuses the database.
 
 ## How each form is planned
 
@@ -250,8 +255,9 @@ index holding an array. *Decisions for the owner*, Q2.
   `FROM` are 0A000.
 - **An array key part** is found, ranged over and read as any other:
   `bc_key_tarr` writes it, `bc_key_part_tarr` reads it, and a parameter goes
-  in by `bc_key_param`. An array past the engine's key limit (65,535 bytes)
-  is 54000 on insert, and matches nothing in a join.
+  in by `bc_key_param`. An array whose key is past the engine's key limit
+  (4,096 bytes by default, about 145 elements of 26 characters) is 54000 on
+  insert, and matches nothing in a join.
 - **`MIN` and `MAX`** hold the array's sort key in the group, so a row costs
   one key and one `memcmp`, and decode it once, when the group is read.
 - **`array_agg`** is `logical::Fn::ArrayAgg`, its arguments the value and
@@ -259,7 +265,8 @@ index holding an array. *Decisions for the owner*, Q2.
   key of those keys (`bc_agg_collect`); the group is sorted by it when read
   (`bc_agg_collected`), equal keys in the order read. `DISTINCT` makes the
   value the key and keeps one element of each. A group's elements are held
-  in memory, charged to the statement's budget (54000 past it).
+  in memory, in one buffer that at least doubles as it grows, its whole
+  capacity charged to the statement's budget (54000 past it).
 - **`unnest` of a column, lateral** is an inner loop per outer row, which
   derived relations can't be. jsonb's set-returning functions need the same
   physical leaf (`jsonb_design.md`, *jsonb set-returning functions*), so

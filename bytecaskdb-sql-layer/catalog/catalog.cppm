@@ -934,8 +934,12 @@ public:
   // they are refused, so no row or key of theirs is decoded as this one.
   // 8: format 7, then the table's schema (docs/catalog_design.md, *Schema
   // catalog record and name entry keys*). A format-7 record still reads, as
-  // a table of public; this build writes only format 8.
+  // a table of public; this build writes format 8 or 9.
+  // 9: format 8 of a table whose primary key or an index has an array part,
+  // written for such a table alone: an earlier build that knows an array
+  // column writes its key part as bytes, and refuses the format.
   static constexpr std::uint16_t kRecordFormat = 8;
+  static constexpr std::uint16_t kArrayKeyRecordFormat = 9;
   static constexpr std::uint16_t kPublicRecordFormat = 7;
 
   // The constants a plan on this table needs, named from ids alone so that
@@ -2213,9 +2217,24 @@ auto loaded_jsonb_default(const Datum& d, const std::string& column) -> Datum {
 
 }  // namespace
 
+namespace {
+
+// Whether an array is a part of t's primary key or of an index of it.
+auto has_array_key(const Table& t) -> bool {
+  auto array = [&](std::uint32_t id) {
+    const auto* c = t.column(id);
+    return c != nullptr && c->type == PhysType::TextArray;
+  };
+  return std::ranges::any_of(t.pk_col_ids, array) || std::ranges::any_of(t.indexes, [&](const Index& ix) {
+           return std::ranges::any_of(ix.parts, array, &IndexPart::col_id);
+         });
+}
+
+}  // namespace
+
 auto serialize_table(const Table& t) -> Bytes {
   RecordWriter w;
-  w.u16(Catalog::kRecordFormat);
+  w.u16(has_array_key(t) ? Catalog::kArrayKeyRecordFormat : Catalog::kRecordFormat);
   w.u32(t.id);
   w.str(t.name);
   w.u32(t.version);
@@ -2624,7 +2643,7 @@ auto parse_procedure(BytesView in) -> Procedure {
 auto parse_table(BytesView in) -> Table {
   RecordReader r{in};
   auto format = r.u16();
-  if (format != Catalog::kRecordFormat && format != Catalog::kPublicRecordFormat) {
+  if (format != Catalog::kRecordFormat && format != Catalog::kPublicRecordFormat && format != Catalog::kArrayKeyRecordFormat) {
     throw std::runtime_error(
         "catalog record format " + std::to_string(format) + " is not " + std::to_string(Catalog::kRecordFormat) +
         (format < Catalog::kPublicRecordFormat
@@ -2730,8 +2749,8 @@ auto parse_table(BytesView in) -> Table {
     }
     t.checks.push_back(std::move(c));
   }
-  if (format == Catalog::kRecordFormat) t.schema = r.u32();
-  if (format == Catalog::kRecordFormat && !r.at_end()) {
+  if (format != Catalog::kPublicRecordFormat) t.schema = r.u32();
+  if (format != Catalog::kPublicRecordFormat && !r.at_end()) {
     auto nfks = r.u16();
     for (std::uint32_t i = 0; i < nfks; ++i) {
       RecordReader e{r.blob()};
@@ -2774,6 +2793,9 @@ auto parse_table(BytesView in) -> Table {
   };
   if (t.pk_col_ids.empty() || !std::ranges::all_of(t.pk_col_ids, known) || !std::ranges::all_of(t.indexes, index_ok)) {
     corrupt("record of table " + t.name + " names a key column it does not have");
+  }
+  if (has_array_key(t) != (format == Catalog::kArrayKeyRecordFormat)) {
+    corrupt("record of table " + t.name + " is of format " + std::to_string(format) + ", which is not its keys'");
   }
   if (std::ranges::any_of(t.pk_col_ids, [&](std::uint32_t id) { return t.column(id)->nullable; })) {
     corrupt("table " + t.name + " has a nullable primary key column");
@@ -4870,9 +4892,13 @@ auto put_key_from(const KeyLayout& kl, std::size_t n, const std::vector<std::uin
       case PhysType::F64: key_put_f64(out, v.f64(), part); break;
       case PhysType::Bool: key_put_bool(out, v.boolean(), part); break;
       case PhysType::Bytes: key_put_bytes(out, v.bytes, part); break;
+      case PhysType::TextArray:
+        if (!key_put_text_array(out, std::string_view{reinterpret_cast<const char*>(v.bytes.data()), v.bytes.size()}, part)) {
+          return KeyState::Malformed;
+        }
+        break;
       case PhysType::Num:
-      case PhysType::Jsonb:
-      case PhysType::TextArray: return KeyState::Malformed;  // never a key's
+      case PhysType::Jsonb: return KeyState::Malformed;  // never a key's
     }
   }
   if (wide.empty()) return KeyState::Value;

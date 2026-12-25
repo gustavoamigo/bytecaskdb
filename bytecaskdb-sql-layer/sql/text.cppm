@@ -1495,7 +1495,13 @@ auto too_long(std::span<const std::optional<std::string>> elements, std::uint32_
 }  // namespace
 
 auto text_array_out(std::span<const std::optional<std::string>> elements) -> std::string {
-  std::string out = "{";
+  std::size_t bytes = 2;
+  for (const auto& e : elements) {
+    bytes += 1 + (e ? 2 + e->size() + static_cast<std::size_t>(std::ranges::count_if(*e, [](char ch) { return ch == '"' || ch == '\\'; })) : 4);
+  }
+  std::string out;
+  out.reserve(bytes);
+  out.push_back('{');
   for (const auto& e : elements) {
     if (out.size() > 1) out.push_back(',');
     if (!e) {
@@ -1505,9 +1511,8 @@ auto text_array_out(std::span<const std::optional<std::string>> elements) -> std
     const auto& value = *e;
     // array_out quotes an empty element, NULL in any case, and one holding
     // a brace, a comma, a quote, a backslash or whitespace.
-    auto upper = value;
-    for (auto& ch : upper) ch = static_cast<char>(std::toupper(static_cast<unsigned char>(ch)));
-    auto quote = value.empty() || upper == "NULL" ||
+    auto null = std::ranges::equal(value, std::string_view{"NULL"}, {}, [](char ch) { return std::toupper(static_cast<unsigned char>(ch)); });
+    auto quote = value.empty() || null ||
                  std::ranges::any_of(value, [](char ch) { return ch == '{' || ch == '}' || ch == ',' || ch == '"' || ch == '\\' || array_isspace(ch); });
     if (!quote) {
       out += value;

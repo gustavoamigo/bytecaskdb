@@ -182,8 +182,8 @@ typedef struct {
 /* BC_T_JSONB: a jsonb value, a bc_jsonb; a result or a jsonb column's, never a
    key's part. Read with bc_col_jsonb, set with bc_row_set_jsonb or
    bc_row_set_param, emitted as its text (jsonb_out's). */
-/* BC_T_TEXT_ARRAY: a text[] or varchar(n)[], a bc_tarr; never yet a table's
-   or an index's key part. Read with bc_col_tarr, set with bc_row_set_tarr or
+/* BC_T_TEXT_ARRAY: a text[] or varchar(n)[], a bc_tarr; a key's part is
+   its array sort key (bc_key_tarr). Read with bc_col_tarr, set with bc_row_set_tarr or
    bc_row_set_param, emitted as its array_out text. */
 enum bc_type { BC_T_I64 = 1, BC_T_F64 = 2, BC_T_BOOL = 3, BC_T_BYTES = 4, BC_T_NUM = 5, BC_T_JSONB = 6, BC_T_TEXT_ARRAY = 7 };
 

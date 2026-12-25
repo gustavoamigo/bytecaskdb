@@ -2738,6 +2738,8 @@ private:
   // kSorterBytes where it sorts its groups; and per row, as if each started
   // a group of its own and gave each COUNT(DISTINCT) a new value:
   // - the group: its key, kGroupEntryBytes and kAggSlotBytes per slot;
+  // - per value held beside its slot (GroupLayout::beside), of which there is
+  //   one vector: kAggHeldBytes, and an array_agg's element kCollectedBytes;
   // - per held table: the row, kHashEntryBytes and the key, new to it;
   // - per COUNT(DISTINCT): the group's key and the value's part, as one key,
   //   kGroupEntryBytes and one slot;
@@ -2754,7 +2756,8 @@ private:
     key += exprs;  // an expression key may be NULL: its marker alone
     auto fixed = kAggBytes + l.slots + l.held.size() * kHashBytes + l.distinct.size() * (kAggBytes + 1) +
                  (sort != nullptr ? kSorterBytes : 0);
-    auto per = key + kGroupEntryBytes + l.slots * kAggSlotBytes;
+    if (l.beside > 0) fixed += kAllocBytes + sizeof(std::vector<Bytes>);
+    auto per = key + kGroupEntryBytes + l.slots * kAggSlotBytes + l.beside * kAggHeldBytes + l.collected * kCollectedBytes;
     for (auto t : l.held) per += least_row_bytes(q.rels[q.index_of(t)].table()) + kHashEntryBytes + key;
     // The group's key is one byte-string part of the value's key: at least
     // its marker and its bytes.

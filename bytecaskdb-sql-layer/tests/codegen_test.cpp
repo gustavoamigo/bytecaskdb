@@ -524,6 +524,8 @@ TEST_CASE("codegen: array_agg gives each row's element with its own sort key, an
   CHECK(has(plain, "bc_agg_min_tarr(cx, hg0_0, 1, "));
   CHECK(has(plain, "bc_emit_tarr(cx, bc_agg_tarr(cx, hg0_0, 1));"));
   CHECK_FALSE(has(plain, "bc_sort_key_begin"));
+  // A NULL is not evaluated: a parameter's would fail.
+  CHECK(has(generate(f.cat(), "SELECT array_agg($1::text) FROM w"), " ? bc_empty(cx) : bc_param_bytes("));
   // DISTINCT is its key's, the value, and no structure of values seen.
   auto distinct = generate(f.cat(), "SELECT array_agg(DISTINCT s) FROM w");
   CHECK(has(distinct, "BC_SORT_ASC, BC_SORT_NULLS_LAST"));

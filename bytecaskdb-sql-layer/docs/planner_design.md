@@ -2479,7 +2479,9 @@ never at more.
   `kSorterBytes` where it sorts its groups; per row, as if each started a
   group and gave each `DISTINCT` column a new value, what `bc_agg_group`,
   `bc_hash_put` and `bc_sorter_add` charge: the group's key,
-  `kGroupEntryBytes` and `kAggSlotBytes` per slot; per held table its row,
+  `kGroupEntryBytes` and `kAggSlotBytes` per slot; per `MIN` or `MAX` of
+  text or an array and per `array_agg`, `kAggHeldBytes`, an `array_agg`'s
+  element 8 more (their vector's block is fixed); per held table its row,
   `kHashEntryBytes` and the group's key; per `DISTINCT` column a key of the
   group's key, as a byte-string part, and the value's part,
   `kGroupEntryBytes` and one slot; in a sort the sort key, the group's key

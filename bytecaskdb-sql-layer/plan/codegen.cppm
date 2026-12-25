@@ -2902,7 +2902,7 @@ private:
     }
     auto j = agg_index(g, e);
     auto count = e.fn == Expr::Fn::Count;
-    if (g.op->streamed && !held_beside(e)) return {count ? "" : "!" + local("xs", g, j), local("x", g, j)};
+    if (g.op->streamed && !physical::held_beside(e)) return {count ? "" : "!" + local("xs", g, j), local("x", g, j)};
     // A held value of a stream is in its holder (stream).
     auto at = g.op->streamed ? local("hg", g, 0) + ", " + std::to_string(holder_slot(g, j))
                              : g.handle + ", " + std::to_string(g.layout.agg_slot[j]);
@@ -3121,19 +3121,11 @@ private:
     return a.fn != Expr::Fn::Count && !a.args.empty() && a.args[0].phys() == PhysType::F64;
   }
 
-  // Whether the aggregate's value is held beside its slot, in a stream in
-  // its holder (stream): a MIN or MAX of text or of an array, or an array_agg.
-  static auto held_beside(const Expr& a) -> bool {
-    if (a.fn == Expr::Fn::ArrayAgg) return true;
-    return (a.fn == Expr::Fn::Min || a.fn == Expr::Fn::Max) &&
-           (a.args[0].phys() == PhysType::Bytes || a.args[0].phys() == PhysType::TextArray);
-  }
-
   // The suffix of the bc_agg_* calls that fold and read the aggregate's
   // values: a COUNT's is its count's, an int64_t.
   static auto fold_suffix(const Expr& a) -> std::string {
     if (folds_f64(a)) return "f64";
-    return held_beside(a) ? carry_suffix(a.args[0].phys()) : "i64";
+    return physical::held_beside(a) ? carry_suffix(a.args[0].phys()) : "i64";
   }
 
   // The row in hand's element of an array_agg, NULL or not, given to `slot`,
@@ -3152,14 +3144,16 @@ private:
       key = "bc_sort_key_end(cx, " + k + ")";
     }
     const auto& v = values[0];
-    w_.line("bc_agg_collect(cx, " + slot + ", " + (v.null.empty() ? "0" : v.null) + ", " + v.value + ", " + key + ");");
+    // Of a NULL the value is not evaluated: a parameter's fails.
+    const auto value = v.null.empty() ? v.value : "(" + v.null + " ? bc_empty(cx) : " + v.value + ")";
+    w_.line("bc_agg_collect(cx, " + slot + ", " + (v.null.empty() ? "0" : v.null) + ", " + value + ", " + key + ");");
   }
 
   // A streamed group's holder's slot of aggregate j, which is held_beside: its
   // place among the group's aggregates that do.
   static auto holder_slot(const Group& g, std::size_t j) -> std::size_t {
     return static_cast<std::size_t>(std::ranges::count_if(g.op->aggs.begin(), g.op->aggs.begin() + static_cast<std::ptrdiff_t>(j),
-                                                          [](const Expr& a) { return held_beside(a); }));
+                                                          [](const Expr& a) { return physical::held_beside(a); }));
   }
 
   // The statements folding the row in hand's argument of aggregate j, its
@@ -3296,7 +3290,7 @@ private:
     // MIN and MAX of text or of an array, and array_agg, are held in holder
     // h<i>, one group under the empty key, hg<i>, cleared as each group ends:
     // a local could not keep their bytes past the row that gave them.
-    const auto held = static_cast<std::size_t>(std::ranges::count_if(op.aggs, [](const Expr& a) { return held_beside(a); }));
+    const auto held = static_cast<std::size_t>(std::ranges::count_if(op.aggs, [](const Expr& a) { return physical::held_beside(a); }));
     const auto h = local("h", g, 0);
     const auto hg = local("hg", g, 0);
     if (held > 0) {
@@ -3306,7 +3300,7 @@ private:
     auto reset = [&](bool declare) {
       for (std::size_t j = 0; j < op.aggs.size(); ++j) {
         const auto& a = op.aggs[j];
-        if (held_beside(a)) continue;
+        if (physical::held_beside(a)) continue;
         w_.line((declare ? (folds_f64(a) ? "double " : "int64_t ") : "") + local("x", g, j) + " = 0;");
         if (a.fn != Expr::Fn::Count) w_.line((declare ? "bool " : "") + local("xs", g, j) + " = false;");
         if (a.fn == Expr::Fn::Avg) w_.line((declare ? "int64_t " : "") + local("xc", g, j) + " = 0;");
@@ -3381,7 +3375,7 @@ private:
   // count.
   static auto local_fold(const Group& g, std::size_t j, const std::string& v) -> std::vector<std::string> {
     const auto& a = g.op->aggs[j];
-    if (held_beside(a)) {
+    if (physical::held_beside(a)) {
       return {std::string{a.fn == Expr::Fn::Min ? "bc_agg_min_" : "bc_agg_max_"} + fold_suffix(a) + "(cx, " + local("hg", g, 0) +
               ", " + std::to_string(holder_slot(g, j)) + ", " + v + ");"};
     }

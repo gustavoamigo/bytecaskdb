@@ -113,8 +113,8 @@ enum class SqlKind : std::uint8_t {
   Enum,
   // A one-dimensional array of TEXT, or of VARCHAR(n) when `length` is n:
   // PostgreSQL's text[] and varchar(n)[]. Its value is its array_out text
-  // (PhysType::TextArray), compared and ordered by its array sort key and
-  // not yet a table's or an index's key (docs/arrays_design.md).
+  // (PhysType::TextArray), compared and ordered by its array sort key,
+  // which is also its part of a key (docs/arrays_design.md).
   // Appended; a catalog that holds it is closed to an earlier build.
   TextArray,
 };

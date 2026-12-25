@@ -293,8 +293,11 @@ inline constexpr std::uint64_t kRowEntryBytes = 152;
 inline constexpr std::uint64_t kCursorEntryBytes = 424;
 inline constexpr std::uint64_t kGroupEntryBytes = 136;
 inline constexpr std::uint64_t kAggSlotBytes = 48;
-// Beside its bytes, each MIN or MAX of text an aggregate holds.
+// Beside its bytes, each MIN or MAX of text or of an array, and each
+// array_agg's elements, an aggregate holds.
 inline constexpr std::uint64_t kAggHeldBytes = 80;
+// The least an element of an array_agg is among them: its two lengths.
+inline constexpr std::uint64_t kCollectedBytes = 8;
 inline constexpr std::uint64_t kSortEntryBytes = 128;
 inline constexpr std::uint64_t kHashEntryBytes = 240;
 inline constexpr std::uint64_t kHashIterEntryBytes = 32;

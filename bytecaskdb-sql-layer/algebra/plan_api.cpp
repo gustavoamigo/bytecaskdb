@@ -81,6 +81,7 @@ using bytecask::sql::kCursorEntryBytes;
 using bytecask::sql::kAggBytes;
 using bytecask::sql::kAggHeldBytes;
 using bytecask::sql::kAggSlotBytes;
+using bytecask::sql::kCollectedBytes;
 using bytecask::sql::kGroupEntryBytes;
 using bytecask::sql::kHashBytes;
 using bytecask::sql::kHashEntryBytes;
@@ -904,6 +905,7 @@ static_assert(2 * sizeof(Slot) <= kAggSlotBytes);
 // A held MIN or MAX of bytes: its block's header, and its place in the
 // aggregate's vector, at twice its size.
 static_assert(kAllocBytes + 2 * sizeof(Bytes) <= kAggHeldBytes);
+static_assert(2 * sizeof(std::uint32_t) == kCollectedBytes);
 static_assert(2 * sizeof(Sorter) <= kSorterBytes);
 static_assert(2 * sizeof(Hash) <= kHashBytes);
 static_assert(2 * sizeof(SortEntry) + kAllocBytes <= kSortEntryBytes);
@@ -5081,16 +5083,22 @@ auto jsonb_text_key(bc_ctx* cx, BytesView text, Bytes& key) -> bool {
   return ok;
 }
 
+// `n` bytes taken of the budget, released with it.
+struct Release {
+  bc_ctx* cx;
+  std::uint64_t n;
+  Release(bc_ctx* from, std::uint64_t taken) : cx{from}, n{taken} {}
+  Release(const Release&) = delete;
+  auto operator=(const Release&) -> Release& = delete;
+  ~Release() { cx->release(n); }
+};
+
 // An array's sort key in a buffer of its own, charged while `use` reads it.
 template <typename Use>
 void with_tarr_key(bc_ctx* cx, BytesView array, Use&& use) {
   const auto held = bytecask::sql::text_array_sort_key_bound(array.size());
   if (!cx->take(held)) return;
-  struct Release {
-    bc_ctx* cx;
-    std::uint64_t n;
-    ~Release() { cx->release(n); }
-  } release{cx, held};
+  const Release release{cx, held};
   Bytes key;
   if (put_tarr_key(cx, array, key)) use(std::move(key));
 }
@@ -5100,11 +5108,7 @@ template <typename Use>
 void with_tarr_elements(bc_ctx* cx, BytesView array, Use&& use) {
   const auto held = array_temporaries(array);
   if (!cx->take(held)) return;
-  struct Release {
-    bc_ctx* cx;
-    std::uint64_t n;
-    ~Release() { cx->release(n); }
-  } release{cx, held};
+  const Release release{cx, held};
   std::vector<std::optional<std::string>> elements;
   try {
     elements = bytecask::sql::text_array_elements(text_of(array));
@@ -5339,6 +5343,8 @@ void emit_jsonb_text(bc_ctx* cx, BytesView node) {
   cx->release(out.held);
 }
 
+auto tarr_of_key(bc_ctx* cx, KeyReader reader, KeyPart part) -> bc_tarr;
+
 // The next result column from a decoded key part: BC_E_CORRUPT when the key
 // did not parse, the value when there is one, NULL otherwise, whatever the
 // type.
@@ -5361,12 +5367,12 @@ void emit_decoded(bc_ctx* cx, const std::optional<T>& v, bool corrupt, bool has_
 
 static auto group_bytes(const bc_ctx::Agg& a, std::size_t key_bytes) -> std::uint64_t;
 // What the values an aggregate holds beside its slots are charged.
-// The vector, once made: its block; and each value: its bytes and
-// kAggHeldBytes.
+// The vector, once made: its block; and each value: its buffer, which only
+// an array_agg's has more of than its bytes, and kAggHeldBytes.
 static auto held_value_bytes(const bc_ctx::Agg& a) -> std::uint64_t {
   if (!a.held) return 0;
   std::uint64_t n = kAllocBytes + sizeof(std::vector<Bytes>);
-  for (const auto& b : *a.held) n += b.size() + kAggHeldBytes;
+  for (const auto& b : *a.held) n += b.capacity() + kAggHeldBytes;
   return n;
 }
 
@@ -5943,11 +5949,14 @@ void bc_emit_key_part(bc_ctx* cx, uint32_t table_or_index, bc_view key, uint32_t
     case PhysType::Num: throw std::logic_error("a key part that is a NUMERIC");
     case PhysType::Jsonb: throw std::logic_error("a key part that is a jsonb");
     case PhysType::TextArray: {
-      auto elements = r.read_text_array(at->part);
-      if (!elements) return emit(std::optional<Bytes>{});
-      auto text = bytecask::sql::text_array_out(*elements);
-      auto bytes = std::as_bytes(std::span{text});
-      return emit(std::optional{Bytes(bytes.begin(), bytes.end())});
+      const auto array = tarr_of_key(cx, r, at->part);
+      if (!cx->ok()) return;
+      if (array.g == 0) {
+        (void)cx->emit->set_null(cx->emit_col++);
+      } else if (auto text = cx->resolve_tarr(array)) {
+        emit_value(cx, *text);
+      }
+      return;
     }
   }
   BC_GUARD_END(cx)
@@ -6528,27 +6537,23 @@ auto with_text(bc_ctx* cx, bc_view text, std::uint64_t times, Read&& read) -> bo
   if (!t || !cx->ok()) return false;
   auto charge = t->size() * times;
   if (!cx->take(charge)) return false;
-  struct Release {
-    bc_ctx* cx;
-    std::uint64_t n;
-    ~Release() { cx->release(n); }
-  } release{cx, charge};
+  const Release release{cx, charge};
   read(text_of(*t));
   return cx->ok();
 }
 
-// An array made by `make` from `held` bytes of temporaries, charged while it
-// runs: its handle, the step's, or its TextError.
+// An array made by `make` from `held` bytes of temporaries, its text one,
+// charged until the text is copied to the arena: its handle, the step's, or its TextError.
 template <typename Make>
 auto made_tarr(bc_ctx* cx, std::uint64_t held, Make&& make) -> bc_tarr {
   if (!cx->ok() || !cx->take(held)) return {};
+  const Release release{cx, held};
   std::optional<std::string> text;
   try {
     text = make();
   } catch (const sqlt::TextError& e) {
     fail_cast(cx, e, sqlt::SqlKind::TextArray, 0);
   }
-  cx->release(held);
   if (!text) return {};
   auto b = std::as_bytes(std::span{text->data(), text->size()});
   const auto* p = cx->arena_copy(cx->arena, b);
@@ -9233,6 +9238,10 @@ void fold_tarr(bc_ctx* cx, bc_group g, std::uint32_t slot, bc_tarr v, SlotKind k
 // key, the length of its bytes (kNullElement for a NULL), then both.
 constexpr auto kNullElement = std::numeric_limits<std::uint32_t>::max();
 
+auto collected_bytes(std::optional<BytesView> element, BytesView key) -> std::size_t {
+  return kCollectedBytes + key.size() + (element ? element->size() : 0);
+}
+
 void append_collected(Bytes& out, std::optional<BytesView> element, BytesView key) {
   auto put = [&](std::size_t n) {
     auto word = std::bit_cast<std::array<std::byte, sizeof(std::uint32_t)>>(static_cast<std::uint32_t>(n));
@@ -9379,22 +9388,33 @@ void bc_agg_collect(bc_ctx* cx, bc_group g, uint32_t slot, bool null, bc_view v,
   auto element = null ? std::nullopt : b;
   auto& agg = *group_agg(cx, g);
   if (!s->set) {
+    const auto size = collected_bytes(element, *k);
+    if (!cx->take(size)) return;
+    const Release release{cx, size};
     Bytes first;
+    first.reserve(size);
     append_collected(first, element, *k);
     hold_first(cx, agg, s, first);
     return;
   }
-  const auto size = 2 * sizeof(std::uint32_t) + k->size() + b->size();
-  if (!cx->take(size)) return;
   auto& held = (*agg.held)[static_cast<std::size_t>(s->i)];
-  const auto was = held.size();
-  try {
-    append_collected(held, element, *k);
-  } catch (...) {
-    held.resize(was);
-    cx->release(size);
-    throw;
+  const auto size = held.size() + collected_bytes(element, *k);
+  if (size > held.capacity()) {
+    // Both buffers are held while the entries move to the larger one.
+    const auto capacity = std::max(size, 2 * held.capacity());
+    if (!cx->take(capacity)) return;
+    Bytes grown;
+    try {
+      grown.reserve(capacity);
+    } catch (...) {
+      cx->release(capacity);
+      throw;
+    }
+    grown.insert(grown.end(), held.begin(), held.end());
+    cx->release(held.capacity());
+    held = std::move(grown);
   }
+  append_collected(held, element, *k);
   BC_GUARD_END(cx)
 }
 void bc_agg_count(bc_ctx* cx, bc_group g, uint32_t slot) {
@@ -9754,7 +9774,8 @@ private:
         case PhysType::F64: d = v.f64(); break;
         case PhysType::Bool: d = v.boolean(); break;
         case PhysType::Bytes:
-        case PhysType::Num: d = Bytes(v.bytes.begin(), v.bytes.end()); break;
+        case PhysType::Num:
+        case PhysType::TextArray: d = Bytes(v.bytes.begin(), v.bytes.end()); break;
         case PhysType::Jsonb: return std::nullopt;  // never a key's
       }
     }
