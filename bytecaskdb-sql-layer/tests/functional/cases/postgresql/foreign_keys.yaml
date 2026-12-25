@@ -488,6 +488,22 @@
     - DROP TABLE fk_c
     - DROP TABLE fk_p
 
+- name: with no child index a CASCADE of several parents deletes every child of each
+  features: [T191]
+  setup:
+    - CREATE TABLE fk_p (id INTEGER PRIMARY KEY)
+    - CREATE TABLE fk_c (id INTEGER PRIMARY KEY, pid INTEGER REFERENCES fk_p ON DELETE CASCADE)
+    - INSERT INTO fk_p VALUES (1), (2), (3), (4)
+    - INSERT INTO fk_c VALUES (1, 1), (2, 2), (3, 2), (4, 3), (5, 3), (6, 3), (7, 4), (8, 2)
+  steps:
+    - sql: DELETE FROM fk_p WHERE id <= 3
+      rowcount: 3
+    - sql: SELECT id, pid FROM fk_c ORDER BY id
+      expected: [[7, 4]]
+  teardown:
+    - DROP TABLE fk_c
+    - DROP TABLE fk_p
+
 - name: a composite key with a NULL part references nothing, whatever its other parts
   features: [E141-04]
   setup:
@@ -514,6 +530,21 @@
     - sql: UPDATE fk_c SET v = 1
       rowcount: 1
     - sql: UPDATE fk_c SET pid = 100001
+      error: "23503"
+  teardown:
+    - DROP TABLE fk_c
+    - DROP TABLE fk_p
+
+- name: an orphan's key is checked again when its too wide part moves to the other column
+  features: [pg:session-replication-role]
+  setup:
+    - CREATE TABLE fk_p (a SMALLINT, b SMALLINT, PRIMARY KEY (a, b))
+    - CREATE TABLE fk_c (id INTEGER PRIMARY KEY, a BIGINT, b BIGINT, FOREIGN KEY (a, b) REFERENCES fk_p)
+    - SET session_replication_role = replica
+    - INSERT INTO fk_c VALUES (1, 360569449495069701, -28108)
+    - SET session_replication_role = origin
+  steps:
+    - sql: UPDATE fk_c SET a = -32763, b = 283686952309300
       error: "23503"
   teardown:
     - DROP TABLE fk_c

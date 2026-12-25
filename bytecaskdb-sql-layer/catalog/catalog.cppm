@@ -4809,7 +4809,10 @@ namespace {
 auto put_key_from(const KeyLayout& kl, std::size_t n, const std::vector<std::uint32_t>& to,
                   const std::vector<std::uint32_t>& from, const Table& src, BytesView row, Bytes& out) -> KeyState {
   key_put_prefix(out, kl.ns, kl.index == nullptr ? kl.table->id : kl.index->id);
-  auto fits = true;
+  // Which parts are too wide for the key, a byte each; empty while none is.
+  // Those are written as their 8 bytes, and the flags last, so that two rows'
+  // bytes are equal only when their values are.
+  Bytes wide;
   for (std::size_t i = 0; i < n; ++i) {
     const auto at = std::ranges::find(to, key_column(kl, i));
     if (at == to.end()) throw std::logic_error("a foreign key's key part is none of its columns");
@@ -4826,10 +4829,10 @@ auto put_key_from(const KeyLayout& kl, std::size_t n, const std::vector<std::uin
       case PhysType::I64:
         if (!key_put_i64(out, v.i64(), part)) {
           // A later part may still be NULL, which references nothing.
-          fits = false;
-          const auto wide = static_cast<std::uint64_t>(v.i64());
-          out.push_back(static_cast<std::byte>(i));
-          for (auto shift = 56; shift >= 0; shift -= 8) out.push_back(static_cast<std::byte>(wide >> shift));
+          wide.resize(n);
+          wide[i] = std::byte{1};
+          const auto bits = static_cast<std::uint64_t>(v.i64());
+          for (auto shift = 56; shift >= 0; shift -= 8) out.push_back(static_cast<std::byte>(bits >> shift));
         }
         break;
       case PhysType::F64: key_put_f64(out, v.f64(), part); break;
@@ -4839,7 +4842,9 @@ auto put_key_from(const KeyLayout& kl, std::size_t n, const std::vector<std::uin
       case PhysType::Jsonb: return KeyState::Malformed;  // never a key's
     }
   }
-  return fits ? KeyState::Value : KeyState::NoFit;
+  if (wide.empty()) return KeyState::Value;
+  out.insert(out.end(), wide.begin(), wide.end());
+  return KeyState::NoFit;
 }
 
 auto layout_of(const Catalog& cat, std::uint32_t id) -> const KeyLayout& {

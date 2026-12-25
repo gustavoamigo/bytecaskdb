@@ -146,8 +146,8 @@ record again, unchanged, which every write of the parent guards.
 **The writer stall.** The engine checks a range guard under its write lock
 when a write reached the range since the plan was made. With no child index
 that is a walk of the whole child table, and every writer of the database
-waits for it, once per attempt: about 100 ms for 100,000 child rows in a
-release build, while another session inserted children. An index on the
+waits for it, once per attempt: 115 to 240 ms at worst for 100,000 child rows
+in a release build, while another session inserted children. An index on the
 child columns avoids it.
 
 **Switching checks off.** `ExecutionOptions::check_foreign_keys` (default
@@ -172,6 +172,10 @@ check makes, moved later, plus a lookup of the statement's own writes.
   a child insert naming it is 23503, and a retry of the statement in the
   same transaction gives the same. PostgreSQL's check reads the latest
   committed rows at `READ COMMITTED`.
+- **A parent's other columns at `SERIALIZABLE`.** The check of a key to a
+  primary key records the parent's row, so a concurrent update of any column
+  of it makes the child insert 40001. PostgreSQL commits both, as the layer
+  does at the other levels.
 - **The order of the actions in one statement** is the queue's. PostgreSQL
   fires one trigger per row in event order too; a difference would show
   only in which of two 23503s is reported.
