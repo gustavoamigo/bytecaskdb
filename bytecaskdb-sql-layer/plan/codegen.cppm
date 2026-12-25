@@ -180,13 +180,15 @@ auto suffix(PhysType t) -> std::string {
     case PhysType::Bytes: return "bytes";
     case PhysType::Num: return "num";
     case PhysType::Jsonb: return "jsonb";
+    case PhysType::TextArray: return "tarr";
   }
   return "i64";
 }
 
 // The suffix of a sort key's or a set's call for a value of type t: a
 // NUMERIC is carried and emitted, never ordered, compared or deduplicated;
-// a jsonb is by its jsonb sort key (bc_sort_key_jsonb, bc_sub_has_jsonb).
+// a jsonb is by its jsonb sort key (bc_sort_key_jsonb, bc_sub_has_jsonb), an
+// array by its array sort key.
 auto key_suffix(PhysType t) -> std::string {
   if (!sortable(t)) throw std::logic_error{"physical plan: a NUMERIC in a sort key or a set"};
   return suffix(t);
@@ -202,7 +204,8 @@ auto carry_suffix(PhysType t) -> std::string {
     case PhysType::F64:
     case PhysType::Bool:
     case PhysType::Bytes:
-    case PhysType::Jsonb: return suffix(t);
+    case PhysType::Jsonb:
+    case PhysType::TextArray: return suffix(t);
   }
   return suffix(t);
 }
@@ -375,7 +378,8 @@ auto zero(PhysType t) -> std::string {
     case PhysType::Bool: return "false";
     case PhysType::Bytes:
     case PhysType::Num: return "bc_empty(cx)";
-    case PhysType::Jsonb: throw std::logic_error{"physical plan: a jsonb has no zero expression: declared()"};
+    case PhysType::Jsonb:
+    case PhysType::TextArray: throw std::logic_error{"physical plan: a jsonb or an array has no zero expression: declared()"};
   }
   return "INT64_C(0)";
 }
@@ -389,15 +393,28 @@ auto c_type(PhysType t) -> std::string {
     case PhysType::Bytes:
     case PhysType::Num: return "bc_view";
     case PhysType::Jsonb: return "bc_jsonb";
+    case PhysType::TextArray: return "bc_tarr";
   }
   return "int64_t";
 }
 
-// A local of type t named `name`, declared at its zero: a jsonb's handle
-// field by field, since a struct initializer compiles to a memset call that a
+// Whether a value of type t is a handle of its own, with no empty value.
+auto is_handle(PhysType t) -> bool { return t == PhysType::Jsonb || t == PhysType::TextArray; }
+
+// A handle's value `v` as its text, a bc_view, which a structure or a
+// sorter's row holds, and the value read back from it: the same value.
+auto handle_text(PhysType t, const std::string& v) -> std::string {
+  return (t == PhysType::Jsonb ? "bc_jsonb_text(cx, " : "bc_tarr_text(cx, ") + v + ")";
+}
+auto handle_of_text(PhysType t, const std::string& text) -> std::string {
+  return t == PhysType::Jsonb ? "bc_jsonb_in(cx, " + text + ")" : "bc_tarr_in(cx, " + text + ", 0)";
+}
+
+// A local of type t named `name`, declared at its zero: a jsonb's or an array's
+// handle field by field, since a struct initializer compiles to a memset call that a
 // plan cannot link.
 auto declared(PhysType t, const std::string& name) -> std::string {
-  if (t == PhysType::Jsonb) return "bc_jsonb " + name + "; " + name + ".i = 0; " + name + ".g = 0;";
+  if (is_handle(t)) return c_type(t) + " " + name + "; " + name + ".i = 0; " + name + ".g = 0;";
   return c_type(t) + " " + name + " = " + zero(t) + ";";
 }
 
@@ -506,8 +523,8 @@ auto op_text(Op op) -> std::string {
 // or an integer with a float: text and bytes compare as bytes (COLLATE "C"),
 // a float in PostgreSQL's float8 order (-0.0 equal to 0.0, NaN equal to NaN
 // and above every other value), an integer beside one cast to double as
-// PostgreSQL casts it to float8, a jsonb by its sort key (bc_jsonb_cmp), the
-// rest as C compares them.
+// PostgreSQL casts it to float8, a jsonb or an array by its sort key
+// (bc_jsonb_cmp, bc_tarr_cmp), the rest as C compares them.
 auto compare_text(SqlType at, SqlType bt, Op op, const std::string& a, const std::string& b) -> std::string {
   auto x = phys_type(at);
   auto y = phys_type(bt);
@@ -519,6 +536,7 @@ auto compare_text(SqlType at, SqlType bt, Op op, const std::string& a, const std
     case PhysType::Bytes: return "bc_bytes_cmp(cx, " + a + ", " + b + ") " + op_text(op) + " 0";
     case PhysType::Num: throw std::logic_error{"physical plan: a comparison of a NUMERIC"};
     case PhysType::Jsonb: return "bc_jsonb_cmp(cx, " + a + ", " + b + ") " + op_text(op) + " 0";
+    case PhysType::TextArray: return "bc_tarr_cmp(cx, " + a + ", " + b + ") " + op_text(op) + " 0";
     case PhysType::F64:
     case PhysType::I64:
     case PhysType::Bool: break;
@@ -688,6 +706,7 @@ public:
       case PhysType::Bytes: return "BC_T_BYTES";
       case PhysType::Num: return "BC_T_NUM";
       case PhysType::Jsonb: return "BC_T_JSONB";
+      case PhysType::TextArray: return "BC_T_TEXT_ARRAY";
     }
     return "BC_T_I64";
   }
@@ -899,6 +918,7 @@ private:
       case Expr::Kind::Extract:
       case Expr::Kind::Cast:
       case Expr::Kind::Jsonb:
+      case Expr::Kind::Array:
       case Expr::Kind::GroupKey:
       case Expr::Kind::Mod:
       case Expr::Kind::Neg:
@@ -949,6 +969,7 @@ private:
       case Expr::Kind::Extract:
       case Expr::Kind::Cast:
       case Expr::Kind::Jsonb:
+      case Expr::Kind::Array:
       case Expr::Kind::GroupKey:
       case Expr::Kind::Mod:
       case Expr::Kind::Neg:
@@ -1737,6 +1758,7 @@ private:
       case Expr::Kind::Extract: return eval_extract(e);
       case Expr::Kind::Cast: return eval_cast(e);
       case Expr::Kind::Jsonb: return eval_jsonb(e);
+      case Expr::Kind::Array: return eval_array(e);
       case Expr::Kind::Random: {
         auto lo = eval(e.args[0]);
         auto hi = eval(e.args[1]);
@@ -1843,6 +1865,7 @@ private:
       case Expr::Kind::Extract:
       case Expr::Kind::Cast:
       case Expr::Kind::Jsonb:
+      case Expr::Kind::Array:
       case Expr::Kind::GroupKey:
       case Expr::Kind::Random:
       case Expr::Kind::Mod:
@@ -1981,6 +2004,7 @@ private:
         case PhysType::Bool: return guarded("bool", "0", null, call, type);
         case PhysType::Bytes: return guarded("bc_view", "bc_empty(cx)", null, call, type);
         case PhysType::Jsonb:
+        case PhysType::TextArray:
         case PhysType::I64:
         case PhysType::F64:
         case PhysType::Num: break;
@@ -2057,22 +2081,41 @@ private:
       return {"", "v" + id, PhysType::Jsonb};
     }
     auto count = std::to_string(n);
-    w_.line("bc_jsonb a" + id + "[" + count + "]; bool z" + id + "[" + count + "];");
-    if (object) w_.line("bool c" + id + "[" + count + "];");
+    w_.line("bc_jsonb ea" + id + "[" + count + "]; bool ez" + id + "[" + count + "];");
+    if (object) w_.line("bool ec" + id + "[" + count + "];");
     for (std::size_t i = 0; i < n; ++i) {
       const auto& a = e.args[i];
       auto x = eval(a);
       auto at = "[" + std::to_string(i) + "]";
       auto key = object && i % 2 == 0;
-      w_.line("a" + id + at + ".i = 0; a" + id + at + ".g = 0;");
-      if (object) w_.line("c" + id + at + " = " + (key && a.type.kind == SqlKind::Jsonb ? "1" : "0") + ";");
-      w_.line("z" + id + at + " = " + (x.null.empty() ? std::string{"0"} : "(" + x.null + ")") + ";");
-      auto conv = "a" + id + at + " = " + jsonb_of(x, a.type, key) + ";";
-      w_.line(x.null.empty() ? conv : "if (!z" + id + at + ") " + conv);
+      w_.line("ea" + id + at + ".i = 0; ea" + id + at + ".g = 0;");
+      if (object) w_.line("ec" + id + at + " = " + (key && a.type.kind == SqlKind::Jsonb ? "1" : "0") + ";");
+      w_.line("ez" + id + at + " = " + (x.null.empty() ? std::string{"0"} : "(" + x.null + ")") + ";");
+      auto conv = "ea" + id + at + " = " + jsonb_of(x, a.type, key) + ";";
+      w_.line(x.null.empty() ? conv : "if (!ez" + id + at + ") " + conv);
     }
-    w_.line("v" + id + " = " + (object ? "bc_jsonb_build_object(cx, " + count + ", a" + id + ", z" + id + ", c" + id + ");"
-                                       : "bc_jsonb_build_array(cx, " + count + ", a" + id + ", z" + id + ");"));
+    w_.line("v" + id + " = " + (object ? "bc_jsonb_build_object(cx, " + count + ", ea" + id + ", ez" + id + ", ec" + id + ");"
+                                       : "bc_jsonb_build_array(cx, " + count + ", ea" + id + ", ez" + id + ");"));
     return {"", "v" + id, PhysType::Jsonb};
+  }
+
+  // ARRAY[…]: its elements' texts and their NULL marks, in arrays the call
+  // reads (bc_tarr_build). Never NULL itself.
+  auto eval_array(const Expr& e) -> Val {
+    auto id = std::to_string(exprs_++);
+    auto count = std::to_string(e.args.size());
+    w_.line(declared(PhysType::TextArray, "v" + id));
+    w_.line("bc_view ea" + id + "[" + count + "]; bool ez" + id + "[" + count + "];");
+    for (std::size_t i = 0; i < e.args.size(); ++i) {
+      auto x = eval(e.args[i]);
+      auto at = "[" + std::to_string(i) + "]";
+      w_.line("ea" + id + at + " = bc_empty(cx);");
+      w_.line("ez" + id + at + " = " + (x.null.empty() ? std::string{"0"} : "(" + x.null + ")") + ";");
+      auto set = "ea" + id + at + " = " + x.value + ";";
+      w_.line(x.null.empty() ? set : "if (!ez" + id + at + ") " + set);
+    }
+    w_.line("v" + id + " = bc_tarr_build(cx, " + count + ", ea" + id + ", ez" + id + ");");
+    return {"", "v" + id, PhysType::TextArray};
   }
 
   // EXTRACT(field FROM x): the plan API's bc_extract, its field the
@@ -2164,7 +2207,7 @@ private:
       case SqlKind::Name: return "BC_TYPE_NAME";
       case SqlKind::TimeTz: return "BC_TYPE_TIMETZ";
       case SqlKind::Jsonb: return "BC_TYPE_JSONB";
-      // An enum's labels are the binder's, and an array is its text: no plan converts one.
+      // An enum's labels are the binder's, and an array has calls of its own.
       case SqlKind::Enum:
       case SqlKind::TextArray: break;
     }
@@ -2210,6 +2253,15 @@ private:
       if (is_float(to.kind)) return f64("bc_jsonb_to_f64(cx, " + v.value + ", " + (to.kind == K::Real ? "1" : "0") + ")");
       if (to.kind == K::Numeric) return view("bc_jsonb_to_num(cx, " + v.value + ")");
       throw std::logic_error{"physical plan: a jsonb cast codegen does not print"};
+    }
+    // An array's text in and out (array_in, array_out), and to varchar(n)[].
+    if (to.kind == K::TextArray) {
+      auto text = from.kind == K::TextArray ? "bc_tarr_text(cx, " + v.value + ")" : v.value;
+      return guarded("bc_tarr", "", v.null, "bc_tarr_in(cx, " + text + ", " + n(to.length) + ")", PhysType::TextArray);
+    }
+    if (from.kind == K::TextArray) {
+      auto text = "bc_tarr_text(cx, " + v.value + ")";
+      return view(to.kind == K::Name ? "bc_text_in_bytes(cx, " + text + ", BC_TYPE_NAME)" : text);
     }
     // To a string type: a CHAR(n)'s value without its trailing spaces, a
     // NAME's cut; any other type's output function.
@@ -2336,7 +2388,7 @@ private:
   auto guarded(const std::string& ctype, const std::string& fallback, const std::string& null, const std::string& value,
                PhysType type) -> Val {
     auto id = std::to_string(exprs_++);
-    w_.line(type == PhysType::Jsonb ? declared(type, "v" + id) : ctype + " v" + id + " = " + fallback + ";");
+    w_.line(is_handle(type) ? declared(type, "v" + id) : ctype + " v" + id + " = " + fallback + ";");
     if (null.empty()) {
       w_.line("v" + id + " = " + value + ";");
       return {"", "v" + id, type};
@@ -2393,7 +2445,8 @@ private:
       case PhysType::Bool: w_.line("bool v" + id + " = 0;"); break;
       case PhysType::Bytes:
       case PhysType::Num: w_.line("bc_view v" + id + "; v" + id + ".i = 0; v" + id + ".g = 0;"); break;
-      case PhysType::Jsonb: w_.line("bc_jsonb v" + id + "; v" + id + ".i = 0; v" + id + ".g = 0;"); break;
+      case PhysType::Jsonb:
+      case PhysType::TextArray: w_.line(declared(e.phys(), "v" + id)); break;
     }
     w_.line("bool n" + id + " = 1;");
     return id;
@@ -2554,9 +2607,9 @@ private:
       w_.line("++n;");  // COUNT(*)
       return;
     }
-    // A jsonb column's stored bytes are no key (1 and 1.0 differ): it is
-    // keyed by its sort key, as an expression is.
-    if (a.distinct && a.args[0].kind == Expr::Kind::Column && a.args[0].col.type != PhysType::Jsonb) {
+    // A jsonb column's stored bytes are no key (1 and 1.0 differ), nor an
+    // array's: each is keyed by its sort key, as an expression is.
+    if (a.distinct && a.args[0].kind == Expr::Kind::Column && !is_handle(a.args[0].col.type)) {
       const auto& arg = a.args[0].col;
       auto group = "bc_agg_group(cx, groups, bc_col_key(cx, " + row_of(arg) + ", " + w_.col(arg) + "));";
       w_.line(arg.nullable ? "if (!" + arg_of_row(arg).first + ") " + group : group);
@@ -2703,13 +2756,13 @@ private:
       auto slot = std::to_string(g.layout.expr_slot.at(static_cast<std::size_t>(e.constant)));
       auto at = "(cx, " + g.handle + ", " + slot + ")";
       auto value = std::string{e.phys() == PhysType::F64                                       ? "bc_agg_f64"
-                               : e.phys() == PhysType::Bytes || e.phys() == PhysType::Jsonb ? "bc_agg_bytes"
+                               : e.phys() == PhysType::Bytes || is_handle(e.phys()) ? "bc_agg_bytes"
                                                                                             : "bc_agg_i64"} +
                    at;
       if (e.phys() == PhysType::Bool) value = "(" + value + " != 0)";
-      // A jsonb key is held as its first row's text, read back by jsonb_in:
-      // that value, its scale kept (fold_into_structure).
-      if (e.phys() == PhysType::Jsonb) value = "bc_jsonb_in(cx, " + value + ")";
+      // A jsonb's or an array's key is held as its first row's text, read
+      // back: that value, a jsonb's scale kept (fold_into_structure).
+      if (is_handle(e.phys())) value = handle_of_text(e.phys(), value);
       return {"bc_agg_null" + at, value};
     }
     if (e.kind == Expr::Kind::Column) {
@@ -2940,9 +2993,9 @@ private:
       // one rebuilt from the sort key, which has lost the scale.
       for (std::size_t j = 0; j < exprs.size(); ++j) {
         const auto& v = exprs[j];
-        auto jsonb = v.type == PhysType::Jsonb;
-        auto fold = v.type == PhysType::F64 ? "bc_agg_min_f64" : v.type == PhysType::Bytes || jsonb ? "bc_agg_min_bytes" : "bc_agg_min_i64";
-        auto value = jsonb ? "bc_jsonb_text(cx, " + v.value + ")" : v.value;
+        auto handle = is_handle(v.type);
+        auto fold = v.type == PhysType::F64 ? "bc_agg_min_f64" : v.type == PhysType::Bytes || handle ? "bc_agg_min_bytes" : "bc_agg_min_i64";
+        auto value = handle ? handle_text(v.type, v.value) : v.value;
         auto put = std::string{fold} + "(cx, " + gg + ", " + std::to_string(g.layout.expr_slot[j]) + ", " + value + ");";
         w_.line(v.null.empty() ? put : "if (" + is_not(v.null) + ") " + put);
       }
@@ -3723,9 +3776,9 @@ private:
       const auto at = std::to_string(part++);
       w_.line("bool " + n + " = bc_sort_key_part_null(cx, " + held + ", " + at + ");");
       w_.line(declared(type, x));
-      // A jsonb rides as its text and is read back by jsonb_in: the same value.
-      if (type == PhysType::Jsonb) {
-        w_.line("if (!" + n + ") " + x + " = bc_jsonb_in(cx, bc_sort_key_part_bytes(cx, " + held + ", " + at + "));");
+      // A jsonb or an array rides as its text and is read back: the same value.
+      if (is_handle(type)) {
+        w_.line("if (!" + n + ") " + x + " = " + handle_of_text(type, "bc_sort_key_part_bytes(cx, " + held + ", " + at + ")") + ";");
       } else {
         w_.line("if (!" + n + ") " + x + " = bc_sort_key_part_" + carry_suffix(type) + "(cx, " + held + ", " + at + ");");
       }
@@ -3763,8 +3816,8 @@ private:
     const auto d = fresh("k");
     w.line("bc_sort_key " + d + " = bc_sort_key_begin(cx);");
     for (const auto& v : row) {
-      if (v.type == PhysType::Jsonb) {
-        part(d, Val{v.null, "bc_jsonb_text(cx, " + v.value + ")", PhysType::Bytes}, "BC_SORT_ASC, BC_SORT_NULLS_LAST", "bytes");
+      if (is_handle(v.type)) {
+        part(d, Val{v.null, handle_text(v.type, v.value), PhysType::Bytes}, "BC_SORT_ASC, BC_SORT_NULLS_LAST", "bytes");
       } else {
         part(d, v, "BC_SORT_ASC, BC_SORT_NULLS_LAST", carry_suffix(v.type));
       }
@@ -4180,6 +4233,7 @@ private:
         case PhysType::Bytes: return "bc_var_set_bytes(px, " + slot + ", " + v.value + ");";
         case PhysType::Num: throw std::logic_error{"procedure: a variable set to a NUMERIC"};
         case PhysType::Jsonb: throw std::logic_error{"procedure: a variable set to a jsonb"};
+        case PhysType::TextArray: throw std::logic_error{"procedure: a variable set to an array"};
       }
       return {};
     }();

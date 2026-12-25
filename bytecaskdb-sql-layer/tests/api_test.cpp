@@ -4447,9 +4447,11 @@ TEST_CASE("embedded API: an array column keeps array_out's text across a reopen 
     CHECK(state(*db, "INSERT INTO r (id, ids) VALUES (2, '{abcde}')") == "22001");
     CHECK(state(*db, "INSERT INTO r (id, ids) VALUES (2, '{{a}}')") == "0A000");
     CHECK(state(*db, "INSERT INTO r (id, ids) VALUES (2, '[1:1]={a}')") == "0A000");
-    CHECK(state(*db, "SELECT id FROM r WHERE ids = '{a}'") == "0A000");
-    CHECK(state(*db, "SELECT id FROM r ORDER BY ids") == "0A000");
-    CHECK(state(*db, "SELECT ids, count(*) FROM r GROUP BY ids") == "0A000");
+    CHECK(state(*db, "SELECT max(ids) FROM r") == "0A000");
+    CHECK(state(*db, "SELECT ids || t FROM r") == "0A000");
+    CHECK(state(*db, "SELECT ARRAY[id] FROM r") == "0A000");
+    CHECK(state(*db, "SELECT ARRAY[ARRAY['a']]") == "42601");
+    CHECK(state(*db, "SELECT '{1}'::integer[]") == "0A000");
     CHECK(state(*db, "CREATE INDEX r_ids ON r (ids)") == "0A000");
     CHECK(state(*db, "CREATE TABLE r2 (id INTEGER PRIMARY KEY, n INTEGER[])") == "0A000");
   }
@@ -4458,6 +4460,47 @@ TEST_CASE("embedded API: an array column keeps array_out's text across a reopen 
   CHECK(to_text(r.rows.at(0).at(0), r.types.at(0)) == "{a,\"b c\",NULL}");
   CHECK(to_text(r.rows.at(0).at(1), r.types.at(1)) == "{x}");
   CHECK(r.types.at(0) == SqlType{SqlKind::TextArray, 4});
+}
+
+// docs/arrays_design.md.
+TEST_CASE("embedded API: an array parameter is any array_in text, checked before the plan runs", "[sql][api][array]") {
+  sql_test::TempDir dir{"api_array_param"};
+  auto db = Database::open(dir.path());
+  (void)db->execute("CREATE TABLE r (id INTEGER PRIMARY KEY, t TEXT[], v VARCHAR(2)[], w VARCHAR[])");
+  auto state = [&](const std::string& sql, const std::vector<Value>& params) -> std::string {
+    try {
+      (void)db->execute(db->prepare(sql), params);
+    } catch (const std::exception& e) {
+      return std::string{sqlstate(e)};
+    }
+    return "ran";
+  };
+  auto ids_of = [&](const std::string& sql, const std::vector<Value>& params) {
+    std::vector<std::int64_t> out;
+    for (const auto& r : db->execute(db->prepare(sql), params).rows) out.push_back(std::get<std::int64_t>(r[0]));
+    return out;
+  };
+  const auto* insert = "INSERT INTO r VALUES ($1, $2, $3, $4)";
+  CHECK(state(insert, {i(1), bytes("{ b, \"a\" }"), bytes("{ab}"), bytes("{long one}")}) == "ran");
+  CHECK(state(insert, {i(2), Value{}, Value{}, Value{}}) == "ran");
+  CHECK(state(insert, {i(3), bytes("{b"), Value{}, Value{}}) == "22P02");
+  CHECK(state(insert, {i(3), bytes("{b\xff}"), Value{}, Value{}}) == "22021");
+  CHECK(state(insert, {i(3), Value{}, bytes("{abc}"), Value{}}) == "22001");
+  CHECK(state(insert, {i(3), i(1), Value{}, Value{}}) != "ran");
+  // Stored and compared as the text array_out writes.
+  CHECK(ids_of("SELECT id FROM r WHERE t = $1", {bytes("{\"b\",a}")}) == std::vector<std::int64_t>{1});
+  CHECK(ids_of("SELECT id FROM r WHERE t < $1", {bytes("{c}")}) == std::vector<std::int64_t>{1});
+  // Longer than the column's elements: no error, and no match.
+  CHECK(ids_of("SELECT id FROM r WHERE v = $1", {bytes("{abc}")}).empty());
+  CHECK(ids_of("SELECT id FROM r WHERE t = $1", {Value{}}).empty());
+  CHECK(state("SELECT id FROM r WHERE t = $1", {bytes("x")}) == "22P02");
+  auto r = db->execute("SELECT t, v, w FROM r WHERE id = 1");
+  CHECK(r.types == std::vector<SqlType>{{SqlKind::TextArray}, {SqlKind::TextArray, 2}, {SqlKind::TextArray, bytecask::sql::kVarcharElements}});
+  CHECK(to_text(r.rows.at(0).at(2), r.types.at(2)) == "{\"long one\"}");
+  // text[] and varchar[] are two types to =, one to an assignment.
+  CHECK(state("SELECT id FROM r WHERE t = w", {}) == "42883");
+  CHECK(state("SELECT id FROM r WHERE v = w", {}) == "ran");
+  CHECK(state("UPDATE r SET t = w", {}) == "ran");
 }
 
 // docs/planner_design.md, *Partial indexes*.

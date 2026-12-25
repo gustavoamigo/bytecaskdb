@@ -1407,6 +1407,7 @@ auto put_part_from_row(const Table& t, std::uint32_t col_id, KeyPart part, Bytes
     case PhysType::Bytes: key_put_bytes(out, v.bytes, part); return true;
     case PhysType::Num: throw std::logic_error("a key part that is a NUMERIC");
     case PhysType::Jsonb: throw std::logic_error("a key part that is a jsonb");
+    case PhysType::TextArray: throw std::logic_error("a key part that is an array");
   }
   return false;
 }
@@ -1671,7 +1672,6 @@ auto sql_type_valid(SqlType t) -> bool {
     case SqlKind::Jsonb: return t.length == 0 && t.precision == 0 && t.scale == 0;
     // Its type's id; whether that names an enum type is the catalog's check.
     case SqlKind::Enum: return t.length != 0 && t.precision == 0 && t.scale == 0;
-    // Its elements' VARCHAR(n): n, or 0 for TEXT.
     case SqlKind::TextArray: return t.precision == 0 && t.scale == 0;
   }
   return false;  // a kind no build knows
@@ -1702,7 +1702,8 @@ auto sql_type_name(SqlType t) -> std::string {
     case SqlKind::Numeric: return "numeric";
     case SqlKind::Jsonb: return "jsonb";
     case SqlKind::Enum: return t.enum_type != nullptr ? t.enum_type->name : "enum";
-    case SqlKind::TextArray: return t.length == 0 ? "text[]" : "varchar(" + std::to_string(t.length) + ")[]";
+    case SqlKind::TextArray: 
+      return t.length == 0 ? "text[]" : t.length == kVarcharElements ? "varchar[]" : "varchar(" + std::to_string(t.length) + ")[]";
   }
   return "?";
 }
@@ -1766,8 +1767,8 @@ auto compared_type(SqlType t) -> ComparedType {
     case SqlKind::TimeTz:
     case SqlKind::Numeric:
     case SqlKind::Jsonb:
-    case SqlKind::Enum:
-    case SqlKind::TextArray: return same(t);
+    case SqlKind::Enum: return same(t);
+    case SqlKind::TextArray: return same(unmodified_array(t));
   }
   return same(t);
 }
@@ -1909,7 +1910,8 @@ auto datum_fits(const Datum& d, PhysType t) -> bool {
     case PhysType::Bool: return std::holds_alternative<std::monostate>(d) || std::holds_alternative<bool>(d);
     case PhysType::Bytes:
     case PhysType::Num:
-    case PhysType::Jsonb: return std::holds_alternative<std::monostate>(d) || std::holds_alternative<Bytes>(d);
+    case PhysType::Jsonb:
+    case PhysType::TextArray: return std::holds_alternative<std::monostate>(d) || std::holds_alternative<Bytes>(d);
   }
   return false;
 }

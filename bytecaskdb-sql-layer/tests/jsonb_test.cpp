@@ -772,7 +772,7 @@ TEST_CASE("jsonb sort key: a damaged node is Corrupt, never a key; its stack is 
   CHECK(jb::sort_key(*jb::node_of(value), none, out, length).ok());  // a scalar takes no stack
 }
 
-TEST_CASE("PhysType: every predicate answers for every value of the enum, Jsonb a variable non-key type that sorts", "[sql][jsonb]") {
+TEST_CASE("PhysType: every predicate answers for every value of the enum, Jsonb and TextArray variable non-key types that sort", "[sql][jsonb]") {
   struct Row {
     PhysType t;
     bool fixed, key;
@@ -780,17 +780,18 @@ TEST_CASE("PhysType: every predicate answers for every value of the enum, Jsonb 
   };
   for (const auto& r : {Row{PhysType::I64, true, true, SqlKind::BigInt}, Row{PhysType::F64, true, true, SqlKind::Double},
                         Row{PhysType::Bool, true, true, SqlKind::Boolean}, Row{PhysType::Bytes, false, true, SqlKind::Bytea},
-                        Row{PhysType::Num, false, false, SqlKind::Numeric}, Row{PhysType::Jsonb, false, false, SqlKind::Jsonb}}) {
+                        Row{PhysType::Num, false, false, SqlKind::Numeric}, Row{PhysType::Jsonb, false, false, SqlKind::Jsonb},
+                        Row{PhysType::TextArray, false, false, SqlKind::TextArray}}) {
     INFO(static_cast<int>(r.t));
     CHECK(is_fixed(r.t) == r.fixed);
     CHECK(keyable(r.t) == r.key);
-    CHECK(sortable(r.t) == (r.key || r.t == PhysType::Jsonb));
+    CHECK(sortable(r.t) == (r.key || r.t == PhysType::Jsonb || r.t == PhysType::TextArray));
     CHECK(phys_type_known(r.t));
     CHECK(plain_sql_type(r.t).kind == r.plain);
     CHECK(fixed_width_valid(r.t, 8) == (r.t == PhysType::I64 || r.t == PhysType::F64));
   }
   CHECK_FALSE(phys_type_known(static_cast<PhysType>(0)));
-  CHECK_FALSE(phys_type_known(static_cast<PhysType>(7)));
+  CHECK_FALSE(phys_type_known(static_cast<PhysType>(8)));
   CHECK(static_cast<int>(SqlKind::Jsonb) == 19);
   CHECK(phys_type(SqlType{SqlKind::Jsonb}) == PhysType::Jsonb);
   CHECK(fixed_width(SqlType{SqlKind::Jsonb}) == 0);
@@ -798,7 +799,7 @@ TEST_CASE("PhysType: every predicate answers for every value of the enum, Jsonb 
   // type code no build knows does not.
   auto layout = make_layout(std::vector<ColumnDef>{{0, SqlType{SqlKind::BigInt}, false}, {1, SqlType{SqlKind::Jsonb}, true}});
   CHECK(layout_valid(layout));
-  layout.columns[1].type = static_cast<PhysType>(7);
+  layout.columns[1].type = static_cast<PhysType>(8);
   CHECK_FALSE(layout_valid(layout));
 }
 

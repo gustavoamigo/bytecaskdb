@@ -2313,9 +2313,9 @@ TEST_CASE("binder: $n::T in a value types $n as T; a SELECT without FROM binds a
   // first use and casts it; the layer refuses (a known difference).
   CHECK(state("SELECT $1::integer FROM t WHERE id = $1") ==
         "42601 parameter $1 is compared with id (bigint) and combined with $1 (integer)");
-  CHECK(state("SELECT $1::numeric(5, 2)") == "42601 a cast of a parameter to DECIMAL, VARCHAR(n) or CHAR(n) is not supported yet");
-  CHECK(state("SELECT $1::varchar(3)") == "42601 a cast of a parameter to DECIMAL, VARCHAR(n) or CHAR(n) is not supported yet");
-  CHECK(state("SELECT $1::char(3)") == "42601 a cast of a parameter to DECIMAL, VARCHAR(n) or CHAR(n) is not supported yet");
+  CHECK(state("SELECT $1::numeric(5, 2)") == "42601 a cast of a parameter to DECIMAL, VARCHAR(n), CHAR(n) or VARCHAR(n)[] is not supported yet");
+  CHECK(state("SELECT $1::varchar(3)") == "42601 a cast of a parameter to DECIMAL, VARCHAR(n), CHAR(n) or VARCHAR(n)[] is not supported yet");
+  CHECK(state("SELECT $1::char(3)") == "42601 a cast of a parameter to DECIMAL, VARCHAR(n), CHAR(n) or VARCHAR(n)[] is not supported yet");
   // A SELECT without FROM: a column anywhere in it is of no table.
   CHECK(state("SELECT x + 1") == "42703 column \"x\" does not exist");
   CHECK(state("SELECT 1, abs(x)") == "42703 column \"x\" does not exist");
@@ -2556,7 +2556,7 @@ TEST_CASE("binder: an expression in a WHERE or ON is the select list's, a BOOLEA
   CHECK(state("SELECT k FROM ex WHERE a + 1 IN (SELECT x FROM ey)") ==
         "42601 IN, ANY or ALL of a subquery of other than a column is not supported yet");
   CHECK(state("SELECT k FROM ex WHERE d > $1::numeric(5,1)") ==
-        "42601 a cast of a parameter to DECIMAL, VARCHAR(n) or CHAR(n) is not supported yet");
+        "42601 a cast of a parameter to DECIMAL, VARCHAR(n), CHAR(n) or VARCHAR(n)[] is not supported yet");
   CHECK(rejected(cat, "SELECT k FROM ex WHERE greatest(a, 1) > 1") == std::pair<std::string, std::int32_t>{"expression not supported", 23});
 }
 

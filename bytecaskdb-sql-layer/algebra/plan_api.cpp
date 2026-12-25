@@ -130,6 +130,7 @@ static_assert(static_cast<int>(PhysType::Bool) == BC_T_BOOL);
 static_assert(static_cast<int>(PhysType::Bytes) == BC_T_BYTES);
 static_assert(static_cast<int>(PhysType::Num) == BC_T_NUM);
 static_assert(static_cast<int>(PhysType::Jsonb) == BC_T_JSONB);
+static_assert(static_cast<int>(PhysType::TextArray) == BC_T_TEXT_ARRAY);
 // A handle's generation never repeats within a context: one is drawn per
 // handle, and at one a nanosecond 64 bits last five centuries. Step rollback
 // reuses slots, so a counter that wrapped would let a stale handle resolve
@@ -162,6 +163,8 @@ constexpr std::uint32_t kScanFlagMask = BC_SCAN_REVERSE | BC_SCAN_PREFIX;
 // builder made, or neither.
 enum class RowKind : std::uint8_t { None, Stored, Built };
 
+enum class ViewTag : std::uint8_t { Bytes, Jsonb, TextArray };
+
 struct ViewEntry {
   const std::byte* data;
   std::uint64_t step;    // the cursor's step when the view was made
@@ -170,9 +173,10 @@ struct ViewEntry {
   std::uint32_t cursor;  // kNoCursor: lives as long as its entry
   std::uint32_t table;   // the row's table; 0 unless kind is a row
   RowKind kind;
-  // A jsonb node (a bc_jsonb's), never bytes: resolve() refuses it, and
-  // resolve_jsonb() refuses every view that is not one.
-  bool jsonb{false};
+  // A jsonb node (a bc_jsonb's) or an array's text (a bc_tarr's), never bytes:
+  // resolve() refuses both, and resolve_jsonb() and resolve_tarr() every view
+  // that is not theirs.
+  ViewTag tag{ViewTag::Bytes};
 };
 
 // The finished key's view reads buf, which a move of the builder keeps
@@ -906,6 +910,7 @@ auto phys_type(std::uint8_t code) -> std::optional<PhysType> {
     case BC_T_BYTES: return PhysType::Bytes;
     case BC_T_NUM: return PhysType::Num;
     case BC_T_JSONB: return PhysType::Jsonb;
+    case BC_T_TEXT_ARRAY: return PhysType::TextArray;
     default: return std::nullopt;
   }
 }
@@ -918,6 +923,7 @@ auto type_name(PhysType t) -> const char* {
     case PhysType::Bytes: return "bytes";
     case PhysType::Num: return "a numeric";
     case PhysType::Jsonb: return "a jsonb";
+    case PhysType::TextArray: return "an array";
   }
   return "a value";
 }
@@ -1537,7 +1543,7 @@ struct bc_ctx {
   auto make_view(const std::byte* p, std::size_t len, std::uint32_t cursor = kNoCursor, std::uint64_t step = 0,
                  std::uint32_t table = 0, RowKind kind = RowKind::None) -> bc_view {
     auto gen = next_gen();
-    if (push_charged(views, ViewEntry{p, step, gen, static_cast<std::uint32_t>(len), cursor, table, kind, false},
+    if (push_charged(views, ViewEntry{p, step, gen, static_cast<std::uint32_t>(len), cursor, table, kind, ViewTag::Bytes},
                      kViewEntryBytes) == nullptr) {
       return {};
     }
@@ -1548,7 +1554,17 @@ struct bc_ctx {
   auto make_jsonb(const std::byte* p, std::size_t len, std::uint32_t cursor = kNoCursor, std::uint64_t step = 0)
       -> bc_jsonb {
     auto gen = next_gen();
-    if (push_charged(views, ViewEntry{p, step, gen, static_cast<std::uint32_t>(len), cursor, 0, RowKind::None, true},
+    if (push_charged(views, ViewEntry{p, step, gen, static_cast<std::uint32_t>(len), cursor, 0, RowKind::None, ViewTag::Jsonb},
+                     kViewEntryBytes) == nullptr) {
+      return {};
+    }
+    return {static_cast<std::uint32_t>(views.size() - 1), gen};
+  }
+
+  // A view of an array's text, tagged so that only bc_*tarr* calls read it.
+  auto make_tarr(const std::byte* p, std::size_t len, std::uint32_t cursor = kNoCursor, std::uint64_t step = 0) -> bc_tarr {
+    auto gen = next_gen();
+    if (push_charged(views, ViewEntry{p, step, gen, static_cast<std::uint32_t>(len), cursor, 0, RowKind::None, ViewTag::TextArray},
                      kViewEntryBytes) == nullptr) {
       return {};
     }
@@ -1563,7 +1579,7 @@ struct bc_ctx {
     if (key_parts.view.i == v.i && key_parts.view.g == v.g) key_parts.view = {};
     if (sort_parts.view.i == v.i && sort_parts.view.g == v.g) sort_parts.view = {};
     auto gen = next_gen();
-    views[v.i] = ViewEntry{b.data(), 0, gen, static_cast<std::uint32_t>(b.size()), kNoCursor, table, kind, false};
+    views[v.i] = ViewEntry{b.data(), 0, gen, static_cast<std::uint32_t>(b.size()), kNoCursor, table, kind, ViewTag::Bytes};
     v.g = gen;
     return v;
   }
@@ -1611,7 +1627,11 @@ struct bc_ctx {
     if (v.g == 0 && v.i == 0) return BytesView{};
     const auto* e = entry(v);
     if (e == nullptr) return std::nullopt;
-    if (e->jsonb) {
+    if (e->tag == ViewTag::TextArray) {
+      fail(BC_E_HANDLE, "an array where bytes are read: only bc_*tarr* calls take one");
+      return std::nullopt;
+    }
+    if (e->tag == ViewTag::Jsonb) {
       fail(BC_E_HANDLE, "a jsonb value where bytes are read: only bc_*jsonb* calls take one");
       return std::nullopt;
     }
@@ -1628,8 +1648,24 @@ struct bc_ctx {
     }
     const auto* e = entry(bc_view{j.i, j.g});
     if (e == nullptr) return std::nullopt;
-    if (!e->jsonb) {
+    if (e->tag != ViewTag::Jsonb) {
       fail(BC_E_HANDLE, "bytes where a jsonb value is read: a bc_jsonb comes from a bc_*jsonb* call");
+      return std::nullopt;
+    }
+    return BytesView{e->data, e->len};
+  }
+
+  // An array's text; nullopt (and BC_E_HANDLE) for a stale or foreign handle,
+  // the empty one, or a view that is no array's.
+  auto resolve_tarr(bc_tarr a) -> std::optional<BytesView> {
+    if (a.g == 0 && a.i == 0) {
+      fail(BC_E_HANDLE, "the empty handle is no array");
+      return std::nullopt;
+    }
+    const auto* e = entry(bc_view{a.i, a.g});
+    if (e == nullptr) return std::nullopt;
+    if (e->tag != ViewTag::TextArray) {
+      fail(BC_E_HANDLE, "bytes where an array is read: a bc_tarr comes from a bc_*tarr* call");
       return std::nullopt;
     }
     return BytesView{e->data, e->len};
@@ -2699,6 +2735,7 @@ auto resolve_range(bc_ctx* cx, std::uint32_t table_or_index, bc_view lo, bc_view
     case PhysType::Bytes: bytecask::sql::key_put_bytes(buf, std::get<Bytes>(*d), part); break;
     case PhysType::Num: throw std::logic_error("a key part that is a NUMERIC");
     case PhysType::Jsonb: throw std::logic_error("a key part that is a jsonb");
+    case PhysType::TextArray: throw std::logic_error("a key part that is an array");
   }
   return true;
 }
@@ -2774,6 +2811,7 @@ auto sort_value_max_bytes(PhysType type, std::size_t len) -> std::uint64_t {
     case PhysType::Bytes: return 2 * std::uint64_t{len} + 2;
     case PhysType::Num: throw std::logic_error("a sort key part that is a NUMERIC");
     case PhysType::Jsonb: return std::uint64_t{len} + 1;  // len: the node's (jsonb::sort_key_bound)
+    case PhysType::TextArray: return bytecask::sql::text_array_sort_key_bound(len);  // len: its text's
   }
   return 0;
 }
@@ -2834,6 +2872,7 @@ void key_put_column(Bytes& out, const bytecask::sql::ColumnRead& v, KeyPart part
     case PhysType::Bytes: bytecask::sql::key_put_bytes(out, v.bytes, part); break;
     case PhysType::Num: throw std::logic_error("a sort or group key part that is a NUMERIC");
     case PhysType::Jsonb: throw std::logic_error("a sort or group key part that is a jsonb");
+    case PhysType::TextArray: throw std::logic_error("a sort or group key part that is an array");
   }
 }
 
@@ -3558,19 +3597,32 @@ auto set_target(bc_ctx* cx, bc_row r, std::uint32_t col, std::optional<PhysType>
   return SetTarget{b, slot};
 }
 
+// What reading an array's text into its elements holds: a string for each, at
+// most one per comma and one more, their bytes, and the text written back.
+constexpr std::uint64_t kArrayElementBytes = 64;
+
+auto array_temporaries(BytesView text) -> std::uint64_t {
+  auto commas = static_cast<std::uint64_t>(std::ranges::count(text, std::byte{','}));
+  return 4 * std::uint64_t{text.size()} + (commas + 1) * kArrayElementBytes * 2;
+}
+
+// Raises BC_C_RANGE, `why` naming the column a value does not fit.
+void raise_range(bc_ctx* cx, const SetTarget& at, std::uint32_t col, const std::string& why) {
+  const auto* t = cx->cat->table(at.builder->table);
+  const auto* c = t == nullptr ? nullptr : t->column(col);
+  cx->raise(BC_C_RANGE, at.builder->table,
+            why + " for column \"" + (c == nullptr ? std::to_string(col) : c->name) + "\" of table \"" +
+                (t == nullptr ? std::to_string(at.builder->table) : t->name) + "\"");
+}
+
 // A value for column `col` of a row being built that is outside the
 // column's declared type: refused with BC_E_CONSTRAINT, BC_C_RANGE and the
 // table's id (the message names the column), and never set.
 template <typename V>
 [[nodiscard]] auto in_range(bc_ctx* cx, const SetTarget& at, std::uint32_t col, const V& v) -> bool {
   auto why = bytecask::sql::out_of_range(*at.slot->sql, v);
-  if (!why) return true;
-  const auto* t = cx->cat->table(at.builder->table);
-  const auto* c = t == nullptr ? nullptr : t->column(col);
-  cx->raise(BC_C_RANGE, at.builder->table,
-            *why + " for column \"" + (c == nullptr ? std::to_string(col) : c->name) + "\" of table \"" +
-                (t == nullptr ? std::to_string(at.builder->table) : t->name) + "\"");
-  return false;
+  if (why) raise_range(cx, at, col, *why);
+  return !why;
 }
 
 template <typename V, typename Set>
@@ -4930,6 +4982,54 @@ auto jsonb_text_key(bc_ctx* cx, BytesView text, Bytes& key) -> bool {
   return ok;
 }
 
+// An array's sort key, written to the end of `out`, whose bound the caller has
+// charged; false and BC_E_CORRUPT for a stored text that is no array's.
+auto put_tarr_key(bc_ctx* cx, BytesView array, Bytes& out) -> bool {
+  auto at = out.size();
+  out.resize(at + bytecask::sql::text_array_sort_key_bound(array.size()));
+  auto n = bytecask::sql::text_array_sort_key(text_of(array), std::span{out}.subspan(at));
+  out.resize(at + n.value_or(0));
+  if (!n) cx->fail(BC_E_CORRUPT, "a stored array is not an array's text");
+  return n.has_value();
+}
+
+// The next part of sort key k: an array's sort key, inverted under DESC.
+void tarr_sort_part(bc_ctx* cx, bc_sort_key k, BytesView array, std::uint32_t dir, std::uint32_t nulls) {
+  add_sort_key_part(cx, k, dir, nulls, PhysType::TextArray, array.size(), [&](Bytes& out, KeyPart part) {
+    auto at = out.size();
+    if (!put_tarr_key(cx, array, out) || !part.desc) return;
+    for (auto& b : std::span{out}.subspan(at)) b = ~b;
+  });
+}
+
+// An array's sort key in a buffer of its own, charged while `use` reads it.
+template <typename Use>
+void with_tarr_key(bc_ctx* cx, BytesView array, Use&& use) {
+  const auto held = bytecask::sql::text_array_sort_key_bound(array.size());
+  if (!cx->take(held)) return;
+  struct Release {
+    bc_ctx* cx;
+    std::uint64_t n;
+    ~Release() { cx->release(n); }
+  } release{cx, held};
+  Bytes key;
+  if (put_tarr_key(cx, array, key)) use(std::move(key));
+}
+
+// Folds the value v of a subquery's row into its bounds, ordered by `key`,
+// v's sort key, which is kept beside the bound it orders.
+void fold_by_key(bc_ctx::Sub& s, Datum v, Bytes key) {
+  ++s.rows;
+  if (!s.lo || std::ranges::lexicographical_compare(key, s.lo_key)) {
+    s.lo = v;
+    s.lo_key = key;
+  }
+  if (!s.hi || std::ranges::lexicographical_compare(s.hi_key, key)) {
+    s.hi = std::move(v);
+    s.hi_key = std::move(key);
+  }
+}
+
 // Text parsed into the arena: the node's handle, the step's (or the pins'
 // for `pinned`, until reset).
 auto parse_into(bc_ctx* cx, BytesView text, bool pinned) -> bc_jsonb {
@@ -4945,7 +5045,7 @@ auto parse_into(bc_ctx* cx, BytesView text, bool pinned) -> bc_jsonb {
   auto gen = cx->next_gen();
   if (cx->push_charged(cx->pinned_views,
                        ViewEntry{node->data(), 0, gen, static_cast<std::uint32_t>(node->size()), kNoCursor, 0,
-                                 RowKind::None, true},
+                                 RowKind::None, ViewTag::Jsonb},
                        kViewEntryBytes) == nullptr) {
     return {};
   }
@@ -5026,16 +5126,33 @@ bool bc_param_bool(bc_ctx* cx, uint32_t i) {
   return {};
 }
 
+extern "C++" {
+namespace {
+// The owner and step a view of parameter i carries: a parameter a subquery or
+// bc_sub_arg_* set can be set again, and a view goes stale with the value it read.
+auto param_owner(const bc_ctx* cx, std::uint32_t i) -> std::pair<std::uint32_t, std::uint64_t> {
+  if (i < cx->sub_params.size() && cx->sub_params[i].value) return {kParamOwner | i, cx->sub_params[i].gen};
+  return {kNoCursor, 0};
+}
+}  // namespace
+}  // extern "C++"
+
 bc_view bc_param_bytes(bc_ctx* cx, uint32_t i) {
   BC_GUARD_BEGIN
   const auto* v = cx->param_as<Bytes>(i, "bytes");
   if (v == nullptr) return {};
-  // A parameter a subquery or bc_sub_arg_* set can be set again: its view
-  // carries the generation it read, and goes stale with it.
-  if (i < cx->sub_params.size() && cx->sub_params[i].value) {
-    return cx->make_view(v->data(), v->size(), kParamOwner | i, cx->sub_params[i].gen);
-  }
-  return cx->make_view(v->data(), v->size());
+  auto [owner, step] = param_owner(cx, i);
+  return cx->make_view(v->data(), v->size(), owner, step);
+  BC_GUARD_END(cx)
+  return {};
+}
+
+bc_tarr bc_param_tarr(bc_ctx* cx, uint32_t i) {
+  BC_GUARD_BEGIN
+  const auto* v = cx->param_as<Bytes>(i, "an array's text");
+  if (v == nullptr) return {};
+  auto [owner, step] = param_owner(cx, i);
+  return cx->make_tarr(v->data(), v->size(), owner, step);
   BC_GUARD_END(cx)
   return {};
 }
@@ -5226,16 +5343,21 @@ void end_sub_row(bc_ctx* cx) {
         }
         v = Bytes(r.bytes.begin(), r.bytes.end());
         if (s.kind != BC_SUB_BOUNDS) break;
-        ++s.rows;
-        if (!s.lo || std::ranges::lexicographical_compare(key, s.lo_key)) {
-          s.lo = v;
-          s.lo_key = key;
-        }
-        if (!s.hi || std::ranges::lexicographical_compare(s.hi_key, key)) {
-          s.hi = std::move(v);
-          s.hi_key = std::move(key);
-        }
+        fold_by_key(s, std::move(v), std::move(key));
         return;
+      }
+      case PhysType::TextArray: {
+        v = Bytes(r.bytes.begin(), r.bytes.end());
+        if (s.kind != BC_SUB_SET && s.kind != BC_SUB_BOUNDS) break;
+        Bytes key;
+        with_tarr_key(cx, r.bytes, [&](Bytes made) { key = std::move(made); });
+        if (!cx->ok()) return;
+        if (s.kind == BC_SUB_BOUNDS) {
+          fold_by_key(s, std::move(v), std::move(key));
+          return;
+        }
+        v = std::move(key);
+        break;
       }
     }
   }
@@ -5451,6 +5573,18 @@ bool bc_sub_has_jsonb(bc_ctx* cx, uint32_t sub, bc_jsonb j) {
   return {};
 }
 
+bool bc_sub_has_tarr(bc_ctx* cx, uint32_t sub, bc_tarr a) {
+  BC_GUARD_BEGIN
+  if (!cx->ok()) return false;
+  auto array = cx->resolve_tarr(a);
+  if (!array) return false;
+  auto has = false;
+  with_tarr_key(cx, *array, [&](Bytes key) { has = sub_has(cx, sub, Datum{std::move(key)}); });
+  return has;
+  BC_GUARD_END(cx)
+  return {};
+}
+
 bool bc_sub_has_bytes(bc_ctx* cx, uint32_t sub, bc_view v) {
   BC_GUARD_BEGIN
   auto b = cx->resolve(v);
@@ -5504,6 +5638,14 @@ void bc_sub_arg_bool(bc_ctx* cx, uint32_t i, bool v) {
 void bc_sub_arg_bytes(bc_ctx* cx, uint32_t i, bc_view v) {
   BC_GUARD_BEGIN
   auto b = cx->resolve(v);
+  if (!b) return;
+  sub_arg(cx, i, Datum{Bytes(b->begin(), b->end())});
+  BC_GUARD_END(cx)
+}
+
+void bc_sub_arg_tarr(bc_ctx* cx, uint32_t i, bc_tarr a) {
+  BC_GUARD_BEGIN
+  auto b = cx->resolve_tarr(a);
   if (!b) return;
   sub_arg(cx, i, Datum{Bytes(b->begin(), b->end())});
   BC_GUARD_END(cx)
@@ -5573,6 +5715,15 @@ void bc_emit_jsonb(bc_ctx* cx, bc_jsonb j) {
   BC_GUARD_END(cx)
 }
 
+void bc_emit_tarr(bc_ctx* cx, bc_tarr a) {
+  BC_GUARD_BEGIN
+  if (!emit_slot(cx, PhysType::TextArray)) return;
+  auto b = cx->resolve_tarr(a);
+  if (!b) return;
+  emit_bytes(cx, *b);
+  BC_GUARD_END(cx)
+}
+
 void bc_emit_null(bc_ctx* cx) {
   BC_GUARD_BEGIN
   if (!emit_slot(cx, std::nullopt)) return;
@@ -5595,7 +5746,8 @@ void bc_emit_col(bc_ctx* cx, bc_view row, uint32_t col) {
     case PhysType::F64: return emit_value(cx, v->f64());
     case PhysType::Bool: return emit_value(cx, v->boolean());
     case PhysType::Bytes:
-    case PhysType::Num: return emit_value(cx, v->bytes);
+    case PhysType::Num:
+    case PhysType::TextArray: return emit_value(cx, v->bytes);
     case PhysType::Jsonb: {
       auto node = jsonb::node_of(v->bytes);
       if (!node) {
@@ -5627,6 +5779,7 @@ void bc_emit_key_part(bc_ctx* cx, uint32_t table_or_index, bc_view key, uint32_t
     case PhysType::Bytes: return emit(r.read_bytes(at->part));
     case PhysType::Num: throw std::logic_error("a key part that is a NUMERIC");
     case PhysType::Jsonb: throw std::logic_error("a key part that is a jsonb");
+    case PhysType::TextArray: throw std::logic_error("a key part that is an array");
   }
   BC_GUARD_END(cx)
 }
@@ -6215,6 +6368,25 @@ auto with_text(bc_ctx* cx, bc_view text, std::uint64_t times, Read&& read) -> bo
   return cx->ok();
 }
 
+// An array made by `make` from `held` bytes of temporaries, charged while it
+// runs: its handle, the step's, or its TextError.
+template <typename Make>
+auto made_tarr(bc_ctx* cx, std::uint64_t held, Make&& make) -> bc_tarr {
+  if (!cx->ok() || !cx->take(held)) return {};
+  std::optional<std::string> text;
+  try {
+    text = make();
+  } catch (const sqlt::TextError& e) {
+    fail_cast(cx, e, sqlt::SqlKind::TextArray, 0);
+  }
+  cx->release(held);
+  if (!text) return {};
+  auto b = std::as_bytes(std::span{text->data(), text->size()});
+  const auto* p = cx->arena_copy(cx->arena, b);
+  if (p == nullptr) return {};
+  return cx->make_tarr(p, b.size());
+}
+
 auto text_view(bc_ctx* cx, const std::string& text) -> bc_view {
   auto b = std::as_bytes(std::span{text.data(), text.size()});
   return cx->arena_view(BytesView{b});
@@ -6222,6 +6394,40 @@ auto text_view(bc_ctx* cx, const std::string& text) -> bc_view {
 
 }  // namespace
 }  // extern "C++"
+
+bc_tarr bc_tarr_in(bc_ctx* cx, bc_view text, uint32_t length) {
+  BC_GUARD_BEGIN
+  auto t = cx->resolve(text);
+  if (!t) return {};
+  return made_tarr(cx, array_temporaries(*t), [&] { return sqlt::text_array_cut(text_of(*t), length); });
+  BC_GUARD_END(cx)
+  return {};
+}
+
+bc_tarr bc_tarr_build(bc_ctx* cx, uint32_t n, const bc_view* elements, const bool* nulls) {
+  BC_GUARD_BEGIN
+  // Each element as a string, and the text: at most a backslash before
+  // every byte, two quotes and a comma.
+  std::uint64_t held = 1;
+  for (std::uint32_t i = 0; i < n; ++i) {
+    if (nulls[i]) {
+      held += kArrayElementBytes;
+      continue;
+    }
+    auto b = cx->resolve(elements[i]);
+    if (!b) return {};
+    held += kArrayElementBytes + 3 * std::uint64_t{b->size()};
+  }
+  return made_tarr(cx, held, [&] {
+    std::vector<std::optional<std::string>> values(n);
+    for (std::uint32_t i = 0; i < n; ++i) {
+      if (!nulls[i]) values[i] = std::string{text_of(*cx->resolve(elements[i]))};
+    }
+    return sqlt::text_array_out(values);
+  });
+  BC_GUARD_END(cx)
+  return {};
+}
 
 int64_t bc_text_in_i64(bc_ctx* cx, bc_view text, uint32_t sql_type, uint32_t precision, uint32_t scale, uint32_t object_id) {
   BC_GUARD_BEGIN
@@ -6569,6 +6775,37 @@ int bc_jsonb_cmp(bc_ctx* cx, bc_jsonb a, bc_jsonb b) {
   return std::is_lt(o) ? -1 : std::is_gt(o) ? 1 : 0;
   BC_GUARD_END(cx)
   return 0;
+}
+
+int bc_tarr_cmp(bc_ctx* cx, bc_tarr a, bc_tarr b) {
+  BC_GUARD_BEGIN
+  if (!cx->ok()) return 0;
+  auto x = cx->resolve_tarr(a);
+  if (!x) return 0;
+  auto y = cx->resolve_tarr(b);
+  if (!y) return 0;
+  auto out = 0;
+  with_tarr_key(cx, *x, [&](Bytes kx) {
+    with_tarr_key(cx, *y, [&](Bytes ky) {
+      auto o = std::lexicographical_compare_three_way(kx.begin(), kx.end(), ky.begin(), ky.end());
+      out = std::is_lt(o) ? -1 : std::is_gt(o) ? 1 : 0;
+    });
+  });
+  return out;
+  BC_GUARD_END(cx)
+  return 0;
+}
+
+bc_view bc_tarr_text(bc_ctx* cx, bc_tarr a) {
+  BC_GUARD_BEGIN
+  if (!cx->ok()) return {};
+  auto b = cx->resolve_tarr(a);
+  if (!b) return {};
+  // The same bytes, of the same owner.
+  auto [cursor, step] = cx->owner(bc_view{a.i, a.g});
+  return cx->make_view(b->data(), b->size(), cursor, step);
+  BC_GUARD_END(cx)
+  return {};
 }
 
 bool bc_jsonb_exists(bc_ctx* cx, bc_jsonb j, bc_view key) {
@@ -7163,6 +7400,15 @@ void bc_sort_key_jsonb(bc_ctx* cx, bc_sort_key k, bc_jsonb j, uint32_t dir, uint
   BC_GUARD_END(cx)
 }
 
+void bc_sort_key_tarr(bc_ctx* cx, bc_sort_key k, bc_tarr a, uint32_t dir, uint32_t nulls) {
+  BC_GUARD_BEGIN
+  if (!cx->ok()) return;
+  auto array = cx->resolve_tarr(a);
+  if (!array) return;
+  tarr_sort_part(cx, k, *array, dir, nulls);
+  BC_GUARD_END(cx)
+}
+
 void bc_sort_key_null(bc_ctx* cx, bc_sort_key k, uint32_t dir, uint32_t nulls) {
   BC_GUARD_BEGIN
   add_sort_key_part(cx, k, dir, nulls, std::nullopt, 0, [](Bytes&, KeyPart) {});
@@ -7183,6 +7429,10 @@ void bc_sort_key_col(bc_ctx* cx, bc_sort_key k, bc_view row, uint32_t col, uint3
       return;
     }
     jsonb_sort_part(cx, k, *node, dir, nulls);
+    return;
+  }
+  if (type == PhysType::TextArray) {
+    tarr_sort_part(cx, k, v->bytes, dir, nulls);
     return;
   }
   add_sort_key_part(cx, k, dir, nulls, type, v->bytes.size(),
@@ -7691,6 +7941,18 @@ bc_jsonb bc_col_jsonb(bc_ctx* cx, bc_view row, uint32_t col) {
   return {};
 }
 
+bc_tarr bc_col_tarr(bc_ctx* cx, bc_view row, uint32_t col) {
+  BC_GUARD_BEGIN
+  auto rc = row_col(cx, row, col, PhysType::TextArray);
+  if (!rc) return {};
+  auto v = read_column(cx, *rc);
+  if (!v || v->state == bytecask::sql::ColumnState::Absent) return {};
+  auto [cursor, step] = cx->owner(row);
+  return cx->make_tarr(v->bytes.data(), v->bytes.size(), cursor, step);
+  BC_GUARD_END(cx)
+  return {};
+}
+
 bc_view bc_col_key(bc_ctx* cx, bc_view row, uint32_t col) {
   BC_GUARD_BEGIN
   auto rc = row_col(cx, row, col, std::nullopt);
@@ -7859,6 +8121,22 @@ void set_num(bc_ctx* cx, const SetTarget& at, std::uint32_t col, BytesView text)
   if (!at.builder->writer.set_bytes(col, BytesView{b})) cx->fail(BC_L_ROW, "column is not in the row's layout");
 }
 
+// Sets an array column: its text, once every element fits a varchar(n)[]'s n.
+void set_tarr(bc_ctx* cx, const SetTarget& at, std::uint32_t col, BytesView text) {
+  if (!in_range(cx, at, col, text)) return;
+  if (const auto n = at.slot->sql->length; n != 0) {
+    const auto held = array_temporaries(text);
+    if (!cx->take(held)) return;
+    auto why = bytecask::sql::text_array_too_long(chars(text), n);
+    cx->release(held);
+    if (why) {
+      raise_range(cx, at, col, *why);
+      return;
+    }
+  }
+  if (!at.builder->writer.set_bytes(col, text)) cx->fail(BC_L_ROW, "column is not in the row's layout");
+}
+
 }  // namespace
 }  // extern "C++"
 
@@ -7902,6 +8180,14 @@ void bc_row_set_jsonb(bc_ctx* cx, bc_row r, uint32_t col, bc_jsonb j) {
   BC_GUARD_END(cx)
 }
 
+void bc_row_set_tarr(bc_ctx* cx, bc_row r, uint32_t col, bc_tarr a) {
+  BC_GUARD_BEGIN
+  auto text = cx->resolve_tarr(a);
+  if (!text) return;
+  if (auto at = set_target(cx, r, col, PhysType::TextArray)) set_tarr(cx, *at, col, *text);
+  BC_GUARD_END(cx)
+}
+
 void bc_row_set_null(bc_ctx* cx, bc_row r, uint32_t col) {
   BC_GUARD_BEGIN
   // A NOT NULL column is refused at bc_row_end, after every value of the
@@ -7928,6 +8214,10 @@ void bc_row_set_param(bc_ctx* cx, bc_row r, uint32_t col, uint32_t i) {
   }
   if (const auto* text = std::get_if<Bytes>(d); text != nullptr && at->slot->type == PhysType::Jsonb) {
     set_jsonb_text(cx, *at, col, *text);
+    return;
+  }
+  if (const auto* text = std::get_if<Bytes>(d); text != nullptr && at->slot->type == PhysType::TextArray) {
+    set_tarr(cx, *at, col, *text);
     return;
   }
   if (!in_range(cx, *at, col, *d)) return;
@@ -7988,7 +8278,7 @@ bc_view bc_pin(bc_ctx* cx, bc_view v) {
   if (p == nullptr) return {};
   auto gen = cx->next_gen();
   if (cx->push_charged(cx->pinned_views,
-                       ViewEntry{p, 0, gen, static_cast<std::uint32_t>(b->size()), kNoCursor, table, kind, false},
+                       ViewEntry{p, 0, gen, static_cast<std::uint32_t>(b->size()), kNoCursor, table, kind, ViewTag::Bytes},
                        kViewEntryBytes) == nullptr) {
     return {};
   }
@@ -9040,7 +9330,8 @@ auto failing_row(const Table& t, BytesView row) -> std::optional<std::string> {
       case PhysType::F64: d = v.f64(); break;
       case PhysType::Bool: d = v.boolean(); break;
       case PhysType::Bytes:
-      case PhysType::Num: d = Bytes(v.bytes.begin(), v.bytes.end()); break;
+      case PhysType::Num:
+      case PhysType::TextArray: d = Bytes(v.bytes.begin(), v.bytes.end()); break;
       case PhysType::Jsonb: {
         // Its text, as a result writes it; a value that does not decode is shown as such.
         std::string text;

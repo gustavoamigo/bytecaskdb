@@ -70,7 +70,7 @@ struct ColumnRef {
 // expressions) only.
 struct Expr {
   enum class Kind { Column, Param, Const, Add, Sub, Mul, Div, Compare, Aggregate, And, Or, Not, IsNull, Like, Truth, InSet, Case, Coalesce,
-                    Concat, Substr, Random, Mod, Neg, Abs, TextFn, Extract, Cast, Jsonb, GroupKey };
+                    Concat, Substr, Random, Mod, Neg, Abs, TextFn, Extract, Cast, Jsonb, Array, GroupKey };
   enum class Fn { Count, Sum, Min, Max, Avg };
   // TextFn's function: PostgreSQL's of the same name, over UTF-8 text.
   enum class Text { Upper, Lower, CharLength, OctetLength, Btrim, Ltrim, Rtrim, Position };
@@ -122,7 +122,8 @@ struct Expr {
                                 // if given, create_if_missing (insert_after), a BOOLEAN; SetLax: those four
                                 // and null_value_treatment, a text; ToJsonb: one value of any type but
                                 // CHAR(n); BuildArray, BuildObject: up to 100 such values, keys and values
-                                // alternating for BuildObject; GroupKey: none
+                                // alternating for BuildObject; Array (ARRAY[…]): its elements, one or more
+                                // text values; GroupKey: none
 
   [[nodiscard]] auto phys() const -> PhysType { return phys_type(type); }
 

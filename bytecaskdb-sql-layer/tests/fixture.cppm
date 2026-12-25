@@ -72,6 +72,7 @@ struct Fixture {
       case bytecask::sql::PhysType::Bytes: kind = SqlKind::Bytea; break;
       case bytecask::sql::PhysType::Num: kind = SqlKind::Numeric; break;
       case bytecask::sql::PhysType::Jsonb: kind = SqlKind::Jsonb; break;
+      case bytecask::sql::PhysType::TextArray: kind = SqlKind::TextArray; break;
     }
     return {std::move(name), {kind}, nullable, {}};
   }

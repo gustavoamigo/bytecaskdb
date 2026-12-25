@@ -1,6 +1,7 @@
 # Queries over text arrays
 
-Status: **design, for the owner's review.** Nothing here is built. It
+Status: **approved by the owner on 2026-12-25, as recommended under
+*Decisions for the owner*; stage 1 built** (plan API revision 28). It
 follows #945 (Mattermost plan phase 2f), which stores and returns
 `text[]` and `varchar(n)[]` columns and refuses everything else an array
 does (`types_design.md`, *Arrays*). This document covers what comes next:
@@ -49,9 +50,11 @@ dimension: elements compared pairwise by the element type's order (bytes,
 the layer's one collation, `C`); a NULL element equals a NULL element and
 is greater than every non-NULL one; when one array is a prefix of the
 other, the shorter is smaller, so `'{}' < '{a}' < '{a,b}' < '{a,NULL}' <
-'{b}'`. `varchar(n)[]` and `text[]` compare with each other (PG coerces
-the varchar array to text[]). Comparing an array with anything else is
-42883 `operator does not exist: text[] = integer`.
+'{b}'`. `varchar(n)[]` of any lengths and `varchar[]` compare with each
+other, but `text[]` with `varchar[]` is 42883, as in PG, whose array
+operators take two arrays of one type; a cast settles it. An untyped
+literal or `$n` is read as the other side's type. Comparing an array with
+anything else is 42883 `operator does not exist: text[] = integer`.
 
 **`x op ANY (arr)`** is true when `x op e` is true for some element,
 NULL when none is and `x` or some element is NULL, false otherwise and for
@@ -66,9 +69,10 @@ literals and parameters is `text[]` (`varchar[]` when every element is
 varchar); `ARRAY[]` alone is 42P18, `ARRAY[]::text[]` is `'{}'`; nested
 `ARRAY[ARRAY[…]]` is 0A000 (two dimensions). `'…'::text[]`, `$1::text[]`
 and `CAST(… AS varchar(n)[])` read `array_in`'s text, as a column does;
-`text[]` to `text` is `array_out`'s text; `varchar(n)[]` from `text[]`
-checks each element (22001 on an explicit too-long assignment, truncation
-on an explicit cast, as PG).
+`ARRAY[1, 2]::text[]` casts each element, as PG does. `text[]` to `text`
+is `array_out`'s text. An array of longer elements assigned to a
+`varchar(n)[]` is 22001; an explicit cast to `varchar(n)[]` cuts each
+element. An `ARRAY` of elements of another type is 0A000.
 
 **Operators and functions** built, each with PG 17's NULL rules:
 
@@ -109,13 +113,14 @@ binary layout like jsonb's, saves that pass but changes what #945 already
 writes to disk; its benefit grows with long arrays the target apps don't
 store. *Decisions for the owner*, Q1.
 
-Inside a plan the value is a `bc_tarr`, a handle over a parsed array the
-statement owns: its element count, then each element's offset and length
-into one buffer, a NULL as length −1. A column read parses the stored text
-once per row (`bc_col_tarr`); a constant or parameter is parsed once per
-statement. Every allocation is charged to the statement's budget, as jsonb
-values are. `PhysType` stays derived from `SqlKind` (`row_codec.cppm`), so
-giving `TextArray` the new physical type changes nothing on disk.
+Inside a plan the value is a `bc_tarr`: a view of that text, tagged as an
+array. Reading a column makes no copy and no allocation (`bc_col_tarr`);
+the sort key is written in one pass over the text (`text_array_sort_key`),
+with no element decoded into memory of its own. The text is always `array_out`'s: a parameter given in any other form `array_in` reads
+is rewritten before the plan runs. `PhysType` stays derived from `SqlKind` (`row_codec.cppm`), so
+giving `TextArray` the new physical type changes nothing on disk. A
+`varchar[]` column declared without a length is stored as such from stage
+1 on (`kVarcharElements`); one #945 created is a `text[]`, as it was.
 
 ## The array sort key
 
@@ -183,17 +188,16 @@ index holding an array. *Decisions for the owner*, Q2.
 
 ## Binary format
 
-A parameter in binary format of `_text` (1009), `_varchar` (1015), or
-`_name`/`_bpchar` read as text, is read as PG 17's `array_recv` reads it:
+A parameter in binary format of `_text` (1009) or `_varchar` (1015) is
+read as PG 17's `array_recv` reads it:
 dimensions (0 or 1; more is 0A000 until other dimensions are, as PG would
 accept them), the has-NULL flag (ignored, as PG does), the element OID
-(must be a text-like type the layer reads, else 42804 `wrong element type`),
+(the array type's, else 42804, `binary data has array element type …`),
 then per dimension the length and lower bound (a lower bound other than 1
 is 0A000), then each element's length and bytes, −1 for NULL. Each
 element passes `text_recv`'s UTF-8 check (22021). The value is then stored
-or used as its `array_out` text. A short or trailing message is 08P01
-`insufficient data left in message` / `incorrect binary data format`, as
-PG reports them.
+or used as its `array_out` text. A short message is 08P01, or 22P03 inside
+an element, and bytes left over 22P03, as PG reports them.
 
 ## Indexes on arrays
 

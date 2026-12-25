@@ -223,26 +223,30 @@ variable, `to_jsonb` of an enum, `LIKE` or a text function of one, and
 A column may be a one-dimensional array of `TEXT` or `VARCHAR(n)`
 (`text[]`, `varchar(n)[]`), as Mattermost's `retentionidsfordeletion.ids`
 is (#889 phase 2f). `SqlKind::TextArray`; the type's `length` is the
-elements' n, 0 for `TEXT`.
+elements' n, 0 for `TEXT`, `kVarcharElements` for a `VARCHAR` without one.
 
 - **Its value is its text.** A value is read as PostgreSQL 17's `array_in`
   reads it, written back as `array_out` writes it, and stored so
-  (`PhysType::Bytes`, `text_array_in`): `'{ a , "b c", NULL }'` is stored
+  (`text_array_in`): `'{ a , "b c", NULL }'` is stored
   and returned as `{a,"b c",NULL}`. A malformed literal is 22P02, an element
   past a `VARCHAR(n)`'s length 22001, as PostgreSQL reports them. A
-  string constant, `DEFAULT`, or parameter in text format takes it; a
-  parameter in binary format is 0A000.
+  string constant, `DEFAULT`, or parameter takes it, a parameter in
+  binary format as `array_recv` reads it (`arrays_design.md`, *Binary
+  format*).
 - **On the wire** its OID is `_text` (1009) or `_varchar` (1015, with the
   elements' typmod), and its text is `array_out`'s. A result asked for in
   binary is `array_send`'s: no dimension for an empty array, else one with
   lower bound 1, the has-NULL flag, the element OID (`text` or `varchar`),
   then each element's length and bytes, -1 for a NULL.
-- **Not yet** (`arrays_design.md` designs the next stages). More than one dimension, dimension decoration
-  (`'[1:2]={a,b}'`) and arrays of other types are 0A000. An array is not
-  compared, ordered, grouped, aggregated, cast, computed with or keyed
-  (0A000): its text's byte order is not PostgreSQL's array order, and its
-  functions and operators (`ANY`, `unnest`, `array_length`, `ARRAY[…]`) are
-  not built.
+- **In a plan** it is `PhysType::TextArray`, a `bc_tarr`, which no text
+  call takes: its text's byte order is not PostgreSQL's array order. It
+  compares, orders, groups and joins by its array sort key, is cast to and
+  from text, and is built by `ARRAY[…]` (`arrays_design.md`, *Semantics
+  matched*). An array where a jsonb path goes is read as one.
+- **Not yet** (`arrays_design.md`, *Stages*). More than one dimension,
+  dimension decoration (`'[1:2]={a,b}'`) and arrays of other types are
+  0A000, and so are an array key part, `MIN` and `MAX` of an array and `||`.
+  `ANY (array)`, `unnest`, subscripts and the array functions are not built.
 
 ## CHAR(n)
 

@@ -113,8 +113,8 @@ enum class SqlKind : std::uint8_t {
   Enum,
   // A one-dimensional array of TEXT, or of VARCHAR(n) when `length` is n:
   // PostgreSQL's text[] and varchar(n)[]. Its value is its array_out text
-  // (PhysType::Bytes), which the layer writes, reads and returns but does
-  // not yet compare, compute with or key (docs/types_design.md, *Arrays*).
+  // (PhysType::TextArray), compared and ordered by its array sort key and
+  // not yet a table's or an index's key (docs/arrays_design.md).
   // Appended; a catalog that holds it is closed to an earlier build.
   TextArray,
 };
@@ -145,9 +145,14 @@ struct EnumType {
   std::vector<std::string> labels;
 };
 
+// A TextArray's length for an array of VARCHAR without a length, varchar[]: a
+// type apart from text[], which PostgreSQL compares only with itself.
+inline constexpr std::uint32_t kVarcharElements = std::numeric_limits<std::uint32_t>::max();
+
 struct SqlType {
   SqlKind kind;
-  std::uint32_t length{0};    // VARCHAR(n), CHAR(n): n, in code points; an Enum: its type's id
+  std::uint32_t length{0};    // VARCHAR(n), CHAR(n): n, in code points; an Enum: its type's id;
+                              // a TextArray: its elements' n, 0 for TEXT, kVarcharElements for VARCHAR
   std::uint8_t precision{0};  // DECIMAL(p, s): p, 1..18
   std::uint8_t scale{0};      // DECIMAL(p, s): s, 0..p
   // An Enum's name and labels, which its catalog fills from its types; not
@@ -157,6 +162,11 @@ struct SqlType {
     return kind == o.kind && length == o.length && precision == o.precision && scale == o.scale;
   }
 };
+
+// An array type without its elements' length: varchar[] for varchar(n)[].
+[[nodiscard]] inline auto unmodified_array(SqlType t) -> SqlType {
+  return SqlType{SqlKind::TextArray, t.length == 0 ? 0 : kVarcharElements};
+}
 
 // The places after the point a type holds: a DECIMAL's scale, 0 for an integer.
 [[nodiscard]] inline auto decimal_scale(SqlType t) -> std::uint8_t { return t.kind == SqlKind::Decimal ? t.scale : std::uint8_t{0}; }
@@ -428,7 +438,8 @@ auto widen(PhysType type, std::uint64_t raw, std::uint32_t width) -> std::uint64
     case PhysType::Bool: return raw != 0 ? 1 : 0;  // any non-zero byte is true
     case PhysType::Bytes:
     case PhysType::Num:
-    case PhysType::Jsonb: return 0;
+    case PhysType::Jsonb:
+    case PhysType::TextArray: return 0;
   }
   return 0;
 }
@@ -510,8 +521,8 @@ auto phys_type(SqlType t) -> PhysType {
     case SqlKind::Text:
     case SqlKind::Varchar:
     case SqlKind::Char:
-    case SqlKind::Name:
-    case SqlKind::TextArray: return PhysType::Bytes;
+    case SqlKind::Name: return PhysType::Bytes;
+    case SqlKind::TextArray: return PhysType::TextArray;
     case SqlKind::Numeric: return PhysType::Num;
     case SqlKind::Jsonb: return PhysType::Jsonb;
   }
@@ -562,6 +573,7 @@ auto plain_sql_type(PhysType t) -> SqlType {
     case PhysType::Bytes: return {SqlKind::Bytea};
     case PhysType::Num: return {SqlKind::Numeric};
     case PhysType::Jsonb: return {SqlKind::Jsonb};
+    case PhysType::TextArray: return {SqlKind::TextArray};
   }
   return {SqlKind::Bytea};
 }
@@ -757,7 +769,8 @@ auto phys_type_known(PhysType t) -> bool {
     case PhysType::Bool:
     case PhysType::Bytes:
     case PhysType::Num:
-    case PhysType::Jsonb: return true;
+    case PhysType::Jsonb:
+    case PhysType::TextArray: return true;
   }
   return false;  // a code no build knows: a damaged record
 }

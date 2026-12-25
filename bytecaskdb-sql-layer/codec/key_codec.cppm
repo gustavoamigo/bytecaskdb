@@ -40,8 +40,10 @@ inline constexpr std::size_t kMaxKeyBytes = 65535;
 // a value a plan carries and emits, never a key's part nor compared. Jsonb
 // is a jsonb value in its binary layout (docs/jsonb_design.md), held in a
 // row's variable region: never a key's part, and in a plan a bc_jsonb, a
-// handle of its own.
-enum class PhysType : std::uint8_t { I64 = 1, F64 = 2, Bool = 3, Bytes = 4, Num = 5, Jsonb = 6 };
+// handle of its own. TextArray is a text[] or varchar(n)[] as its array_out
+// text (docs/arrays_design.md), in a plan a bc_tarr: a sort key's part by its
+// array sort key, never yet a table's or an index's.
+enum class PhysType : std::uint8_t { I64 = 1, F64 = 2, Bool = 3, Bytes = 4, Num = 5, Jsonb = 6, TextArray = 7 };
 
 // Whether a column of this type lives in a row's fixed region. Every
 // predicate on PhysType is an exhaustive switch, so a new type cannot fall
@@ -53,7 +55,8 @@ enum class PhysType : std::uint8_t { I64 = 1, F64 = 2, Bool = 3, Bytes = 4, Num 
     case PhysType::Bool: return true;
     case PhysType::Bytes:
     case PhysType::Num:
-    case PhysType::Jsonb: return false;
+    case PhysType::Jsonb:
+    case PhysType::TextArray: return false;
   }
   return false;
 }
@@ -67,7 +70,8 @@ enum class PhysType : std::uint8_t { I64 = 1, F64 = 2, Bool = 3, Bytes = 4, Num 
     case PhysType::Bool:
     case PhysType::Bytes: return true;
     case PhysType::Num:
-    case PhysType::Jsonb: return false;
+    case PhysType::Jsonb:
+    case PhysType::TextArray: return false;
   }
   return false;
 }
@@ -75,14 +79,15 @@ enum class PhysType : std::uint8_t { I64 = 1, F64 = 2, Bool = 3, Bytes = 4, Num 
 // Whether a value of this type is a sort or group key's part (a sorter's,
 // a GROUP BY's, a DISTINCT's or a set operation's): every keyable type, and
 // a jsonb by its jsonb sort key (docs/jsonb_design.md, *jsonb as a sort key
-// and group key*), which a sort key carries but never decodes.
+// and group key*) and an array by its array sort key, which a sort key carries but never decodes.
 [[nodiscard]] constexpr auto sortable(PhysType t) noexcept -> bool {
   switch (t) {
     case PhysType::I64:
     case PhysType::F64:
     case PhysType::Bool:
     case PhysType::Bytes:
-    case PhysType::Jsonb: return true;
+    case PhysType::Jsonb:
+    case PhysType::TextArray: return true;
     case PhysType::Num: return false;
   }
   return false;
@@ -111,7 +116,8 @@ struct KeyPart {
     case PhysType::Bool: return width == 1;
     case PhysType::Bytes:
     case PhysType::Num:
-    case PhysType::Jsonb: return false;
+    case PhysType::Jsonb:
+    case PhysType::TextArray: return false;
   }
   return false;
 }
@@ -427,6 +433,7 @@ auto KeyReader::skip(KeyPart part) -> bool {
     case PhysType::Bytes: (void)read_bytes(part); break;
     case PhysType::Num: throw std::logic_error("a key part that is a NUMERIC");
     case PhysType::Jsonb: throw std::logic_error("a key part that is a jsonb");
+    case PhysType::TextArray: throw std::logic_error("a key part that is an array");
   }
   return ok_;
 }

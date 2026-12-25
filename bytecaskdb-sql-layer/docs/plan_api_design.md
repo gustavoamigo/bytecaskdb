@@ -1,6 +1,7 @@
 # Plan API: a physical algebra for generated plans
 
-Status: **built**, revision 27 (revision 27 with partial indexes: the
+Status: **built**, revision 28 (revision 28 with text arrays, `bc_tarr` and
+its calls (*Text arrays in the plan API* below); revision 27 with partial indexes: the
 membership masks of `bc_insert`, `bc_insert_on_conflict`,
 `bc_insert_or_existing` and `bc_update` (*Partial indexes* below);
 revision 26 with jsonb's comparison and
@@ -792,6 +793,38 @@ every object and column the plan touches. A declared column's table must
 be declared too (`BC_E_LAYOUT` with `BC_L_PLAN` otherwise), and an index
 cursor hands out its table's rows only when the table is declared. Every
 run has a reference: `bc_ctx_run` without one is `BC_E_HANDLE`.
+
+### Text arrays in the plan API
+
+A `text[]` or `varchar(n)[]` value is a `bc_tarr`, a handle of its own over
+a view of its `array_out` text (`arrays_design.md`, *Storage and the plan's
+value*): a `bc_view` given where an array is taken, or the reverse, is
+`BC_E_HANDLE`. It lives as long as the row, parameter or text it was read
+from.
+
+```c
+bc_tarr bc_param_tarr(bc_ctx *, uint32_t i);
+bc_tarr bc_col_tarr(bc_ctx *, bc_view row, uint32_t col);
+bc_tarr bc_tarr_in(bc_ctx *, bc_view text, uint32_t length);
+bc_view bc_tarr_text(bc_ctx *, bc_tarr);
+bc_tarr bc_tarr_build(bc_ctx *, uint32_t n, const bc_view *elements, const bool *nulls);
+int     bc_tarr_cmp(bc_ctx *, bc_tarr a, bc_tarr b);
+void    bc_sort_key_tarr(bc_ctx *, bc_sort_key, bc_tarr, uint32_t dir, uint32_t nulls);
+void    bc_row_set_tarr(bc_ctx *, bc_row, uint32_t col, bc_tarr);
+void    bc_emit_tarr(bc_ctx *, bc_tarr);
+void    bc_sub_arg_tarr(bc_ctx *, uint32_t i, bc_tarr);
+bool    bc_sub_has_tarr(bc_ctx *, uint32_t sub, bc_tarr);
+```
+
+| Call | What it does |
+|---|---|
+| `bc_param_tarr` | Parameter i, whose text is `array_out`'s: the API rewrites any other form before the plan runs. |
+| `bc_tarr_in` | Text read as `array_in` reads it, each element cut to `length` characters (0: none cut), as a cast to `varchar(length)[]` cuts it. Its errors are `BC_E_DATA`: 22P02 with the DETAIL, 0A000 for a second dimension. |
+| `bc_tarr_text` | Its text. |
+| `bc_tarr_build` | `ARRAY[…]`: n elements, `nulls[i]` a NULL one. |
+| `bc_tarr_cmp` | -1, 0 or 1, `memcmp` of the two array sort keys, which `bc_sort_key_tarr` writes, so `ORDER BY`, `GROUP BY` and `=` agree. A stored value that is no `array_out` text is `BC_E_CORRUPT`. |
+| `bc_row_set_tarr` | A row's array column; an element past a `varchar(n)[]`'s n is `BC_C_RANGE`. |
+| `bc_sub_arg_tarr`, `bc_sub_has_tarr` | A correlated subquery's argument, and membership of a set of arrays, by sort key. |
 
 ## Function reference
 

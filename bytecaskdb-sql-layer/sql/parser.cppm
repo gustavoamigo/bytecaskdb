@@ -178,7 +178,7 @@ auto table_column_aliases(const PgQuery__RangeVar* rv) -> std::vector<std::strin
 // CREATE PROCEDURE argument (its FunctionParameter path).
 // Column: a column definition's, which may be a one-dimensional array of a
 // built-in type (`text[]`, `varchar(n)[]`), named with "[]" appended.
-enum class TypeNameUse { Quoted, ProcedureArgument, Column };
+enum class TypeNameUse { Quoted, ProcedureArgument, Column, Cast };
 
 // The SQL spellings PostgreSQL's grammar turns into pg_catalog's types:
 // none of them is a type of pg_catalog itself (pg_catalog.integer is 42704).
@@ -225,7 +225,7 @@ auto type_ast(const PgQuery__TypeName* tn, std::string name, std::int32_t pos, T
   if (tn == nullptr || tn->n_names == 0 || tn->setof || tn->pct_type) reject("type not supported", pos);
   auto schema = type_schema(tn, use);
   // A user schema's type is refused by the binder, its schema first.
-  auto array = use == TypeNameUse::Column && tn->n_array_bounds == 1 && schema.empty();
+  auto array = (use == TypeNameUse::Column || use == TypeNameUse::Cast) && tn->n_array_bounds == 1 && schema.empty();
   if (tn->n_array_bounds != 0 && schema.empty() && !array) reject("type not supported", pos);
   ColumnDefAst out;
   out.type_schema = std::move(schema);
@@ -550,17 +550,7 @@ auto expr(const PgQuery__Node* n) -> Expr {
   }
   if (n->node_case == PG_QUERY__NODE__NODE_TYPE_CAST) {
     const auto* c = n->type_cast;
-    // x::text[]: the binder takes one only as a jsonb path
-    // (docs/jsonb_design.md, *Path arguments*), as the cast type "text[]".
-    if (const auto* tn = c->type_name; tn != nullptr && tn->n_array_bounds == 1 && tn->n_typmods == 0 && !tn->setof &&
-                                       !tn->pct_type && str(tn->names[tn->n_names - 1]) == "text" &&
-                                       (tn->n_names == 1 || (tn->n_names == 2 && str(tn->names[0]) == "pg_catalog"))) {
-      Expr e{Expr::Kind::Cast, {}, 0, nullptr, nullptr, c->location};
-      e.cast_type = "text[]";
-      e.rhs = std::make_unique<Expr>(operand(c->arg));
-      return e;
-    }
-    auto type = type_ast(c->type_name, "", c->location);
+    auto type = type_ast(c->type_name, "", c->location, TypeNameUse::Cast);
     if (snapshot_text(c, type)) {
       Expr e{Expr::Kind::Clock, {}, 0, nullptr, nullptr, c->arg->func_call->location};
       e.func = "pg_current_snapshot";
@@ -575,8 +565,7 @@ auto expr(const PgQuery__Node* n) -> Expr {
     e.rhs = std::make_unique<Expr>(operand(c->arg));
     return e;
   }
-  // ARRAY[…]: the binder takes one only as a jsonb path (docs/jsonb_design.md,
-  // *Path arguments*), as a Func "array" of its elements.
+  // ARRAY[…], as a Func "array" of its elements.
   if (n->node_case == PG_QUERY__NODE__NODE_A_ARRAY_EXPR) {
     const auto* a = n->a_array_expr;
     Expr e{Expr::Kind::Func, {}, 0, nullptr, nullptr, a->location};

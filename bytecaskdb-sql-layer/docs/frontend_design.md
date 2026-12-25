@@ -2653,7 +2653,7 @@ internal error (XX000). Found while building it:
 | of a `CHAR(n)` to other than text, `varchar` or `name` | 0A000 | PG's I/O cast reads the padded text, which the layer does not hold (as built) |
 | of a value to `VARCHAR(n)` or `CHAR(n)` | 42601, as a constant's is today | PG truncates and pads; open question 3 |
 | of a REAL or DOUBLE PRECISION to text | 42601, as a constant's is today (`cast_typed`, :1460) | the layer's float text is not `float8out`'s; open question 4 |
-| to `text[]`, `varchar[]` or any array | as today (*ARRAY[ARRAY[…]] and casts to text[]*) | not a type the layer has |
+| to an array of other than `text` or `varchar(n)` | 0A000 | not a type the layer has (`arrays_design.md`) |
 | of a value to a domain | as today | no such type |
 | of a text value computed per row to an enum | 0A000 | an enum's labels are the binder's; a literal or a `$n` cast to one is read as it (`types_design.md`, *Enums*) |
 
@@ -3219,9 +3219,9 @@ As built (M1):
 
 #### ARRAY[ARRAY[…]] and casts to text[]
 
-A `text[]` is a jsonb path only, never a value, column or result (owner's
-decision Q2, `jsonb_design.md`, *Path arguments*). A general array type is
-#889's tier-4 item and stays out of #904. PG 17, each run:
+One dimension is built, as a value of its own (`arrays_design.md`):
+`ARRAY[…]`, casts to `text[]` and `varchar(n)[]`, and any array where a
+jsonb path goes. What is below on more dimensions is not. PG 17, each run:
 
 - `j #> '{{a},{b}}'`, `j #> ARRAY[ARRAY['a'],ARRAY['b']]` and `j #>
   ARRAY[['a'],['b']]` read the 2-D path flat: `1`.
@@ -3939,10 +3939,9 @@ implemented (`functional_testing_design.md`).
 - **Arrays are partial.** A column of `text[]` or `varchar(n)[]` is
   written and returned as PostgreSQL's array text (`types_design.md`,
   *Arrays*). Refused (0A000): arrays of other types or of more than one
-  dimension, dimension decoration, comparing, ordering, grouping,
-  aggregating, casting or keying one, a parameter of one in binary format;
-  `ARRAY[…]` but as a jsonb path, `= ANY (array)`, `unnest` and the other
-  array functions are not built.
+  dimension, dimension decoration, a key part, `MIN` and `MAX` of one, and
+  `||`; `= ANY (array)`, `unnest` and the other array functions are not
+  built. They follow in stages (`arrays_design.md`).
 - **`TIME WITH TIME ZONE` is partial.** The type, its order, keys,
   `CURRENT_TIME` and the casts of constants are built (`types_design.md`,
   *TIME WITH TIME ZONE*). Refused: a precision under 6
