@@ -292,13 +292,14 @@ TEST_CASE("parser: an unqualified ORDER BY name is left to the binder; a positio
 
 TEST_CASE("parser: GROUP BY positions name select items, with PostgreSQL 17's errors (#904 G0)", "[sql][parser][group]") {
   // A position is its item's column, (1) included; the item keeps its own.
-  auto s = std::get<Select>(parse("SELECT qty, count(*) FROM t GROUP BY 1, (1), name"));
-  REQUIRE(s.group_by.size() == 3);
+  // One given again is no other key.
+  auto s = std::get<Select>(parse("SELECT qty, count(*) FROM t GROUP BY 1, (1), name, name"));
+  REQUIRE(s.group_by.size() == 2);
   CHECK(s.group_by[0].kind == Expr::Kind::Column);
   CHECK(s.group_by[0].column == "qty");
   CHECK(s.group_by[0].alias.empty());
-  CHECK(s.group_by[1].column == "qty");
-  CHECK(s.group_by[2].column == "name");
+  CHECK(s.group_by[1].column == "name");
+  CHECK(std::get<Select>(parse("SELECT qty, count(*) FROM t GROUP BY (1)")).group_by.at(0).column == "qty");
   CHECK(std::get<Select>(parse("SELECT name AS qty, qty AS name FROM t GROUP BY 2")).group_by[0].column == "qty");
   auto qualified = std::get<Select>(parse("SELECT x.qty FROM t AS x GROUP BY 1"));
   CHECK(qualified.group_by[0].table == qualified.targets[0].table);
