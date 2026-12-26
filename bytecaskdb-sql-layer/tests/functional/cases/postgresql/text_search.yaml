@@ -525,7 +525,7 @@
 
 - name: "the search Rails' pg_search runs"
   features: [pg:text-search]
-  # ts_rank and || of vectors (3), and a subquery in FROM
+  # a subquery in FROM
   unimplemented: true
   setup:
     - "CREATE TABLE articles (id BIGINT PRIMARY KEY, title TEXT, content TEXT)"
@@ -655,3 +655,173 @@
       expected: [["'cat':1 'fat':2"], ["'cat':2 'fat':1"], ["'x'"]]
   teardown:
     - "DROP TABLE d"
+
+- name: "a search of constants that names no configuration, wherever a statement has values"
+  features: [pg:text-search]
+  setup:
+    - "CREATE TABLE x (id INTEGER PRIMARY KEY, a TEXT, ok BOOLEAN)"
+  steps:
+    - sql: "INSERT INTO x (id, ok) VALUES (1, 'fat cats' @@ 'cat')"
+      rowcount: 1
+    - sql: "INSERT INTO x (id, a) VALUES (2, to_tsvector('fat cats')::text), (3, to_tsvector('simple', 'fat cats')::text)"
+      rowcount: 2
+    - sql: "INSERT INTO x VALUES (4, to_tsvector('the cats')::text, 'the' @@ 'cats') RETURNING a, ok"
+      expected: [["'cat':2", f]]
+    - sql: "UPDATE x SET a = to_tsvector('the dogs')::text WHERE id = 1"
+      rowcount: 1
+    - sql: "SELECT id, a, ok FROM x ORDER BY id"
+      expected:
+        - [1, "'dog':2", t]
+        - [2, "'cat':2 'fat':1", null]
+        - [3, "'cats':2 'fat':1", null]
+        - [4, "'cat':2", f]
+      ordered: true
+    - sql: "SELECT a FROM x GROUP BY a HAVING a = to_tsvector('fat cats')::text"
+      expected: [["'cat':2 'fat':1"]]
+    - sql: "SET default_text_search_config = 'simple'"
+    - sql: "INSERT INTO x (id, a) VALUES (6, to_tsvector('the cats')::text)"
+      rowcount: 1
+    - sql: "SELECT a FROM x WHERE id > 5 ORDER BY id"
+      expected: [["'cats':2 'the':1"]]
+      ordered: true
+    - sql: "SELECT a FROM x GROUP BY a HAVING a = to_tsvector('the cats')::text"
+      expected: [["'cats':2 'the':1"]]
+  teardown:
+    - "DROP TABLE x"
+
+- name: "the session's configuration in CREATE TABLE AS, a cursor and a headline"
+  features: [pg:text-search]
+  steps:
+    - sql: "SELECT ts_headline('the cats', 'cat'::tsquery, 'StartSel=<<')"
+      expected: [[the <<cats</b>]]
+    - sql: "SELECT ts_headline('the cats', to_tsquery('english', 'cat'), 'StartSel=<<')"
+      expected: [[the <<cats</b>]]
+    - sql: "SET default_text_search_config = 'simple'"
+    - sql: "SELECT ts_headline('the cats', 'cat'::tsquery, 'StartSel=<<')"
+      expected: [[the cats]]
+    - sql: "CREATE TABLE made AS SELECT to_tsvector('the cats')::text AS a"
+      rowcount: 1
+    - sql: "SELECT a FROM made"
+      expected: [["'cats':2 'the':1"]]
+    - sql: "BEGIN"
+    - sql: "CREATE TABLE made2 AS SELECT to_tsvector('the dogs')::text AS a"
+      rowcount: 1
+    - sql: "SELECT a FROM made2"
+      expected: [["'dogs':2 'the':1"]]
+    - sql: "DECLARE c CURSOR FOR SELECT to_tsvector('the cats')"
+    - sql: "FETCH c"
+      expected: [["'cats':2 'the':1"]]
+    - sql: "COMMIT"
+    - sql: "DECLARE held CURSOR WITH HOLD FOR SELECT to_tsvector('the cats')"
+    - sql: "FETCH held"
+      expected: [["'cats':2 'the':1"]]
+    - sql: "CLOSE held"
+    - sql: "SET default_text_search_config = 'a.b.c'"
+      error: "0A000"
+    - sql: "SHOW default_text_search_config"
+      expected: [[pg_catalog.simple]]
+  teardown:
+    - "DROP TABLE IF EXISTS made2"
+    - "DROP TABLE IF EXISTS made"
+
+- name: "ts_rank's weights and method: a literal, an array, a parameter, and what is neither"
+  features: [pg:text-search]
+  setup:
+    - "CREATE TABLE t (id INTEGER PRIMARY KEY, title TEXT, n INTEGER, big BIGINT, dt DATE, ch CHAR(8), bin BYTEA)"
+    - "INSERT INTO t VALUES (1, 'the cats', 3, 1, '2020-01-01', 'cats', '\\x616263'), (2, 'a dog', 1, 2, '2020-01-02', 'a b', NULL), (3, NULL, 2, 3, NULL, NULL, NULL)"
+  steps:
+    - sql: "SELECT ts_rank(ARRAY['0.1','0.2','0.4','1']::real[], 'fox:1A,5B cat:2'::tsvector, 'fox | cat'::tsquery)"
+      expected: [["0.36475623"]]
+    - sql: "SELECT ts_rank(ARRAY['0.1',0.2,'0.4',1], 'fox:1A,5B cat:2'::tsvector, 'fox | cat'::tsquery)"
+      expected: [["0.36475623"]]
+    - sql: "SELECT ts_rank(ARRAY[0.1,0.2,0.4,1]::real[], 'fox:1A,5B cat:2'::tsvector, 'fox | cat'::tsquery)"
+      expected: [["0.36475623"]]
+    - sql: "SELECT ts_rank(ARRAY[]::real[], 'fox:1A,5B cat:2'::tsvector, 'fox | cat'::tsquery)"
+      error: "2202E"
+    - sql: "SELECT ts_rank(ARRAY['0.1',NULL,'0.4',1]::real[], 'fox:1A'::tsvector, 'fox'::tsquery)"
+      error: "22004"
+    - sql: "SELECT ts_rank(ARRAY['0.1','x','0.4',1]::real[], 'fox:1A'::tsvector, 'fox'::tsquery)"
+      error: "22P02"
+    - sql: "SELECT ts_rank(ARRAY[0.1::float8,0.2,0.3,0.4], 'a:1'::tsvector, 'a'::tsquery)"
+      error: "42883"
+    - sql: "SELECT ts_rank('{1,x}', to_tsvector('english', title), 'a'::tsquery) FROM t WHERE id > 99"
+      error: "22P02"
+    - sql: "SELECT ts_rank($1, to_tsvector('english', title), 'a'::tsquery) FROM t WHERE id > 99"
+      params: ["{1,x}"]
+      error: "22P02"
+    - sql: "SELECT id, ts_rank($1, to_tsvector('english', title), 'cat'::tsquery, 1) FROM t ORDER BY id"
+      params: ["{0.1, 0.2, 0.4, 1}"]
+      expected: [[1, "0.06079271"], [2, 0], [3, null]]
+      ordered: true
+    - sql: "SELECT ts_rank(to_tsvector('english', title), 'cat'::tsquery, big) FROM t WHERE id = 1"
+      error: "42883"
+    - sql: "SELECT tsquery_phrase('a'::tsquery, 'b'::tsquery, big) FROM t WHERE id = 1"
+      error: "42883"
+    - sql: "SELECT CASE WHEN false THEN ts_rank('{a}', 'a'::tsvector, 'a'::tsquery) END"
+      error: "22P02"
+    - sql: "SELECT CASE WHEN false THEN setweight('a'::tsvector, 'A', 'x') END"
+      error: "22P02"
+    - sql: "SELECT CASE WHEN id > 99 THEN setweight(to_tsvector(title), 'E') END FROM t WHERE id = 1"
+      expected: [[null]]
+  teardown:
+    - "DROP TABLE t"
+
+- name: "a document, a configuration and || of each type a column has"
+  features: [pg:text-search]
+  setup:
+    - "CREATE TABLE t (id INTEGER PRIMARY KEY, title TEXT, n INTEGER, big BIGINT, dt DATE, ch CHAR(8), bin BYTEA)"
+    - "INSERT INTO t VALUES (1, 'the cats', 3, 1, '2020-01-01', 'cats', '\\x616263'), (2, 'a dog', 1, 2, '2020-01-02', 'a b', NULL), (3, NULL, 2, 3, NULL, NULL, NULL)"
+  steps:
+    - sql: "SELECT to_tsvector('english', title) || title FROM t WHERE id = 1"
+      expected: [["'cat':2the cats"]]
+    - sql: "SELECT to_tsvector('english', 'a b') || 'x'::text"
+      expected: [["'b':2x"]]
+    - sql: "SELECT id, to_tsvector('english', ch) FROM t ORDER BY id"
+      expected: [[1, "'cat':1"], [2, "'b':2"], [3, null]]
+      ordered: true
+    - sql: "SELECT '[' || ts_headline('english', ch, 'cat'::tsquery) || ']' FROM t WHERE id = 1"
+      expected: [["[<b>cats</b>]"]]
+    - sql: "SELECT to_tsvector(dt::regconfig, title) FROM t"
+      error: "42846"
+    - sql: "SELECT to_tsvector(true::regconfig, 'a')"
+      error: "42846"
+    - sql: "SELECT id, length((SELECT to_tsvector('english', 'cats dogs'))) FROM t ORDER BY id"
+      expected: [[1, 2], [2, 2], [3, 2]]
+      ordered: true
+    - sql: "SELECT strip($1::tsvector), length($1)"
+      params: ["a:1,2 b:3"]
+      expected: [["'a' 'b'", 2]]
+    - sql: "SELECT id, length(bin) FROM t ORDER BY id"
+      expected: [[1, 3], [2, null], [3, null]]
+      ordered: true
+    - sql: "SELECT id, length(to_tsvector('simple', title)) FROM t ORDER BY id"
+      expected: [[1, 2], [2, 2], [3, null]]
+      ordered: true
+    - sql: "SELECT length(lower(title)), length(title || 'x') FROM t WHERE id = 1"
+      expected: [[8, 9]]
+  teardown:
+    - "DROP TABLE t"
+
+- name: "ts_headline's options, each as its type reads it"
+  features: [pg:text-search]
+  steps:
+    - sql: "SELECT ts_headline('english', 'a cat sat', 'cat'::tsquery, 'MaxWords=99999999999')"
+      error: "22003"
+    - sql: "SELECT ts_headline('english', '<b>a</b> cat sat on it and more words here for the test of it all', 'cat'::tsquery, 'HighlightAll=true, MaxWords=3, MinWords=1')"
+      expected:
+        - [<b>a</b> <b>cat</b> sat on it and more words here for the test of it all]
+    - sql: "SELECT ts_headline('english', '<b>a</b> cat sat on it and more words here for the test of it all', 'cat'::tsquery, 'HighlightAll=false, MaxWords=3, MinWords=1')"
+      expected: [[<b>cat</b>]]
+    - sql: "SELECT ts_headline('english', '<b>a</b> cat sat on it and more words here for the test of it all', 'cat'::tsquery, 'HighlightAll=1, MaxWords=3, MinWords=1')"
+      expected:
+        - [<b>a</b> <b>cat</b> sat on it and more words here for the test of it all]
+    - sql: "SELECT ts_headline('english', '<b>a</b> cat sat on it and more words here for the test of it all', 'cat'::tsquery, 'HighlightAll=off, MaxWords=3, MinWords=1')"
+      expected: [[<b>cat</b>]]
+    - sql: "SELECT ts_headline('english', 'a cat sat', 'cat'::tsquery, 'MaxWords=1.5')"
+      error: "22P02"
+    - sql: "SELECT ts_headline('english', 'a cat sat', 'cat'::tsquery, 'StartSel=1.5')"
+      expected: [[a 1.5cat</b> sat]]
+    - sql: "SELECT ts_headline('english', 'a cat sat', 'cat'::tsquery, 'StartSel=')"
+      error: "42601"
+    - sql: "SELECT ts_headline('english', 'a cat sat', 'cat'::tsquery, 'MinWords=5, MaxWords=4')"
+      error: "22023"

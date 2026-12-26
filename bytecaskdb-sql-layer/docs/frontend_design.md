@@ -507,7 +507,9 @@ kind the transformer doesn't take is refused with its position.
 - **Where expressions may appear:** `SET col = expr`, `VALUES`, a select
   list, and any operand of a `WHERE` or `ON` (*Expressions in WHERE, ON and
   HAVING (stage P)*, stage P1a). A constant expression may also be a
-  `HAVING` operand.
+  `HAVING` operand. One that reads the session's text search configuration is
+  computed once, as a scalar subquery is; in a subquery's `HAVING` it is
+  0A000.
 - **`DEFAULT`** as a `VALUES` item of an `INSERT` or the value of a `SET`
   assignment is the column's default constant, NULL where it has none (a
   NOT NULL column without one is 23502). The binder replaces it with that
@@ -1359,7 +1361,9 @@ others decide, and a branch of `CASE` or `COALESCE` not taken, raises neither
 its error nor its notice in a select list's constant `AND` or `OR`, and in a
 constant `CASE` or `COALESCE` of `@@` or of the two types. Elsewhere (in a
 `WHERE`, beside a column, in a `CASE` of texts) it raises one, as any constant
-there does (`true OR 1/0 = id`).
+there does (`true OR 1/0 = id`). A literal its type's input refuses is an
+error in a branch not taken too, as PostgreSQL reads it before it chooses one:
+`CASE WHEN false THEN ts_rank('{a}', …) END` is 22P02.
 
 - **`@@` resolves as PostgreSQL's operators do.** `tsvector @@ tsquery`
   either way round; a `text` on the left is a document, read as
@@ -1526,18 +1530,34 @@ is read. The planner and the plans see no such item.
   names it: in a `WHERE` and an `ORDER BY`, twice for a row both reach.
   PostgreSQL computes it once for each row of the items it reads, whether or
   not the query needs it, so an error a row's value raises there may not come
-  here. A chain of functions that name one another may add 65,536 expressions
-  to its statement; past that it is 54001.
+  here. A chain of functions that name one another doubles what it stands for
+  at each step, so a statement may repeat 65,536 expressions (`ast::Repeats`),
+  in all its queries and in the views they read; past that it is 54001 `the
+  statement repeats more than 65536 expressions`.
+- **An `ON` after it that reads it** is moved to the `WHERE` where the
+  function reads an item before that join: `FROM t, lower(title) a JOIN u ON
+  u.x = a`. The two are the same for an inner join. An outer join's is
+  refused.
 - **In a view and a procedure:** a view may be defined with one, and one may
   read a view's columns. A procedure's statement may not use one yet.
 
-Refused (0A000): an outer join of one, `USING` or `NATURAL` with one, `WITH
-ORDINALITY`, a function whose value the query never reads, the name of the
-item for its value where the column has another (`SELECT x FROM f() x(c)`), a
-subquery that reads one whose arguments are a row's columns, `FOR UPDATE OF`
-one, `random()`, the time and the forms that are no plain call (`COALESCE`,
-`CASE`), and a subquery among its arguments. A query of such functions alone
-is a `SELECT` without `FROM`, so it takes no `WHERE` or `ORDER BY`.
+Refused (0A000): an outer join of one; `USING` or `NATURAL` of one, of a
+later table by its column, or of a later table to such functions alone (one
+that joins the tables by their own columns is taken); an outer join whose `ON`
+reads one that reads an item before the join; `WITH ORDINALITY`; a function
+whose value the query never reads; the name of the item for its value where
+the column has another (`SELECT x FROM f() x(c)`); a subquery that reads one
+whose arguments are a row's columns; one that reads a column of the query
+around it, beside an item that has a column of that name; `FOR UPDATE OF` one;
+one in an index's predicate; `random()`, the time and the forms that are no
+plain call (`COALESCE`, `CASE`); and a subquery among its arguments. A query
+of such functions alone is a `SELECT` without `FROM`, so it takes no `WHERE`
+or `ORDER BY`.
+
+**Taken where PostgreSQL refuses it**, because the value is its expression:
+`length(title)` selected beside `GROUP BY k`, or an `ORDER BY` of it beside
+`SELECT DISTINCT k`, where `k` is `length(title)` in `FROM` (42803 and 42P10
+there); and `WHERE CURRENT OF` a cursor over a table and such a function.
 
 ### Literals
 

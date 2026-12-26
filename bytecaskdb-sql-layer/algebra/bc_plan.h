@@ -599,7 +599,8 @@ bc_tarr  bc_tarr_split(bc_ctx *, bc_view s, bool separator_null, bc_view separat
    bc_tsv_of_jsonb   to_tsvector(config, jsonb), of the strings it holds.
    bc_tsv_strip, bc_tsv_length, bc_tsv_concat
                      strip, length and ||.
-   bc_tsv_setweight  setweight, the weight's first byte (22023 for none);
+   bc_tsv_setweight  setweight, of the weight's first byte, or the one \101
+                     names in octal (22023 for none of A to D);
                      bc_tsv_setweight_of, of an array's lexemes alone.
    bc_tsq_nodes, bc_tsq_tree
                      numnode and querytree.

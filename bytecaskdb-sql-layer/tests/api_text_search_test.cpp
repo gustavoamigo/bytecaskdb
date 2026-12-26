@@ -13,6 +13,7 @@
 
 #include <algorithm>
 #include <array>
+#include <atomic>
 #include <chrono>
 #include <cstddef>
 #include <cstdint>
@@ -376,6 +377,23 @@ BEGIN
 END $$)");
   CHECK(db->call("lexemes", {bytes("the cats"), i(0)}).rows == std::vector<std::vector<Value>>{{i(1)}});
   CHECK(db->call("lexemes", {bytes("the cats"), i(0)}, simple).rows == std::vector<std::vector<Value>>{{i(2)}});
+  // Read by a declaration, an expression and a condition, among constants
+  // and variables.
+  (void)db->execute(R"(CREATE PROCEDURE counts(word TEXT, INOUT n BIGINT) LANGUAGE plpgsql AS $$
+DECLARE
+  a BIGINT := 41;
+  b BIGINT := length(to_tsvector('the cats dogs'));
+BEGIN
+  IF n = 0 THEN n := b; ELSE n := length(to_tsvector(word)) + 100; END IF;
+  IF 3 < 4 AND 'the' @@ 'the' THEN n := n + 1000; END IF;
+END $$)");
+  auto counts = [&](std::string_view word, std::int64_t n, const ExecutionOptions& opts = {}) {
+    return db->call("counts", {bytes(word), i(n)}, opts).rows.at(0).at(0);
+  };
+  CHECK(counts("cats", 0) == i(2));
+  CHECK(counts("the cats dogs mice", 1) == i(103));
+  CHECK(counts("the cats", 0, simple) == i(1003));
+  CHECK(counts("the cats", 1, simple) == i(1102));
   // A CHECK's is its writer's, as PostgreSQL's.
   (void)db->execute("CREATE TABLE c (id INTEGER PRIMARY KEY, doc TEXT CHECK (to_tsvector(doc) @@ 'cats'::tsquery))");
   CHECK(state_of([&] { (void)db->execute("INSERT INTO c VALUES (1, 'the cats')", {}, simple); }) == "ran");
@@ -427,6 +445,29 @@ TEST_CASE("embedded API: a function in FROM is a value beside each row", "[sql][
   };
   CHECK(state(chain(5)) == "ran");
   CHECK(state(chain(12)) == "54001");
+  // The bound is the statement's: of all its arms and subqueries, and of the
+  // chains of the views it reads.
+  std::string doubling = "FROM length('ab') a0";
+  for (int n = 1; n <= 11; ++n) {
+    const auto before = "a" + std::to_string(n - 1);
+    doubling += ", abs(" + before + " - " + before + ") a" + std::to_string(n);
+  }
+  auto arms = [&](int count) {
+    std::string sql = "SELECT a11 " + doubling;
+    for (int n = 1; n < count; ++n) sql += " UNION ALL SELECT a11 " + doubling;
+    return sql;
+  };
+  CHECK(ids(arms(2)) == Ids{0, 0});
+  CHECK(state(arms(32)) == "54001");
+  CHECK(state("SELECT id FROM d WHERE id IN (" + arms(16) + ") OR id IN (" + arms(16) + ")") == "54001");
+  (void)db->execute("CREATE VIEW chained AS SELECT id, a11 AS v FROM d, " + doubling.substr(5));
+  CHECK(ids("SELECT v FROM chained WHERE id = 1") == Ids{0});
+  std::string over_view = "SELECT b9 FROM chained, abs(v) b0";
+  for (int n = 1; n <= 9; ++n) {
+    const auto before = "b" + std::to_string(n - 1);
+    over_view += ", abs(" + before + " - " + before + ") b" + std::to_string(n);
+  }
+  CHECK(state(over_view) == "54001");
   CHECK(state("SELECT d.id FROM to_tsquery('cat') z, d JOIN d e ON to_tsvector(e.doc) @@ z") == "42703");
   for (auto refused : {"SELECT id, z FROM d LEFT JOIN to_tsquery('cat') z ON true", "SELECT id, z FROM to_tsquery('cat') z LEFT JOIN d ON true",
                        "SELECT id, z FROM d FULL JOIN to_tsquery('cat') z ON true", "SELECT id FROM d, to_tsquery('cat') z",
@@ -436,6 +477,109 @@ TEST_CASE("embedded API: a function in FROM is a value beside each row", "[sql][
     INFO(refused);
     CHECK(state(refused) == "0A000");
   }
+}
+
+TEST_CASE("embedded API: a function in FROM that is not taken is refused as itself", "[sql][api][tsearch]") {
+  sql_test::TempDir dir{"api_from_refused"};
+  auto db = Database::open(dir.path());
+  for (auto sql : {"CREATE TABLE t (id INTEGER PRIMARY KEY, title TEXT, n INTEGER)", "INSERT INTO t VALUES (1, 'the cats', 3), (2, 'a dog', 1)",
+                   "CREATE TABLE u (id INTEGER PRIMARY KEY, x TEXT, m INTEGER)", "INSERT INTO u VALUES (1, 'cat', 8), (2, 'dog', 1)"}) {
+    (void)db->execute(sql);
+  }
+  auto failure = [&](std::string_view sql) -> std::string {
+    try {
+      (void)db->execute(std::string{sql});
+    } catch (const std::exception& e) {
+      return std::string{sqlstate(e)} + " " + e.what();
+    }
+    return "ran";
+  };
+  struct Refused {
+    std::string_view sql, why;
+  };
+  for (const auto& r : {
+           // A join that gives the function's row NULLs, or joins by its column.
+           Refused{"SELECT t.id, k, u.id FROM t CROSS JOIN length('abc') k RIGHT JOIN u ON u.id = t.id", "an outer join of a function in FROM"},
+           Refused{"SELECT id, k FROM t JOIN length('abc') k(id) USING (id)", "USING or NATURAL join of a function in FROM"},
+           Refused{"SELECT k.id, title FROM t NATURAL JOIN length('ab') k(id)", "USING or NATURAL join of a function in FROM"},
+           Refused{"SELECT title, z.id FROM abs(2) z(id) JOIN t USING (id)", "USING or NATURAL join of a function in FROM"},
+           Refused{"SELECT title, z.id FROM abs(2) z(id) NATURAL JOIN t", "USING or NATURAL join of a function in FROM"},
+           Refused{"SELECT t.id, q.m FROM t CROSS JOIN abs(8) q(m) NATURAL JOIN u", "USING or NATURAL join of a function in FROM"},
+           Refused{"SELECT t.id, u.id FROM t CROSS JOIN abs(8) q(m) JOIN u USING (id, m)", "USING or NATURAL join of a function in FROM"},
+           Refused{"SELECT id, b FROM length('zz') AS b JOIN u USING (id)", "USING or NATURAL join of a function in FROM"},
+           Refused{"SELECT t.id, u.id FROM t, length(title) k LEFT JOIN u ON u.id = k", "an outer join of a function in FROM"},
+           Refused{"SELECT t.id, w.id FROM t, length(title) k CROSS JOIN u LEFT JOIN u w ON w.id = u.id AND w.m = k",
+                   "the ON of an outer join that reads a function in FROM of an item before the join"},
+           Refused{"SELECT * FROM length('abc') k CROSS JOIN t JOIN u USING (id)", "a * over USING or NATURAL and a function before it in FROM"},
+           // A subquery beside one.
+           Refused{"SELECT id, (SELECT x FROM u WHERE u.id = j) FROM t, length(title) k, abs(k) j",
+                   "a subquery that reads a function in FROM of a row's columns"},
+           Refused{"SELECT id FROM u WHERE EXISTS (SELECT 1 FROM length(x) k, u z WHERE z.m = k)",
+                   "a function in FROM that reads a column of the query around it, whose name a later item of its FROM has,"},
+           Refused{"SELECT x FROM length('abc') x(c)", "the name of a function in FROM as its row, for the name of its column"},
+           // Where no query is expanded.
+           Refused{"CREATE INDEX px ON t (id) WHERE id IN (SELECT k FROM length('abc') k)", "a function in FROM here"},
+       }) {
+    INFO(r.sql);
+    CHECK(failure(r.sql) == "0A000 " + std::string{r.why} + " is not supported yet");
+  }
+  (void)db->execute("CREATE PROCEDURE p(INOUT n BIGINT) LANGUAGE plpgsql AS $$ BEGIN SELECT k INTO n FROM t, length(title) k WHERE id = 1; END $$");
+  CHECK(state_of([&] { (void)db->call("p", {i(0)}); }) == "0A000");
+  // A view has no parameters, a function's arguments among them.
+  CHECK(failure("CREATE VIEW v AS SELECT id, k FROM t, length($1) k") == "42P02 there is no parameter $1");
+}
+
+TEST_CASE("embedded API: a long chain of search operators is one value", "[sql][api][tsearch]") {
+  sql_test::TempDir dir{"api_tsearch_chain"};
+  auto db = documents(dir);
+  auto chain = [](std::string_view op, int terms, auto&& term) {
+    std::string out = term(0);
+    for (int n = 1; n < terms; ++n) out += std::string{op} + term(n);
+    return out;
+  };
+  auto constant = [](int n) { return "to_tsquery('simple', 'w" + std::to_string(n) + "')"; };
+  auto param = [](int n) { return "to_tsquery('simple', $" + std::to_string(n + 1) + ")"; };
+  constexpr auto kTerms = 200;
+  std::vector<Value> words;
+  std::string document;
+  for (int n = 0; n < kTerms; ++n) {
+    words.push_back(bytes("w" + std::to_string(n)));
+    document += "w" + std::to_string(n) + " ";
+  }
+  for (auto op : {" && ", " || "}) {
+    INFO(op);
+    CHECK(one(db->execute("SELECT numnode(" + chain(op, kTerms, constant) + ")")) == std::to_string(2 * kTerms - 1));
+    CHECK(one(db->execute("SELECT numnode(" + chain(op, kTerms, param) + ")", words)) == std::to_string(2 * kTerms - 1));
+  }
+  auto with_document = words;
+  with_document.push_back(bytes(document));
+  CHECK(one(db->execute("SELECT to_tsvector('simple', $" + std::to_string(kTerms + 1) + ") @@ (" + chain(" && ", kTerms, param) + ")",
+                        with_document)) == "t");
+  // Left to right, whatever the types are: the third operand joins texts.
+  CHECK(one(db->execute("SELECT to_tsvector('simple', doc) || to_tsvector('simple', q) || q FROM d WHERE id = 1")) ==
+        "'a':1 'cat':3,4 'fat':2cat");
+  CHECK(one(db->execute("SELECT " + chain(" || ", kTerms, [](int) { return "to_tsvector('simple', q)"; }) + " @@ 'cat' FROM d WHERE id = 1")) == "t");
+}
+
+TEST_CASE("embedded API: ranks on two threads read the weights of their own statement", "[sql][api][tsearch]") {
+  sql_test::TempDir dir{"api_tsearch_rank_threads"};
+  auto db = documents(dir);
+  const auto& s = db->prepare("SELECT ts_rank($1, 'cat:1A,2B,3C,4'::tsvector, 'cat'::tsquery), "
+                              "ts_rank_cd($1, 'cat:1A dog:2B'::tsvector, 'cat & dog'::tsquery)");
+  auto ranks = [&](std::string_view weights) { return db->execute(s, {bytes(weights)}).rows.at(0); };
+  constexpr std::string_view kFirst = "{0.1,0.2,0.4,1}", kSecond = "{1,0.9,0.3,0.05}";
+  const auto first = ranks(kFirst), second = ranks(kSecond);
+  REQUIRE(first != second);
+  std::atomic<int> wrong{0};
+  {
+    std::vector<std::jthread> threads;
+    for (auto [weights, expected] : {std::pair{kFirst, &first}, std::pair{kSecond, &second}}) {
+      threads.emplace_back([&, weights, expected] {
+        for (int n = 0; n < 300; ++n) wrong += ranks(weights) == *expected ? 0 : 1;
+      });
+    }
+  }
+  CHECK(wrong == 0);
 }
 
 TEST_CASE("embedded API: a text search's notices come with its statement, each once", "[sql][api][tsearch]") {
@@ -544,6 +688,40 @@ TEST_CASE("embedded API: a slow text search ends at its cancel flag and its dead
   CHECK(state_of([&] { (void)db->execute(kAsParam, {bytes(slow)}, {.cancel = &flag}); }) == "57014");
 }
 
+TEST_CASE("embedded API: a slow rank and a slow headline end at their cancel flag and their deadline", "[sql][api][tsearch]") {
+  sql_test::TempDir dir{"api_tsearch_cancel_rank"};
+  auto db = Database::open(dir.path(), {.statement_memory_bytes = 1u << 30});
+  // 64 words with the same 40 prefixes, each at the most positions a word
+  // keeps, and a query of those prefixes: ts_rank compares the positions of
+  // every word of a prefix with those of the prefixes before it.
+  std::string words, query;
+  for (int n = 0; n < 64 * 255; ++n) words += std::string(40, 'a') + std::to_string(n % 64) + " ";
+  for (std::size_t n = 1; n <= 40; ++n) query += (n == 1 ? "" : " & ") + std::string(n, 'a') + ":*";
+  std::string pairs;
+  for (int n = 0; n < 40'000; ++n) pairs += "a b ";
+  struct Slow {
+    const char* sql;
+    std::vector<Value> params;
+  };
+  const Slow kSlow[] = {{"SELECT ts_rank(to_tsvector('simple', $1), to_tsquery('simple', $2))", {bytes(words), bytes(query)}},
+                        {"SELECT ts_headline('simple', $1, 'a <-> b'::tsquery, 'MaxFragments=2000000000, MaxWords=2, MinWords=1, ShortWord=0')",
+                         {bytes(pairs)}}};
+  for (const auto& slow : kSlow) {
+    INFO(slow.sql);
+    const auto& s = db->prepare(slow.sql);
+    // Past what comes before the loops: the parser, the words' positions.
+    auto now = std::chrono::steady_clock::now;
+    const auto started = now();
+    CHECK(state_of([&] { (void)db->execute(s, slow.params, {.deadline = started + std::chrono::milliseconds{700}}); }) == "57014");
+    CancelFlag flag;
+    std::jthread other{[&] {
+      std::this_thread::sleep_for(std::chrono::milliseconds{700});
+      flag.cancel();
+    }};
+    CHECK(state_of([&] { (void)db->execute(s, slow.params, {.cancel = &flag}); }) == "57014");
+  }
+}
+
 TEST_CASE("embedded API: a slow constant ends at its deadline in a transaction DDL has passed too", "[sql][api][tsearch]") {
   sql_test::TempDir dir{"api_tsearch_cancel_ddl"};
   auto db = documents(dir, {.statement_memory_bytes = 1u << 30});  // the deadline comes first, not the memory's bound
@@ -577,6 +755,12 @@ TEST_CASE("embedded API: a text search counts towards its statement's memory", "
   CHECK(state_of([&] { (void)db->execute(kAsParam, {bytes(words)}); }) == "54000");
   CHECK(state_of([&] { (void)db->execute("SELECT to_tsvector('english', '" + words + "')"); }) == "54000");
   CHECK(state_of([&] { (void)db->execute(kAsParam, {bytes("a few words")}); }) == "ran");
+  // ts_headline's options, which it keeps while it reads them.
+  std::string options;
+  for (int n = 0; n < 5'000; ++n) options += "MaxWords=9,";
+  constexpr auto kHeadline = "SELECT ts_headline('simple', 'a b', 'a'::tsquery, $1)";
+  CHECK(state_of([&] { (void)db->execute(kHeadline, {bytes(options + "MinWords=3")}); }) == "54000");
+  CHECK(state_of([&] { (void)db->execute(kHeadline, {bytes("MaxWords=9,MinWords=3")}); }) == "ran");
 }
 
 TEST_CASE("embedded API: what a text search is refused in, until its stage lands", "[sql][api][tsearch]") {
@@ -615,7 +799,8 @@ TEST_CASE("embedded API: what a text search is refused in, until its stage lands
                       "ts_rewrite(to_tsquery(q), 'a', 'b')", "ts_delete(to_tsvector(doc), 'a')", "ts_filter(to_tsvector(doc), '{a}')",
                       "ts_lexize('english_stem', doc)", "tsvector_to_array(to_tsvector(doc))", "array_to_tsvector('{a}')",
                       "ts_headline('english', '{}'::jsonb, 'a')", "json_to_tsvector('english', '{}', '\"all\"')",
-                      "to_tsvector(3734, doc)", "to_tsvector('13000'::regconfig, doc)", "array_agg(to_tsvector(doc))"}) {
+                      "to_tsvector(3734, doc)", "to_tsvector('13000'::regconfig, doc)", "to_tsvector('-', doc)",
+                      "to_tsvector(id::regconfig, doc)", "array_agg(to_tsvector(doc))"}) {
     INFO(absent);
     CHECK(state("SELECT " + std::string{absent} + " FROM d") == "0A000");
   }

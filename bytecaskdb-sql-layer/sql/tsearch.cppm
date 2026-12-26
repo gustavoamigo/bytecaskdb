@@ -117,10 +117,12 @@ struct Limits {
 // bounds the calls it makes, and the notices they raise. Each notice is
 // kept once, however many rows raise it, until those kept hold kNoticeBytes:
 // some quote a row's text, so that every row's is another. Scopes nest; a call with no scope
-// is unbounded and its notices are dropped.
+// is unbounded and its notices are dropped. `config` is
+// default_text_search_config, where it is known as constants are folded: the
+// statement then runs once, as it is.
 class Scope {
 public:
-  explicit Scope(Limits limits) noexcept;
+  explicit Scope(Limits limits, std::optional<Config> config = std::nullopt) noexcept;
   ~Scope();
   Scope(const Scope&) = delete;
   Scope& operator=(const Scope&) = delete;
@@ -130,8 +132,9 @@ public:
     return std::exchange(notices_, {});
   }
 
-  // The bounds of the innermost scope, or none.
+  // The bounds of the innermost scope, or none, and its configuration.
   [[nodiscard]] static auto limits() noexcept -> Limits;
+  [[nodiscard]] static auto config() noexcept -> std::optional<Config>;
   // Adds to the innermost scope, if there is one.
   static void add(Notice notice);
 
@@ -139,6 +142,7 @@ private:
   static constexpr std::size_t kNoticeBytes = std::size_t{64} << 10;
 
   Limits limits_;
+  std::optional<Config> config_;
   std::vector<Notice> notices_;
   std::size_t notice_bytes_{0};
   Scope* outer_;
@@ -304,10 +308,12 @@ auto as_string(const pg_ts_result& r) -> std::string { return {r.data, r.size}; 
 
 }  // namespace
 
-Scope::Scope(Limits limits) noexcept : limits_{limits}, outer_{std::exchange(innermost, this)} {}
+Scope::Scope(Limits limits, std::optional<Config> config) noexcept
+    : limits_{limits}, config_{config}, outer_{std::exchange(innermost, this)} {}
 Scope::~Scope() { innermost = outer_; }
 
 auto Scope::limits() noexcept -> Limits { return innermost == nullptr ? Limits{} : innermost->limits_; }
+auto Scope::config() noexcept -> std::optional<Config> { return innermost == nullptr ? std::nullopt : innermost->config_; }
 
 void Scope::add(Notice notice) {
   if (innermost == nullptr) return;

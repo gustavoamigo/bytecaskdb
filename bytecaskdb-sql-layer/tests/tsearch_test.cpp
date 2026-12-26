@@ -446,6 +446,33 @@ TEST_CASE("tsearch: bytes that are no value are told from one that is", "[sql][t
   CHECK(refused > 500);
 }
 
+TEST_CASE("tsearch: a query too large for its operands' offsets is an error, its stop words dropped or not", "[sql][tsearch]") {
+  // An operand's text starts within the first megabyte of a query's texts,
+  // which hold them as written: the last one's does here. Laid out again
+  // without a stop word they are in the order of the operands, the first
+  // word's last, and that one starts a byte past the megabyte.
+  constexpr std::size_t kMost = std::size_t{1} << 20;
+  std::string words;
+  std::size_t taken = 0;
+  for (int n = 0; taken + 2000 < kMost; ++n) {
+    const auto word = "w" + std::to_string(100'000 + n) + std::string(1993, 'x');
+    words += " & " + word;
+    taken += word.size() + 1;
+  }
+  words += " & " + std::string(kMost - taken - 1, 'y');
+  const auto english = config("english");
+  auto whole = ts::query(QueryFrom::To, english, "foxes" + words, Form::Text);
+  REQUIRE(whole.has_value());
+  CHECK(whole->starts_with("'fox' & 'w100000x"));
+  CHECK(whole->ends_with("yy'"));
+  for (auto form : {Form::Value, Form::Text}) {
+    auto cleaned = ts::query(QueryFrom::To, english, "foxes & the" + words, form);
+    REQUIRE_FALSE(cleaned.has_value());
+    CHECK(cleaned.error().state.view() == "54000");
+    CHECK(cleaned.error().message == "tsquery is too large");
+  }
+}
+
 TEST_CASE("tsearch: a query nested past its thread's stack is an error, whatever the stack's size", "[sql][tsearch]") {
   struct Nested {
     std::expected<std::string, ts::Failure> deep{}, shallow{};

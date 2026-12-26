@@ -1,0 +1,235 @@
+# A function in FROM: a value beside each row (docs/frontend_design.md, *A
+# function in FROM*). What the layer refuses there is in the api suite.
+
+- name: "a name in the arguments is of the items before the function, whatever comes after it"
+  features: [pg:function-in-from]
+  setup:
+    - "CREATE TABLE t (id INTEGER PRIMARY KEY, title TEXT, n INTEGER)"
+    - "INSERT INTO t VALUES (1, 'the cats', 3), (2, 'a dog', 1), (3, NULL, 2)"
+    - "CREATE TABLE u (id INTEGER PRIMARY KEY, x TEXT, m INTEGER)"
+    - "INSERT INTO u VALUES (1, 'cat', 8), (2, 'dog', 1), (3, 'the cats', 5)"
+    - "CREATE VIEW titles AS SELECT id, title AS name FROM t"
+  steps:
+    - sql: "SELECT t.id, u.id, k FROM t, abs(n) k, u WHERE u.id = k ORDER BY 1"
+      expected: [[1, 3, 3], [2, 1, 1], [3, 2, 2]]
+      ordered: true
+    - sql: "SELECT k FROM t, abs(id) k, u WHERE u.id = t.id ORDER BY 1"
+      expected: [[1], [2], [3]]
+      ordered: true
+    - sql: "SELECT id FROM t, abs(id) k, u WHERE u.id = k"
+      error: "42702"
+    - sql: "SELECT a.id, k FROM t a, length(a.title) k ORDER BY 1"
+      expected: [[1, 8], [2, 5], [3, null]]
+      ordered: true
+    - sql: "SELECT a.id, b.id, k FROM t a, t b, length(b.title) k WHERE a.id = 1 ORDER BY 1, 2"
+      expected: [[1, 1, 8], [1, 2, 5], [1, 3, null]]
+      ordered: true
+    - sql: "SELECT id, k FROM t, length(x) k, u"
+      error: "42703"
+    - sql: "SELECT t.id, k FROM t, length(u.x) k, u"
+      error: "42P01"
+    - sql: "SELECT id, name, k FROM titles, length(name) k ORDER BY id"
+      expected: [[1, the cats, 8], [2, a dog, 5], [3, null, null]]
+      ordered: true
+  teardown:
+    - "DROP VIEW titles"
+    - "DROP TABLE u"
+    - "DROP TABLE t"
+
+- name: "a function's ON, and one that reads the function, see the items they saw"
+  features: [pg:function-in-from]
+  setup:
+    - "CREATE TABLE t (id INTEGER PRIMARY KEY, title TEXT, n INTEGER)"
+    - "INSERT INTO t VALUES (1, 'the cats', 3), (2, 'a dog', 1), (3, NULL, 2)"
+    - "CREATE TABLE u (id INTEGER PRIMARY KEY, x TEXT, m INTEGER)"
+    - "INSERT INTO u VALUES (1, 'cat', 8), (2, 'dog', 1), (3, 'the cats', 5)"
+    - "CREATE VIEW titles AS SELECT id, title AS name FROM t"
+  steps:
+    - sql: "SELECT t.id, k FROM t JOIN length(title) k ON id = 1, u WHERE u.id = 1"
+      expected: [[1, 8]]
+    - sql: "SELECT t.id, u.id, k FROM t JOIN u ON t.id = u.id JOIN length(t.title) k ON x = 'cat' ORDER BY 1"
+      expected: [[1, 1, 8]]
+      ordered: true
+    - sql: "SELECT t.id FROM t JOIN length(title) k ON k > 5, u WHERE u.id = 1"
+      expected: [[1]]
+    - sql: "SELECT t.id, a, u.id FROM t, lower(t.title) a JOIN u ON u.x = a"
+      expected: [[1, the cats, 3]]
+    - sql: "SELECT t.id, u.id FROM t, to_tsvector('english', t.title) v JOIN u ON v @@ plainto_tsquery('english', u.x) ORDER BY 1, 2"
+      expected: [[1, 1], [1, 3], [2, 2]]
+      ordered: true
+    - sql: "SELECT t.id, u.id FROM t, length(title) k JOIN u ON u.m = k AND t.id = 1"
+      error: "42P01"
+    - sql: "SELECT t.id, a FROM length('abc') a JOIN t ON n = a AND x = 'cat' JOIN u ON u.id = 1"
+      error: "42703"
+    - sql: "SELECT t.id, a FROM length('abc') a JOIN t ON n = a AND u.x = 'cat' JOIN u ON u.id = 1"
+      error: "42P01"
+    - sql: "SELECT t.id, u.id FROM length('abc') a JOIN t ON n = a AND id = 1 JOIN u ON u.id = 1"
+      expected: [[1, 1]]
+    - sql: "SELECT t.id, k FROM u LEFT JOIN t USING (id), abs(id) k WHERE t.id = k ORDER BY 1"
+      expected: [[1, 1], [2, 2], [3, 3]]
+      ordered: true
+  teardown:
+    - "DROP VIEW titles"
+    - "DROP TABLE u"
+    - "DROP TABLE t"
+
+- name: "joins beside a function"
+  features: [pg:function-in-from]
+  setup:
+    - "CREATE TABLE t (id INTEGER PRIMARY KEY, title TEXT, n INTEGER)"
+    - "INSERT INTO t VALUES (1, 'the cats', 3), (2, 'a dog', 1), (3, NULL, 2)"
+    - "CREATE TABLE u (id INTEGER PRIMARY KEY, x TEXT, m INTEGER)"
+    - "INSERT INTO u VALUES (1, 'cat', 8), (2, 'dog', 1), (3, 'the cats', 5)"
+    - "CREATE VIEW titles AS SELECT id, title AS name FROM t"
+  steps:
+    - sql: "SELECT t.id, u.id, k FROM length('abc') k, t LEFT JOIN u ON u.id = t.id + 1 ORDER BY 1"
+      expected: [[1, 2, 3], [2, 3, 3], [3, null, 3]]
+      ordered: true
+    - sql: "SELECT t.id, u.id, k FROM length('abc') k, t RIGHT JOIN u ON u.id = t.id + 1 ORDER BY 2"
+      expected: [[null, 1, 3], [1, 2, 3], [2, 3, 3]]
+      ordered: true
+    - sql: "SELECT t.id, k, u.id, w.id FROM t, length('abc') k, u LEFT JOIN u w ON w.id = u.id + 1 WHERE t.id = u.id ORDER BY 1"
+      expected: [[1, 3, 1, 2], [2, 3, 2, 3], [3, 3, 3, null]]
+      ordered: true
+    - sql: "SELECT t.id, u.id, w.id FROM length('abc') k, t, u LEFT JOIN u w ON w.id = u.id + 1 AND k > 1 ORDER BY 1, 2"
+      error: "42703"
+    - sql: "SELECT t.id, u.id, w.id, k FROM length('abc') k, t, u LEFT JOIN u w ON w.id = u.id + 1 AND w.m > 1 WHERE t.id = u.id ORDER BY 1, 2"
+      expected: [[1, 1, null, 3], [2, 2, 3, 3], [3, 3, null, 3]]
+      ordered: true
+    - sql: "SELECT u.id, w.id FROM length('abc') k, length('ab') j, u JOIN u w ON w.id = u.id + 1 WHERE k > j ORDER BY 1"
+      expected: [[1, 2], [2, 3]]
+      ordered: true
+    - sql: "SELECT t.id, u.id, k FROM t CROSS JOIN length(title) k JOIN u USING (id) ORDER BY 1"
+      expected: [[1, 1, 8], [2, 2, 5], [3, 3, null]]
+      ordered: true
+    - sql: "SELECT id, k FROM t CROSS JOIN length('ab') k NATURAL JOIN u WHERE id = k"
+      expected: [[2, 2]]
+    - sql: "SELECT id, k, u.x FROM t CROSS JOIN length(title) k NATURAL LEFT JOIN u ORDER BY id"
+      expected: [[1, 8, cat], [2, 5, dog], [3, null, the cats]]
+      ordered: true
+  teardown:
+    - "DROP VIEW titles"
+    - "DROP TABLE u"
+    - "DROP TABLE t"
+
+- name: "a subquery beside a function, and one that reads it"
+  features: [pg:function-in-from]
+  setup:
+    - "CREATE TABLE t (id INTEGER PRIMARY KEY, title TEXT, n INTEGER)"
+    - "INSERT INTO t VALUES (1, 'the cats', 3), (2, 'a dog', 1), (3, NULL, 2)"
+    - "CREATE TABLE u (id INTEGER PRIMARY KEY, x TEXT, m INTEGER)"
+    - "INSERT INTO u VALUES (1, 'cat', 8), (2, 'dog', 1), (3, 'the cats', 5)"
+    - "CREATE VIEW titles AS SELECT id, title AS name FROM t"
+  steps:
+    - sql: "SELECT t.id FROM t, length(title) m WHERE EXISTS (SELECT 1 FROM u WHERE m = 8) AND m > 0 ORDER BY 1"
+      expected: [[1], [2]]
+      ordered: true
+    - sql: "SELECT t.id, m FROM t, length('abcde') m WHERE EXISTS (SELECT 1 FROM u WHERE m = 8 AND u.id = t.id) ORDER BY 1"
+      expected: [[1, 5]]
+      ordered: true
+    - sql: "SELECT id, (SELECT z FROM abs(k) z) FROM t, length('abc') k ORDER BY id"
+      expected: [[1, 3], [2, 3], [3, 3]]
+      ordered: true
+    - sql: "SELECT id FROM t, length('abc') k WHERE id IN (SELECT z - 1 FROM abs(k) z)"
+      expected: [[2]]
+    - sql: "SELECT id FROM t, length('ab') k WHERE id IN (SELECT id FROM u WHERE id = k UNION ALL SELECT id FROM u WHERE id = k + 1) ORDER BY id"
+      expected: [[2], [3]]
+      ordered: true
+    - sql: "SELECT id FROM t WHERE id IN (SELECT k FROM length('ab') k)"
+      expected: [[2]]
+    - sql: "SELECT id, k FROM t, length('ab') k WHERE id IN (SELECT u.id AS k FROM u GROUP BY u.id HAVING u.id > 1) ORDER BY id"
+      expected: [[2, 2], [3, 2]]
+      ordered: true
+    - sql: "SELECT (SELECT a), id FROM t, lower('X') a ORDER BY id"
+      expected: [[x, 1], [x, 2], [x, 3]]
+      ordered: true
+    - sql: "SELECT id, k FROM t, length('ab') k UNION ALL SELECT id, k FROM u, length(x) k ORDER BY 1, 2"
+      expected: [[1, 2], [1, 3], [2, 2], [2, 3], [3, 2], [3, 8]]
+      ordered: true
+  teardown:
+    - "DROP VIEW titles"
+    - "DROP TABLE u"
+    - "DROP TABLE t"
+
+- name: "a function in the FROM of a subquery of an UPDATE, a DELETE, an INSERT and their RETURNING"
+  features: [pg:function-in-from]
+  setup:
+    - "CREATE TABLE t (id INTEGER PRIMARY KEY, title TEXT, n INTEGER)"
+    - "INSERT INTO t VALUES (1, 'the cats', 3), (2, 'a dog', 1), (3, NULL, 2)"
+    - "CREATE TABLE u (id INTEGER PRIMARY KEY, x TEXT, m INTEGER)"
+    - "INSERT INTO u VALUES (1, 'cat', 8), (2, 'dog', 1), (3, 'the cats', 5)"
+    - "CREATE VIEW titles AS SELECT id, title AS name FROM t"
+  steps:
+    - sql: "UPDATE u SET m = 0 WHERE EXISTS (SELECT 1 FROM t, length(title) k WHERE t.id = u.id AND k > 6) RETURNING id"
+      expected: [[1]]
+    - sql: "UPDATE t SET n = 1 WHERE id = 1 RETURNING (SELECT k FROM length('abc') k)"
+      expected: [[3]]
+    - sql: "UPDATE t SET n = 5 WHERE id = 2 RETURNING id, (SELECT z FROM abs(-4) z) AS four, n"
+      expected: [[2, 4, 5]]
+    - sql: "DELETE FROM t WHERE id = 3 RETURNING (SELECT k FROM length('abc') k), id"
+      expected: [[3, 3]]
+    - sql: "INSERT INTO t VALUES (4, 'x', 4) RETURNING (SELECT k FROM upper('abc') k)"
+      expected: [[ABC]]
+    - sql: "SELECT id, n FROM t ORDER BY id"
+      expected: [[1, 1], [2, 5], [4, 4]]
+      ordered: true
+  teardown:
+    - "DROP VIEW titles"
+    - "DROP TABLE u"
+    - "DROP TABLE t"
+
+- name: "what a function in FROM may not be or name"
+  features: [pg:function-in-from]
+  setup:
+    - "CREATE TABLE t (id INTEGER PRIMARY KEY, title TEXT, n INTEGER)"
+    - "INSERT INTO t VALUES (1, 'the cats', 3), (2, 'a dog', 1), (3, NULL, 2)"
+    - "CREATE TABLE u (id INTEGER PRIMARY KEY, x TEXT, m INTEGER)"
+    - "INSERT INTO u VALUES (1, 'cat', 8), (2, 'dog', 1), (3, 'the cats', 5)"
+    - "CREATE VIEW titles AS SELECT id, title AS name FROM t"
+  steps:
+    - sql: "SELECT id, k FROM t, abs(count(n)) k"
+      error: "42803"
+    - sql: "SELECT id, k FROM t, abs(sum(n)) k"
+      error: "42803"
+    - sql: "SELECT public.k.k FROM length('abc') k"
+      error: "42P01"
+    - sql: "SELECT id, public.k.k FROM t, length(title) k"
+      error: "42P01"
+    - sql: "SELECT id, k FROM t, length(title) k, length('a') k"
+      error: "42712"
+    - sql: "SELECT k.z FROM length('abc') k"
+      error: "42703"
+  teardown:
+    - "DROP VIEW titles"
+    - "DROP TABLE u"
+    - "DROP TABLE t"
+
+- name: "a function in FROM grouped, ordered and named like a column"
+  features: [pg:function-in-from]
+  setup:
+    - "CREATE TABLE t (id INTEGER PRIMARY KEY, title TEXT, n INTEGER)"
+    - "INSERT INTO t VALUES (1, 'the cats', 3), (2, 'a dog', 1), (3, NULL, 2)"
+    - "CREATE TABLE u (id INTEGER PRIMARY KEY, x TEXT, m INTEGER)"
+    - "INSERT INTO u VALUES (1, 'cat', 8), (2, 'dog', 1), (3, 'the cats', 5)"
+    - "CREATE VIEW titles AS SELECT id, title AS name FROM t"
+  steps:
+    - sql: "SELECT k, count(*) FROM u, length(x) k GROUP BY k ORDER BY k"
+      expected: [[3, 2], [8, 1]]
+      ordered: true
+    - sql: "SELECT DISTINCT k FROM u, length(x) k ORDER BY k DESC"
+      expected: [[8], [3]]
+      ordered: true
+    - sql: "SELECT t.*, k FROM t, length(title) k ORDER BY k DESC NULLS LAST, id"
+      expected: [[1, the cats, 3, 8], [2, a dog, 1, 5], [3, null, 2, null]]
+      ordered: true
+    - sql: "SELECT t.*, title AS n, abs(n) FROM t, length(title) n ORDER BY n"
+      error: "42702"
+    - sql: "SELECT id, n FROM length('abcd') n, u ORDER BY n, id"
+      expected: [[1, 4], [2, 4], [3, 4]]
+      ordered: true
+    - sql: "SELECT max(k), min(k) FROM u, length(x) k"
+      expected: [[8, 3]]
+  teardown:
+    - "DROP VIEW titles"
+    - "DROP TABLE u"
+    - "DROP TABLE t"

@@ -767,6 +767,48 @@ def test_stored_text_search_values_on_the_wire(server):
     assert states(q(c, "UPDATE ts SET g = 'x'")) == ["428C9"]
 
 
+def test_a_configuration_and_weights_as_parameters_on_the_wire(server):
+    """docs/text_search_design.md: a regconfig and a real[] of a client that
+    declares a string are the text it sends, in either format. A bad one is
+    refused as it is bound, before a row is asked for; a configuration in
+    binary is its OID, which the layer does not have."""
+    c = connect(server)
+    q(c, "CREATE TABLE cfg (k INTEGER PRIMARY KEY, w TEXT)")
+    q(c, "INSERT INTO cfg VALUES (1, 'the cats')")
+    vector = "SELECT to_tsvector($1::regconfig, w) FROM cfg"
+    rank = "SELECT ts_rank($1::real[], to_tsvector('english', w), 'cat'::tsquery) FROM cfg"
+    for oid in (25, 1043):
+        for code in (0, 1):
+            c.send(parse(vector, types=[oid]), bind(["simple"], formats=[code]), execute(), SYNC)
+            assert data(c.until_ready()) == [["'cats':2 'the':1"]], (oid, code)
+            c.send(parse(rank, types=[oid]), bind(["{0.1, 0.2, 0.4, 1}"], formats=[code]), execute(), SYNC)
+            assert data(c.until_ready()) == [["0.06079271"]], (oid, code)
+    for sql, value, state in (("SELECT to_tsvector($1, w) FROM cfg WHERE k > 9", "klingon", "42704"),
+                              ("SELECT ts_rank($1, 'a:1'::tsvector, 'a'::tsquery)", "{1,2", "22P02"),
+                              ("SELECT ts_rank($1, 'a:1'::tsvector, 'a'::tsquery)", "{1,x}", "22P02")):
+        c.send(parse(sql), bind([value]), SYNC)
+        messages = c.until_ready()
+        assert (kinds(messages), states(messages)) == (b"1EZ", [state]), sql
+    c.send(parse(vector), bind([struct.pack("!i", 3748)], formats=[1]), execute(), SYNC)
+    assert states(c.until_ready()) == ["0A000"]
+    # charrecv reads one byte.
+    for weight, state in ((b"A", []), (b"AB", ["22P03"]), (b"", ["08P01"])):
+        c.send(parse("SELECT setweight('a:1'::tsvector, $1)"), bind([weight], formats=[1]), execute(), SYNC)
+        assert states(c.until_ready()) == state, weight
+
+
+def test_a_text_search_among_calls_arguments_reads_the_session_s_configuration(server):
+    """docs/procedures_design.md, *Wire protocol for CALL*."""
+    c = connect(server)
+    q(c, "CREATE TABLE called (k INTEGER PRIMARY KEY, a TEXT)")
+    q(c, "CREATE PROCEDURE keep(i INTEGER, w TEXT) LANGUAGE plpgsql AS $$ BEGIN INSERT INTO called VALUES (i, w); END $$")
+    q(c, "CALL keep(1, to_tsvector('the cats')::text)")
+    q(c, "SET default_text_search_config = 'simple'")
+    q(c, "CALL keep(2, to_tsvector('the cats')::text)")
+    q(c, "CALL keep(3, to_tsvector('english', 'the cats')::text)")
+    assert data(q(c, "SELECT a FROM called ORDER BY k")) == [["'cat':2"], ["'cats':2 'the':1"], ["'cat':2"]]
+
+
 def real_array(*items) -> bytes:
     """array_send's form of a float4[]; None is a NULL."""
     out = struct.pack("!iiiii", 1, int(None in items), 700, len(items), 1)
@@ -787,10 +829,13 @@ SEARCH_PARAMETERS = [
     ("SELECT ts_rank($1::float4[], to_tsvector('english', $2), to_tsquery('english', $3))", [real_array(0.5, 0.2), "fat cats", "cat"]),
     ("SELECT ts_rank($1::float4[], to_tsvector('english', $2), to_tsquery('english', $3))", [real_array(0.5, 0.2, None, 1), "fat cats", "cat"]),
     ("SELECT ts_rank($1::float4[], to_tsvector('english', $2), to_tsquery('english', $3))", ["{1,x}", "fat cats", "cat"]),
+    ("SELECT ts_rank($1::float4[], to_tsvector('english', $2), to_tsquery('english', $3))",
+     [struct.pack("!iiiii", 1, 0, 700, 1, 1) + struct.pack("!if", 5, 0.1) + b"x", "fat cats", "cat"]),
     ("SELECT ts_rank($1, $2, $3)", ["'a':1A", "'a'", struct.pack("!i", 2)]),
     ("SELECT setweight($1, $2)", ["'a':1A 'b':2", "D"]),
     ("SELECT setweight($1, $2)", ["'a':1A 'b':2", b"C"]),
     ("SELECT setweight($1, $2)", ["'a':1A 'b':2", "x"]),
+    ("SELECT setweight($1, $2)", ["'a':1A 'b':2", b"CD"]),
     ("SELECT setweight($1, $2, $3)", ["'a':1A 'b':2", "C", "{a}"]),
     ("SELECT ts_headline($1, $2, $3)", ["english", "a cat", "cat"]),
     ("SELECT ts_headline($1, $2, $3::tsquery, $4)", ["english", "a cat", "cat", "StartSel=<<"]),
