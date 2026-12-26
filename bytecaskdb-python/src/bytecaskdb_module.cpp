@@ -84,10 +84,9 @@ struct PyDB {
 // PySnapshot — wraps move-only Snapshot with use-after-consume guard.
 //
 // The C++ Snapshot is move-only: WritePlan(Snapshot) consumes it.  Without
-// this wrapper, the Python object would silently become a dangling shell
-// after construction of a WritePlan, causing a segfault on the next call.
-// With the wrapper, every method calls check() and raises RuntimeError
-// instead of touching moved-from memory.
+// this wrapper, the Python object would silently become an empty shell
+// after construction of a WritePlan.  With the wrapper, every method calls
+// check() and raises a RuntimeError that says so.
 // ---------------------------------------------------------------------------
 
 struct PySnapshot {

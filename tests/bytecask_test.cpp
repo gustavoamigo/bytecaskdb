@@ -8488,32 +8488,44 @@ auto plan_on(PlanBase base, bytecask::Snapshot snap) -> bytecask::WritePlan {
   return bytecask::WritePlan{snap.sequence(), snap.marker()};
 }
 
+// A DeleteLog that remembers the last sequence it was handed, so a test can
+// record each group as one that follows on from the last.
+struct TrackedLog : bytecask::DeleteLog {
+  using DeleteLog::DeleteLog;
+  void group(bytecask::StagedRemovals &staged, std::uint64_t first,
+             std::uint64_t last) {
+    record(staged, first, last);
+    through = last;
+  }
+  std::uint64_t through{0};
+};
+
 // A del of key the head made at seq, in a group that follows the last one
 // the log recorded.
-void removed(bytecask::DeleteLog &log, const std::string &key,
+void removed(TrackedLog &log, const std::string &key,
              std::uint64_t seq) {
   bytecask::StagedRemovals staged;
   staged.add_key(to_bytes(key), seq);
-  log.record(staged, log.recorded_through() + 1, seq);
+  log.group(staged, log.through + 1, seq);
 }
 
 // A del_range of [from, to) the head made at seq, the same way.
-void range_removed(bytecask::DeleteLog &log, const std::string &from,
+void range_removed(TrackedLog &log, const std::string &from,
                    const std::string &to, std::uint64_t seq) {
   bytecask::StagedRemovals staged;
   staged.add_range(to_bytes(from), to_bytes(to), seq);
-  log.record(staged, log.recorded_through() + 1, seq);
+  log.group(staged, log.through + 1, seq);
 }
 
 // Checks plan against t with a log that recorded every sequence below t's:
 // what a DB's log holds when every write before t went through a group that
 // deleted nothing more than the test logged.
 auto validate(const bytecask::TransientEngineState &t,
-              const bytecask::WritePlan &plan, bytecask::DeleteLog &deletes)
+              const bytecask::WritePlan &plan, TrackedLog &deletes)
     -> bytecask::TransientEngineState::Verdict {
-  if (deletes.recorded_through() + 1 < t.next_seq()) {
+  if (deletes.through + 1 < t.next_seq()) {
     bytecask::StagedRemovals none;
-    deletes.record(none, deletes.recorded_through() + 1, t.next_seq() - 1);
+    deletes.group(none, deletes.through + 1, t.next_seq() - 1);
   }
   return t.validate_preconditions(plan, deletes);
 }
@@ -8527,7 +8539,7 @@ TEST_CASE("validate_preconditions: MustExist passes when key present",
   StateRecords recs;
   auto state = recs.state({{"k", {10, 1, 5}}});
   auto t = state->transient();
-  bytecask::DeleteLog deletes{std::size_t{1} << 20};
+  TrackedLog deletes{std::size_t{1} << 20};
   bytecask::WritePlan plan;
   plan.ensure_present(to_bytes("k"));
   plan.put(to_bytes("k"), to_bytes("v1"));
@@ -8539,7 +8551,7 @@ TEST_CASE("validate_preconditions: MustExist fails when key absent",
   StateRecords recs;
   auto state = recs.state({});
   auto t = state->transient();
-  bytecask::DeleteLog deletes{std::size_t{1} << 20};
+  TrackedLog deletes{std::size_t{1} << 20};
   bytecask::WritePlan plan;
   plan.ensure_present(to_bytes("k"));
   plan.put(to_bytes("k"), to_bytes("v1"));
@@ -8551,7 +8563,7 @@ TEST_CASE("validate_preconditions: MustBeAbsent passes when key absent",
   StateRecords recs;
   auto state = recs.state({});
   auto t = state->transient();
-  bytecask::DeleteLog deletes{std::size_t{1} << 20};
+  TrackedLog deletes{std::size_t{1} << 20};
   bytecask::WritePlan plan;
   plan.ensure_absent(to_bytes("k"));
   plan.put(to_bytes("k"), to_bytes("v1"));
@@ -8563,7 +8575,7 @@ TEST_CASE("validate_preconditions: MustBeAbsent fails when key present",
   StateRecords recs;
   auto state = recs.state({{"k", {10, 1, 5}}});
   auto t = state->transient();
-  bytecask::DeleteLog deletes{std::size_t{1} << 20};
+  TrackedLog deletes{std::size_t{1} << 20};
   bytecask::WritePlan plan;
   plan.ensure_absent(to_bytes("k"));
   plan.put(to_bytes("k"), to_bytes("v1"));
@@ -8575,7 +8587,7 @@ TEST_CASE("validate_preconditions: None precondition always passes",
   StateRecords recs;
   auto state = recs.state({{"k", {10, 1, 5}}});
   auto t = state->transient();
-  bytecask::DeleteLog deletes{std::size_t{1} << 20};
+  TrackedLog deletes{std::size_t{1} << 20};
   bytecask::WritePlan plan;
   plan.put(to_bytes("k"), to_bytes("v1"));
   CHECK(validate(t, plan, deletes) == Verdict::Holds);
@@ -8589,7 +8601,7 @@ TEST_CASE("validate_preconditions: MustBeUnchanged passes when key unchanged",
   auto snap = recs.snapshot({{"k", {10, 1, 5}}});
   auto state = recs.state({{"k", {10, 1, 5}}});
   auto t = state->transient();
-  bytecask::DeleteLog deletes{std::size_t{1} << 20};
+  TrackedLog deletes{std::size_t{1} << 20};
   const auto base = GENERATE(PlanBase::Snapshot, PlanBase::Sequence);
   auto plan = plan_on(base, std::move(snap));
   plan.ensure_unchanged(to_bytes("k"));
@@ -8603,7 +8615,7 @@ TEST_CASE("validate_preconditions: MustBeUnchanged fails when key modified",
   auto snap = recs.snapshot({{"k", {10, 1, 5}}});
   auto state = recs.state({{"k", {20, 1, 5}}});
   auto t = state->transient();
-  bytecask::DeleteLog deletes{std::size_t{1} << 20};
+  TrackedLog deletes{std::size_t{1} << 20};
   const auto base = GENERATE(PlanBase::Snapshot, PlanBase::Sequence);
   auto plan = plan_on(base, std::move(snap));
   plan.ensure_unchanged(to_bytes("k"));
@@ -8617,7 +8629,7 @@ TEST_CASE("validate_preconditions: MustBeUnchanged fails when key deleted",
   auto snap = recs.snapshot({{"k", {10, 1, 5}}});
   auto state = recs.state({});
   auto t = state->transient();
-  bytecask::DeleteLog deletes{std::size_t{1} << 20};
+  TrackedLog deletes{std::size_t{1} << 20};
   removed(deletes, "k", 20);
   const auto base = GENERATE(PlanBase::Snapshot, PlanBase::Sequence);
   auto plan = plan_on(base, std::move(snap));
@@ -8632,7 +8644,7 @@ TEST_CASE("validate_preconditions: MustBeUnchanged passes when key absent in bot
   auto snap = recs.snapshot({});
   auto state = recs.state({});
   auto t = state->transient();
-  bytecask::DeleteLog deletes{std::size_t{1} << 20};
+  TrackedLog deletes{std::size_t{1} << 20};
   const auto base = GENERATE(PlanBase::Snapshot, PlanBase::Sequence);
   auto plan = plan_on(base, std::move(snap));
   plan.ensure_unchanged(to_bytes("k"));
@@ -8646,7 +8658,7 @@ TEST_CASE("validate_preconditions: MustBeUnchanged fails when key appeared",
   auto snap = recs.snapshot({});
   auto state = recs.state({{"k", {20, 1, 5}}});
   auto t = state->transient();
-  bytecask::DeleteLog deletes{std::size_t{1} << 20};
+  TrackedLog deletes{std::size_t{1} << 20};
   const auto base = GENERATE(PlanBase::Snapshot, PlanBase::Sequence);
   auto plan = plan_on(base, std::move(snap));
   plan.ensure_unchanged(to_bytes("k"));
@@ -8662,7 +8674,7 @@ TEST_CASE("validate_preconditions: range guard passes when range unchanged",
   auto snap = recs.snapshot({{"a", {5, 1, 3}}, {"b", {10, 1, 5}}, {"d", {15, 1, 4}}});
   auto state = recs.state({{"a", {5, 1, 3}}, {"b", {10, 1, 5}}, {"d", {15, 1, 4}}});
   auto t = state->transient();
-  bytecask::DeleteLog deletes{std::size_t{1} << 20};
+  TrackedLog deletes{std::size_t{1} << 20};
   const auto base = GENERATE(PlanBase::Snapshot, PlanBase::Sequence);
   auto plan = plan_on(base, std::move(snap));
   plan.ensure_range_unchanged(to_bytes("b"), to_bytes("d"));
@@ -8676,7 +8688,7 @@ TEST_CASE("validate_preconditions: range guard fails when key modified in range"
   auto snap = recs.snapshot({{"b", {10, 1, 5}}});
   auto state = recs.state({{"b", {20, 1, 5}}});
   auto t = state->transient();
-  bytecask::DeleteLog deletes{std::size_t{1} << 20};
+  TrackedLog deletes{std::size_t{1} << 20};
   const auto base = GENERATE(PlanBase::Snapshot, PlanBase::Sequence);
   auto plan = plan_on(base, std::move(snap));
   plan.ensure_range_unchanged(to_bytes("b"), to_bytes("d"));
@@ -8690,7 +8702,7 @@ TEST_CASE("validate_preconditions: range guard fails when key inserted in range"
   auto snap = recs.snapshot({});
   auto state = recs.state({{"c", {20, 1, 5}}});
   auto t = state->transient();
-  bytecask::DeleteLog deletes{std::size_t{1} << 20};
+  TrackedLog deletes{std::size_t{1} << 20};
   const auto base = GENERATE(PlanBase::Snapshot, PlanBase::Sequence);
   auto plan = plan_on(base, std::move(snap));
   plan.ensure_range_unchanged(to_bytes("b"), to_bytes("d"));
@@ -8704,7 +8716,7 @@ TEST_CASE("validate_preconditions: range guard fails when key deleted in range",
   auto snap = recs.snapshot({{"c", {10, 1, 5}}});
   auto state = recs.state({});
   auto t = state->transient();
-  bytecask::DeleteLog deletes{std::size_t{1} << 20};
+  TrackedLog deletes{std::size_t{1} << 20};
   removed(deletes, "c", 20);
   const auto base = GENERATE(PlanBase::Snapshot, PlanBase::Sequence);
   auto plan = plan_on(base, std::move(snap));
@@ -8719,7 +8731,7 @@ TEST_CASE("validate_preconditions: range guard ignores keys outside range",
   auto snap = recs.snapshot({{"a", {5, 1, 3}}, {"b", {10, 1, 5}}});
   auto state = recs.state({{"a", {50, 1, 3}}, {"b", {10, 1, 5}}});
   auto t = state->transient();
-  bytecask::DeleteLog deletes{std::size_t{1} << 20};
+  TrackedLog deletes{std::size_t{1} << 20};
   const auto base = GENERATE(PlanBase::Snapshot, PlanBase::Sequence);
   auto plan = plan_on(base, std::move(snap));
   plan.ensure_range_unchanged(to_bytes("b"), to_bytes("d"));
@@ -8735,7 +8747,7 @@ TEST_CASE("validate_preconditions: W-W passes when write key unchanged",
   auto snap = recs.snapshot({{"k", {10, 1, 5}}});
   auto state = recs.state({{"k", {10, 1, 5}}});
   auto t = state->transient();
-  bytecask::DeleteLog deletes{std::size_t{1} << 20};
+  TrackedLog deletes{std::size_t{1} << 20};
   const auto base = GENERATE(PlanBase::Snapshot, PlanBase::Sequence);
   auto plan = plan_on(base, std::move(snap));
   plan.put(to_bytes("k"), to_bytes("v1"));
@@ -8748,7 +8760,7 @@ TEST_CASE("validate_preconditions: W-W fails when write key modified",
   auto snap = recs.snapshot({{"k", {10, 1, 5}}});
   auto state = recs.state({{"k", {20, 1, 5}}});
   auto t = state->transient();
-  bytecask::DeleteLog deletes{std::size_t{1} << 20};
+  TrackedLog deletes{std::size_t{1} << 20};
   const auto base = GENERATE(PlanBase::Snapshot, PlanBase::Sequence);
   auto plan = plan_on(base, std::move(snap));
   plan.put(to_bytes("k"), to_bytes("v1"));
@@ -8761,7 +8773,7 @@ TEST_CASE("validate_preconditions: W-W fails when write key appeared",
   auto snap = recs.snapshot({});
   auto state = recs.state({{"k", {20, 1, 5}}});
   auto t = state->transient();
-  bytecask::DeleteLog deletes{std::size_t{1} << 20};
+  TrackedLog deletes{std::size_t{1} << 20};
   const auto base = GENERATE(PlanBase::Snapshot, PlanBase::Sequence);
   auto plan = plan_on(base, std::move(snap));
   plan.put(to_bytes("k"), to_bytes("v1"));
@@ -8774,7 +8786,7 @@ TEST_CASE("validate_preconditions: W-W fails when write key deleted",
   auto snap = recs.snapshot({{"k", {10, 1, 5}}});
   auto state = recs.state({});
   auto t = state->transient();
-  bytecask::DeleteLog deletes{std::size_t{1} << 20};
+  TrackedLog deletes{std::size_t{1} << 20};
   removed(deletes, "k", 20);
   const auto base = GENERATE(PlanBase::Snapshot, PlanBase::Sequence);
   auto plan = plan_on(base, std::move(snap));
@@ -8788,7 +8800,7 @@ TEST_CASE("validate_preconditions: W-W passes for new key absent in both",
   auto snap = recs.snapshot({});
   auto state = recs.state({});
   auto t = state->transient();
-  bytecask::DeleteLog deletes{std::size_t{1} << 20};
+  TrackedLog deletes{std::size_t{1} << 20};
   const auto base = GENERATE(PlanBase::Snapshot, PlanBase::Sequence);
   auto plan = plan_on(base, std::move(snap));
   plan.put(to_bytes("new_key"), to_bytes("v1"));
@@ -8803,7 +8815,7 @@ TEST_CASE("validate_preconditions: W-W skips guard-only keys",
   auto snap = recs.snapshot({{"g", {10, 1, 5}}, {"k", {10, 1, 5}}});
   auto state = recs.state({{"g", {20, 1, 3}}, {"k", {10, 1, 5}}});
   auto t = state->transient();
-  bytecask::DeleteLog deletes{std::size_t{1} << 20};
+  TrackedLog deletes{std::size_t{1} << 20};
   const auto base = GENERATE(PlanBase::Snapshot, PlanBase::Sequence);
   auto plan = plan_on(base, std::move(snap));
   plan.ensure_present(to_bytes("g"));
@@ -8819,7 +8831,7 @@ TEST_CASE("validate_preconditions: multiple guards all pass",
   auto snap = recs.snapshot({{"a", {5, 1, 3}}, {"b", {10, 1, 5}}});
   auto state = recs.state({{"a", {5, 1, 3}}, {"b", {10, 1, 5}}});
   auto t = state->transient();
-  bytecask::DeleteLog deletes{std::size_t{1} << 20};
+  TrackedLog deletes{std::size_t{1} << 20};
   const auto base = GENERATE(PlanBase::Snapshot, PlanBase::Sequence);
   auto plan = plan_on(base, std::move(snap));
   plan.ensure_present(to_bytes("a"));
@@ -8834,7 +8846,7 @@ TEST_CASE("validate_preconditions: one failing guard rejects plan",
   auto snap = recs.snapshot({{"a", {5, 1, 3}}, {"b", {10, 1, 5}}});
   auto state = recs.state({{"a", {5, 1, 3}}, {"b", {20, 1, 5}}});
   auto t = state->transient();
-  bytecask::DeleteLog deletes{std::size_t{1} << 20};
+  TrackedLog deletes{std::size_t{1} << 20};
   const auto base = GENERATE(PlanBase::Snapshot, PlanBase::Sequence);
   auto plan = plan_on(base, std::move(snap));
   plan.ensure_present(to_bytes("a"));
@@ -8849,7 +8861,7 @@ TEST_CASE("validate_preconditions: del with snapshot triggers W-W check",
   auto snap = recs.snapshot({{"k", {10, 1, 5}}});
   auto state = recs.state({{"k", {20, 1, 5}}});
   auto t = state->transient();
-  bytecask::DeleteLog deletes{std::size_t{1} << 20};
+  TrackedLog deletes{std::size_t{1} << 20};
   const auto base = GENERATE(PlanBase::Snapshot, PlanBase::Sequence);
   auto plan = plan_on(base, std::move(snap));
   plan.del(to_bytes("k"));
@@ -8861,7 +8873,7 @@ TEST_CASE("validate_preconditions: no snapshot skips W-W checks",
   StateRecords recs;
   auto state = recs.state({{"k", {20, 1, 5}}});
   auto t = state->transient();
-  bytecask::DeleteLog deletes{std::size_t{1} << 20};
+  TrackedLog deletes{std::size_t{1} << 20};
   bytecask::WritePlan plan;
   plan.put(to_bytes("k"), to_bytes("v1"));
   CHECK(validate(t, plan, deletes) == Verdict::Holds);
@@ -8873,7 +8885,7 @@ TEST_CASE("validate_preconditions: a removal at or below the read sequence is no
   auto snap = recs.snapshot({});
   auto state = recs.state({});
   auto t = state->transient();
-  bytecask::DeleteLog deletes{std::size_t{1} << 20};
+  TrackedLog deletes{std::size_t{1} << 20};
   removed(deletes, "k", kSnapSeq);
   const auto base = GENERATE(PlanBase::Snapshot, PlanBase::Sequence);
   auto plan = plan_on(base, std::move(snap));
@@ -8891,7 +8903,7 @@ TEST_CASE("validate_preconditions: a key written and removed again since the bas
   auto snap = recs.snapshot({});
   auto state = recs.state({});
   auto t = state->transient();
-  bytecask::DeleteLog deletes{std::size_t{1} << 20};
+  TrackedLog deletes{std::size_t{1} << 20};
   removed(deletes, "k", 20);
   const auto base = GENERATE(PlanBase::Snapshot, PlanBase::Sequence);
   auto plan = plan_on(base, std::move(snap));
@@ -8908,7 +8920,7 @@ TEST_CASE("validate_preconditions: a range delete since the base over an absent 
   auto snap = recs.snapshot({});
   auto state = recs.state({});
   auto t = state->transient();
-  bytecask::DeleteLog deletes{std::size_t{1} << 20};
+  TrackedLog deletes{std::size_t{1} << 20};
   range_removed(deletes, "a", "m", 20);
   const auto base = GENERATE(PlanBase::Snapshot, PlanBase::Sequence);
   const auto expect = [&](bool inside) {
@@ -8942,10 +8954,10 @@ TEST_CASE("validate_preconditions: a read sequence below the delete log's horizo
   StateRecords recs;
   auto state = recs.state({{"k", {10, 1, 5}}});
   auto t = state->transient();
-  bytecask::DeleteLog deletes{std::size_t{1} << 20};
+  TrackedLog deletes{std::size_t{1} << 20};
   // Sequences up to kSnapSeq + 1 came from a path the log never saw.
   bytecask::StagedRemovals none;
-  deletes.record(none, kSnapSeq + 2, kSnapSeq + 2);
+  deletes.group(none, kSnapSeq + 2, kSnapSeq + 2);
   // Only a check that needs the log is too old for it: an absent key here.
   bytecask::WritePlan plan{kSnapSeq, bytecask::kOriginMarker};
   plan.put(to_bytes("absent"), to_bytes("v1"));
@@ -8970,7 +8982,7 @@ TEST_CASE("validate_preconditions: a read point on another history or past the h
   // its marker at every sequence is the origin.
   auto state = recs.state({{"k", {10, 1, 5}}});  // next_seq 100
   auto t = state->transient();
-  bytecask::DeleteLog deletes{std::size_t{1} << 20};
+  TrackedLog deletes{std::size_t{1} << 20};
   const auto verdict = [&](std::uint64_t read_seq, bytecask::ChangeMarker m) {
     bytecask::WritePlan plan{read_seq, m};
     plan.put(to_bytes("k"), to_bytes("v1"));
@@ -8990,7 +9002,7 @@ TEST_CASE("validate_preconditions: a removal after the state checked is not part
   auto snap = recs.snapshot({});
   auto state = recs.state({});  // next_seq 100
   auto t = state->transient();
-  bytecask::DeleteLog deletes{std::size_t{1} << 20};
+  TrackedLog deletes{std::size_t{1} << 20};
   removed(deletes, "k", 100);
   const auto base = GENERATE(PlanBase::Snapshot, PlanBase::Sequence);
   auto plan = plan_on(base, std::move(snap));

@@ -461,7 +461,9 @@ struct ChangeBatch {
 };
 
 // ---------------------------------------------------------------------------
-// Snapshot — frozen, move-only, read-only view of DB state.
+// Snapshot — frozen, move-only, read-only view of DB state. A moved-from
+// snapshot throws std::logic_error from every method but destruction and
+// assignment.
 // ---------------------------------------------------------------------------
 
 class Snapshot {
@@ -531,7 +533,10 @@ struct FileManifest {
 };
 
 // ---------------------------------------------------------------------------
-// WritePlan — conditional write + guard vocabulary for DB::apply_batch().
+// WritePlan — conditional write + guard vocabulary for DB::apply_batch(). A
+// moved-from plan, such as one passed to apply_batch, throws
+// std::logic_error from every method but read_sequence() (nullopt),
+// destruction and assignment, and so does apply_batch given one.
 // ---------------------------------------------------------------------------
 
 class WritePlan {

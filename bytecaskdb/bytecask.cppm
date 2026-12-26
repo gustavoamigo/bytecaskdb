@@ -188,7 +188,8 @@ export inline constexpr std::uint32_t kDefaultMaxValueBytes =
     4U * 1024 * 1024; // 4 MiB
 export inline constexpr std::uint32_t kDefaultMaxHintBacklog = 4;
 inline constexpr std::size_t kDefaultThreadScratchBytes = std::size_t{1} << 20;
-// About 40,000 deletes of 30-byte keys.
+// About 33,000 point deletes of 30-byte keys: each counts as its key plus
+// 96 bytes (DeleteLog).
 export inline constexpr std::size_t kDefaultMaxDeleteLogBytes = std::size_t{4} << 20;
 
 // Carried by Snapshot and WritePlan so size checks happen at the API boundary.

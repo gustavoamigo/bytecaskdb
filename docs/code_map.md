@@ -56,6 +56,7 @@ command, or it builds the main checkout.
 | Allocation failures, fault sweeps | `tests/alloc_sweep_test.cpp` (`[alloc_sweep]`), `tests/fault_sweep_test.cpp` (`[fault_sweep]`) |
 | Invariants after `resume()` and recovery | `tests/invariants_test.cpp` (`[invariants]`) |
 | Range guards | `tests/range_conflict_test.cpp` |
+| Public C++20 header (`include/bytecask.hpp`): moved-from handles | `tests/bytecask_hpp_test.cpp` (`[hpp]`) |
 | Soak | `tests/soak_test.cpp` |
 | Crash consistency | `tests/crash/crash_consistency.cpp`, model in `tests/crash/crash_model.h` |
 | Chaos rig (fault-injecting filesystem) | `tests/chaos/run_chaos.py` |

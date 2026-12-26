@@ -99,8 +99,10 @@ engine object in a `std::optional` and `check()` before every access:
 
 - Constructing a `WritePlan` from a `Snapshot` moves the snapshot out and resets
   the source; further use throws `"Snapshot consumed by WritePlan"`.
-- `applyBatch` moves the plan into the engine and resets it; further use throws
-  `"WritePlan already applied"`.
+- `applyBatch` moves the plan out, resets it and calls the engine, so the plan
+  stays consumed when the call throws; further use throws
+  `"WritePlan consumed by applyBatch"`. A closed database is refused first and
+  leaves the plan usable.
 
 These are the same runtime guards the Embind layer uses (`JsSnapshot::check`,
 `JsWritePlan::check`); the engine API cannot express them at compile time across

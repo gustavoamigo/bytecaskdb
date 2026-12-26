@@ -35,21 +35,33 @@ auto b(std::string_view s) -> std::span<const std::byte> {
 // No budget limit, on 32-bit targets (the wasm build) too.
 constexpr std::size_t kBig = std::numeric_limits<std::size_t>::max();
 
+// A DeleteLog that remembers the last sequence it was handed, so a test can
+// record each group as one that follows on from the last.
+struct TrackedLog : bytecask::DeleteLog {
+  using DeleteLog::DeleteLog;
+  void group(bytecask::StagedRemovals &staged, std::uint64_t first,
+             std::uint64_t last) {
+    record(staged, first, last);
+    through = last;
+  }
+  std::uint64_t through{0};
+};
+
 // Records `staged` as a group that ends at `last` and starts right after
 // the last sequence recorded: the sequences between were writes that
 // deleted nothing.
-void record_through(bytecask::DeleteLog &log, bytecask::StagedRemovals &staged,
+void record_through(TrackedLog &log, bytecask::StagedRemovals &staged,
                     std::uint64_t last) {
-  log.record(staged, log.recorded_through() + 1, last);
+  log.group(staged, log.through + 1, last);
 }
 
-void del(bytecask::DeleteLog &log, std::string_view key, std::uint64_t seq) {
+void del(TrackedLog &log, std::string_view key, std::uint64_t seq) {
   bytecask::StagedRemovals staged;
   staged.add_key(b(key), seq);
   record_through(log, staged, seq);
 }
 
-void del_range(bytecask::DeleteLog &log, std::string_view from,
+void del_range(TrackedLog &log, std::string_view from,
                std::string_view to, std::uint64_t seq) {
   bytecask::StagedRemovals staged;
   staged.add_range(b(from), b(to), seq);
@@ -57,14 +69,14 @@ void del_range(bytecask::DeleteLog &log, std::string_view from,
 }
 
 // Writes that delete nothing, up to the state the queries check (below 100).
-void fill(bytecask::DeleteLog &log, std::uint64_t last = 99) {
+void fill(TrackedLog &log, std::uint64_t last = 99) {
   bytecask::StagedRemovals none;
   record_through(log, none, last);
 }
 
 // The budget two one-byte dels fill exactly.
 auto log_bytes_for_two() -> std::size_t {
-  bytecask::DeleteLog probe{kBig};
+  TrackedLog probe{kBig};
   del(probe, "x", 1);
   del(probe, "y", 2);
   return probe.bytes();
@@ -74,7 +86,7 @@ auto log_bytes_for_two() -> std::size_t {
 
 TEST_CASE("delete log: a del names its key inside the window only",
           "[delete_log]") {
-  bytecask::DeleteLog log{kBig};
+  TrackedLog log{kBig};
   del(log, "k", 20);
   fill(log);
   CHECK(log.removed(b("k"), 10, 100) == true);
@@ -85,7 +97,7 @@ TEST_CASE("delete log: a del names its key inside the window only",
 
 TEST_CASE("delete log: a key deleted again past the state checked still answers from its earlier delete",
           "[delete_log]") {
-  bytecask::DeleteLog log{kBig};
+  TrackedLog log{kBig};
   del(log, "k", 20);
   del(log, "other", 30);
   del(log, "k", 40);
@@ -98,7 +110,7 @@ TEST_CASE("delete log: a key deleted again past the state checked still answers 
 
 TEST_CASE("delete log: a del_range names every key it covers",
           "[delete_log]") {
-  bytecask::DeleteLog log{kBig};
+  TrackedLog log{kBig};
   del_range(log, "c", "f", 20);
   fill(log);
   CHECK(log.removed(b("c"), 10, 100) == true);
@@ -111,7 +123,7 @@ TEST_CASE("delete log: a del_range names every key it covers",
 
 TEST_CASE("delete log: a range query finds the deletes that overlap it",
           "[delete_log]") {
-  bytecask::DeleteLog log{kBig};
+  TrackedLog log{kBig};
   del(log, "k", 20);
   del_range(log, "c", "f", 30);
   fill(log);
@@ -131,7 +143,7 @@ TEST_CASE("delete log: past its budget the oldest delete goes first, point or ra
   // Small enough that a third delete pushes the first out.
   const std::size_t one = 100;
   SECTION("an older del before a newer del_range") {
-    bytecask::DeleteLog log{2 * one};
+    TrackedLog log{2 * one};
     del(log, "a", 10);
     del_range(log, "b", "c", 20);
     del(log, "d", 30);
@@ -142,7 +154,7 @@ TEST_CASE("delete log: past its budget the oldest delete goes first, point or ra
     CHECK(log.bytes() <= 2 * one);
   }
   SECTION("an older del_range before a newer del") {
-    bytecask::DeleteLog log{2 * one};
+    TrackedLog log{2 * one};
     del_range(log, "b", "c", 10);
     del(log, "a", 20);
     del_range(log, "d", "e", 30);
@@ -150,7 +162,7 @@ TEST_CASE("delete log: past its budget the oldest delete goes first, point or ra
     CHECK(log.bytes() <= 2 * one);
   }
   SECTION("dels only") {
-    bytecask::DeleteLog log{one};
+    TrackedLog log{one};
     del(log, "a", 10);
     del(log, "a", 20);
     del(log, "b", 30);
@@ -160,7 +172,7 @@ TEST_CASE("delete log: past its budget the oldest delete goes first, point or ra
     CHECK(log.removed(b("a"), log.horizon(), 100) == false);
   }
   SECTION("del_ranges only") {
-    bytecask::DeleteLog log{one};
+    TrackedLog log{one};
     del_range(log, "a", "b", 10);
     del_range(log, "c", "d", 20);
     CHECK(log.horizon() >= 10);
@@ -173,11 +185,11 @@ TEST_CASE("delete log: past its budget the oldest delete goes first, point or ra
 // memory the whole group needs allocated.
 TEST_CASE("delete log: a group larger than the budget leaves no more room than the budget needs",
           "[delete_log]") {
-  bytecask::DeleteLog one_by_one{10'000};
+  TrackedLog one_by_one{10'000};
   for (std::uint64_t i = 1; i <= 5000; ++i)
     del(one_by_one, std::format("k{:04}", i), i);
 
-  bytecask::DeleteLog log{10'000};
+  TrackedLog log{10'000};
   bytecask::StagedRemovals staged;
   for (std::uint64_t i = 1; i <= 5000; ++i)
     staged.add_key(b(std::format("k{:04}", i)), i);
@@ -195,8 +207,8 @@ TEST_CASE("delete log: a group larger than the budget leaves no more room than t
 // their sequences: the budget still drops the oldest of both.
 TEST_CASE("delete log: a group of dels and del_ranges larger than the budget keeps its newest",
           "[delete_log]") {
-  bytecask::DeleteLog one_by_one{2'000};
-  bytecask::DeleteLog log{2'000};
+  TrackedLog one_by_one{2'000};
+  TrackedLog log{2'000};
   bytecask::StagedRemovals staged;
   for (std::uint64_t i = 1; i <= 300; ++i) {
     const auto k = std::format("k{:04}", i);
@@ -216,7 +228,7 @@ TEST_CASE("delete log: a group of dels and del_ranges larger than the budget kee
 
 TEST_CASE("delete log: with no budget nothing is kept and every delete raises the horizon",
           "[delete_log]") {
-  bytecask::DeleteLog log{0};
+  TrackedLog log{0};
   del(log, "k", 20);
   CHECK(log.bytes() == 0);
   CHECK(log.horizon() == 20);
@@ -234,27 +246,26 @@ TEST_CASE("delete log: with no budget nothing is kept and every delete raises th
 // answers only for sequences it was handed.
 TEST_CASE("delete log: a group that does not follow the last recorded one forgets everything older",
           "[delete_log]") {
-  bytecask::DeleteLog log{kBig};
+  TrackedLog log{kBig};
   del(log, "k", 20);
   del_range(log, "a", "b", 30);
   // Sequences 31 to 39 came from elsewhere (an ingest, a marker).
   bytecask::StagedRemovals none;
-  log.record(none, 40, 45);
+  log.group(none, 40, 45);
   CHECK(log.bytes() == 0);
   CHECK(log.horizon() == 39);
-  CHECK(log.recorded_through() == 45);
   CHECK_FALSE(log.removed(b("k"), 10, 46).has_value());  // forgotten
   CHECK(log.removed(b("k"), 39, 46) == false);
   // A group that reuses sequences (after resume() cut a tail) is one too.
   del(log, "k", 50);
-  log.record(none, 48, 60);
+  log.group(none, 48, 60);
   CHECK(log.horizon() == 47);
   CHECK(log.removed(b("k"), 47, 61) == false);
 }
 
 TEST_CASE("delete log: a state past the last recorded sequence is a gap",
           "[delete_log]") {
-  bytecask::DeleteLog log{kBig};
+  TrackedLog log{kBig};
   del(log, "k", 20);
   CHECK(log.removed(b("k"), 10, 21) == true);
   // The state checked holds sequences 21 to 24, which no group recorded.
@@ -285,7 +296,7 @@ TEST_CASE("staged removals: a group's later slots see its earlier deletes",
   CHECK_FALSE(staged.removes_any_in(b("f"), b("g")));
 
   // Recording takes them out.
-  bytecask::DeleteLog log{kBig};
+  TrackedLog log{kBig};
   record_through(log, staged, 99);
   CHECK(staged.empty());
   CHECK_FALSE(staged.removes(b("k")));
@@ -299,7 +310,7 @@ TEST_CASE("staged removals: a key deleted twice in a group is logged by its late
   staged.add_key(b("k"), 20);
   staged.add_key(b("j"), 21);
   staged.add_key(b("k"), 22);
-  bytecask::DeleteLog log{kBig};
+  TrackedLog log{kBig};
   record_through(log, staged, 99);
   CHECK(log.removed(b("k"), 21, 100) == true);
   CHECK(log.removed(b("j"), 21, 100) == false);
@@ -312,7 +323,7 @@ TEST_CASE("staged removals: a group is logged in sequence order, not key order",
   bytecask::StagedRemovals staged;
   staged.add_key(b("z"), 20);
   staged.add_key(b("a"), 21);
-  bytecask::DeleteLog log{log_bytes_for_two()};
+  TrackedLog log{log_bytes_for_two()};
   record_through(log, staged, 21);
   del(log, "m", 30);
   fill(log);
@@ -447,7 +458,7 @@ TEST_CASE("delete log: answers like a list of every delete, whatever the budget"
     if (rng() % 2 == 0) k += static_cast<char>('0' + rng() % 10);
     return k;
   };
-  bytecask::DeleteLog log{budget};
+  TrackedLog log{budget};
   std::vector<Delete> all;
   std::vector<std::uint64_t> boundaries;  // each group's next sequence
   std::uint64_t seq = 0;

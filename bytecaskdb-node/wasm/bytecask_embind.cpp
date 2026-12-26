@@ -203,7 +203,7 @@ struct JsWritePlan {
   }
 
   void check() const {
-    if (!plan) throw HandleClosed("WritePlan already applied");
+    if (!plan) throw HandleClosed("WritePlan consumed by applyBatch");
   }
 };
 
@@ -520,8 +520,10 @@ static auto jsdb_snapshot(JsDB &self) -> JsSnapshot * {
 static auto jsdb_apply_batch(JsDB &self, JsWritePlan &plan, OptionalVal opts) -> val {
   plan.check();
   auto wo = extract_write_options(opts);
-  auto result = self.db.apply_batch(wo, std::move(*plan.plan));
+  // Consumed before the call: it stays consumed when apply_batch throws.
+  auto consumed = std::move(*plan.plan);
   plan.plan.reset();
+  auto result = self.db.apply_batch(wo, std::move(consumed));
   if (!result) return val::null();
   return commit_result_to_js(*result);
 }
