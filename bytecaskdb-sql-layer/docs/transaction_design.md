@@ -28,10 +28,30 @@ reverse-scan gaps #491 listed.
 ## Autocommit statements
 
 `Database::execute` runs each DML statement as one *execution*:
-`bc_execute` takes a snapshot, runs the plan, and commits its effects as one
-`WritePlan`. On `BC_CONFLICT` it retries up to three times
-(`docs/plan_api_design.md`, *Model*; `CONTRACT.md`, *Transaction
-isolation*). Within an execution:
+`bc_execute_bound` pins the catalog with a snapshot, runs the statement's
+plan at that catalog, and commits its effects as one `WritePlan`.
+On `BC_CONFLICT` it retries, from a new pin (`docs/plan_api_design.md`,
+*Model*; `CONTRACT.md`, *Transaction isolation*).
+
+- **The plan is bound at the pinned catalog, never at another**
+  (`Database::run_auto`), as a transaction's is. The runtime's check of a
+  plan against its pin finds only what the plan names gone; a view it was
+  expanded through, or a column added under a `*`, it cannot see, so a plan
+  bound just before a DDL would run over rows of just after it. The plan is
+  taken at the live catalog first, so no snapshot is held through an
+  ordinary compile, and again on the attempt's own snapshot where the pin is
+  another catalog. A read, which has one attempt, therefore binds at most
+  twice whatever DDL runs beside it, and never waits for a quiet catalog. A
+  run that binds behind the cache's plan keeps its plan to itself.
+- **Three retries, not counting an attempt that a DDL has followed.** The
+  commit guards the catalog record of every table it writes, so each
+  `ALTER TABLE` or `CREATE INDEX` in a row makes the attempt beside it a
+  conflict. PostgreSQL's write waits for each and then succeeds; here it is
+  bound again and run again, each such attempt owed to a DDL that committed.
+  The statement's deadline and cancel flag are read between attempts too, so
+  they end it however short each is.
+
+Within an execution:
 
 - reads see the snapshot, never the plan's own writes;
 - a second write of one row is refused (`BC_E_HANDLE`), and a second insert
@@ -619,7 +639,9 @@ differences*.
   refused as `BC_E_HANDLE`) are a debugging aid, not a guarantee.
 
   They are declared in `bc_plan.h`'s runtime section. `bc_execute` keeps
-  its signature for autocommit.
+  its signature for one fixed plan; autocommit statements run through
+  `bc_execute_bound`, the same loop with the plan taken at each attempt's
+  pin.
 - **`written_rows` and `deleted_ranges`** are per statement, not per
   execution.
 - **Keys and values in the transaction's own C++ API** are
@@ -808,7 +830,7 @@ PostgreSQL orders DDL against everything else with locks. Most DDL takes AccessE
 | Interleaving | PG 17 | This layer |
 |---|---|---|
 | T1 (in a block) runs DDL on table t; T2 writes t and commits first | CREATE INDEX, ADD COLUMN and DROP make T2 wait for T1's lock. CREATE VIEW does not: T2's INSERT returns at once. | T1's commit is 40001 if its DDL depends on t's rows. CREATE INDEX and ADD COLUMN … DEFAULT guard the rows they backfilled. DROP TABLE and DROP INDEX range-delete t's rows or the index's entries; the engine checks a range delete in a plan with a snapshot against every write to that range since the snapshot, as it checks a range guard. ADD COLUMN with no default and CREATE VIEW do not depend on the rows, so T1 commits; for CREATE VIEW this is PG 17's outcome. |
-| T1 commits DDL on t; T2 (in a transaction) wrote t from an older pin | T2 waited earlier, then saw the new catalog | T2's commit is 40001 through the catalog-record guard (unchanged, CONTRACT.md:188). An autocommit T2 is retried, recompiles against the new catalog and succeeds. |
+| T1 commits DDL on t; T2 (in a transaction) wrote t from an older pin | T2 waited earlier, then saw the new catalog | T2's commit is 40001 through the catalog-record guard (unchanged, CONTRACT.md:188). An autocommit T2 is retried, recompiles against the new catalog and succeeds, however many DDL follow one another (*Autocommit statements*). |
 | T1 commits DDL on t; T2 only read t | T1 waited for T2's AccessShareLock | T2 commits. Its snapshot and pinned catalog stay consistent. Its FOR UPDATE rows that T1 rewrote make T2 40001 (unchanged). |
 | T1 and T2 both create table `x` in blocks | T2 waits; on T1's commit T2 gets 23505 (`pg_type_typname_nsp_index`); on T1's rollback T2 succeeds | The first to commit wins. The other gets 40001, at its next statement once T1 has committed, or at commit. Its retry's CREATE TABLE then gets 42P07. |
 | T1 (block) creates `x`; T2 runs autocommit `CREATE TABLE x` | T2 waits, then 23505 or succeeds | T2 commits at once, since it cannot see T1's table. T1 then gets 40001, and its retry 42P07. |
@@ -981,7 +1003,7 @@ Privileges are not checked today (README.md). When #653 checks them, the rule ap
 Each stage is one PR that ships on its own. Each says what it still refuses, updates `bytecaskdb-sql-layer/README.md`, and names its contract changes. None changes the engine, so `engine_bench` does not apply. No performance claim is made. Stage 0's and stage 2's PRs show `sql_layer_bench` before and after: stage 0 adds a recompile per cached text after every DDL, and the exact-version test and private compiles in transactions; stage 2 takes `cx->cat` from `txn->catalog` on every transaction. The numbers show what statements without DDL pay.
 
 **Stage 0: plans rebind on a column change, and a transaction binds only against its own catalog.**
-- **Autocommit: a cached plan behind the live catalog is bound again.** `fitting_plan` compares the plan's bind version with the live catalog's version, and binds a plan that is behind again at the live catalog, inferring its parameter types, as the first prepare did and as today's recompile does (`build(stmt)`, database.cppm:1608-1612). Today it checks such a plan against the catalog (`bc_ctx_check`) and marks it `checked` (database.cppm:1929-1954); the check, `Compiled::checked` and its plan-check counter are removed. The runtime's check of a plan against the catalog it pinned stays, for a DDL that races the run: the plan is bound again and run again as long as a DDL has committed since it was bound (`Database::run_auto`), with no fixed number of turns, since two `DROP INDEX` in a row are enough to pass any small one, and each turn reads the call's deadline and cancel flag. A plan refused at the catalog it was bound at is a bug, and its error stands. Bound again, `*`, `t.*` and NATURAL re-expand, USING re-resolves, and a name a new column makes ambiguous is 42702. An INSERT without a column list binds the same way after an ADD COLUMN, since it fills the leading columns (catalog_design.md, *Compatibility*).
+- **Autocommit: a cached plan behind the live catalog is bound again.** `fitting_plan` compares the plan's bind version with the live catalog's version, and binds a plan that is behind again at the live catalog, inferring its parameter types, as the first prepare did and as today's recompile does (`build(stmt)`, database.cppm:1608-1612). Today it checks such a plan against the catalog (`bc_ctx_check`) and marks it `checked` (database.cppm:1929-1954); the check, `Compiled::checked` and its plan-check counter are removed. A DDL that races the run changes nothing: a plan not of the catalog the run pinned is bound again there (*Autocommit statements*). The runtime's check of a plan against the catalog it pinned stays: a plan refused there is a bug, and its error stands. Bound again, `*`, `t.*` and NATURAL re-expand, USING re-resolves, and a name a new column makes ambiguous is 42702. An INSERT without a column list binds the same way after an ADD COLUMN, since it fills the leading columns (catalog_design.md, *Compatibility*).
   - This replaces `recompile_view_plan` (database.cppm:2017-2021), which rebinds every plan read through a view after any DDL; it is removed.
   - A `*` over a view gives the view's recorded columns. A view whose own `*` would now give other columns is refused when read (0A000), as today; PG 17 freezes a view's `*` at CREATE VIEW, and that difference stays.
   - A cached plan therefore always holds the parameter types inference gives at its version, so a run by text (**none**) can use a cached plan at the live version as it is.
@@ -1219,7 +1241,7 @@ The design in one paragraph: a SERIALIZABLE transaction records what it reads, a
   - a key the transaction wrote that changed since its snapshot: "could not serialize access due to concurrent update", no DETAIL and no hint, as PG 17 reports it at SERIALIZABLE (case 11; review probe s4);
   - otherwise: "could not serialize access due to read/write dependencies among transactions", with PG 17's hint "The transaction might succeed if retried.";
   - a key the transaction inserted that a concurrent commit took: today's 23505 (*Commit and conflicts*).
-- **An autocommit statement at SERIALIZABLE** is a one-statement SERIALIZABLE transaction. On a conflict it is retried on a fresh snapshot up to three times, as today, each attempt with an empty read set. Nothing between its attempts is the caller's logic, so the retry is invisible. PG 17 does not retry (case 8). Here the statement fails only after its last retry.
+- **An autocommit statement at SERIALIZABLE** is a one-statement SERIALIZABLE transaction. On a conflict it is retried on a fresh snapshot up to three times, attempts a DDL has followed aside, as at the other levels, each with an empty read set. Nothing between its attempts is the caller's logic, so the retry is invisible. PG 17 does not retry (case 8). Here the statement fails only after its last retry.
 - **What is not promised.** A transaction is not told about a conflict before COMMIT (PG 17 often reports it at the statement: cases 2, 4, 8, 12). A SERIALIZABLE writer that PG 17 would commit may fail here, and a reader PG 17 would cancel commits here (*Differences from PostgreSQL 17 for serializable isolation*). A history PG 17 would refuse is never committed here: one of its transactions fails, though not always the one PG 17 picks.
 
 ### Choosing the level: SET, SHOW, BEGIN and the embedded API
@@ -1266,7 +1288,7 @@ The sketch's other claim, "a plan's guards are the only text that differs betwee
 
 **Where the read set lives.**
 - In a transaction, on `bc_txn`. It is never cut back by a mark (below).
-- In autocommit, on the context. `bc_ctx_begin` clears it, so each attempt of `bc_execute`'s retry (plan_api.cpp:3976-3987) starts empty and submits only its own reads.
+- In autocommit, on the context. `bc_ctx_begin` clears it, so each attempt of the retry (`execute_attempts`, plan_api.cpp) starts empty and submits only its own reads.
 - An autocommit run whose plan writes no table (`bc_schema_ref::n_written == 0`, bc_plan.h:132) records nothing. The runtime refuses a write to a table the plan's reference does not list as written (`declared_object`, plan_api.cpp:1387-1397), and `bc_ctx_commit` submits nothing for a run without writes (:3253-3261), so its reads could never be submitted: it is serialized at its snapshot.
 - `bc_txn_repin` (plan_api.cpp:3366-3373) returns false when the read set is not empty, so a read made at the old snapshot is never guarded against the new one. Its callers (database.cppm:3270, 3405, 4073) repin only before the first statement has run, when it is always empty; a test asserts that.
 
