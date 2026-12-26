@@ -181,10 +181,11 @@ auto oid_name(std::int32_t oid) -> std::string {
 
 // Throws unless a binary value of the client's type may be read as the
 // inferred one: the same family, between the numbers, or a date as a
-// timestamp, as PostgreSQL converts them, or a string's text cast to a
-// search type. A string read as anything else is PostgreSQL's 42804. Anything read as a string, and the datetime casts
-// this layer leaves out, are 0A000: PostgreSQL assigns those (into a
-// string by its output text, in an INSERT or UPDATE only).
+// timestamp, as PostgreSQL converts them, or a string's text cast to a type
+// text search reads. A string read as anything else is PostgreSQL's 42804.
+// Anything read as a string, and the datetime casts this layer leaves out,
+// are 0A000: PostgreSQL assigns those (into a string by its output text, in
+// an INSERT or UPDATE only).
 // `format` begins the message: "binary ", or nothing.
 void check_readable(std::int32_t client, std::int32_t inferred, std::string_view format = "binary ") {
   const auto c = family_of_oid(client);
@@ -192,7 +193,8 @@ void check_readable(std::int32_t client, std::int32_t inferred, std::string_view
   if (c == Family::Other) {
     throw TextError("binary format is not supported for a parameter of type " + oid_name(client), "0A000");
   }
-  if (c == k || (c == Family::String && (k == Family::TsVector || k == Family::TsQuery))) return;
+  const auto searched = k == Family::TsVector || k == Family::TsQuery || k == Family::Config || k == Family::RealArray;
+  if (c == k || (c == Family::String && searched)) return;
   auto number = [](Family f) { return f == Family::Integer || f == Family::Float || f == Family::Numeric; };
   auto datetime = [](Family f) {
     return f == Family::Date || f == Family::Time || f == Family::TimeTz || f == Family::Timestamp;
@@ -535,6 +537,13 @@ auto from_text(std::string_view text, const ParamInfo& p, std::int32_t client_oi
   if (family == Family::Json && p.role == ParamInfo::Role::Searched) {
     throw TextError("text search in a parameter of type " + oid_name(client_oid) + " is not supported", "0A000");
   }
+  // A configuration and ts_rank's weights are read here for their errors
+  // only: the plan reads the text. A cast of a string's text is read as the
+  // statement runs.
+  if (family != Family::String && p.role == ParamInfo::Role::Config) {
+    (void)search_value(tsearch::config_of(text).transform([](tsearch::Config) { return std::string{}; }));
+  }
+  if (family != Family::String && p.role == ParamInfo::Role::Weights) (void)weights_in(text);
   auto value = sql::from_text(text, p.type, p.assigned_only);
   // As the client wrote it, checked: the NOTICE of an empty query quotes it.
   if (p.type.kind == SqlKind::TsQuery) return search_value(std::string{text});
@@ -577,6 +586,10 @@ auto from_binary(std::string_view bytes, const ParamInfo& p, std::int32_t client
     case Family::String:
       // namerecv refuses what namein would truncate.
       if (client == 19 && bytes.size() >= 64) throw TextError("identifier too long", "42622");
+      if (client == 18) {  // charrecv: one byte
+        if (bytes.empty()) throw TextError("insufficient data left in message", "08P01");
+        if (bytes.size() > 1) throw TextError("incorrect binary data format", "22P03");
+      }
       return from_text(bytes, p);  // textrecv's bytes
     // tsvectorrecv and tsqueryrecv; their configuration reads documents only.
     case Family::TsVector:

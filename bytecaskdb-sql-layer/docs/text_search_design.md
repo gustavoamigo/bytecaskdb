@@ -141,9 +141,15 @@ a change to the index.
 ## The analyzer: PostgreSQL's own code
 
 The analyzer is the code that turns text into lexemes, and what ranks and
-shows them. It is PostgreSQL 17's C files, compiled as they are but for one
-line of `tsrank.c`, whose static scratch array is made each thread's own:
-PostgreSQL runs one session in a process, and the layer many.
+shows them. It is PostgreSQL 17's C files, compiled as they are but for four
+places, because PostgreSQL runs one session in a process, and the layer many
+(`xmake.lua`, which fails where a file no longer has one of them):
+
+- a static scratch array of `tsrank.c` is each thread's own;
+- one loop of `ts_rank` and one of `ts_headline`, which PostgreSQL finishes
+  whatever its timeout is, can be stopped (*Cancellation* below);
+- a query of over 1 MB whose stop words are dropped is 54000. PostgreSQL
+  writes past the end of a buffer there, and one of its processes ends.
 
 | Files | What |
 |---|---|
@@ -179,17 +185,21 @@ PostgreSQL runs one session in a process, and the layer many.
   too: 16,000 characters of repeated `a_` take about 2 s. It asks for
   interrupts as it goes (`CHECK_FOR_INTERRUPTS`), which libpg_query
   ignores; ours asks the running statement whether it was cancelled or its
-  time is up. A constant is analyzed as its statement is compiled, so
-  compiling ends the same way.
+  time is up. So does every allocation. Two loops do neither, and take
+  seconds: `ts_rank` over a query of many prefixes, and `ts_headline` given a
+  `MaxFragments` of millions. A line in each asks too. A constant is analyzed
+  as its statement is compiled, so compiling ends the same way.
 - **Memory.** What the analyzer allocates counts towards the statement's
   budget while it runs: at the default 64 MB, about 4 MB of text in one
-  document.
+  document. `ts_rank_cd` takes 32 KB for each word and operator of its query,
+  so one of about 1,000 words is past it.
 - **A query is not parsed at every row.** A plan keeps the last few texts it
   made a query from, so `to_tsquery('english', $1)` is parsed once. A
   document is analyzed at each row, and at each place of the statement that
-  calls `to_tsvector` for it: a search that ranks what it finds analyzes the
-  rows it finds twice, as PostgreSQL does. A stored column (stage 4) is
-  analyzed once, as it is written.
+  calls `to_tsvector` for it. A search that ranks what it finds analyzes the
+  rows it finds once more for the rank, as PostgreSQL does, and once more to
+  sort by it where there is no `LIMIT`. A stored column (stage 4) is analyzed
+  once, as it is written.
 
 The library was compared with PostgreSQL 17.12 on 178,000 inputs, 86,000 of
 them over the 29 configurations, with no difference.
@@ -575,7 +585,8 @@ Values and queries:
   parentheses, and its input refuses more than 32 of them in a row. Here such
   a query is 22023 or 54000, the error that input gives, so every value has a
   text that reads back.
-- A document past the statement's memory budget is 54000 (*Memory*).
+- A document past the statement's memory budget is 54000 (*Memory*), and so
+  is a `ts_rank_cd` of a query of about 1,000 words.
 - A NOTICE that many rows raise is given once, the first 64 KB of different
   ones are given, and a failed statement gives none.
 - A call whose arguments are all constants, its configuration too, is
@@ -601,7 +612,11 @@ Values and queries:
   search function or `@@`: PostgreSQL searches its strings.
 - A parameter the client declares as a `tsvector` or a `tsquery` is 0A000
   where the statement reads another type: PostgreSQL would choose the operator
-  by the declared type, and the layer does not.
+  by the declared type, and the layer does not. One declared as `text` beside
+  a `tsvector` and `||` is a `tsvector` here, and a text there.
+- A parameter used as a configuration and again as a text is the text the
+  client gave: `$1::text` is `pg_catalog.simple`, where PostgreSQL prints
+  `simple`.
 - A binary `tsvector` with a position of 0 is 42601, which PostgreSQL stores
   and then prints as text it refuses. One with a lexeme written twice, which
   no output function writes, has the two merged.
@@ -609,8 +624,12 @@ Values and queries:
   carries, is made from its text again until PR 4. PostgreSQL's text leaves
   out the parentheses of `a | (b | c)`, so its binary form is then that of
   `(a | b) | c`. It matches the same rows.
-- A configuration qualified by the database's name, or given by its OID, is
-  0A000.
+- A configuration qualified by the database's name, or given by its OID, as
+  a binary parameter of `regconfig` is, is 0A000. So are
+  `get_current_ts_config()` and a `regconfig` that is no argument of a search
+  function (`SELECT 'english'::regconfig`).
+- `length(text, encoding)` and a cast of a string to `"char"` that is no
+  weight of `setweight` are 42883.
 - A text search in a partial index's `WHERE` is 0A000: the index would hold
   rows chosen by an analyzer whose version nothing records.
 

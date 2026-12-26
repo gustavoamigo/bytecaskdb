@@ -51,11 +51,11 @@ package_end()
 add_requires("libpg_query 6.2.5")
 
 -- PostgreSQL's text search sources (docs/text_search_design.md, *The
--- analyzer*): the files pg_tsearch compiles, unmodified but for one line,
--- and the headers they need. The version is the proof machine's, to the
--- minor (.github/workflows/sql-layer.yml): raise the two together, with the
--- analyzer version. Under the PostgreSQL licence, but for the stemmer,
--- BSD-3-Clause.
+-- analyzer*): the files pg_tsearch compiles, unmodified but for the four
+-- places below, and the headers they need. The version is the proof
+-- machine's, to the minor (.github/workflows/sql-layer.yml): raise the two
+-- together, with the analyzer version. Under the PostgreSQL licence, but for
+-- the stemmer, BSD-3-Clause.
 package("postgresql_tsearch")
     set_homepage("https://www.postgresql.org")
     set_urls("https://ftp.postgresql.org/pub/source/v$(version)/postgresql-$(version).tar.bz2")
@@ -75,11 +75,29 @@ package("postgresql_tsearch")
         for _, source in ipairs(sources) do
             os.cp(path.join("src", source), package:installdir("src") .. "/")
         end
-        -- The one line changed: tsrank.c returns the weights it is given from
-        -- a static array, which two threads would share.
-        local _, shared = io.replace(path.join(package:installdir("src"), "tsrank.c"), "static float ws[",
-                                     "static _Thread_local float ws[", {plain = true})
-        assert(shared == 1, "postgresql_tsearch: tsrank.c no longer keeps its weights in a static array")
+        -- The four places changed. Each is PostgreSQL's in one place alone.
+        local changed = function (file, from, to)
+            local _, places = io.replace(path.join(package:installdir("src"), file), from, to, {plain = true})
+            assert(places == 1, "postgresql_tsearch: " .. file .. " no longer has the line \"" .. from:trim() .. "\" once")
+        end
+        -- tsrank.c returns the weights it is given from a static array, which
+        -- two threads would share.
+        -- TLS: scratch  four numbers, read before the call that wrote them ends.
+        changed("tsrank.c", "static float ws[", "static _Thread_local float ws[")
+        -- Two loops whose time is quadratic in what they are given, and which
+        -- PostgreSQL never leaves early: of ts_rank, over each two words of
+        -- the query, and of ts_headline, over the fragments asked for.
+        changed("tsrank.c", "\t\t\tfor (k = 0; k < i; k++)\n\t\t\t{\n",
+                "\t\t\tfor (k = 0; k < i; k++)\n\t\t\t{\n\t\t\t\tCHECK_FOR_INTERRUPTS();\n")
+        changed("wparser_def.c", "\tfor (f = 0; f < max_fragments; f++)\n\t{\n",
+                "\tfor (f = 0; f < max_fragments; f++)\n\t{\n\t\tCHECK_FOR_INTERRUPTS();\n")
+        -- A query's strings, laid out again without its stop words, are past
+        -- what an operand's 20 bits place where they are over 1 MB, which
+        -- PostgreSQL's other makers of a query refuse in these words.
+        changed("tsquery_cleanup.c", "\t\top->distance = operands - GETOPERAND(out);\n",
+                "\t\tif (operands - GETOPERAND(out) > MAXSTRPOS)\n\t\t\tereport(ERROR,\n" ..
+                "\t\t\t\t\t(errcode(ERRCODE_PROGRAM_LIMIT_EXCEEDED),\n\t\t\t\t\t errmsg(\"tsquery is too large\")));\n" ..
+                "\t\top->distance = operands - GETOPERAND(out);\n")
         -- The parser of ts_headline's options, alone of the commands on text
         -- search objects.
         local commands = io.readfile("src/backend/commands/tsearchcmds.c")
@@ -127,7 +145,7 @@ package("postgresql_tsearch")
         io.writefile(path.join(first, "stop_words.inc"), table.concat(lists))
     end)
 package_end()
-add_requires("postgresql_tsearch 17.12", {configs = {revision = 2}})
+add_requires("postgresql_tsearch 17.12", {configs = {revision = 4}})
 
 -- TinyCC: compiles plans in process (the run-time tier, #493). LGPL-2.1;
 -- linked statically here, which is acceptable for a prototype that does not

@@ -3024,14 +3024,14 @@ auto Database::array_param(const Compiled& c, std::size_t i) -> bool {
   return i < c.params.size() && c.params[i].type.kind == SqlKind::TextArray;
 }
 
-// A text array's parameter, any array_in text, as the array_out text the
-// plan reads. Its elements' lengths are the row builder's to check.
 // A value's text its type does not read.
 [[noreturn]] static void throw_text_error(const TextError& e) {
   throw ExecError(e.what(), BC_E_DATA, known_sqlstate(e.sqlstate()).value_or(kInvalidTextRepresentation).packed(),
                   std::string{e.detail()}, "", std::string{e.context()});
 }
 
+// A text array's parameter, any array_in text, as the array_out text the
+// plan reads. Its elements' lengths are the row builder's to check.
 auto Database::array_text(std::size_t i, const Bytes& text) -> Bytes {
   Value v;
   try {

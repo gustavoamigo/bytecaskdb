@@ -2606,7 +2606,7 @@ private:
       throw ast::SqlError{"procedure " + name.written() + "() does not exist", c.call->pos, kUndefinedFunction}.with_notes(
           "", "No procedure matches the given name and argument types. You might need to add explicit type casts.");
     }
-    tsearch::Scope folding{tsearch::Scope::limits()};
+    tsearch::Scope folding{tsearch::Scope::limits(), defaults_.text_search_config.value()};
     auto args = bound::call_arguments(*c.call, *def);
     const auto folded = folding.take_notices();
     auto opts = run_options();

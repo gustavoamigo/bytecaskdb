@@ -909,7 +909,7 @@ bc_view bc_ts_headline(bc_ctx *, uint32_t config, bc_view text, bc_tsq, bool has
 | `bc_ts_match` | `tsvector @@ tsquery`. |
 | `bc_emit_tsv`, `bc_emit_tsq` | The value as the next result column: its text, or `tsvectorsend`'s or `tsquerysend`'s bytes in a column the caller reads in binary (`bc_ctx_set_result_formats`). A subquery's is its text. |
 | `bc_tsv_strip`, `bc_tsv_length`, `bc_tsv_concat` | `strip`, `length` and `||`. |
-| `bc_tsv_setweight`, `bc_tsv_setweight_of` | `setweight`, of every lexeme or of an array's. The weight is the view's first byte; none of `A` to `D` is 22023. |
+| `bc_tsv_setweight`, `bc_tsv_setweight_of` | `setweight`, of every lexeme or of an array's. The weight is the view's first byte, or the byte `\101` names in octal; none of `A` to `D` is 22023. |
 | `bc_tsq_nodes`, `bc_tsq_tree` | `numnode` and `querytree`. |
 | `bc_tsq_join`, `bc_tsq_not` | `&&`, `||` and `<->` with its distance (`enum bc_ts_join`), and `!!`. Another `join` is `BC_E_HANDLE`. |
 | `bc_ts_rank` | `ts_rank`, or `ts_rank_cd` for `cover_density`: a `REAL`, as a double. `weights` is an array's text, read only if `weighted`. |

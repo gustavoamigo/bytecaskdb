@@ -3795,9 +3795,7 @@ private:
     for (std::size_t i = 0; i < s.rows.size(); ++i) {
       if (blocks) w_.open("");
       w_.line("bc_row r = bc_row_begin(cx, " + w_.tbl(s.table) + ");");
-      for (const auto& [col, e] : s.rows[i]) {
-        w_.line("bc_row_set_param(cx, r, " + w_.col(col) + ", " + std::to_string(e.param) + ");");
-      }
+      for (const auto& [col, e] : s.rows[i]) set(col, e);  // which reads no row
       insert_row(s.table, s.checks, s.view_checks, s.returning, s.arbiter, count, s.partial,
                  s.update.empty() ? nullptr : &s.update[i]);
       if (blocks) w_.close();

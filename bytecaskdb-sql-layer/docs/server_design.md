@@ -1032,6 +1032,10 @@ decodes the bytes:
   format*).
 - **`tsvector` or `tsquery`**, or none for a parameter of one:
   `tsvectorrecv`'s and `tsqueryrecv`'s form.
+- **`real[]`**, or none for `ts_rank`'s weights: `array_recv`'s form.
+- **`"char"`**, or none for `setweight`'s weight: `charrecv`'s one byte.
+- **`regconfig`**, or none for a configuration: 0A000. Its bytes are an OID,
+  which the layer's configurations do not have.
 - **Any other OID**: 0A000.
 
 The client's type and the layer's are then reconciled as PostgreSQL 17
@@ -1044,8 +1048,8 @@ coerces it:
   `float4` 6 (`0.1::float4` is 0.1, not 0.100000001); a `float4` into
   `float8` widens exactly; a `numeric` into an integer rounds half away
   from zero, and its NaN or an infinity is 0A000.
-- a string into `tsvector` or `tsquery`: its text, as the cast in the
-  statement reads it;
+- a string into `tsvector`, `tsquery`, `regconfig` or `real[]`: its text, as
+  the cast in the statement reads it;
 - another pair is refused, as PostgreSQL's coercion is: 42804 (`text`
   into an integer, `jsonb` or `bytea`, a number into `boolean`), or 0A000
   where PostgreSQL would take it by an I/O cast only in an assignment (a

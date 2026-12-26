@@ -244,9 +244,46 @@ struct Compare {
   out.cast_typmods = e.cast_typmods;
   out.cast_schema = e.cast_schema;
   out.subquery = e.subquery;  // never changed once parsed: shared
+  out.exists = e.exists;
   for (const auto& a : e.args) out.args.push_back(clone(a));
   out.func = e.func;
   return out;
+}
+
+// The expressions a statement repeats: a function in FROM its call, and a
+// query over a view the view's item, in each reference to it. A short text
+// can ask for any number of them, a few functions each naming the one before
+// it twice, and all of them exist before the plan's text is there to be
+// measured. So a bind has a Repeats on its stack, which counts them for its
+// thread from there on.
+class Repeats {
+public:
+  // What a plan's function has room for: its frame, on the thread's stack,
+  // holds each value it computes.
+  static constexpr std::size_t kMost = std::size_t{1} << 16;
+
+  Repeats() noexcept;
+  ~Repeats();
+  Repeats(const Repeats&) = delete;
+  Repeats& operator=(const Repeats&) = delete;
+  Repeats(Repeats&&) = delete;
+  Repeats& operator=(Repeats&&) = delete;
+
+private:
+  friend void count_repeated(const Expr& e);
+  Repeats* outer_;
+  std::size_t nodes_{0};
+};
+
+// Counts e as repeated once more, and throws SqlError 54001 past
+// Repeats::kMost. A column or a constant alone counts nothing: it is no more
+// than what the text has beside it.
+void count_repeated(const Expr& e);
+
+// A copy of e where the statement repeats it.
+[[nodiscard]] auto repeated(const Expr& e) -> Expr {
+  count_repeated(e);
+  return clone(e);
 }
 
 // An ORDER BY key: an expression of the FROM columns, a column reference
@@ -523,7 +560,7 @@ struct FromItem {
   bool ordinality{false};
   // Any other function, which gives one value: the call, and the name of its
   // one column. `table` is then the item's name, of no relation, and `alias`
-  // empty. The binder puts the call where the column is read (called_items),
+  // empty. The binder puts the call where the column is read (CalledItems),
   // so only the names are resolved with the item there.
   std::shared_ptr<const Expr> call;
   std::string call_column;
@@ -908,6 +945,35 @@ struct Call {
 namespace bytecask::sql::ast {
 
 SqlError::~SqlError() = default;
+
+namespace {
+
+// TLS: scratch — the count of the bind running on this thread, which takes it
+// back when it ends.
+thread_local Repeats* repeats = nullptr;
+
+auto nodes_in(const Expr& e) -> std::size_t {
+  std::size_t nodes = 1;
+  if (e.lhs) nodes += nodes_in(*e.lhs);
+  if (e.rhs) nodes += nodes_in(*e.rhs);
+  for (const auto& a : e.args) nodes += nodes_in(a);
+  return nodes;
+}
+
+}  // namespace
+
+Repeats::Repeats() noexcept : outer_{std::exchange(repeats, this)} {}
+
+Repeats::~Repeats() { repeats = outer_; }
+
+void count_repeated(const Expr& e) {
+  if (repeats == nullptr) return;
+  repeats->nodes_ += nodes_in(e) - 1;
+  if (repeats->nodes_ <= Repeats::kMost) return;
+  throw SqlError{"the statement repeats more than " + std::to_string(Repeats::kMost) + " expressions", e.pos, kStatementTooComplex}
+      .with_notes("", "Simplify or split the statement: a function in FROM repeats its call, and a view its expression, for each "
+                      "reference to the column.");
+}
 FeatureNotSupported::~FeatureNotSupported() = default;
 QualifiedTypeName::~QualifiedTypeName() = default;
 

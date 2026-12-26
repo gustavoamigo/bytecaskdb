@@ -166,6 +166,13 @@ void* pg_ts_repalloc(void* pointer, Size size) {
   return runtime_repalloc(pointer, size);
 }
 
+// Of the runtime's own functions that allocate, the one the parser of
+// ts_headline's options calls for each of them.
+char* pg_ts_pstrdup(const char* in) {
+  before_allocating(strlen(in) + 1);
+  return runtime_pstrdup(in);
+}
+
 void pg_ts_check_stack(void) {
   const char* here = __builtin_frame_address(0);
   ptrdiff_t used = call.stack_base - here;

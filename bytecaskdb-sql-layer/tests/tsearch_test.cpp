@@ -389,6 +389,41 @@ TEST_CASE("tsearch: a query whose text could not be read back is an error where 
   CHECK(ts::query(QueryFrom::Text, kSimple, right + "b" + std::string(40, ')'), Form::Text).value_or("") == flat + "'b'");
 }
 
+// The words joined by `op`, whose tree is as low as it can be: a sanitizer's
+// frames leave no room for a level each.
+static auto joined(std::span<const std::string> words, std::string_view op) -> std::string {
+  if (words.size() == 1) return words[0];
+  const auto half = words.size() / 2;
+  return "(" + joined(words.first(half), op) + std::string{op} + joined(words.subspan(half), op) + ")";
+}
+
+TEST_CASE("tsearch: a query too large for its operands' offsets is an error, its stop words dropped or not", "[sql][tsearch]") {
+  // An operand's text starts within the first megabyte of a query's texts,
+  // which hold them as written: the last one's does here. Laid out again
+  // without a stop word they are in the order of the operands, the first
+  // word's last, and that one starts a byte past the megabyte.
+  constexpr std::size_t kMost = std::size_t{1} << 20;
+  std::vector<std::string> many;
+  std::size_t taken = 0;
+  for (int n = 0; taken + 2000 < kMost; ++n) {
+    many.push_back("w" + std::to_string(100'000 + n) + std::string(1993, 'x'));
+    taken += many.back().size() + 1;
+  }
+  many.emplace_back(kMost - taken - 1, 'y');
+  const auto words = " & " + joined(many, " & ");
+  const auto english = config("english");
+  auto whole = ts::query(QueryFrom::To, english, "foxes" + words, Form::Text);
+  REQUIRE(whole.has_value());
+  CHECK(whole->starts_with("'fox' & 'w100000x"));
+  CHECK(whole->ends_with("yy'"));
+  for (auto form : {Form::Value, Form::Text}) {
+    auto cleaned = ts::query(QueryFrom::To, english, "foxes & the" + words, form);
+    REQUIRE_FALSE(cleaned.has_value());
+    CHECK(cleaned.error().state.view() == "54000");
+    CHECK(cleaned.error().message == "tsquery is too large");
+  }
+}
+
 TEST_CASE("tsearch: a query nested past its thread's stack is an error, whatever the stack's size", "[sql][tsearch]") {
   struct Nested {
     std::expected<std::string, ts::Failure> deep{}, shallow{};
