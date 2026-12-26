@@ -509,6 +509,20 @@ def test_a_runtime_error_sends_its_sqlstate_and_its_hint_and_context_only_where_
     assert "W" not in f, f
 
 
+def test_a_statement_too_deep_for_the_stack_is_54001_and_the_server_goes_on(server):
+    c = connect(server)
+    table(c)
+    for deep in ("SELECT k" + " + k" * 200_000 + " FROM t", "SELECT 1" + " UNION SELECT 1" * 100_000):
+        c.send(query(deep))
+        f = fields(c.until_ready()[0][1])
+        assert f["C"] == "54001" and f["M"] == "stack depth limit exceeded", (deep[:40], f)
+        c.send(parse(deep), SYNC)
+        assert states(c.until_ready()) == ["54001"], deep[:40]
+        assert keys(c) == []
+        c.send(query("INSERT INTO t VALUES (1, 1)"), query("DELETE FROM t"))
+        assert states(c.until_ready() + c.until_ready()) == [], deep[:40]
+
+
 # ---------------------------------------------------------------- extended query
 
 

@@ -674,3 +674,61 @@
     - DROP VIEW vwn_nn
     - DROP VIEW vwn_ne
     - DROP TABLE vwn
+
+- name: an item over a view is named by the view's columns
+  features: [F031-02, F261-02]
+  ordered: true
+  setup:
+    - CREATE TABLE vk (id INTEGER PRIMARY KEY, k INTEGER, s TEXT)
+    - INSERT INTO vk VALUES (1, 1, 'b')
+    - INSERT INTO vk VALUES (2, 2, 'a')
+    - INSERT INTO vk VALUES (3, 3, 'c')
+    - CREATE VIEW vkv (id, z, u) AS SELECT id, k, upper(s) FROM vk
+    - CREATE TABLE vkt AS SELECT id AS k, CASE WHEN z = 1 THEN 9 ELSE z END FROM vkv
+    - CREATE VIEW vkw AS SELECT id AS k, CASE WHEN z = 1 THEN 9 ELSE z END FROM vkv
+    - CREATE TABLE vku AS SELECT id, CASE WHEN id = 1 THEN 'x' ELSE u END FROM vkv
+  steps:
+    - sql: SELECT k, z FROM vkt ORDER BY k
+      expected: [[1, 9], [2, 2], [3, 3]]
+    - sql: SELECT k, z FROM vkw ORDER BY z
+      expected: [[2, 2], [3, 3], [1, 9]]
+    - sql: SELECT id, u FROM vku ORDER BY id
+      expected: [[1, x], [2, A], [3, C]]
+    - sql: SELECT CASE WHEN z = 1 THEN 9 ELSE z END, id AS k FROM vkv UNION ALL SELECT 7, 7 ORDER BY k
+      expected: [[9, 1], [2, 2], [3, 3], [7, 7]]
+    - sql: SELECT CASE WHEN z = 1 THEN 9 ELSE z END, id AS k FROM vkv UNION ALL SELECT 7, 7 ORDER BY z
+      expected: [[2, 2], [3, 3], [7, 7], [9, 1]]
+    - sql: SELECT CASE WHEN z = 1 THEN 9 ELSE z END FROM vkv ORDER BY z
+      expected: [[2], [3], [9]]
+    - sql: SELECT *, CASE WHEN z = 1 THEN 9 ELSE z END FROM vkv ORDER BY z
+      error: "42702"
+    - sql: CREATE VIEW vkx AS SELECT z, CASE WHEN z = 1 THEN 9 ELSE z END FROM vkv
+      error: "42701"
+  teardown:
+    - DROP TABLE vku
+    - DROP VIEW vkw
+    - DROP TABLE vkt
+    - DROP VIEW vkv
+    - DROP TABLE vk
+
+- name: a view's ORDER BY of a name that a * may have
+  features: [F031-02, F850]
+  ordered: true
+  setup:
+    - CREATE TABLE vo (id INTEGER PRIMARY KEY, k INTEGER, s TEXT)
+    - INSERT INTO vo VALUES (1, 1, 'b')
+    - INSERT INTO vo VALUES (2, 2, 'a')
+    - INSERT INTO vo VALUES (3, 3, 'c')
+    - CREATE VIEW vov AS SELECT *, upper(s) AS q FROM vo ORDER BY q
+  steps:
+    - sql: SELECT * FROM vov
+      expected: [[2, 2, a, A], [1, 1, b, B], [3, 3, c, C]]
+    - sql: SELECT id AS q FROM vov
+      expected: [[2], [1], [3]]
+    - sql: SELECT id AS q, k FROM vov ORDER BY q DESC
+      expected: [[3, 3], [2, 2], [1, 1]]
+    - sql: SELECT *, -id AS q FROM vov ORDER BY q
+      error: "42702"
+  teardown:
+    - DROP VIEW vov
+    - DROP TABLE vo

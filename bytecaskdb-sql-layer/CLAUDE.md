@@ -20,4 +20,5 @@ This is the exception to the repository rule that the root `README.md` changes o
 - Design, by area: `docs/*.md`. Each states its status at the top; keep that line true.
 - Guarantees: `CONTRACT.md` says what the layer guarantees, with the test proving each row. A change to a guarantee is named in the PR: added, widened, narrowed or removed. CI checks its vocabulary against `algebra/bc_plan.h` and `api/database.cppm`.
 - Tests: `docs/testing_design.md`. The functional suite in `tests/functional/` has its own design, `docs/functional_testing_design.md`.
+- A function that recurses once per level of a statement or its plan calls `ast::check_stack()` first, and new recursive syntax gets a shape in `tests/stack_depth_test.cpp`: `docs/planner_design.md`, *Statements too deep for the stack*.
 - A statement the layer can't run yet is a gap, not a decision: mark the functional case `unimplemented: true` (with the refusal as the reason) and don't open an issue per case.

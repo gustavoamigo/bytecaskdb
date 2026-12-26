@@ -1251,6 +1251,28 @@ TEST_CASE("schemas: messages name a missing object as s.x, and DROP SCHEMA and D
   CHECK(state([&] { (void)db->execute("SELECT a FROM t WHERE EXISTS (SELECT 1 FROM q.t WHERE q.t.a = t.a)"); }) == "ok");
 }
 
+TEST_CASE("embedded API: a view stored with a parameter in its ORDER BY is refused where it is read", "[sql][api][view]") {
+  sql_test::TempDir dir{"view_param"};
+  {
+    auto db = open(dir);
+    (void)db->execute("CREATE VIEW v AS SELECT a FROM t");
+    db->close();
+  }
+  // As a build that did not look there for one stored it.
+  {
+    auto engine = bytecask::DB::open(dir.path());
+    LiveCatalog live{engine};
+    auto view = *live.current()->view({kPublicSchema, "v"});
+    view.definition = "CREATE VIEW v AS SELECT a FROM t ORDER BY a = $1";
+    engine.put({}, view_record_key(view.id), serialize_view(view));
+    engine.close();
+  }
+  auto db = Database::open(dir.path());
+  CHECK(state([&] { (void)db->execute("SELECT a FROM v"); }) == "42P02");
+  CHECK(state([&] { (void)db->execute("SELECT a FROM t"); }) == "ok");
+  CHECK(state([&] { (void)db->execute("DROP VIEW v"); }) == "ok");
+}
+
 TEST_CASE("schemas: a view whose stored names lack one its query reads is XX000 at use, never a search",
           "[sql][api][schemas]") {
   sql_test::TempDir dir{"schemas_view_map"};
@@ -1279,6 +1301,84 @@ TEST_CASE("schemas: a view whose stored names lack one its query reads is XX000 
     CHECK(std::string{sqlstate(e)} == "XX000");
     CHECK(std::string{e.what()} == "view v has no stored resolution for t");
   }
+}
+
+TEST_CASE("embedded API: a view keeps the columns it was created with where a build names its items otherwise", "[sql][api][view]") {
+  sql_test::TempDir dir{"view_kept_names"};
+  {
+    auto db = open(dir);
+    (void)db->execute("CREATE TABLE u (id BIGINT PRIMARY KEY, k BIGINT)");
+    (void)db->execute("INSERT INTO u VALUES (1, 3), (2, 2)");
+    (void)db->execute("CREATE TABLE one (k BIGINT PRIMARY KEY)");
+    (void)db->execute("INSERT INTO one VALUES (7)");
+    for (const auto* v : {"plain", "dup", "listed", "starred", "ordered", "two", "beside", "minus", "grouped", "one_item"}) {
+      (void)db->execute("CREATE VIEW " + std::string{v} + " AS SELECT id FROM u");
+    }
+    for (const auto* v : {"sub", "inside", "in_where"}) {
+      (void)db->execute("CREATE VIEW " + std::string{v} + " AS SELECT id, (SELECT k FROM one) AS k FROM u");
+    }
+    (void)db->execute("CREATE TABLE w (m BIGINT PRIMARY KEY)");
+    (void)db->execute("INSERT INTO w VALUES (1), (2)");
+    (void)db->execute("CREATE VIEW stars AS SELECT id FROM u JOIN w ON m = id WHERE EXISTS (SELECT 1 FROM one)");
+    db->close();
+  }
+  // As a build that named every CASE "case" stored them, in its record format.
+  {
+    auto engine = bytecask::DB::open(dir.path());
+    LiveCatalog live{engine};
+    auto store = [&](const std::string& name, const std::string& columns, const std::string& query, std::vector<std::string> names) {
+      auto view = *live.current()->view({kPublicSchema, name});
+      view.definition = "CREATE VIEW " + name + columns + " AS " + query;
+      view.columns = std::move(names);
+      auto record = serialize_view(view);
+      record[0] = std::byte{2};
+      engine.put({}, view_record_key(view.id), record);
+    };
+    const std::string item = "CASE WHEN k = 2 THEN 0 ELSE k END";
+    store("plain", "", "SELECT id, " + item + " FROM u", {"id", "case"});
+    store("dup", "", "SELECT id, k, " + item + " FROM u", {"id", "k", "case"});
+    store("listed", " (a)", "SELECT upper('x'), " + item + " FROM u ORDER BY id", {"a", "case"});
+    store("starred", "", "SELECT " + item + ", * FROM u", {"case", "id", "k"});
+    store("ordered", "", "SELECT id, k, " + item + " FROM u ORDER BY k", {"id", "k", "case"});
+    // ORDER BY k where that build found one item of the name, or none.
+    const std::string nine = "CASE WHEN k = 2 THEN 9 ELSE k END";
+    store("two", " (a, b)", "SELECT k, " + nine + " FROM u ORDER BY k", {"a", "b"});
+    store("sub", " (a, b)", "SELECT k, (SELECT k FROM one) FROM u ORDER BY k", {"a", "b"});
+    store("beside", " (a, b, c)", "SELECT *, " + nine + " FROM u ORDER BY k", {"a", "b", "c"});
+    store("minus", " (a, b, c)", "SELECT *, -k AS k FROM u ORDER BY k", {"a", "b", "c"});
+    store("inside", " (a, b)", "SELECT k, (SELECT * FROM one) FROM u ORDER BY id DESC", {"a", "b"});
+    // A name one item has now, and none had.
+    store("one_item", " (a, b)", "SELECT id, " + nine + " FROM u ORDER BY k", {"a", "b"});
+    store("in_where", "", "SELECT id FROM u WHERE EXISTS (SELECT *, k + 1 AS id FROM one ORDER BY id)", {"id"});
+    // GROUP BY took the CASE by its ELSE's name, as PostgreSQL does.
+    store("grouped", "", "SELECT CASE WHEN k = 2 THEN 0 ELSE abs(k) END, count(*) FROM u GROUP BY abs", {"case", "count"});
+    store("stars", "", "SELECT u.*, CASE WHEN m = 1 THEN 0 ELSE m END, EXISTS (SELECT k AS e FROM one), w.* FROM u JOIN w ON m = id",
+          {"id", "k", "case", "e", "m"});
+    engine.close();
+  }
+  auto db = Database::open(dir.path());
+  auto one = [&](const std::string& sql) { return std::get<std::int64_t>(db->execute(sql).rows.at(0).at(0)); };
+  CHECK(one("SELECT \"case\" FROM plain WHERE id = 1") == 3);
+  CHECK(one("SELECT \"case\" + k FROM dup WHERE id = 1") == 6);
+  CHECK(one("SELECT \"case\" FROM listed WHERE \"case\" = 3 AND a = 'X'") == 3);
+  CHECK(one("SELECT \"case\" + k FROM starred WHERE id = 1") == 6);
+  CHECK(one("SELECT \"case\" + k FROM ordered WHERE id = 1") == 6);
+  auto i = [](std::int64_t v) { return Value{v}; };
+  using Grid = std::vector<std::vector<Value>>;
+  CHECK(db->execute("SELECT * FROM two").rows == Grid{{i(2), i(9)}, {i(3), i(3)}});
+  CHECK(db->execute("SELECT * FROM sub").rows == Grid{{i(2), i(7)}, {i(3), i(7)}});
+  CHECK(db->execute("SELECT * FROM beside").rows == Grid{{i(2), i(2), i(9)}, {i(1), i(3), i(3)}});
+  CHECK(db->execute("SELECT * FROM minus").rows == Grid{{i(1), i(3), i(-3)}, {i(2), i(2), i(-2)}});
+  CHECK(db->execute("SELECT * FROM inside").rows == Grid{{i(2), i(7)}, {i(3), i(7)}});
+  CHECK(db->execute("SELECT * FROM one_item").rows == Grid{{i(2), i(9)}, {i(1), i(3)}});
+  CHECK(db->execute("SELECT id FROM in_where ORDER BY id").rows == Grid{{i(1)}, {i(2)}});
+  CHECK(db->execute("SELECT \"case\", count FROM grouped ORDER BY \"case\"").rows == Grid{{i(0), i(1)}, {i(3), i(1)}});
+  CHECK(db->execute("SELECT id, k, \"case\", m FROM stars ORDER BY id").rows ==
+        Grid{{i(1), i(3), i(0), i(1)}, {i(2), i(2), i(2), i(2)}});
+  CHECK(db->execute("SELECT id FROM stars WHERE e").rows.size() == 2);
+  // The same text read as this build creates it.
+  (void)db->execute("CREATE VIEW fresh (a, b) AS SELECT id, CASE WHEN k = 2 THEN 9 ELSE k END FROM u ORDER BY k");
+  CHECK(db->execute("SELECT * FROM fresh").rows == Grid{{i(1), i(3)}, {i(2), i(9)}});
 }
 
 TEST_CASE("schemas: an allocation failure in a transaction of CREATE SCHEMA and CREATE TABLE s.t commits all or nothing",

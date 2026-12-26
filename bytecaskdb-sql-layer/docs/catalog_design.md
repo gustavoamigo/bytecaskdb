@@ -559,8 +559,9 @@ u16 ncols { str name }       ; the view's columns, as created
   directly, a subquery's in any position included, not what those read in
   turn. It is what binding the query resolved (*Views resolve against what
   they were created against*, rule 1), not a second walk of its text.
-- **Format 1 is the first.** A build reads views of format 1 and refuses a
-  later one, as it refuses a later table record. A build from before views
+- **Format 1 is the first**, laid out above; 2 adds fields (*Schema catalog
+  record and name entry keys*) and 3 none. A build refuses a later one than
+  its own, as it refuses a later table record. A build from before views
   refuses a database holding one: the view's name entry names no table or
   index, which that build refuses at open as corruption.
 - **A record that does not parse is refused at load**, with the same
@@ -1242,16 +1243,20 @@ for an object in `public` too, and reads the earlier one as an object of
 | Record | Read | Written |
 |---|---|---|
 | Table (`01 02`) | 7, 8 | 8: format 7 and `u32 schema`. The row and key formats stay format 7's. |
-| View (`01 04`) | 1, 2 | 2: format 1, `u32 schema`, `u8 check_option` (0 none, 1 local, 2 cascaded), `u16 nnames { u8 kind, str name, u32 schema }`. |
+| View (`01 04`) | 1, 2, 3 | 3: format 1, `u32 schema`, `u8 check_option` (0 none, 1 local, 2 cascaded), `u16 nnames { u8 kind, str name, u32 schema }`. Format 2 has the same fields. |
 | Procedure (`01 05`), type (`01 0A`), sequence (`01 0C`) | 1, 2 | 2: format 1 and `u32 schema`. |
 | ACL (`01 09`) | 1, 2 | 2: format 1 with `u8 is_default` after the object id; `is_default` 1 holds no entry and means the owner's default (PG's null `nspacl`), and only a schema's record may hold no entry. |
 
 A record changes format only when a DDL writes it (an `ALTER TABLE`
 rewrites its table's record); nothing is rewritten at open. A later format
 of any of these kinds extends the one above: the schema is always there,
-so no kind needs two variants again. View format 2 is defined once, in
-stage 1b, with every field: `check_option` other than 0 was refused at load
-until stage 3 built it; from stage 3 a value above 2 is.
+so no kind needs two variants again. View format 3 adds no field: it says
+that the names of the view's select items, and those its `ORDER BY` and
+`GROUP BY` name, follow the rules since #970, and a view of an earlier one
+those before (`View::earlier_items`; `frontend_design.md`, *Views*). View
+format 2 is defined once, in stage 1b, with every field: `check_option`
+other than 0 was refused at load until stage 3 built it; from stage 3 a
+value above 2 is.
 
 So the name entry and the record each name the schema, as each names the
 object's name today, and load checks that they agree. The in-memory

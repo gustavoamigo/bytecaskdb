@@ -62,6 +62,7 @@ export import bytecask.sql.codegen;
 export import bytecask.sql.tcc_loader;
 export import bytecask.sql.procedure;
 import bytecask.sql.parser;
+import bytecask.sql.stack;
 import bytecask.sql.jsonb;
 import bytecask.sql.text;
 
@@ -444,7 +445,7 @@ private:
 
   std::string sql_;
   std::string key_;  // its key in the cache: the text, "\x01" + the text for a cursor's keyed twin
-  ast::Statement ast_;
+  std::shared_ptr<const ast::Statement> ast_;  // of kept()
   bool ddl_{false};
   // CREATE TABLE AS and SELECT … INTO: the query, prepared with the
   // statement. Its parameters are the statement's. Null for any other.
@@ -1940,13 +1941,13 @@ auto Statement::params() const -> std::vector<ParamInfo> {
 
 auto Statement::current_of_table() const -> std::string_view {
   if (current_of().empty()) return {};
-  if (const auto* u = std::get_if<ast::Update>(&ast_)) return u->table.name;
-  return std::get<ast::Delete>(ast_).table.name;
+  if (const auto* u = std::get_if<ast::Update>(ast_.get())) return u->table.name;
+  return std::get<ast::Delete>(*ast_).table.name;
 }
 
 auto Statement::current_of() const -> std::string_view {
-  if (const auto* u = std::get_if<ast::Update>(&ast_)) return u->current_of;
-  if (const auto* d = std::get_if<ast::Delete>(&ast_)) return d->current_of;
+  if (const auto* u = std::get_if<ast::Update>(ast_.get())) return u->current_of;
+  if (const auto* d = std::get_if<ast::Delete>(ast_.get())) return d->current_of;
   return {};
 }
 
@@ -1991,7 +1992,7 @@ auto command_name(Command c) -> std::string_view {
   return {};
 }
 
-auto Statement::command() const -> Command { return command_of(ast_); }
+auto Statement::command() const -> Command { return command_of(*ast_); }
 
 auto Statement::command_of(const ast::Statement& statement) -> Command {
   return std::visit(
@@ -2190,14 +2191,14 @@ auto Database::vacuum(VacuumOptions opts) -> bool {
 }
 
 auto Database::acquire_context() -> bc_ctx* {
-  bc_ctx* cx = nullptr;
+  std::unique_ptr<bc_ctx, decltype(&bc_ctx_free)> cx{nullptr, &bc_ctx_free};  // freed if readying it throws
 #ifdef BYTECASK_SQL_TESTING
   std::shared_ptr<const std::function<void(bc_ctx*)>> hook;
 #endif
   {
     std::lock_guard<std::mutex> lock{contexts_mu_};
     if (!idle_.empty()) {
-      cx = idle_.back();
+      cx.reset(idle_.back());
       idle_.pop_back();
     }
 #ifdef BYTECASK_SQL_TESTING
@@ -2205,17 +2206,17 @@ auto Database::acquire_context() -> bc_ctx* {
 #endif
   }
   if (cx == nullptr) {
-    cx = bc_ctx_new(&bdb_, &bcat_);
+    cx.reset(bc_ctx_new(&bdb_, &bcat_));
     if (cx == nullptr) throw std::bad_alloc();
-    bc_ctx_set_database(cx, name_);
+    bc_ctx_set_database(cx.get(), name_);
   }
 #ifdef BYTECASK_SQL_TESTING
   if (hook) {
-    bc_ctx_before_commit_for_testing(cx, [cx, hook] { (*hook)(cx); });
+    bc_ctx_before_commit_for_testing(cx.get(), [cx = cx.get(), hook] { (*hook)(cx); });
   } else if (!conflict_every_commit_.load()) {
-    bc_ctx_before_commit_for_testing(cx, {});
+    bc_ctx_before_commit_for_testing(cx.get(), {});
   } else {
-    bc_ctx_before_commit_for_testing(cx, [this] {
+    bc_ctx_before_commit_for_testing(cx.get(), [this] {
       auto cat = live_->current();  // held: the loop reads its tables
       for (const auto& [id, t] : cat->tables()) {
         auto key = table_record_key(id);
@@ -2225,7 +2226,7 @@ auto Database::acquire_context() -> bc_ctx* {
     });
   }
 #endif
-  return cx;
+  return cx.release();
 }
 
 void Database::release_context(bc_ctx* cx) noexcept {
@@ -2285,6 +2286,41 @@ auto is_dml(const ast::Statement& st) -> bool {
          std::holds_alternative<ast::Update>(st) || std::holds_alternative<ast::Delete>(st);
 }
 
+// Frees a kept statement. A node frees the ones below it by recursion, which
+// takes less stack than the walk that made them did: `bytes`. A thread with
+// less left has another do it, and with none to be had the statement leaks
+// rather than end the process.
+struct FreeStatement {
+  std::size_t bytes;
+  void operator()(const ast::Statement* st) const noexcept {
+    if (stack_left() >= bytes) {
+      delete st;
+    } else {
+      (void)run_with_stack(bytes, [](void* p) { delete *static_cast<const ast::Statement**>(p); }, static_cast<void*>(&st));
+    }
+  }
+};
+
+// What `make` returns, for whoever keeps it: any thread may free it, whatever
+// its stack, a cached statement being freed by the one that closes the
+// database.
+template <typename F>
+auto kept(F&& make) -> std::shared_ptr<const ast::Statement> {
+  const StackUse use;
+  auto st = std::make_unique<const ast::Statement>(std::forward<F>(make)());
+  const FreeStatement free{use.bytes()};
+  return {st.release(), free};
+}
+
+// The text parsed; for a cursor's query, one that reads the row's key too.
+auto parsed(std::string_view sql, bool cursor_query) -> std::shared_ptr<const ast::Statement> {
+  return kept([&] {
+    auto st = ast::parse(sql);
+    if (auto* select = std::get_if<ast::Select>(&st); select != nullptr && cursor_query) select->row_key = true;
+    return st;
+  });
+}
+
 // A CREATE SCHEMA with elements, which runs as a transaction's steps.
 auto has_schema_elements(const ast::Statement& st) -> bool {
   const auto* cs = std::get_if<ast::CreateSchema>(&st);
@@ -2299,7 +2335,7 @@ constexpr std::uint64_t kTxnPlanBytes = 16u << 10;
 
 auto Database::build(const Statement& s) -> std::shared_ptr<const Compiled> {
   auto cat = live_->current();
-  return build_at(s.ast_, s.sql_, *cat, {});
+  return build_at(*s.ast_, s.sql_, *cat, {});
 }
 
 auto Database::build_at(const ast::Statement& ast, std::string_view sql, const Catalog& cat, std::span<const SqlType> fixed)
@@ -2422,10 +2458,7 @@ auto Database::replace_cached(const Statement& old, std::shared_ptr<const Compil
   auto s = std::make_unique<Statement>();
   s->sql_ = old.sql_;
   s->key_ = old.key_;
-  s->ast_ = ast::parse(old.sql_);
-  if (auto* select = std::get_if<ast::Select>(&s->ast_); select != nullptr && old.key_.starts_with('\x01')) {
-    select->row_key = true;
-  }
+  s->ast_ = parsed(old.sql_, old.key_.starts_with('\x01'));
   s->compiled_ = std::move(plan);
   s->owner_ = this;
   std::unique_lock<std::shared_mutex> lock{cache_mu_};
@@ -2442,7 +2475,7 @@ auto Database::current(const Statement& s) -> Current {
   auto c = s.compiled();
   auto live = live_->current();
   if (c->plan->catalog_version == live->version()) return {&s, c};
-  std::shared_ptr<const Compiled> p = build_at(s.ast_, s.sql_, *live, {});
+  std::shared_ptr<const Compiled> p = build_at(*s.ast_, s.sql_, *live, {});
   if (types_of(p->params) == types_of(c->params) && result_columns_of(*p) == result_columns_of(*c)) {
     s.set_compiled(p);
     return {&s, p};
@@ -2462,7 +2495,7 @@ auto Database::held_plan(const Statement& s) -> std::shared_ptr<const Compiled> 
     if (types_of(r.plan->params) == types_of(c->params)) throw_result_type_changed();
   }
   // Bound again with the types the statement fixed.
-  std::shared_ptr<const Compiled> q = build_at(s.ast_, s.sql_, *live, caller_types(*c));
+  std::shared_ptr<const Compiled> q = build_at(*s.ast_, s.sql_, *live, caller_types(*c));
   if (result_columns_of(*q) != result_columns_of(*c)) throw_result_type_changed();
   s.set_compiled(q);
   return q;
@@ -2475,7 +2508,7 @@ auto Database::given_plan(std::string_view sql, const StatementRecord& r, bool c
   if (caller_types(*cur.plan) != types_of(r.params)) {
     // Not the cache's: a plan of this run alone, at the record's types.
     auto live = live_->current();
-    cur.plan = build_at(cur.stmt->ast_, sql, *live, types_of(r.params));
+    cur.plan = build_at(*cur.stmt->ast_, sql, *live, types_of(r.params));
   }
   if (result_columns_of(*cur.plan) != r.columns) throw_result_type_changed();
   return cur;
@@ -2516,17 +2549,14 @@ auto Database::prepare_locked(std::string_view sql, bool cursor_query) -> const 
   auto s = std::make_unique<Statement>();
   s->sql_ = std::string{sql};
   s->key_ = key;
-  s->ast_ = ast::parse(sql);
-  if (cursor_query) {
-    if (auto* select = std::get_if<ast::Select>(&s->ast_)) select->row_key = true;
-  }
-  if (const auto* ctas = std::get_if<ast::CreateTableAs>(&s->ast_)) {
+  s->ast_ = parsed(sql, cursor_query);
+  if (const auto* ctas = std::get_if<ast::CreateTableAs>(s->ast_.get())) {
     // Its query is bound now, as PostgreSQL analyses it before it runs: its
     // errors are the statement's at prepare. The text is the statement's, so
     // a position is into it.
     auto q = std::make_unique<Statement>();
     q->sql_ = s->sql_;
-    q->ast_ = ast::clone(ctas->query);
+    q->ast_ = kept([&] { return ast::Statement{ast::clone(ctas->query)}; });
     q->owner_ = this;
     try {
       q->compiled_ = build(*q);
@@ -2539,11 +2569,11 @@ auto Database::prepare_locked(std::string_view sql, bool cursor_query) -> const 
       // for, is thrown now.
       if (!e.sqlstate().starts_with("22") || e.at_analysis()) throw;
       s->query_error_ = std::current_exception();
-      q->compiled_ = stand_in(q->ast_, q->sql_, *live_->current(), {}, e);
+      q->compiled_ = stand_in(*q->ast_, q->sql_, *live_->current(), {}, e);
       if (!q->compiled_) throw;
     }
     s->query_ = std::move(q);
-  } else if (is_dml(s->ast_)) {
+  } else if (is_dml(*s->ast_)) {
     s->compiled_ = build(*s);
   }
   // A DDL holds its parse and no plan: it is bound when it runs, against the
@@ -2576,7 +2606,7 @@ auto Database::execute(std::string_view sql, const ResultCheck& check, const std
     // By text: the cache's statement for it, whichever that is when the plan is taken.
     const auto given = check.kind == ResultCheck::Kind::Given;
     const auto& first = given ? *given_plan(sql, check.record).stmt : prepare_locked(sql);
-    if (has_schema_elements(first.ast_)) {
+    if (has_schema_elements(*first.ast_)) {
       if (!params.empty()) throw ParamError("DDL takes no parameters");
       schema = &first;
     } else if (first.is_ddl()) {
@@ -2610,7 +2640,7 @@ auto Database::execute(const Statement& stmt, const std::vector<Value>& params, 
   if (opts.isolation == Isolation::Serializable && stmt.query_ && stmt.owner_ == this) {
     return serializable_ctas(stmt, params, opts);
   }
-  if (has_schema_elements(stmt.ast_) && stmt.owner_ == this && params.empty()) return schema_with_elements(stmt, opts);
+  if (has_schema_elements(*stmt.ast_) && stmt.owner_ == this && params.empty()) return schema_with_elements(stmt, opts);
   auto lock = enter();
   try {
     auto out = execute_locked(stmt, params, opts);
@@ -2761,9 +2791,9 @@ auto Database::execute_ddl(const Statement& stmt, const std::vector<Value>& para
     if (!params.empty()) throw ParamError("DDL takes no parameters");
     // Its elements are bound one at a time, each against the catalog the
     // ones before made: schema_with_elements.
-    if (has_schema_elements(stmt.ast_)) throw std::logic_error("CREATE SCHEMA with elements runs as a transaction");
+    if (has_schema_elements(*stmt.ast_)) throw std::logic_error("CREATE SCHEMA with elements runs as a transaction");
     auto before = live_->current();
-    auto bound = bound::bind(stmt.ast_, *before);
+    auto bound = bound::bind(*stmt.ast_, *before);
     const auto& ddl = std::get<Ddl>(bound.stmt);
     Rows out;
     // What CASCADE drops is reported from the catalog it ran against, but
@@ -2907,7 +2937,7 @@ auto ctas_row(const std::vector<ColumnSpec>& columns, std::vector<Value> values)
 
 auto Database::create_table_as(const Statement& stmt, const std::vector<Value>& params, const ExecutionOptions& opts)
     -> Rows {
-  const auto& ctas = std::get<ast::CreateTableAs>(stmt.ast_);
+  const auto& ctas = std::get<ast::CreateTableAs>(*stmt.ast_);
   const auto& query = *stmt.query_;
   Rows out;
   CreateTableDdl ddl;
@@ -3711,12 +3741,10 @@ auto Transaction::parse_of(const Target& t) -> std::shared_ptr<const ast::Statem
   const auto key = t.cursor_query ? "\x01" + std::string{t.sql} : std::string{t.sql};
   const Statement* source = t.held != nullptr && !t.cursor_query ? t.held : db_->cached_statement(key);
   // Aliases the statement, which lives until close(), as the transaction may not.
-  if (source != nullptr) return std::shared_ptr<const ast::Statement>{std::shared_ptr<const void>{}, &source->ast_};
+  if (source != nullptr) return std::shared_ptr<const ast::Statement>{std::shared_ptr<const void>{}, source->ast_.get()};
   if (auto it = h_->plans.find(key); it != h_->plans.end()) return it->second->parse_;
   // A syntax error is the statement's, whatever the catalog.
-  auto st = std::make_shared<ast::Statement>(ast::parse(t.sql));
-  if (auto* select = std::get_if<ast::Select>(st.get()); select != nullptr && t.cursor_query) select->row_key = true;
-  return st;
+  return parsed(t.sql, t.cursor_query);
 }
 
 auto Transaction::plan_for(const Target& t, bool describe) -> PlanRef {
@@ -3909,9 +3937,9 @@ auto Transaction::ctas_query_parse(const Target& t, const ast::CreateTableAs& ct
     -> std::shared_ptr<const ast::Statement> {
   // The statement's own query, which lives until close(), as the transaction may not.
   const auto* s = t.held != nullptr ? t.held : db_->cached_statement(t.sql);
-  if (s != nullptr && s->query_) return std::shared_ptr<const ast::Statement>{std::shared_ptr<const void>{}, &s->query_->ast_};
+  if (s != nullptr && s->query_) return std::shared_ptr<const ast::Statement>{std::shared_ptr<const void>{}, s->query_->ast_.get()};
   if (auto it = h_->plans.find("\x02" + std::string{t.sql}); it != h_->plans.end()) return it->second->parse_;
-  return std::make_shared<ast::Statement>(ast::clone(ctas.query));
+  return kept([&] { return ast::Statement{ast::clone(ctas.query)}; });
 }
 
 auto Transaction::run_ddl(const Target& t, const ast::Statement& st, const std::vector<Value>& params,
@@ -4074,7 +4102,7 @@ auto Transaction::refit_locked(const Target& t, std::shared_ptr<const PortalRead
       StatementRecord out;
       out.ddl = true;
       auto parse = s != nullptr ? nullptr : std::make_shared<ast::Statement>(ast::parse(t.sql));
-      const auto& st = s != nullptr ? s->ast_ : *parse;
+      const auto& st = s != nullptr ? *s->ast_ : *parse;
       out.command = Statement::command_of(st);
       if (const auto* ctas = std::get_if<ast::CreateTableAs>(&st)) {
         // Its query is bound now, against the transaction's catalog, as
@@ -4118,10 +4146,10 @@ auto Transaction::refit_locked(const Target& t, std::shared_ptr<const PortalRead
     out.private_catalog = plan.private_ && plan.private_->private_;
     const auto* s = t.held != nullptr ? t.held : db_->cached_statement(t.sql);
     out.command = s != nullptr ? s->command() : Statement::command_of(*plan.private_->parse_);
-    if (const auto* u = std::get_if<ast::Update>(s != nullptr ? &s->ast_ : plan.private_->parse_.get())) {
+    if (const auto* u = std::get_if<ast::Update>(s != nullptr ? s->ast_.get() : plan.private_->parse_.get())) {
       out.current_of = u->current_of;
       if (!u->current_of.empty()) out.current_of_table = u->table.name;
-    } else if (const auto* d = std::get_if<ast::Delete>(s != nullptr ? &s->ast_ : plan.private_->parse_.get())) {
+    } else if (const auto* d = std::get_if<ast::Delete>(s != nullptr ? s->ast_.get() : plan.private_->parse_.get())) {
       out.current_of = d->current_of;
       if (!d->current_of.empty()) out.current_of_table = d->table.name;
     }

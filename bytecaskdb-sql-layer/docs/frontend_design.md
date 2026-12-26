@@ -301,18 +301,30 @@ kind the transformer doesn't take is refused with its position.
   PostgreSQL (`resolve_aliases`). A table's name that only its alias hides is
   free for one, and the aliases are then kept for the binder, so that the
   qualifier names the join, not the table. A select-list item takes `[AS] name`,
-  which names its output column, as an unaliased column item's name names
-  its own; an unqualified `ORDER BY name` that is such a name orders by that
-  item (PostgreSQL looks at output names first there, at input columns first
-  in `GROUP BY`: *GROUP BY and HAVING*, below). The parser resolves the
-  name to a copy of the item's expression, a column or any other
-  (`resolve_output_names`, before positions are resolved, so `ORDER BY 1`
-  names item 1 whatever another item is called): the output name hides any
+  which names its output column; an item without one has the name
+  PostgreSQL's `FigureColname` gives it (`ast::output_name`): a column's,
+  cast or subscripted too, a function's, `count`, a scalar subquery's own
+  column's, a `CASE`'s from its `ELSE` where that has one of these. An
+  unqualified `ORDER BY name` that is an item's name orders by that item
+  (PostgreSQL looks at output names first there, at input columns first
+  in `GROUP BY`: *GROUP BY and HAVING*, below): the output name hides any
   input column of that name, so `SELECT -a AS a ... ORDER BY a` orders by
-  `-a`. Two items of the name are 42702 unless they are one, as in
-  PostgreSQL: one column named twice, qualified or not, or one expression
-  written twice alike (`ast::same_expr`, PostgreSQL's `equal()`). A
-  subquery resolves its own aliases; a qualifier in it that names the
+  `-a`, and `SELECT CASE WHEN k = 1 THEN 9 ELSE k END ... ORDER BY k` by the
+  `CASE`. Only the catalog can tell whose a name is where a `*` or a
+  `(SELECT * …)` stands beside it, whose column may have it too, so the
+  parser leaves every such name to the binder (`OrderItem::unplaced`), which
+  gives it a copy of its item's expression (`place_order_names`,
+  `sql/binder.cppm`). It does so before a view is merged into the query,
+  before a procedure's variables are replaced and before a subquery is
+  looked through for columns of the query around it, so among the items as
+  they are written: each item, `(SELECT * …)` named by its column, and each
+  column of a `*` (`OutputNames`). Two of the name are 42702 unless they are
+  one, as in PostgreSQL: one column named twice, qualified or not, or one
+  expression written twice alike (`ast::same_expr`), a subquery's too.
+  PostgreSQL compares them as analysed (its `equal()`), which has dropped a
+  cast to the type its operand has: so does `OutputNames`, of a column or
+  another cast, so `SELECT *, s::text ... ORDER BY s` of a text column runs.
+  A subquery resolves its own aliases; a qualifier in it that names the
   outer query's alias is the outer table's, as in the outer query (a
   correlated subquery, *Subqueries* below). One that names a table the
   subquery itself aliases, the outer query's table read again under an
@@ -870,6 +882,17 @@ EXISTS] name`:
   replace the name, and each reference to one of its columns becomes the
   select-list item it is. Planner, plans and runtime see base tables
   only. A view of views is expanded through, to a depth of 16.
+- **It keeps the names it was created with.** What an item without `AS` is
+  named, and so what an `ORDER BY` or `GROUP BY` name means, is a rule of
+  the layer's, not of the text, and changed with view record format 3:
+  before it, every `CASE` was a column `case`, and an `ORDER BY` name was
+  only ever an item's `AS` name or column. PostgreSQL stores the query
+  analysed. The layer stores its text, so the record's format says which
+  rules it was written under, and a view of an earlier one is read by those
+  (`View::earlier_items`; `earlier_items`, `sql/binder.cppm`, which writes
+  what they gave into the parsed query: each such name's item, and `AS` for
+  each item named otherwise now). A change to these rules takes a new
+  format.
 - **Where it is read:** alone, as the table of a `FROM`; inner, `LEFT` and
   `RIGHT` joined with a table or another view; in a subquery (in the
   select list, `WHERE` or `ORDER BY`), and in the subquery of an
@@ -1457,8 +1480,9 @@ statement's own (`bound::Bound::fixed`), which no client is told of or
 sends. A plan is compiled for its text, so the values are the text's; a
 recompile after a DDL folds them again, to the types they meet then.
 The statement's own are every `$n` it is written with, in any clause of any
-of its queries (`ast::each_operand`): a `$n` the count missed would read a
-constant's value, so a use of one past it is an internal error.
+of its queries (`ast::each_operand`) and in the `WHERE` of an `ON CONFLICT`
+target (`param_count`): a `$n` the count missed would read a constant's
+value, so a use of one past it is an internal error.
 
 **Typed as PostgreSQL types them.**
 - An integer literal is `integer`, or `bigint` past it. A number with a
@@ -1785,7 +1809,9 @@ until then.
   PostgreSQL's numeric is exact.
 - **`CASE`, `COALESCE` and `NULLIF`** over columns, parameters and
   subqueries. A simple `CASE x WHEN v` is a searched one over `x = v`
-  and `NULLIF(a, b)` is `CASE WHEN a = b THEN NULL ELSE a END`.
+  and `NULLIF(a, b)` is `CASE WHEN a = b THEN NULL ELSE a END`, with `x`
+  and `a` evaluated once a row (`planner_design.md`, *Statements too deep
+  for the stack*).
   - *Conditions.* A `WHEN` is any boolean expression the tree holds
     (`AND`, `OR`, `NOT`, `IS NULL`, a comparison, a subquery's value); one
     that is not `boolean` is 42804; NULL is not true.
@@ -2749,13 +2775,13 @@ keys stay columns, so nothing below the binder changed.
   32 bits are 42601 `non-integer constant in GROUP BY`. It copies the item
   before `resolve_aliases`, so the copy is requalified as the item is.
 - The binder resolves a bare name that names no input column
-  (`ast::group_output_names`, the input columns from the catalog by
+  (`names_resolved`, the input columns from the catalog by
   `input_column`, `sql/binder.cppm`): in `ViewExpander::expand`, against a
   view's columns before the view is merged away, and at the start of
   `Binder::select` for a query that reads no view. A view's own `GROUP BY`
   is resolved when its body is expanded, before a query merges it.
-  `ORDER BY`'s `resolve_output_names` and this share `output_item` (its
-  42702 and its preference for a qualified item).
+  `ORDER BY`'s names are resolved with it, by the same `OutputNames` (its
+  42702).
 - A table's input columns include PG's system columns (`ctid`, `xmin`,
   `xmax`, `cmin`, `cmax`, `tableoid`), as PG's `colNameToVar` finds them:
   `SELECT a AS ctid … GROUP BY ctid` names the system column, which the
@@ -2763,25 +2789,19 @@ keys stay columns, so nothing below the binder changed.
   (PG 17 groups by it and reports 42803 for `a`), never the item `a`. A
   view or derived relation has none.
 - An unaliased item's output name is PG 17's FigureColname
-  (`Binder::figure_colname`): `SELECT count(*) … GROUP BY count` is 42803,
+  (`ast::figure_colname`): `SELECT count(*) … GROUP BY count` is 42803,
   `SELECT upper(b) … GROUP BY upper` 42601 until G1, as PG names them; a
-  scalar subquery item is named by its column. `ORDER BY` matches an `AS`
-  name or the name of an unaliased column, cast or subscripted too
-  (`SELECT s::int … ORDER BY s` orders by the integer, `SELECT a[2] … ORDER
-  BY a` by the element, as PG); a function's or an aggregate's name is not
-  matched (42703, #917).
+  scalar subquery item is named by its column. `ORDER BY` matches the same
+  names (`SELECT s::int … ORDER BY s` orders by the integer, `SELECT a[2] …
+  ORDER BY a` by the element, `SELECT k, count(*) … ORDER BY count` by the
+  count, as PG).
 - Two items of a name, an unqualified column and a qualified one, are one
   item only where PG 17's two references are one column
-  (`unqualified_is`, `sql/parser.cppm`): a `USING` column is the merged
+  (`OutputNames::origins`): a `USING` or `NATURAL` column is the merged
   one, the left side's of an inner or `LEFT` join and the right table's of
   a `RIGHT` join, neither's of a `FULL` join, so `SELECT s.id AS z, id AS
   z FROM r JOIN s USING (id) GROUP BY z` is 42702 as PG's. This also fixes
   `ORDER BY` of such a name, which returned rows where PG 17 reports 42702.
-  Under a `NATURAL` join the parser cannot tell which columns merge: an
-  unqualified and a qualified item of one name are one where the qualifier
-  is the first `FROM` item and no join is `RIGHT` or `FULL`, and otherwise
-  refused, 42601 `an output name of both a qualified column and an
-  unqualified one in a query of a NATURAL join is not supported yet`.
 - A subquery's `GROUP BY` output names are resolved before the binder looks
   for correlation (`Binder::subquery`, `refuse_correlated`): PG 17 reads
   only the subquery's own `FROM` for input columns, so `… WHERE id IN
@@ -2875,7 +2895,7 @@ PG 17 matches a constant by its typed value **and** its literal class:
 
 The binder matches on the AST, before binding, by extending
 `ast::same_expr` (`ast.cppm:253`, already PG's `equal()` for DISTINCT's
-42P10 and `resolve_output_names`): two column references are equal when
+42P10 and `OutputNames`): two column references are equal when
 they resolve to the same column (`lower(t.b)` matches `lower(b)`); an
 integer literal equals one of the same value (`01` and `1`); a numeric
 literal one of the same digits **and scale** (`1.0` and `1.00` differ); a
@@ -3628,7 +3648,8 @@ Name) IN ((…))`, so the layer refused it before any schema loaded.
   subquery's row (`(a, b) IN (SELECT …)`)
   stays 42601; rows of different lengths, 42601 `unequal number of
   entries in row expressions`, as PostgreSQL. A row anywhere else (select
-  list, `SET`, `ORDER BY`) stays refused as before. `IS [NOT] DISTINCT
+  list, `SET`, `ORDER BY`) stays refused as before. A row of more than 1,664
+  entries is 54011, as PostgreSQL's. `IS [NOT] DISTINCT
   FROM` of rows and row `IS NULL` stay refused.
 - **Tests.** `tests/functional/cases/postgresql/row_values.yaml`, run
   against PostgreSQL 18 as the reference, and parser cases.

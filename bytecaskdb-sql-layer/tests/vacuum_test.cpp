@@ -337,13 +337,18 @@ TEST_CASE("Database::vacuum: throws DbDegraded on a degraded engine, which ends 
   sql_test::TempDir dir{"vacuum_degraded"};
   auto db = open_wide(dir);
   CHECK_FALSE(db->is_degraded());
+  // Of integers only: where copying a Value of bytes fails, libstdc++'s
+  // variant destroys the copy it never made (seen in GCC 15's, unoptimised).
+  db->execute("CREATE TABLE n (id BIGINT PRIMARY KEY)");
+  constexpr std::string_view insert = "INSERT INTO n VALUES ($1)";
+  db->execute(insert, {std::int64_t{0}});  // its plan is cached, so that every run allocates alike
   // The first allocation whose failure leaves a commit's outcome unknown.
   for (std::int64_t nth = 1; !db->engine_for_testing().is_degraded(); ++nth) {
     // Built outside the faults: only the statement's own allocations are failed.
-    const std::vector<Value> params{nth, sql_test::bytes("v")};
+    const std::vector<Value> params{nth};
     bytecask::testing::ScopedAllocFaults faults{nth, false};
     try {
-      db->execute("INSERT INTO t VALUES ($1, $2)", params);
+      db->execute(insert, params);
     } catch (const std::exception&) {  // NOLINT(bugprone-empty-catch): the loop reads the outcome
     }
     REQUIRE(faults.report().fired);
