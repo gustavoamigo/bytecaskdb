@@ -102,8 +102,10 @@ public:
 private:
   // The frame: a table of no catalog whose columns are the variables.
   void frame(const pl::Function& fn) {
-    frame_.id = Table::kInstanceBase - 1;
-    frame_.name = p_.name;  // what a variable may be qualified by
+    frame_.vars.id = Table::kInstanceBase - 1;
+    frame_.vars.name = p_.name;
+    frame_.args = static_cast<std::uint32_t>(p_.args.size());
+    frame_.found = fn.found;
     for (std::uint32_t i = 0; i < fn.vars.size(); ++i) {
       const auto& v = fn.vars[i];
       SqlType t;
@@ -116,11 +118,11 @@ private:
         if (v.not_null) refuse("a NOT NULL variable");
       }
       constant_.push_back(v.constant);
-      frame_.columns.push_back({i, v.name, t, phys_type(t), true, std::monostate{}});
+      frame_.vars.columns.push_back({i, v.name, t, phys_type(t), true, std::monostate{}});
       out_.var_names.push_back(v.name);
       out_.slot_types.push_back(t);
     }
-    frame_.next_col_id = static_cast<std::uint32_t>(fn.vars.size());
+    frame_.vars.next_col_id = static_cast<std::uint32_t>(fn.vars.size());
   }
 
   auto nvars() const -> std::uint32_t { return static_cast<std::uint32_t>(out_.var_names.size()); }
@@ -146,7 +148,7 @@ private:
   }
 
   auto assign(std::uint32_t var, const std::string& text, bool initial = false) -> proc::Assign {
-    const auto* col = frame_.column(var);
+    const auto* col = frame_.vars.column(var);
     if (constant_[var] && !initial) {
       throw SqlError{"variable \"" + col->name + "\" is declared CONSTANT", -1};
     }
@@ -184,7 +186,7 @@ private:
   }
 
   auto stmt(const pl::ForRange& f) -> proc::Stmt {
-    if (!integral(frame_.column(f.var)->sql)) refuse("a FOR loop over a variable that is not an integer");
+    if (!integral(frame_.vars.column(f.var)->sql)) refuse("a FOR loop over a variable that is not an integer");
     auto lo = expr(f.lower);
     auto hi = expr(f.upper);
     if (!integral(lo.type) || !integral(hi.type)) refuse("a FOR bound that is not an integer");
@@ -246,7 +248,7 @@ private:
                        -1};
       }
       for (std::size_t i = 0; i < x.targets.size(); ++i) {
-        const auto* col = frame_.column(x.targets[i]);
+        const auto* col = frame_.vars.column(x.targets[i]);
         if (!bound::assignable(sp.plan.result_sql[i], col->sql)) {
           refuse("INTO variable " + col->name + " (" + sql_type_name(col->sql) + ") of a " +
                  sql_type_name(sp.plan.result_sql[i]) + " column");
@@ -286,7 +288,7 @@ private:
   const Catalog& cat_;
   const RowCounts& counts_;
   std::uint64_t memory_;
-  Table frame_;
+  bound::ProcedureFrame frame_;
   std::vector<bool> constant_;
   std::uint32_t ranges_{0};
   GeneratedProcedure out_;

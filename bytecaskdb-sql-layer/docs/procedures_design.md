@@ -163,8 +163,14 @@ alias gives them (`t AS x (a, b)`), or of the table an `UPDATE` or `DELETE`
 writes. The name of such an item is one too, its whole row in PostgreSQL. An
 `INSERT`'s `VALUES` cannot name its target's columns, so `INSERT INTO t
 VALUES (id, v)` with variables `id` and `v` runs, as in PostgreSQL.
-Qualifying the column (`t.col`) or the variable, by its procedure's name
-(`p.col`), resolves it.
+Qualifying the column (`t.col`) or an argument, by its procedure's name
+(`p.col`), resolves it. As in PL/pgSQL, that name is of the arguments and
+`FOUND` alone (`bound::ProcedureFrame`): a variable the body declares, or a
+`FOR` loop's, has no qualified name, and `p.x` that is neither an argument nor
+a `FROM` item's column is 42P01. So a procedure may have the name of a table
+its statements read. A column written with its schema (`s.t.col`) is the
+table's: the parser drops the schema once it matches the `FROM` item, and
+marks the name (`Expr::schema_written`) so that it is no variable.
 
 An `ORDER BY` that is one name reads it as PostgreSQL does, as a column the
 query returns first (a `*`'s, a set operation's and an unnamed item's, `max`

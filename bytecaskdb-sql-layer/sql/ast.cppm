@@ -161,8 +161,11 @@ struct Expr {
   std::int32_t pos{-1};
   std::string table;          // Column, Star: the table it is qualified by, "" for none
   // Column, Star: the schema `table` is qualified by (s.t.c), "" for none.
-  // The parser resolves it against the FROM items and clears it.
+  // The parser resolves it against the FROM items and clears it, which
+  // schema_written then tells: the name is a table's column, never a
+  // procedure's variable.
   std::string schema;
+  bool schema_written{false};
   std::int64_t constant{0};   // Const: an integer literal (Add and Sub's right operand only)
   Fn fn{Fn::Count};           // Aggregate
   bool distinct{false};       // Aggregate: of DISTINCT values
@@ -240,6 +243,7 @@ struct Compare {
   if (e.rhs) out.rhs = std::make_unique<Expr>(clone(*e.rhs));
   out.table = e.table;
   out.schema = e.schema;
+  out.schema_written = e.schema_written;
   out.constant = e.constant;
   out.fn = e.fn;
   out.distinct = e.distinct;
