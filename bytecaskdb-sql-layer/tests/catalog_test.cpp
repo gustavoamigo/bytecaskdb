@@ -230,6 +230,60 @@ TEST_CASE("catalog: a table with an array in a key is of format 9, which no othe
   }
 }
 
+TEST_CASE("catalog: a table with a generated column is of format 10, which no other table's record is", "[sql][catalog][generated]") {
+  auto t = rich_table();
+  const auto plain = serialize_table(t);
+  auto& last = t.columns.back();
+  last.default_value = std::monostate{};
+  last.generated = "lower(name) || '\0'";
+  const auto rec = serialize_table(t);
+  // A build that would not compute the column knows formats up to 9, and refuses 10.
+  CHECK(rec[0] == std::byte{10});
+  CHECK(parse_table(rec).columns.back().generated == last.generated);
+  CHECK(serialize_table(parse_table(rec)) == rec);
+  for (std::size_t n = 0; n < rec.size(); ++n) {
+    INFO(n);
+    CHECK_THROWS_AS(parse_table(BytesView{rec}.first(n)), std::runtime_error);
+  }
+  // Another format's number on the record, or this one's on a record with no such column.
+  for (auto f : {std::uint8_t{8}, std::uint8_t{9}}) {
+    auto other = rec;
+    other[0] = std::byte{f};
+    CHECK_THROWS_AS(parse_table(other), std::runtime_error);
+  }
+  auto other = plain;
+  other[0] = std::byte{10};
+  CHECK_THROWS_AS(parse_table(other), std::runtime_error);
+  // An array in a key and a clock default keep theirs beside one.
+  {
+    auto v = t;
+    auto& c = v.columns[3];  // 8 bytes, as a timestamp is, and in no key
+    c.sql = SqlType{SqlKind::Timestamp};
+    c.type = PhysType::I64;
+    c.default_value = std::monostate{};
+    c.clock_default = ClockDefault{ClockDefault::Fn::LocalTimestamp, 3};
+    std::vector<ColumnDef> defs;
+    for (const auto& x : v.columns) defs.emplace_back(x.id, x.sql, x.nullable);
+    v.layout = make_layout(defs);
+    const auto both = serialize_table(v);
+    REQUIRE(parse_table(both).columns[3].clock_default);
+    CHECK(*parse_table(both).columns[3].clock_default == ClockDefault{ClockDefault::Fn::LocalTimestamp, 3});
+    CHECK(serialize_table(parse_table(both)) == both);
+  }
+  // One with a default besides, of a constant or of the clock, or that is the row id.
+  auto refused = [&](auto change) {
+    auto v = t;
+    change(v.columns.back());
+    CHECK_THROWS_AS(parse_table(serialize_table(v)), std::runtime_error);
+  };
+  refused([](Column& c) { c.default_value = std::int64_t{1}; });
+  refused([](Column& c) {
+    c.sql = SqlType{SqlKind::Timestamp};
+    c.clock_default = ClockDefault{ClockDefault::Fn::LocalTimestamp, 3};
+  });
+  refused([](Column& c) { c.hidden = true; });
+}
+
 TEST_CASE("catalog: a clock default trails its column's entry, and only a column of a type that takes it holds one",
           "[sql][catalog]") {
   auto t = rich_table();
@@ -413,7 +467,7 @@ TEST_CASE("catalog: a damaged or foreign-format record is refused", "[sql][catal
     INFO(int{f});
     CHECK(format(f).find("earlier SQL-layer build") != std::string::npos);
   }
-  CHECK(format(10).find("later SQL-layer build") != std::string::npos);
+  CHECK(format(11).find("later SQL-layer build") != std::string::npos);
 
   // Records that parse but break an invariant.
   auto broken = [](auto&& mutate) {

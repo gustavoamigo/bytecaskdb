@@ -1,11 +1,13 @@
 // SPDX-License-Identifier: MIT
 // Copyright (c) 2026 Gustavo Amigo
 //
-// The text search calls of plan API revisions 33 and 34
+// The text search calls of plan API revisions 33 to 35
 // (docs/text_search_design.md): bc_param_tsv/tsq, bc_tsv_of, bc_tsq_of,
 // bc_tsv_in, bc_tsq_in, their texts, bc_ts_match, bc_translate,
 // bc_sub_arg_tsv/tsq and bc_emit_tsv/tsq; bc_ts_config, bc_tsv_of_jsonb, the
-// functions and operators over both types, bc_ts_rank and bc_ts_headline. A call
+// functions and operators over both types, bc_ts_rank and bc_ts_headline; a
+// value's bytes and its value again, equality, sort keys, subquery sets, and
+// columns of both types, a damaged one BC_E_CORRUPT. A call
 // given a handle of another form, or a configuration that is none, is
 // BC_E_HANDLE, a handle dies with its row's step, PostgreSQL's errors are
 // BC_E_DATA with their SQLSTATE, and a budget sweep gives 54000 or the whole
@@ -44,6 +46,9 @@ namespace {
 std::uint32_t g_d = 0;
 std::uint32_t g_english = 0;
 constexpr std::uint32_t kKCol = 0, kDocCol = 1;
+// s (k BIGINT PRIMARY KEY, v TSVECTOR, q TSQUERY), set by make_s.
+std::uint32_t g_s = 0;
+constexpr std::uint32_t kVCol = 1, kQCol = 2;
 constexpr std::array<PhysType, 1> kVectorRow{PhysType::TsVector};
 constexpr std::array<PhysType, 1> kQueryRow{PhysType::TsQuery};
 constexpr std::array<PhysType, 1> kBytesRow{PhysType::Bytes};
@@ -56,6 +61,15 @@ void make_d(Fixture& f) {
       {kPublicSchema, "d"}, {col("k", {SqlKind::BigInt}, false), col("doc", {SqlKind::Text}, true)}, {"k"}});
   g_d = f.cat().table({kPublicSchema, "d"})->id;
   g_english = static_cast<std::uint32_t>(*ts::config_named("english"));
+}
+
+void make_s(Fixture& f) {
+  auto col = [](std::string name, SqlType t, bool nullable) { return bytecask::sql::ColumnSpec{std::move(name), t, nullable, {}, {}}; };
+  f.ddl(bytecask::sql::CreateTableDdl{
+      {kPublicSchema, "s"},
+      {col("k", {SqlKind::BigInt}, false), col("v", {SqlKind::TsVector}, true), col("q", {SqlKind::TsQuery}, true)},
+      {"k"}});
+  g_s = f.cat().table({kPublicSchema, "s"})->id;
 }
 
 auto run(Fixture& f, bc_plan_fn plan, std::vector<bc_value> p, std::span<const PhysType> result = {}, bc_budget budget = {})
@@ -104,7 +118,7 @@ void text_of_tsv(bc_ctx* cx) {
   row(cx, [&] { bc_emit_bytes(cx, bc_tsv_text(cx, bc_tsv_in(cx, bc_param_bytes(cx, 0)))); });
 }
 void text_of_tsq(bc_ctx* cx) {
-  row(cx, [&] { bc_emit_bytes(cx, bc_tsq_text(cx, bc_tsq_in(cx, bc_param_bytes(cx, 0), false))); });
+  row(cx, [&] { bc_emit_bytes(cx, bc_tsq_text(cx, bc_tsq_in(cx, bc_param_bytes(cx, 0)))); });
 }
 
 // SELECT to_tsvector('english', $1).
@@ -152,7 +166,7 @@ void through_a_subquery(bc_ctx* cx) {
 
 // The functions and operators, of $1 as a tsvector or a tsquery.
 auto tsv(bc_ctx* cx, std::uint32_t n) -> bc_tsv { return bc_tsv_in(cx, bc_param_bytes(cx, n)); }
-auto tsq(bc_ctx* cx, std::uint32_t n) -> bc_tsq { return bc_tsq_in(cx, bc_param_bytes(cx, n), false); }
+auto tsq(bc_ctx* cx, std::uint32_t n) -> bc_tsq { return bc_tsq_in(cx, bc_param_bytes(cx, n)); }
 void strip(bc_ctx* cx) {
   row(cx, [&] { bc_emit_tsv(cx, bc_tsv_strip(cx, tsv(cx, 0))); });
 }
@@ -267,10 +281,160 @@ void past_its_step(bc_ctx* cx) {
   bc_scan_next(cx, c);
   row(cx, [&] { bc_emit_tsv(cx, kept); });
 }
-void a_set(bc_ctx* cx) {
+
+// Values as bytes, their equality and their sort keys.
+void through_bytes(bc_ctx* cx) {
+  row(cx, [&] {
+    bc_emit_tsv(cx, bc_tsv_of_bytes(cx, bc_tsv_bytes(cx, bc_param_tsv(cx, 0))));
+    bc_emit_tsq(cx, bc_tsq_of_bytes(cx, bc_tsq_bytes(cx, bc_param_tsq(cx, 1))));
+  });
+}
+auto sign(int c) -> std::int64_t { return c < 0 ? -1 : c > 0 ? 1 : 0; }
+// $1 and $2 as tsvectors, $3 and $4 as tsqueries: bc_tsv_cmp and bc_tsq_cmp,
+// and the same of their sort keys, ascending and descending.
+void compared(bc_ctx* cx) {
+  bc_tsv a = bc_param_tsv(cx, 0);
+  bc_tsv b = bc_param_tsv(cx, 1);
+  bc_tsq p = bc_param_tsq(cx, 2);
+  bc_tsq q = bc_param_tsq(cx, 3);
+  auto key = [&](auto&& part) {
+    bc_sort_key k = bc_sort_key_begin(cx);
+    part(k);
+    return bc_sort_key_end(cx, k);
+  };
+  row(cx, [&] {
+    bc_emit_i64(cx, sign(bc_tsv_cmp(cx, a, b)));
+    bc_emit_i64(cx, sign(bc_tsq_cmp(cx, p, q)));
+    for (auto dir : {BC_SORT_ASC, BC_SORT_DESC}) {
+      auto of_v = [&](bc_tsv v) { return key([&](bc_sort_key k) { bc_sort_key_tsv(cx, k, v, dir, BC_SORT_NULLS_LAST); }); };
+      auto of_q = [&](bc_tsq v) { return key([&](bc_sort_key k) { bc_sort_key_tsq(cx, k, v, dir, BC_SORT_NULLS_LAST); }); };
+      bc_emit_i64(cx, sign(bc_bytes_cmp(cx, of_v(a), of_v(b))));
+      bc_emit_i64(cx, sign(bc_bytes_cmp(cx, of_q(p), of_q(q))));
+    }
+  });
+}
+
+// INSERT INTO s: every column of a parameter, or both of a value made here.
+void insert_s(bc_ctx* cx) {
+  bc_row r = bc_row_begin(cx, g_s);
+  bc_row_set_param(cx, r, kKCol, 0);
+  bc_row_set_param(cx, r, kVCol, 1);
+  bc_row_set_param(cx, r, kQCol, 2);
+  bc_insert(cx, g_s, bc_row_end(cx, r), 0);
+}
+void insert_s_made(bc_ctx* cx) {
+  bc_row r = bc_row_begin(cx, g_s);
+  bc_row_set_param(cx, r, kKCol, 0);
+  bc_row_set_tsv(cx, r, kVCol, bc_tsv_of(cx, g_english, bc_param_bytes(cx, 1)));
+  bc_row_set_tsq(cx, r, kQCol, bc_tsq_of(cx, BC_TS_PLAIN, g_english, bc_param_bytes(cx, 1)));
+  bc_insert(cx, g_s, bc_row_end(cx, r), 0);
+}
+// f(row) of each of s's rows, in the order of k.
+template <typename F>
+void each_s(bc_ctx* cx, F&& f) {
+  bc_cursor c = bc_scan_open(cx, g_s, bc_empty(cx), bc_empty(cx), BC_SCAN_FORWARD);
+  while (bc_scan_next(cx, c)) f(bc_scan_row(cx, c));
+}
+void select_v(bc_ctx* cx) {
+  each_s(cx, [&](bc_view r) { row(cx, [&] { bc_col_null(cx, r, kVCol) ? bc_emit_null(cx) : bc_emit_tsv(cx, bc_col_tsv(cx, r, kVCol)); }); });
+}
+void select_q(bc_ctx* cx) {
+  each_s(cx, [&](bc_view r) { row(cx, [&] { bc_col_null(cx, r, kQCol) ? bc_emit_null(cx) : bc_emit_tsq(cx, bc_col_tsq(cx, r, kQCol)); }); });
+}
+// By bc_emit_col, as a plan gives a column as it is.
+template <std::uint32_t kCol>
+void emit_col(bc_ctx* cx) {
+  each_s(cx, [&](bc_view r) { row(cx, [&] { bc_emit_col(cx, r, kCol); }); });
+}
+void count_s(bc_ctx* cx) {
+  std::int64_t n = 0;
+  each_s(cx, [&](bc_view r) {
+    if (!bc_col_null(cx, r, kVCol) && !bc_col_null(cx, r, kQCol) && bc_ts_match(cx, bc_col_tsv(cx, r, kVCol), bc_col_tsq(cx, r, kQCol))) ++n;
+  });
+  row(cx, [&] { bc_emit_i64(cx, n); });
+}
+// UPDATE s SET v = (v of row $2) WHERE k = $1.
+void copy_v(bc_ctx* cx) {
+  auto at = [&](std::uint32_t i) {
+    bc_key k = bc_key_begin(cx, g_s);
+    bc_key_i64(cx, k, bc_param_i64(cx, i));
+    bool found = false;
+    return bc_get(cx, bc_key_end(cx, k), &found);
+  };
+  bc_view from = bc_pin(cx, at(1));
+  bc_view to = at(0);
+  bc_row r = bc_row_from(cx, g_s, to);
+  bc_row_set_tsv(cx, r, kVCol, bc_col_tsv(cx, from, kVCol));
+  bc_update(cx, g_s, to, bc_row_end(cx, r), 0, 0);
+}
+void v_past_its_step(bc_ctx* cx) {
+  bc_cursor c = bc_scan_open(cx, g_s, bc_empty(cx), bc_empty(cx), BC_SCAN_FORWARD);
+  bc_scan_next(cx, c);
+  bc_tsv kept = bc_col_tsv(cx, bc_scan_row(cx, c), kVCol);
+  bc_scan_next(cx, c);
+  row(cx, [&] { bc_emit_tsv(cx, kept); });
+}
+void v_as_query(bc_ctx* cx) {
+  each_s(cx, [&](bc_view r) { row(cx, [&] { bc_emit_tsq(cx, bc_col_tsq(cx, r, kVCol)); }); });
+}
+void v_as_bytes(bc_ctx* cx) {
+  each_s(cx, [&](bc_view r) { row(cx, [&] { bc_emit_bytes(cx, bc_col_bytes(cx, r, kVCol)); }); });
+}
+void bytes_into_v(bc_ctx* cx) {
+  bc_row r = bc_row_begin(cx, g_s);
+  bc_row_set_bytes(cx, r, kVCol, bc_param_bytes(cx, 0));
+}
+void no_vector_to_set(bc_ctx* cx) {
+  bc_row r = bc_row_begin(cx, g_s);
+  bc_row_set_tsv(cx, r, kVCol, bc_tsv{});
+}
+void query_into_v(bc_ctx* cx) {
+  bc_row r = bc_row_begin(cx, g_s);
+  bc_row_set_tsq(cx, r, kVCol, bc_param_tsq(cx, 0));
+}
+void no_vector_to_compare(bc_ctx* cx) { bc_tsv_cmp(cx, bc_param_tsv(cx, 0), bc_tsv{}); }
+void no_vector_bytes(bc_ctx* cx) { bc_tsv_bytes(cx, bc_tsv{}); }
+void text_as_vector_bytes(bc_ctx* cx) { bc_tsv_of_bytes(cx, bc_param_bytes(cx, 0)); }
+void text_as_query_bytes(bc_ctx* cx) { bc_tsq_of_bytes(cx, bc_param_bytes(cx, 0)); }
+void no_vector_to_sort(bc_ctx* cx) { bc_sort_key_tsv(cx, bc_sort_key_begin(cx), bc_tsv{}, BC_SORT_ASC, BC_SORT_NULLS_LAST); }
+
+// How many of s's rows hold a v, and a q, among those of rows below $1
+// (parameters 2 to 5 are the sets' bounds).
+void in_sets(bc_ctx* cx) {
   bc_sub_begin(cx, 0, BC_SUB_SET, BC_T_TSVECTOR, 1);
-  row(cx, [&] { bc_emit_tsv(cx, bc_param_tsv(cx, 0)); });
+  each_s(cx, [&](bc_view r) {
+    if (bc_col_i64(cx, r, kKCol) < bc_param_i64(cx, 0) && !bc_col_null(cx, r, kVCol)) row(cx, [&] { bc_emit_tsv(cx, bc_col_tsv(cx, r, kVCol)); });
+  });
   bc_sub_end(cx);
+  bc_sub_begin(cx, 1, BC_SUB_SET, BC_T_TSQUERY, 3);
+  each_s(cx, [&](bc_view r) {
+    if (bc_col_i64(cx, r, kKCol) < bc_param_i64(cx, 0) && !bc_col_null(cx, r, kQCol)) row(cx, [&] { bc_emit_tsq(cx, bc_col_tsq(cx, r, kQCol)); });
+  });
+  bc_sub_end(cx);
+  std::int64_t v = 0;
+  std::int64_t q = 0;
+  each_s(cx, [&](bc_view r) {
+    if (!bc_col_null(cx, r, kVCol) && bc_sub_has_tsv(cx, 0, bc_col_tsv(cx, r, kVCol))) ++v;
+    if (!bc_col_null(cx, r, kQCol) && bc_sub_has_tsq(cx, 1, bc_col_tsq(cx, r, kQCol))) ++q;
+  });
+  row(cx, [&] {
+    bc_emit_i64(cx, v);
+    bc_emit_i64(cx, q);
+  });
+}
+
+// A stored row of s whose `col` holds `value` as it is.
+void put_raw(Fixture& f, std::int64_t k, std::uint32_t col, const Bytes& value) {
+  const auto* t = f.cat().table(g_s);
+  bytecask::sql::RowWriter w{t->layout};
+  REQUIRE(w.set_i64(kKCol, k));
+  REQUIRE(w.set_bytes(col, value));
+  Bytes r;
+  REQUIRE(w.finish(r));
+  Bytes key;
+  bytecask::sql::key_put_prefix(key, bytecask::sql::kNsRow, g_s);
+  REQUIRE(bytecask::sql::key_put_i64(key, k, {PhysType::I64}));
+  f.db->put({}, key, r);
 }
 
 }  // namespace
@@ -337,8 +501,8 @@ TEST_CASE("plan API text search: a query made from a text again is the same valu
     for (int round = 0; round < 2; ++round) {
       for (std::uint32_t i = 0; i < 24; ++i) {
         auto word = bc_param_bytes(cx, i);
-        if (bc_ts_match(cx, bc_tsv_in(cx, word), bc_tsq_in(cx, word, false))) ++n;
-        if (bc_ts_match(cx, bc_tsv_in(cx, word), bc_tsq_in(cx, bc_param_bytes(cx, (i + 1) % 24), false))) n += 1000;
+        if (bc_ts_match(cx, bc_tsv_in(cx, word), bc_tsq_in(cx, word))) ++n;
+        if (bc_ts_match(cx, bc_tsv_in(cx, word), bc_tsq_in(cx, bc_param_bytes(cx, (i + 1) % 24)))) n += 1000;
       }
     }
     row(cx, [&] { bc_emit_i64(cx, n); });
@@ -391,7 +555,7 @@ TEST_CASE("plan API text search: what analyzing a text takes counts as it runs, 
   CHECK(run(f, often, {bytes(same.substr(0, 20'000))}, kIntRow, {.max_bytes = 4u << 20}) == BC_COMMITTED);
 }
 
-TEST_CASE("plan API text search: an empty query's NOTICE comes from reading a text, not a value carried as one",
+TEST_CASE("plan API text search: an empty query's NOTICE comes from reading a text, not from its value again",
           "[sql][algebra][tsearch]") {
   Fixture f;
   make_d(f);
@@ -400,15 +564,14 @@ TEST_CASE("plan API text search: an empty query's NOTICE comes from reading a te
     CHECK(run(f, plan, std::move(p), kQueryRow) == BC_COMMITTED);
     return scope.take_notices().size();
   };
-  CHECK(notices([](bc_ctx* cx) { row(cx, [&] { bc_emit_tsq(cx, bc_tsq_in(cx, bc_param_bytes(cx, 0), false)); }); }, {bytes(" ")}) == 1);
-  CHECK(notices([](bc_ctx* cx) { row(cx, [&] { bc_emit_tsq(cx, bc_tsq_in(cx, bc_param_bytes(cx, 0), true)); }); }, {bytes(" ")}) == 0);
+  CHECK(notices([](bc_ctx* cx) { row(cx, [&] { bc_emit_tsq(cx, bc_tsq_in(cx, bc_param_bytes(cx, 0))); }); }, {bytes(" ")}) == 1);
   CHECK(notices(param_tsq, {bytes(" ")}) == 0);
-  // The same text read both ways in one statement.
+  // As a parameter, its bytes, a subquery's argument, and then its text.
   auto both = [](bc_ctx* cx) {
-    (void)bc_tsq_in(cx, bc_param_bytes(cx, 0), true);
+    (void)bc_tsq_of_bytes(cx, bc_tsq_bytes(cx, bc_param_tsq(cx, 0)));
     bc_sub_arg_tsq(cx, 1, bc_param_tsq(cx, 0));
     (void)bc_param_tsq(cx, 1);
-    row(cx, [&] { bc_emit_tsq(cx, bc_tsq_in(cx, bc_param_bytes(cx, 0), false)); });
+    row(cx, [&] { bc_emit_tsq(cx, bc_tsq_in(cx, bc_param_bytes(cx, 0))); });
   };
   CHECK(notices(both, {bytes(""), {}}) == 1);
 }
@@ -477,15 +640,123 @@ TEST_CASE("plan API text search: a call no plan makes is BC_E_HANDLE", "[sql][al
     CHECK(run(f, c.plan, {bytes("a")}, c.result) == BC_FAILED);
     CHECK(bc_error(f.cx) == BC_E_HANDLE);
   }
-  // The types have no equality, so no set and no bounds.
-  CHECK(run(f, a_set, {bytes("a"), {}, {}}) == BC_FAILED);
-  CHECK(bc_error(f.cx) == BC_E_LAYOUT);
-  CHECK(bc_error_detail(f.cx) == BC_L_PLAN);
+}
+
+TEST_CASE("plan API text search: a value's bytes are the value, and equal values are equal bytes and sort keys", "[sql][algebra][tsearch]") {
+  Fixture f;
+  make_d(f);
+  constexpr std::array<PhysType, 2> kBoth{PhysType::TsVector, PhysType::TsQuery};
+  for (const auto& [v, q] : {std::pair{"b:2A a:1 'c d'", "b & !a:*"}, {"", ""}, {"a:1,2,3B", "'x' <3> ( 'y':A | !!z )"}}) {
+    REQUIRE(run(f, through_bytes, {bytes(v), bytes(q)}, kBoth) == BC_COMMITTED);
+    auto rows = f.results(kBoth);
+    CHECK(rows.at(0).at(0) == value(f, param_tsv, {bytes(v)}, kVectorRow));
+    CHECK(rows.at(0).at(1) == value(f, param_tsq, {bytes(q)}, kQueryRow));
+  }
+  constexpr std::array<PhysType, 6> kSix{PhysType::I64, PhysType::I64, PhysType::I64, PhysType::I64, PhysType::I64, PhysType::I64};
+  auto compare = [&](std::string_view a, std::string_view b, std::string_view p, std::string_view q) {
+    REQUIRE(run(f, compared, {bytes(a), bytes(b), bytes(p), bytes(q)}, kSix) == BC_COMMITTED);
+    std::vector<std::int64_t> out;
+    for (const auto& v : f.results(kSix).at(0)) out.push_back(std::get<std::int64_t>(v));
+    // The sort keys agree with bc_tsv_cmp and bc_tsq_cmp.
+    CHECK(out[2] == out[0]);
+    CHECK(out[3] == out[1]);
+    CHECK(out[4] == -out[0]);
+    CHECK(out[5] == -out[1]);
+    return std::pair{out[0] == 0, out[1] == 0};
+  };
+  // Another text of the same value is equal; a position, a weight, a prefix
+  // mark and a grouping are part of one.
+  CHECK(compare("b a:1A", "a:1A 'b' b", "a&b", " 'a' & 'b' ") == std::pair{true, true});
+  CHECK(compare("a", "a:1", "a", "a:*") == std::pair{false, false});
+  CHECK(compare("a:1", "a:1A", "a", "a:A") == std::pair{false, false});
+  CHECK(compare("a b", "a b c", "a | b | c", "a | (b | c)") == std::pair{false, false});
+  CHECK(compare("", "a", "", "a") == std::pair{false, false});
+}
+
+TEST_CASE("plan API text search: columns of both types", "[sql][algebra][tsearch]") {
+  Fixture f;
+  make_d(f);
+  make_s(f);
+  REQUIRE(run(f, insert_s, {std::int64_t{1}, bytes("b:2A a:1"), bytes("a & !b:*")}) == BC_COMMITTED);
+  REQUIRE(run(f, insert_s, {std::int64_t{2}, {}, {}}) == BC_COMMITTED);
+  REQUIRE(run(f, insert_s, {std::int64_t{3}, bytes(""), bytes("a | (b | c)")}) == BC_COMMITTED);
+  REQUIRE(run(f, insert_s_made, {std::int64_t{4}, bytes("The fat cats")}) == BC_COMMITTED);
+  REQUIRE(run(f, insert_s, {std::int64_t{5}, bytes("a:1 b:2A"), bytes("'cat' | ( 'a' & !'b':* )")}) == BC_COMMITTED);
+  auto texts = [&](bc_plan_fn plan, std::span<const PhysType> type) {
+    REQUIRE(run(f, plan, {}, type) == BC_COMMITTED);
+    std::vector<std::string> out;
+    for (const auto& r : f.results(type)) out.push_back(std::holds_alternative<Bytes>(r[0]) ? text(r[0]) : "NULL");
+    return out;
+  };
+  const std::vector<std::string> v{"'a':1 'b':2A", "NULL", "", "'cat':3 'fat':2", "'a':1 'b':2A"};
+  const std::vector<std::string> q{"'a' & !'b':*", "NULL", "'a' | 'b' | 'c'", "'fat' & 'cat'", "'cat' | 'a' & !'b':*"};
+  CHECK(texts(select_v, kVectorRow) == v);
+  CHECK(texts(select_q, kQueryRow) == q);
+  CHECK(texts(emit_col<kVCol>, kVectorRow) == v);
+  CHECK(texts(emit_col<kQCol>, kQueryRow) == q);
+  CHECK(std::get<std::int64_t>(value(f, count_s, {}, kIntRow)) == 1);
+
+  // A set of each: rows 1 and 5 hold one v.
+  constexpr std::array<PhysType, 2> kTwo{PhysType::I64, PhysType::I64};
+  REQUIRE(run(f, in_sets, {std::int64_t{2}, {}, {}, {}, {}}, kTwo) == BC_COMMITTED);
+  CHECK(f.results(kTwo) == std::vector<std::vector<bc_value>>{{std::int64_t{2}, std::int64_t{1}}});
+
+  REQUIRE(run(f, copy_v, {std::int64_t{2}, std::int64_t{4}}) == BC_COMMITTED);
+  CHECK(texts(select_v, kVectorRow).at(1) == "'cat':3 'fat':2");
+
+  for (const auto& [what, plan, result] :
+       {std::tuple{"v_past_its_step", v_past_its_step, std::span<const PhysType>{kVectorRow}}, {"v_as_query", v_as_query, kQueryRow},
+        {"v_as_bytes", v_as_bytes, kBytesRow}, {"bytes_into_v", bytes_into_v, {}}, {"no_vector_to_set", no_vector_to_set, {}},
+        {"query_into_v", query_into_v, {}}, {"no_vector_to_compare", no_vector_to_compare, {}}, {"no_vector_bytes", no_vector_bytes, {}},
+        {"text_as_vector_bytes", text_as_vector_bytes, {}}, {"text_as_query_bytes", text_as_query_bytes, {}},
+        {"no_vector_to_sort", no_vector_to_sort, {}}}) {
+    INFO(what);
+    CHECK(run(f, plan, {bytes("a")}, result) == BC_FAILED);
+    CHECK(bc_error(f.cx) == BC_E_HANDLE);
+  }
+}
+
+TEST_CASE("plan API text search: a damaged stored value is BC_E_CORRUPT on every read, never a value", "[sql][algebra][tsearch]") {
+  Fixture f;
+  make_d(f);
+  make_s(f);
+  REQUIRE(run(f, insert_s, {std::int64_t{1}, bytes("a:1"), bytes("a")}) == BC_COMMITTED);
+  auto good = [&](SqlKind kind, std::string_view t) {
+    const auto r = kind == SqlKind::TsVector ? ts::vector(ts::VectorFrom::Text, ts::Config{}, t, ts::Form::Value)
+                                             : ts::query(ts::QueryFrom::Text, ts::Config{}, t, ts::Form::Value);
+    REQUIRE(r);
+    const auto b = std::as_bytes(std::span{*r});
+    return Bytes(b.begin(), b.end());
+  };
+  auto damaged = [&](SqlKind kind, std::string_view t) {
+    const auto whole = good(kind, t);
+    std::vector<Bytes> out{bytes(t), Bytes{}, Bytes(whole.begin(), whole.end() - 1), whole, whole};
+    out[3].push_back(std::byte{0});
+    out[4][0] = std::byte{0x7F};  // its count
+    return out;
+  };
+  for (const auto& b : damaged(SqlKind::TsVector, "cat:3 dog:1A,2")) {
+    put_raw(f, 2, kVCol, b);
+    for (auto* plan : {select_v, emit_col<kVCol>}) {
+      CHECK(run(f, plan, {}, kVectorRow) == BC_FAILED);
+      CHECK(bc_error(f.cx) == BC_E_CORRUPT);
+    }
+    CHECK(run(f, copy_v, {std::int64_t{1}, std::int64_t{2}}) == BC_FAILED);
+    CHECK(bc_error(f.cx) == BC_E_CORRUPT);
+  }
+  for (const auto& b : damaged(SqlKind::TsQuery, "cat & !dog:*")) {
+    put_raw(f, 2, kQCol, b);
+    for (auto* plan : {select_q, emit_col<kQCol>}) {
+      CHECK(run(f, plan, {}, kQueryRow) == BC_FAILED);
+      CHECK(bc_error(f.cx) == BC_E_CORRUPT);
+    }
+  }
 }
 
 TEST_CASE("plan API text search: a budget sweep gives 54000 or the whole result", "[sql][algebra][tsearch]") {
   Fixture f;
   make_d(f);
+  make_s(f);
   std::string big;  // of long words, as above
   for (int i = 0; i < 50; ++i) big += "word" + std::to_string(i) + std::string(60, 'y') + " ";
   std::string query = "word", array = "{word1", json = "[\"" + big + "\"";
@@ -494,6 +765,11 @@ TEST_CASE("plan API text search: a budget sweep gives 54000 or the whole result"
   for (int i = 0; i < 40; ++i) json += ", \"word" + std::to_string(i) + "\"";
   array += "}";
   json += "]";
+  for (std::int64_t k = 0; k < 4; ++k) {
+    REQUIRE(run(f, insert_s, {k, bytes(big + "own" + std::to_string(k)), bytes(query + " | own" + std::to_string(k))}) == BC_COMMITTED);
+  }
+  constexpr std::array<PhysType, 2> kTwo{PhysType::I64, PhysType::I64};
+  constexpr std::array<PhysType, 2> kBoth{PhysType::TsVector, PhysType::TsQuery};
   struct Case {
     bc_plan_fn plan;
     std::vector<bc_value> params;
@@ -509,7 +785,10 @@ TEST_CASE("plan API text search: a budget sweep gives 54000 or the whole result"
                         Case{join, {bytes(query), bytes(query), std::int64_t{BC_TS_FOLLOWED}, std::int64_t{1}}, kQueryRow},
                         Case{rank, {bytes(big), bytes(query), bytes("{0.1,0.2,0.4,1}"), std::int64_t{0}}, kRealRow},
                         Case{headline, {bytes(big), bytes("word7"), bytes("english"), {}}, kBytesRow},
-                        Case{of_jsonb, {bytes(json), bytes("english")}, kVectorRow}}) {
+                        Case{of_jsonb, {bytes(json), bytes("english")}, kVectorRow},
+                        Case{through_bytes, {bytes(big), bytes(query)}, kBoth},
+                        Case{in_sets, {std::int64_t{3}, {}, {}, {}, {}}, kTwo}, Case{select_v, {}, kVectorRow},
+                        Case{select_q, {}, kQueryRow}}) {
     REQUIRE(run(f, c.plan, c.params, c.result) == BC_COMMITTED);
     auto whole = f.results(c.result);
     auto limits = 0;

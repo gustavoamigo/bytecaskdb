@@ -537,19 +537,19 @@ auto least_past(std::uint64_t budget, std::uint64_t fixed, std::uint64_t per_ent
 // The fewest bytes a sort key part of `c` holds (plan_api_design.md, *Sort
 // keys*): its marker alone where it may be NULL, else the marker and the
 // least value, 8 bytes for an integer or a DOUBLE, 1 for a BOOLEAN, a jsonb or
-// an empty array, 2 for an empty byte string.
+// an empty array, 2 for an empty byte string or a text search value.
 auto least_part_bytes(PhysType t, bool may_be_null) -> std::uint64_t {
   if (may_be_null) return 1;
   switch (t) {
     case PhysType::Bool:
     case PhysType::Jsonb:
     case PhysType::TextArray: return 2;
-    case PhysType::Bytes: return 3;
+    case PhysType::Bytes:
+    case PhysType::TsVector:
+    case PhysType::TsQuery: return 3;
     case PhysType::I64:
     case PhysType::F64: return 9;
     case PhysType::Num: throw std::logic_error{"search: a sort key part that is a NUMERIC"};
-    case PhysType::TsVector:
-    case PhysType::TsQuery: throw std::logic_error{"search: a sort key part that is a text search value"};
   }
   std::unreachable();
 }
@@ -867,6 +867,7 @@ public:
       physical::Plan p;
       p.root = std::move(f.root);
       p.constants = constants_;
+      p.maintained = maintained_;
       p.catalog_version = cat_.version();
       p.null_checks = std::move(f.null_checks);
       p.computed = std::move(f.computed);
@@ -883,8 +884,9 @@ private:
         [&](const auto& op) -> std::vector<Finished> {
           using T = std::decay_t<decltype(op)>;
           if constexpr (std::is_same_v<T, logical::Insert>) {
-            constants(*op.table);
-            physical::Insert ins{op.table->id, {}, op.checks, returned(op.returning), op.arbiter, op.update, op.view_checks, op.partial};
+            written(*op.table);
+            physical::Insert ins{op.table->id, {}, op.checks, returned(op.returning), op.arbiter, op.update, op.excluded, op.view_checks,
+                                 op.partial, op.generated, op.update_generated};
             for (const auto& values : op.rows) {
               auto& row = ins.rows.emplace_back();
               for (std::size_t i = 0; i < op.table->columns.size(); ++i) {
@@ -897,7 +899,7 @@ private:
             return out;
           } else if constexpr (std::is_same_v<T, logical::InsertFrom>) {
             // The query's plans, each a SELECT's, written into the table.
-            constants(*op.table);
+            written(*op.table);
             auto out = select(*op.input);
             auto returning = returned(op.returning);
             // Each column with its declared type and the type of the
@@ -917,18 +919,19 @@ private:
             }
             for (auto& f : out) {
               if (!std::holds_alternative<physical::Emit>(f.root->op)) no_plan("an insert of a query whose rows are not an Emit's");
-              f.root = physical::node(physical::InsertFrom{std::move(f.root), op.table->id, filled, op.fixed, op.checks, returning, op.arbiter, op.view_checks, op.partial});
+              f.root = physical::node(physical::InsertFrom{std::move(f.root), op.table->id, filled, op.fixed, op.checks, returning, op.arbiter, op.view_checks, op.partial,
+                                                            op.generated});
             }
             return out;
           } else if constexpr (std::is_same_v<T, logical::Update>) {
-            constants(*op.table);
+            written(*op.table);
             return write_rows(*op.input, [&](physical::NodePtr rows) {
-              return physical::node(physical::Update{std::move(rows), op.table->id, op.set, op.checks, returned(op.returning), op.partial});
+              return physical::node(physical::Update{std::move(rows), op.table->id, op.set, op.checks, returned(op.returning), op.partial, op.generated});
             });
           } else if constexpr (std::is_same_v<T, logical::Delete>) {
-            constants(*op.table);
+            written(*op.table);
             return write_rows(*op.input, [&](physical::NodePtr rows) {
-              return physical::node(physical::Delete{std::move(rows), op.table->id, returned(op.returning), op.partial});
+              return physical::node(physical::Delete{std::move(rows), op.table->id, returned(op.returning)});
             });
           } else {
             return select(root);
@@ -955,6 +958,17 @@ private:
       if (std::ranges::none_of(constants_, [&](const Catalog::PlanConstant& k) { return k.name == c.name; })) {
         constants_.push_back(std::move(c));
       }
+    }
+  }
+
+  // The table the statement writes: its constants, and what the plan names.
+  void written(const Table& t) {
+    constants(t);
+    for (const auto& ix : t.indexes) {
+      if (ix.partial()) maintained_.partial.push_back(ix.id);
+    }
+    for (const auto& c : t.columns) {
+      if (!c.generated.empty()) maintained_.generated.push_back(logical::column_of(t.id, c).col);
     }
   }
 
@@ -3196,6 +3210,7 @@ private:
   std::map<std::uint32_t, double> derived_groups_;
   std::map<std::uint32_t, double> rows_;
   std::vector<Catalog::PlanConstant> constants_;
+  physical::Plan::Maintained maintained_;
   std::map<std::uint32_t, const Table*> tables_;  // by id, the statement's, instances among them
   std::vector<physical::ResultColumn> result_;
 };

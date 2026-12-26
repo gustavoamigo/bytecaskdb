@@ -571,3 +571,24 @@
       expected: [[1, "ab  "], [2, null], [3, "yy  "]]
   teardown:
     - DROP TABLE t
+
+- name: "octet_length of a CHAR(n) counts the spaces that pad it"
+  features: [E021-01, pg:char]
+  setup:
+    - CREATE TABLE chl (id INTEGER PRIMARY KEY, c CHAR(5), v VARCHAR(8), n INTEGER GENERATED ALWAYS AS (octet_length(c)) STORED, CHECK (octet_length(c) >= 5))
+    - INSERT INTO chl VALUES (1, 'xy', 'xy'), (2, 'é', 'é'), (3, '', ''), (4, 'abcde', 'abcde'), (5, NULL, NULL), (6, 'ab  ', 'ab  ')
+  steps:
+    - sql: SELECT id, octet_length(c), char_length(c), length(c), octet_length(c::text), octet_length(v), n FROM chl ORDER BY id
+      expected:
+        - [1, 5, 2, 2, 2, 2, 5]
+        - [2, 6, 1, 1, 2, 2, 6]
+        - [3, 5, 0, 0, 0, 0, 5]
+        - [4, 5, 5, 5, 5, 5, 5]
+        - [5, null, null, null, null, null, null]
+        - [6, 5, 2, 2, 2, 4, 5]
+    - sql: SELECT id FROM chl WHERE octet_length(c) = 5 ORDER BY id
+      expected: [[1], [3], [4], [6]]
+    - sql: SELECT octet_length(c), count(*) FROM chl GROUP BY octet_length(c) ORDER BY 1
+      expected: [[null, 1], [5, 4], [6, 1]]
+  teardown:
+    - DROP TABLE chl

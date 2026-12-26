@@ -5179,7 +5179,7 @@ TEST_CASE("embedded API: a procedure's errors are PostgreSQL's, found at CREATE 
   CHECK(db->execute("SELECT v FROM t WHERE id = 3").rows == Grid{{i(30)}});
   // A variable of another type than the column it meets.
   CHECK(ddl(proc("typed", "k TEXT", "BEGIN UPDATE t SET v = 1 WHERE id = k; END")) == "ran");
-  CHECK(call("typed", {Value{sql_test::bytes("1")}}) == "42601");  // a form not built yet, as the binder refuses it
+  CHECK(call("typed", {Value{sql_test::bytes("1")}}) == "42883");  // integer = text
   // Arithmetic past the variable's type, and a NULL FOR bound.
   CHECK(ddl(proc("big", "INOUT x SMALLINT", "BEGIN x := x * 1000; END")) == "ran");
   CHECK(call("big", {i(100)}) == "22003");

@@ -352,8 +352,6 @@
 
 - name: "a tsvector column, written and searched"
   features: [pg:text-search]
-  # stored columns of the types (docs/text_search_design.md, *Stages*, 4)
-  unimplemented: true
   steps:
     - sql: "CREATE TABLE d (id INTEGER PRIMARY KEY, doc tsvector, q tsquery)"
     - sql: "INSERT INTO d VALUES (1, to_tsvector('the fat cats'), 'cat'), (2, 'cats:1A', 'cats & !dog'), (3, NULL, NULL)"
@@ -374,7 +372,7 @@
 
 - name: "a generated tsvector column with a GIN index, as PostgreSQL's manual builds one"
   features: [pg:text-search]
-  # generated columns (4) and search indexes (5)
+  # search indexes (docs/text_search_design.md, *Stages*, 5)
   unimplemented: true
   steps:
     - sql: "CREATE TABLE pgweb (id INTEGER PRIMARY KEY, title TEXT, body TEXT, last_mod_date DATE)"
@@ -388,6 +386,62 @@
       expected: [[1, "'creat':1 'tabl':3 'tutori':5"], [2, "'drop':1"]]
   teardown:
     - "DROP TABLE pgweb"
+
+- name: "a generated tsvector column of weighted words, ranked"
+  features: [pg:text-search, T175]
+  setup:
+    - "CREATE TABLE pages (id INTEGER PRIMARY KEY, title TEXT, body TEXT)"
+    - "INSERT INTO pages VALUES (1, 'Cats', 'about dogs'), (2, 'Dogs', 'and more dogs'), (3, NULL, 'no pets')"
+  steps:
+    - sql: "ALTER TABLE pages ADD COLUMN words tsvector GENERATED ALWAYS AS (setweight(to_tsvector('english', coalesce(title, '')), 'A') || setweight(to_tsvector('english', coalesce(body, '')), 'D')) STORED"
+    - sql: "SELECT id, words FROM pages ORDER BY id"
+      expected: [[1, "'cat':1A 'dog':3"], [2, "'dog':1A,4"], [3, "'pet':2"]]
+    - sql: "SELECT id, ts_rank(words, q) AS rank FROM pages, to_tsquery('english', 'dog') q WHERE words @@ q ORDER BY rank DESC, id"
+      expected: [[1, "0.06079271"], [2, "0.6231253"]]
+    - sql: "UPDATE pages SET title = 'Dog days' WHERE id = 3 RETURNING words"
+      expected: [["'day':2A 'dog':1A 'pet':4"]]
+    - sql: "UPDATE pages SET words = 'dog'"
+      error: "428C9"
+    - sql: "SELECT id FROM pages WHERE words @@ to_tsquery('english', 'dog:A')"
+      expected: [[2], [3]]
+    - sql: "SELECT count(DISTINCT words), count(words) FROM pages WHERE words <> ''::tsvector"
+      expected: [[3, 3]]
+  teardown:
+    - "DROP TABLE pages"
+
+- name: "a table keeps a search value's bytes through NULLs, defaults and copies"
+  features: [pg:text-search]
+  setup:
+    - "CREATE TABLE d (id INTEGER PRIMARY KEY, v tsvector DEFAULT 'b a:1A', q tsquery NOT NULL DEFAULT 'a & !b')"
+  steps:
+    - sql: "INSERT INTO d (id) VALUES (1) RETURNING *"
+      expected: [[1, "'a':1A 'b'", "'a' & !'b'"]]
+    - sql: "INSERT INTO d VALUES (2, NULL, 'x')"
+      rowcount: 1
+    - sql: "INSERT INTO d VALUES (3, 'x', NULL)"
+      error: "23502"
+    - sql: "INSERT INTO d SELECT id + 10, v || 'c:2'::tsvector, !!q FROM d"
+      rowcount: 2
+    - sql: "INSERT INTO d VALUES (1, 'z', 'z') ON CONFLICT (id) DO UPDATE SET v = EXCLUDED.v, q = !! d.q"
+      rowcount: 1
+    - sql: "INSERT INTO d VALUES (4, 'a:')"
+      error: "42601"
+    - sql: "INSERT INTO d VALUES (4, 5)"
+      error: "42804"
+    - sql: "SELECT * FROM d ORDER BY id"
+      expected:
+        - [1, "'z'", "!( 'a' & !'b' )"]
+        - [11, "'a':1A 'b' 'c':3", "!( 'a' & !'b' )"]
+        - [12, null, "!'x'"]
+        - [2, null, "'x'"]
+    - sql: "SELECT id FROM d WHERE v @@ q"
+      expected: [[1], [11]]
+    - sql: "SELECT id FROM d WHERE v IS NULL OR q = 'x'"
+      expected: [[12], [2]]
+    - sql: "SELECT a.id, b.id FROM d a JOIN d b ON a.q = b.q AND a.id < b.id"
+      expected: [[1, 11]]
+  teardown:
+    - "DROP TABLE d"
 
 - name: "a GIN index on an expression, as Mattermost's schema has them"
   features: [pg:text-search]
@@ -587,8 +641,6 @@
 
 - name: "a tsvector grouped, compared and combined"
   features: [pg:text-search]
-  # =, DISTINCT, GROUP BY and set operations of the types (stage 4)
-  unimplemented: true
   setup:
     - "CREATE TABLE d (id INTEGER PRIMARY KEY, body TEXT)"
     - "INSERT INTO d VALUES (1, 'fat cats'), (2, 'cats fat'), (3, 'fat cat')"

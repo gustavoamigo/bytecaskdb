@@ -48,6 +48,8 @@ public:
   explicit Body(std::string_view body) : s_{body} {}
   [[nodiscard]] auto byte() -> char;
   [[nodiscard]] auto i16() -> std::int16_t;
+  // A count of parameters, formats or columns: 0 to 65,535.
+  [[nodiscard]] auto count() -> std::uint16_t { return static_cast<std::uint16_t>(i16()); }
   [[nodiscard]] auto i32() -> std::int32_t;
   [[nodiscard]] auto cstr() -> std::string_view;
   [[nodiscard]] auto bytes(std::size_t n) -> std::string_view;

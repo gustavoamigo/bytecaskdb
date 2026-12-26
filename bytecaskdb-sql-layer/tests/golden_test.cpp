@@ -3,7 +3,9 @@
 //
 // Golden plans (docs/frontend_design.md, *Tests*): each tests/golden/<name>.sql
 // is compiled against the fixture's schema plus tests/golden/schema.sql, each
-// tests/golden/tprocc/<name>.sql against the fixture's plus TPROC-C's, and
+// tests/golden/generated/<name>.sql against the fixture's plus that
+// directory's schema.sql, each tests/golden/tprocc/<name>.sql against the
+// fixture's plus TPROC-C's, and
 // its plan text must equal tests/golden/<name>.c byte for byte and compile
 // with TinyCC. A change to the code generator regenerates them with
 // SQL_LAYER_REGEN_GOLDEN=1, and the PR shows the diff.
@@ -47,6 +49,17 @@ auto statement(const std::filesystem::path& p) -> std::string {
 
 auto bind_sql(const Catalog& cat, std::string_view sql) -> bound::Bound { return bound::bind(ast::parse(sql), cat); }
 
+// The DDL statements of the schema.sql in `dir`, one on a line.
+auto schema_of(const std::filesystem::path& dir) -> std::vector<std::string> {
+  std::vector<std::string> schema;
+  std::istringstream text{read_file(dir / "schema.sql")};
+  for (std::string line; std::getline(text, line);) {
+    while (!line.empty() && line.back() == ';') line.pop_back();
+    if (!line.empty()) schema.push_back(line);
+  }
+  return schema;
+}
+
 // Every <name>.sql in `dir` against the fixture plus `schema`, one DDL
 // statement each.
 void check_dir(const std::filesystem::path& dir, const std::vector<std::string>& schema) {
@@ -86,13 +99,9 @@ void check_dir(const std::filesystem::path& dir, const std::vector<std::string>&
 
 TEST_CASE("golden: every plan the compiler generates equals its golden file", "[sql][codegen][golden]") {
   const std::filesystem::path dir{SQL_LAYER_GOLDEN_DIR};
-  std::vector<std::string> schema;
-  std::istringstream text{read_file(dir / "schema.sql")};
-  for (std::string line; std::getline(text, line);) {
-    while (!line.empty() && line.back() == ';') line.pop_back();
-    if (!line.empty()) schema.push_back(line);
-  }
-  check_dir(dir, schema);
+  check_dir(dir, schema_of(dir));
+  // Writes of a table with generated columns.
+  check_dir(dir / "generated", schema_of(dir / "generated"));
   // TPROC-C's statements, against its schema (tprocc_schema.cppm).
   check_dir(dir / "tprocc", {sql_test::kTproccSchema.begin(), sql_test::kTproccSchema.end()});
 }

@@ -117,9 +117,10 @@ enum class SqlKind : std::uint8_t {
   // which is also its part of a key (docs/arrays_design.md).
   // Appended; a catalog that holds it is closed to an earlier build.
   TextArray,
-  // PostgreSQL's text search types (docs/text_search_design.md): the type
-  // of an expression, a parameter or a result, never of a stored column.
-  // Its value is the text its output function writes.
+  // PostgreSQL's text search types (docs/text_search_design.md): a value is
+  // the bytes PostgreSQL stores for it, in one layout for equal values
+  // (tsearch/pg_tsearch.h); never a key part. Appended; a catalog that holds
+  // one is closed to an earlier build.
   TsVector,
   TsQuery,
 };

@@ -422,7 +422,6 @@ auto float_text(double d, bool float4, SqlType target) -> std::string {
     case Family::Bytea:
     case Family::Json:
     case Family::Bool:
-    case Family::Float:
     case Family::Date:
     case Family::Time:
     case Family::TimeTz:
@@ -430,7 +429,17 @@ auto float_text(double d, bool float4, SqlType target) -> std::string {
     case Family::TextArray:
     case Family::TsVector:
     case Family::TsQuery:
+    case Family::RealArray:
+    case Family::Config:
     case Family::Other: break;
+    case Family::Float: {
+      if (target.kind == SqlKind::Double) break;
+      // As PostgreSQL's cast of a float8 to a real checks it.
+      const auto f = static_cast<float>(d);
+      if (std::isinf(f) && !std::isinf(d)) throw TextError("value out of range: overflow", "22003");
+      if (f == 0 && d != 0) throw TextError("value out of range: underflow", "22003");
+      break;
+    }
   }
   return text_of(d, target.kind == SqlKind::Double ? SqlKind::Double : SqlKind::Real);
 }
@@ -593,9 +602,9 @@ auto from_binary(std::string_view bytes, const ParamInfo& p, std::int32_t client
       return from_text(bytes, p);  // textrecv's bytes
     // tsvectorrecv and tsqueryrecv; their configuration reads documents only.
     case Family::TsVector:
-      return search_value(tsearch::vector(tsearch::VectorFrom::Binary, tsearch::Config::Simple, bytes, tsearch::Form::Text));
+      return search_value(tsearch::vector(tsearch::VectorFrom::Binary, tsearch::Config::Simple, bytes, tsearch::Form::Exact));
     case Family::TsQuery:
-      return search_value(tsearch::query(tsearch::QueryFrom::Binary, tsearch::Config::Simple, bytes, tsearch::Form::Text));
+      return search_value(tsearch::query(tsearch::QueryFrom::Binary, tsearch::Config::Simple, bytes, tsearch::Form::Exact));
     case Family::Bool:
     case Family::Integer:
     case Family::Float:

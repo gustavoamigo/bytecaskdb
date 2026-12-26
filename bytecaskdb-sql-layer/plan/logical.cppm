@@ -199,6 +199,89 @@ struct Expr {
   return false;
 }
 
+// Whether PostgreSQL 17 has the function as STABLE, one whose value a stored
+// expression may not hold (docs/catalog_design.md, *Generated columns*).
+[[nodiscard]] auto is_stable(Expr::Search fn) -> bool {
+  using S = Expr::Search;
+  switch (fn) {
+    case S::Config: return true;
+    // One that reads default_text_search_config has it as an operand, the
+    // statement's reading of the setting.
+    case S::ToTsvector:
+    case S::ToTsquery:
+    case S::PlaintoTsquery:
+    case S::PhrasetoTsquery:
+    case S::WebsearchToTsquery:
+    case S::JsonbToTsvector:
+    case S::Headline:
+    case S::Match:
+    case S::Strip:
+    case S::Length:
+    case S::SetWeight:
+    case S::SetWeightOf:
+    case S::Concat:
+    case S::NumNode:
+    case S::QueryTree:
+    case S::And:
+    case S::Or:
+    case S::Not:
+    case S::Phrase:
+    case S::Rank:
+    case S::RankCd: break;
+  }
+  return false;
+}
+[[nodiscard]] auto is_stable(Expr::Array fn) -> bool {
+  using A = Expr::Array;
+  switch (fn) {
+    case A::Join: return true;
+    case A::Contains:
+    case A::Overlaps:
+    case A::Concat:
+    case A::Element:
+    case A::Length:
+    case A::Cardinality:
+    case A::Position:
+    case A::Remove:
+    case A::Replace:
+    case A::Split: break;
+  }
+  return false;
+}
+[[nodiscard]] auto is_stable(Expr::Jsonb fn) -> bool {
+  using J = Expr::Jsonb;
+  switch (fn) {
+    case J::ToJsonb:
+    case J::BuildArray:
+    case J::BuildObject: return true;
+    case J::Field:
+    case J::FieldText:
+    case J::Element:
+    case J::ElementText:
+    case J::Path:
+    case J::PathText:
+    case J::Typeof:
+    case J::ArrayLength:
+    case J::PathIn:
+    case J::PathArray:
+    case J::Contains:
+    case J::Exists:
+    case J::ExistsAny:
+    case J::ExistsAll:
+    case J::Concat:
+    case J::DeleteKey:
+    case J::DeleteIndex:
+    case J::DeleteKeys:
+    case J::DeletePath:
+    case J::Set:
+    case J::SetLax:
+    case J::Insert:
+    case J::StripNulls:
+    case J::Pretty: break;
+  }
+  return false;
+}
+
 // Whether an aggregate's DISTINCT values are kept in a structure as rows are
 // read: an array_agg sorts and drops the repeated ones once it has them all.
 [[nodiscard]] auto keyed_distinct(const Expr& a) -> bool { return a.distinct && a.fn != Expr::Fn::ArrayAgg; }
@@ -419,18 +502,29 @@ struct PartialIndex {
   Expr predicate;
 };
 
+// The generated columns a write computes, in the table's column order, each
+// with its expression, of the column's type, over the row being written: its
+// other columns as they will be stored, any of them NULL, as NOT NULL is
+// checked after (docs/catalog_design.md, *Generated columns*).
+using Generated = std::vector<std::pair<ColumnRef, Expr>>;
+
 struct Insert {
   const Table* table{nullptr};
-  std::vector<std::vector<std::optional<Expr>>> rows;  // VALUES' rows, written in order
+  std::vector<std::vector<std::optional<Expr>>> rows;  // VALUES' rows, written in order: expressions of no column
   std::vector<Expr> checks;
   std::vector<Output> returning;  // RETURNING's: a row of these per row written, over the row as written
   std::optional<std::uint32_t> arbiter;
   std::vector<std::vector<std::pair<ColumnRef, Expr>>> update;  // empty but for DO UPDATE
+  // DO UPDATE's other columns: each from an expression over the row
+  // proposed, as it would be stored (EXCLUDED).
+  std::vector<std::pair<ColumnRef, Expr>> excluded;
   std::vector<ViewCheck> view_checks;
   // The table's partial indexes, in its index order, each predicate over
   // the row as written: the row is in an index whose predicate is true
   // (bc_insert's membership mask).
   std::vector<PartialIndex> partial;
+  Generated generated;         // every one of the table's
+  Generated update_generated;  // DO UPDATE's: those that read a column it sets
 };
 
 // INSERT … SELECT: each row the input gives, a SELECT's rows (a Project
@@ -449,6 +543,7 @@ struct InsertFrom {
   std::optional<std::uint32_t> arbiter;
   std::vector<ViewCheck> view_checks;
   std::vector<PartialIndex> partial;  // as Insert's
+  Generated generated;                // as Insert's
 };
 
 // Each row the input gives, written: its set columns from expressions of
@@ -460,15 +555,13 @@ struct Update {
   std::vector<Expr> checks;  // as Insert's, over the row as it will be written
   std::vector<Output> returning;  // as Insert's, over the row as updated
   std::vector<PartialIndex> partial;  // as Insert's, over the row as read and as it will be written
+  Generated generated;                // those that read a column `set` sets: any other keeps its value
 };
 
 struct Delete {
   NodePtr input;
   const Table* table{nullptr};
   std::vector<Output> returning;  // as Insert's, over the row as it was
-  // The table's partial indexes, which the plan names as Insert's partial
-  // does, though the runtime deletes the row's entry from every index.
-  std::vector<std::uint32_t> partial;
 };
 
 // UNION, INTERSECT or EXCEPT of two queries' rows, each a Project (under a

@@ -37,7 +37,7 @@ qualified by `pg_catalog.`; the parser refuses any other qualifier
 | `TIME WITH TIME ZONE`, `TIMETZ` (precision 6) | `i64` | A `TIME` and its UTC offset, packed so that integer order is PostgreSQL's `timetz_cmp`, tag `SqlKind::TimeTz` (18) (*TIME WITH TIME ZONE*). |
 | An enum (`CREATE TYPE … AS ENUM`) | `i64` | Its label's position in the type, from 0, in 4 bytes in a row and in a key, tag `SqlKind::Enum` (20); the SqlType's `length` is the type's id (*Enums*). |
 | `jsonb` | `jsonb` (`PhysType::Jsonb`, a `bc_jsonb` in a plan) | The value in its binary layout (`jsonb_design.md`, *Binary layout of a jsonb value*): the format byte 0xF8, then one node, in a row's variable region. Tag `SqlKind::Jsonb` (19). Never a key part (*jsonb*). |
-| `tsvector`, `tsquery` | `PhysType::TsVector`, `TsQuery` (a `bc_tsv`, a `bc_tsq` in a plan) | Not stored yet: the types of an expression, a parameter and a result (`text_search_design.md`, *Values and stored columns*). Tags `SqlKind::TsVector` and `TsQuery`. A column of one is 0A000. |
+| `tsvector`, `tsquery` | `PhysType::TsVector`, `TsQuery` (a `bc_tsv`, a `bc_tsq` in a plan) | The bytes PostgreSQL stores for the type, without its length header, in a row's variable region (`text_search_design.md`, *Values and stored columns*). Equal values are equal bytes. Tags `SqlKind::TsVector` and `TsQuery`. Never a key part. |
 
 `AVG` of an integer or `DECIMAL` is a `NUMERIC` of no declared precision
 too, carried in a result row as its text, since its digits can pass 64
@@ -252,16 +252,20 @@ elements' n, 0 for `TEXT`, `kVarcharElements` for a `VARCHAR` without one.
 ## CHAR(n)
 
 PostgreSQL's `char(n)` pads a value with spaces to `n` and ignores the
-trailing spaces when it compares, converts to text or measures it. The
-layer keeps the part that is observable and stores no padding: **a `CHAR(n)`
-value is stored without its trailing spaces, and returned padded to `n` code
-points.** The padding is added where a result row is decoded
-(`Database::results`), so the embedded API and the wire protocol return it
-alike (OID 1042, modifier `n + 4`); a NULL is not padded. Every write passes
+trailing spaces when it compares, converts to text or counts its
+characters; `octet_length` counts them. The layer keeps the part that is
+observable and stores no padding: **a `CHAR(n)` value is stored without its
+trailing spaces, and returned padded to `n` code points.** The padding is
+added where a result row is decoded (`Database::results`), so the embedded
+API and the wire protocol return it alike (OID 1042, modifier `n + 4`); a
+NULL is not padded. Every write passes
 `RowWriter::set_bytes`, which cuts the spaces, and the binder cuts them from
 a constant compared with or assigned to a `CHAR(n)` column. The consequences
 are PostgreSQL's:
 
+- `octet_length` of a `CHAR(n)` column is its value's bytes and one for each
+  character it lacks of `n` (`Binder::padded_octets`). Of any other value of
+  the type it is 0A000: `COALESCE(c, 'x')` is one byte in PostgreSQL.
 - `'ab'` and `'ab   '` are one value: they compare equal, group, sort and
   `DISTINCT` together, and compare as the shorter run of the other's
   characters. Two `CHAR`s of different `n` compare the same way.

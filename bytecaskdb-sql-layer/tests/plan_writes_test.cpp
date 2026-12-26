@@ -504,6 +504,83 @@ TEST_CASE("plan writes: a partial index holds the rows its mask says and checks 
 }
 
 namespace {
+
+// e (a BIGINT PRIMARY KEY, g BIGINT GENERATED ALWAYS AS (a + 1) STORED, n BIGINT NOT NULL DEFAULT 7).
+constexpr std::uint32_t kE = 4;
+// What insert_e does with the view it computes g from.
+enum class Peeked : std::uint8_t { Read, Written, WrittenOver, Kept };
+Peeked g_peeked = Peeked::Read;
+
+// INSERT INTO e VALUES ($1, a + 1, $2); a NULL $2 leaves n its default.
+void insert_e(bc_ctx* cx) {
+  bc_row r = bc_row_begin(cx, kE);
+  bc_view before = bc_row_peek(cx, r);
+  CHECK(bc_col_null(cx, before, 0));
+  CHECK(bc_col_null(cx, before, 1));
+  CHECK(bc_col_i64(cx, before, 2) == 7);
+  bc_row_set_param(cx, r, 0, 0);
+  if (!bc_param_null(cx, 1)) bc_row_set_param(cx, r, 2, 1);
+  bc_view v = bc_row_peek(cx, r);
+  const auto a = bc_col_i64(cx, v, 0);
+  bc_row_set_i64(cx, r, 1, bc_add(cx, a, 1));
+  if (g_peeked == Peeked::Kept) {
+    // The copy does not see the set, nor the first one either set.
+    CHECK(bc_col_null(cx, v, 1));
+    CHECK(bc_col_null(cx, before, 0));
+    CHECK(bc_col_i64(cx, bc_row_peek(cx, r), 1) == a + 1);
+  }
+  if (g_peeked == Peeked::Written) bc_insert(cx, kE, v, 0);
+  bc_view row = bc_row_end(cx, r);
+  if (g_peeked == Peeked::WrittenOver) bc_update(cx, kE, v, row, 0, 0);
+  bc_insert(cx, kE, row, 0);
+  bc_emit_count(cx, bc_col_i64(cx, row, 1));
+}
+
+}  // namespace
+
+// docs/plan_api_design.md, *Writes*: a plan computes a table's generated
+// columns, so one that names none of them was compiled before they were
+// there; what it computes them from is a copy no write takes.
+TEST_CASE("plan writes: a table's generated columns are named by the plan that writes it, and computed from a copy of the row",
+          "[sql][algebra][writes][generated]") {
+  Fixture f;
+  auto g = Fixture::col("g", PhysType::I64, true);
+  g.generated = "a + 1";
+  auto n = Fixture::col("n", PhysType::I64, false);
+  n.default_value = std::int64_t{7};
+  f.ddl(bytecask::sql::CreateTableDdl{{kPublicSchema, "e"}, {Fixture::col("a", PhysType::I64, false), g, n}, {"a"}});
+  REQUIRE(f.cat().table({kPublicSchema, "e"})->id == kE);
+  const std::vector<bc_value> first{std::int64_t{1}, std::monostate{}};
+  auto exec = [&](std::vector<bc_col_ref> cols, std::vector<std::uint32_t> read, std::vector<std::uint32_t> written) {
+    SchemaRef sr{std::move(read), std::move(written), std::move(cols), {}, f.cat().version()};
+    auto ref = sr.get();
+    auto ps = params(first);
+    return bc_execute(f.cx, insert_e, &ref, &ps, {}, false, 0);
+  };
+  const auto cols = table_cols(f.cat(), kE);
+  auto without = cols;
+  std::erase_if(without, [](const bc_col_ref& c) { return c.col == 1; });
+  REQUIRE(without.size() == cols.size() - 1);
+  CHECK(exec(without, {}, {kE}) == BC_FAILED);
+  CHECK(bc_error(f.cx) == BC_E_LAYOUT);
+  CHECK(bc_error_detail(f.cx) == BC_L_INCOMPATIBLE);
+  CHECK(count_entries(*f.db, bytecask::sql::kNsRow, kE) == 0);
+
+  g_peeked = Peeked::Kept;
+  CHECK(exec(cols, {}, {kE}) == BC_COMMITTED);
+  CHECK(bc_ctx_affected(f.cx) == 2);
+  for (auto as : {Peeked::Written, Peeked::WrittenOver}) {
+    g_peeked = as;
+    CHECK(run(f, insert_e, {std::int64_t{2}, std::int64_t{3}}) == BC_FAILED);
+    CHECK(bc_error(f.cx) == BC_E_HANDLE);
+  }
+  g_peeked = Peeked::Read;
+  CHECK(run(f, insert_e, {std::int64_t{2}, std::int64_t{3}}) == BC_COMMITTED);
+  CHECK(bc_ctx_affected(f.cx) == 3);
+  CHECK(count_entries(*f.db, bytecask::sql::kNsRow, kE) == 2);
+}
+
+namespace {
 // SELECT id FROM t ORDER BY name: covering, from the index key alone.
 void covering(bc_ctx* cx) {
   bc_cursor c = bc_scan_open(cx, 3, bc_empty(cx), bc_empty(cx), BC_SCAN_FORWARD);

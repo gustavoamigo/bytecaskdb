@@ -143,3 +143,82 @@
       expected: [[2]]
   teardown:
     - DROP TABLE ipr
+
+- name: "an index predicate calls what may give a row another value later"
+  features: [pg:partial-index]
+  setup:
+    - "CREATE TABLE ipm (id INTEGER PRIMARY KEY, a INTEGER, d DATE, tz TIMESTAMPTZ, ta TEXT[], j JSONB)"
+  steps:
+    - sql: "CREATE INDEX ipm_i ON ipm (a) WHERE tz::date = '2020-01-01'"
+      error: "42P17"
+    - sql: "CREATE INDEX ipm_i ON ipm (a) WHERE d::text = 'x'"
+      error: "42P17"
+    - sql: "CREATE INDEX ipm_i ON ipm (a) WHERE tz::text = 'x'"
+      error: "42P17"
+    - sql: "CREATE INDEX ipm_i ON ipm (a) WHERE array_to_string(ta, ',') = 'x'"
+      error: "42P17"
+    - sql: "CREATE INDEX ipm_i ON ipm (a) WHERE to_jsonb(a) = j"
+      error: "42P17"
+    - sql: "CREATE INDEX ipm_i ON ipm (a) WHERE random() > 0.5"
+      error: "42P17"
+    - sql: "CREATE INDEX ipm_i ON ipm (a) WHERE current_user = 'x'"
+      error: "42P17"
+    - sql: "CREATE INDEX ipm_i ON ipm (a) WHERE ipm.a > 1 AND d > '2020-01-01' AND j ? 'x'"
+    - sql: "INSERT INTO ipm (id, a, d, j) VALUES (1, 5, '2021-01-01', '{\"x\": 1}'), (2, 5, '2019-01-01', '{\"x\": 1}')"
+      rowcount: 2
+    - sql: "SELECT id FROM ipm WHERE a > 1 AND d > '2020-01-01' AND j ? 'x'"
+      expected: [[1]]
+  teardown:
+    - "DROP TABLE ipm"
+
+- name: "an index predicate names its column by the table's schema too"
+  features: [pg:partial-index]
+  setup:
+    - "CREATE SCHEMA ips"
+    - "CREATE TABLE ips.t (id INTEGER PRIMARY KEY, a INTEGER)"
+  steps:
+    - sql: "CREATE UNIQUE INDEX t_a ON ips.t (a) WHERE ips.t.a > 1"
+    - sql: "INSERT INTO ips.t VALUES (1, 1), (2, 1), (3, 2)"
+      rowcount: 3
+    - sql: "INSERT INTO ips.t VALUES (4, 2)"
+      error: "23505"
+    - sql: "SELECT id FROM ips.t WHERE a > 1"
+      expected: [[3]]
+  teardown:
+    - "DROP SCHEMA ips CASCADE"
+
+- name: "the errors of an index predicate"
+  features: [pg:partial-index]
+  setup:
+    - "CREATE TABLE ipe (id INTEGER PRIMARY KEY, i INTEGER, d DATE, t TEXT)"
+  steps:
+    - sql: "CREATE INDEX ipe_i ON ipe (i) WHERE random(t) = 1"
+      error: "42883"
+    - sql: "CREATE INDEX ipe_i ON ipe (i) WHERE nosuch = 1 AND random(1, 2) = 1"
+      error: "42703"
+    - sql: "CREATE INDEX ipe_i ON ipe (i) WHERE random(1, 2) = 1 AND nosuch = 1"
+      error: "42703"
+    - sql: "CREATE INDEX ipe_i ON ipe (i) WHERE random() = 'x'"
+      error: "22P02"
+    - sql: "CREATE INDEX ipe_i ON ipe (i) WHERE random()"
+      error: "42804"
+    - sql: "CREATE INDEX ipe_i ON ipe (i) WHERE random(1, 2) > 1 AND i"
+      error: "42804"
+    - sql: "CREATE INDEX ipe_i ON ipe (i) WHERE random() > 0.5"
+      error: "42P17"
+    - sql: "CREATE INDEX ipe_i ON ipe (i) WHERE sum(i) > 1"
+      error: "42803"
+    - sql: "CREATE INDEX ipe_i ON ipe (i) WHERE sum(nosuch) > 1"
+      error: "42703"
+    - sql: "CREATE INDEX ipe_i ON ipe (i) WHERE i IN (SELECT 1)"
+      error: "0A000"
+    - sql: "CREATE INDEX ipe_i ON ipe (i) WHERE EXISTS (SELECT 1)"
+      error: "0A000"
+    - sql: "CREATE INDEX ipe_i ON ipe (i) WHERE d > ('abc'::text)::date"
+      error: "42P17"
+    - sql: "CREATE INDEX ipe_i ON ipe (i) WHERE jsonb_build_object('a') IS NOT NULL"
+      error: "42P17"
+    - sql: "CREATE INDEX ipe_i ON ipe (i) WHERE d > ('2020-01-01'::text)::date AND 1/0 > 0"
+      error: "22012"
+  teardown:
+    - "DROP TABLE ipe"

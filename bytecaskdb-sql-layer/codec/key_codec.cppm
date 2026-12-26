@@ -46,9 +46,10 @@ inline constexpr std::size_t kMaxKeyBytes = 65535;
 // handle of its own. TextArray is a text[] or varchar(n)[] as its array_out
 // text (docs/arrays_design.md), in a plan a bc_tarr: a key's part, a sort
 // key's, a table's or an index's, by its array sort key. TsVector and TsQuery
-// are PostgreSQL's text search types (docs/text_search_design.md), as their
-// text outside a plan and a bc_tsv and a bc_tsq in one: carried and emitted,
-// never a column's, compared or ordered.
+// are PostgreSQL's text search types (docs/text_search_design.md): in a row's
+// variable region the bytes PostgreSQL stores, in a plan a bc_tsv and a
+// bc_tsq, outside one a text. Never a table's or an index's key part; a sort
+// key's, by those bytes, which only tell equal values apart from others.
 enum class PhysType : std::uint8_t { I64 = 1, F64 = 2, Bool = 3, Bytes = 4, Num = 5, Jsonb = 6, TextArray = 7, TsVector = 8, TsQuery = 9 };
 
 // Whether a column of this type lives in a row's fixed region. Every
@@ -70,7 +71,8 @@ enum class PhysType : std::uint8_t { I64 = 1, F64 = 2, Bool = 3, Bytes = 4, Num 
 }
 
 // Whether a value of this type is ever a key's part (a table's, an index's,
-// a sort or a group key's): neither a NUMERIC's text nor a jsonb is yet.
+// a sort or a group key's): neither a NUMERIC's text, a jsonb nor a text
+// search value is yet.
 [[nodiscard]] constexpr auto keyable(PhysType t) noexcept -> bool {
   switch (t) {
     case PhysType::I64:
@@ -89,7 +91,8 @@ enum class PhysType : std::uint8_t { I64 = 1, F64 = 2, Bool = 3, Bytes = 4, Num 
 // Whether a value of this type is a sort or group key's part (a sorter's,
 // a GROUP BY's, a DISTINCT's or a set operation's): every keyable type, and
 // a jsonb by its jsonb sort key (docs/jsonb_design.md, *jsonb as a sort key
-// and group key*), which a sort key carries but never decodes.
+// and group key*) and a text search value by its bytes, which a sort key
+// carries but never decodes.
 [[nodiscard]] constexpr auto sortable(PhysType t) noexcept -> bool {
   switch (t) {
     case PhysType::I64:
@@ -97,12 +100,18 @@ enum class PhysType : std::uint8_t { I64 = 1, F64 = 2, Bool = 3, Bytes = 4, Num 
     case PhysType::Bool:
     case PhysType::Bytes:
     case PhysType::Jsonb:
-    case PhysType::TextArray: return true;
-    case PhysType::Num:
+    case PhysType::TextArray:
     case PhysType::TsVector:
-    case PhysType::TsQuery: return false;
+    case PhysType::TsQuery: return true;
+    case PhysType::Num: return false;
   }
   return false;
+}
+
+// Whether a sort key's order of this type is SQL's: not a text search
+// value's, whose bytes tell equal values from others and no more.
+[[nodiscard]] constexpr auto ordered(PhysType t) noexcept -> bool {
+  return sortable(t) && t != PhysType::TsVector && t != PhysType::TsQuery;
 }
 
 // One part of a key layout: its type, whether it carries a null marker, and

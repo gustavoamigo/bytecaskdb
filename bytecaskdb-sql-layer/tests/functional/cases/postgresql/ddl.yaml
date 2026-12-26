@@ -603,3 +603,43 @@
       rowcount: 2
   teardown:
     - DROP TABLE ctu
+
+- name: "a BYTEA default is read as a bytea literal is"
+  features: [F221]
+  setup:
+    - "CREATE TABLE byd (id INTEGER PRIMARY KEY)"
+    - "INSERT INTO byd VALUES (1)"
+  steps:
+    - sql: "ALTER TABLE byd ADD COLUMN x BYTEA DEFAULT '\\x0102'"
+    - sql: "ALTER TABLE byd ADD COLUMN e BYTEA DEFAULT 'a\\001'"
+    - sql: "ALTER TABLE byd ADD COLUMN s BYTEA DEFAULT 'a\\\\b'"
+    - sql: "INSERT INTO byd VALUES (2) RETURNING x, e, s"
+      expected: [[\x0102, \x6101, \x615c62]]
+    - sql: "SELECT id FROM byd WHERE x = '\\x0102' AND e = '\\x6101' AND s = '\\x615c62' ORDER BY id"
+      expected: [[1], [2]]
+    - sql: "SELECT column_default FROM information_schema.columns WHERE table_name = 'byd' AND column_name = 'x'"
+      expected: [["'\\x0102'::bytea"]]
+    - sql: "INSERT INTO byd (id) VALUES (1) ON CONFLICT (id) DO UPDATE SET e = DEFAULT, x = 'q' RETURNING x, e"
+      expected: [[\x71, \x6101]]
+    - sql: "CREATE TABLE byw (id INTEGER PRIMARY KEY, b BYTEA DEFAULT '\\xzz')"
+      error: "22023"
+    - sql: "CREATE TABLE byw (id INTEGER PRIMARY KEY, b BYTEA DEFAULT 'a\\b')"
+      error: "22P02"
+    - sql: "ALTER TABLE byd ADD COLUMN w BYTEA DEFAULT '\\x123'"
+      error: "22023"
+  teardown:
+    - "DROP TABLE byd"
+
+- name: "the errors of a CHECK come in the order it is read"
+  features: [E141-06]
+  steps:
+    - sql: "CREATE TABLE ce (a INTEGER, CHECK (sum(nosuch) > 0))"
+      error: "42703"
+    - sql: "CREATE TABLE ce (a INTEGER, CHECK (sum(a) > nosuch))"
+      error: "42803"
+    - sql: "CREATE TABLE ce (a INTEGER, CHECK (nosuch > (SELECT 1)))"
+      error: "42703"
+    - sql: "CREATE TABLE ce (a INTEGER, CHECK (a > (SELECT 1)))"
+      error: "0A000"
+    - sql: "CREATE TABLE ce (a INTEGER, CHECK (a > $1))"
+      error: "42P02"

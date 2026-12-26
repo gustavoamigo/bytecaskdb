@@ -1284,6 +1284,10 @@ private:
   // `cat`: the schema, then each element in PostgreSQL's order
   // (docs/catalog_design.md, *Schema DDL batches and transactional DDL*).
   auto create_schema_elements(const ast::Statement& st, const ast::CreateSchema& cs, const Catalog& cat) -> Rows;
+  // Computes the generated column `ddl`, the transaction's last, added, for
+  // every row of the table: its NOTICEs. What it may hold is what the
+  // transaction may, as a backfill's rows.
+  auto fill_generated(const AddColumnDdl& ddl, const ExecutionOptions& opts) -> std::vector<Notice>;
   // 55006 for a DDL on what an open cursor of the transaction reads.
   void check_in_use(const Ddl& ddl, const Catalog& cat) const;
   // 40001 for a transaction that has run DDL once another DDL has published.
@@ -1639,9 +1643,11 @@ private:
                 const std::vector<Value>& params, std::int64_t now_us, const ExecutionOptions& opts) -> Rows;
   // Runs `c`, bound at the transaction's pin, as a statement of `txn` on
   // `cx`, its writes added to it. `r` is the transaction's reading.
-  // `window` runs it windowed and records where it stopped.
+  // `window` runs it windowed and records where it stopped. `memory`, if
+  // given, is what it may hold, in place of the statement budget's.
   auto run_txn(bc_ctx* cx, const Compiled& c, const std::vector<Value>& params, bc_txn* txn, const Reading& r,
-               const ExecutionOptions& opts, WindowRows* window = nullptr, RowWindow range = {}) -> Rows;
+               const ExecutionOptions& opts, WindowRows* window = nullptr, RowWindow range = {},
+               std::optional<std::uint64_t> memory = std::nullopt) -> Rows;
   // The statement budget with a call's deadline and cancel flag.
   [[nodiscard]] auto budget_for(const ExecutionOptions& opts) const noexcept -> bc_budget;
   // The same as the bounds of its text search.
@@ -1693,10 +1699,16 @@ private:
   // transactions with DDL*): a one-statement Serializable transaction, so its
   // query's reads are guarded by its commit, retried on a conflict.
   auto serializable_ctas(const Statement& stmt, const std::vector<Value>& params, const ExecutionOptions& opts) -> Rows;
-  // CREATE SCHEMA with elements, autocommit: the steps of an internal
-  // transaction it commits, not retried (docs/catalog_design.md, *Schema DDL
-  // batches and transactional DDL*).
-  auto schema_with_elements(const Statement& stmt, const ExecutionOptions& opts) -> Rows;
+  // A DDL of several steps, autocommit: those of an internal transaction it
+  // commits. CREATE SCHEMA with elements is not retried (docs/catalog_design.md,
+  // *Schema DDL batches and transactional DDL*); ADD COLUMN of a generated
+  // column is, as it reads the table's rows (*Generated columns*).
+  auto ddl_in_steps(const Statement& stmt, const ExecutionOptions& opts) -> Rows;
+  // `stmt` as a transaction of its own, run again on a fresh snapshot, at
+  // most `attempts` times in all, when it conflicts. Each counts as its
+  // transaction.
+  auto in_transaction(const Statement& stmt, const std::vector<Value>& params, const ExecutionOptions& opts,
+                      const TransactionOptions& options, std::uint32_t attempts) -> Rows;
   // An autocommit context: one per call in flight, kept for the next.
   [[nodiscard]] auto acquire_context() -> bc_ctx*;
   void release_context(bc_ctx* cx) noexcept;
@@ -2333,6 +2345,16 @@ auto has_schema_elements(const ast::Statement& st) -> bool {
   return cs != nullptr && !cs->elements.empty();
 }
 
+// ADD COLUMN of a generated column, whose values an UPDATE of the same
+// transaction writes.
+auto adds_generated(const ast::Statement& st) -> bool {
+  const auto* ac = std::get_if<ast::AddColumn>(&st);
+  return ac != nullptr && ac->column.generated.has_value();
+}
+
+// A DDL that autocommit runs as a transaction of its own (ddl_in_steps).
+auto has_steps(const ast::Statement& st) -> bool { return has_schema_elements(st) || adds_generated(st); }
+
 // A private plan's charge: a constant for what a plan holds besides its
 // text, and its text, which its TinyCC code is of the order of.
 constexpr std::uint64_t kTxnPlanBytes = 16u << 10;
@@ -2613,15 +2635,15 @@ auto Database::execute(std::string_view sql, const ResultCheck& check, const std
     if (ctas != nullptr) return serializable_ctas(*ctas, params, opts);  // valid until close()
   }
   auto lock = enter();
-  const Statement* schema = nullptr;  // CREATE SCHEMA with elements, valid until close()
+  const Statement* steps = nullptr;  // a DDL of steps, valid until close()
   try {
     Rows out;
     // By text: the cache's statement for it, whichever that is when the plan is taken.
     const auto given = check.kind == ResultCheck::Kind::Given;
     const auto& first = given ? *given_plan(sql, check.record).stmt : prepare_locked(sql);
-    if (has_schema_elements(first.ast_)) {
+    if (has_steps(first.ast_)) {
       if (!params.empty()) throw ParamError("DDL takes no parameters");
-      schema = &first;
+      steps = &first;
     } else if (first.is_ddl()) {
       out = execute_ddl(first, params, opts);
     } else {
@@ -2636,7 +2658,7 @@ auto Database::execute(std::string_view sql, const ResultCheck& check, const std
         throw;
       }
     }
-    if (schema == nullptr) {
+    if (steps == nullptr) {
       life_->committed.fetch_add(1, std::memory_order_relaxed);
       return out;
     }
@@ -2646,7 +2668,7 @@ auto Database::execute(std::string_view sql, const ResultCheck& check, const std
   }
   // A transaction of its own, which counts itself; its calls take the lock.
   lock.unlock();
-  return schema_with_elements(*schema, opts);
+  return ddl_in_steps(*steps, opts);
 }
 
 auto Database::execute(const Statement& stmt, const std::vector<Value>& params, const ExecutionOptions& opts) -> Rows {
@@ -2654,7 +2676,7 @@ auto Database::execute(const Statement& stmt, const std::vector<Value>& params, 
   if (opts.isolation == Isolation::Serializable && stmt.query_ && stmt.owner_ == this) {
     return serializable_ctas(stmt, params, opts);
   }
-  if (has_schema_elements(stmt.ast_) && stmt.owner_ == this && params.empty()) return schema_with_elements(stmt, opts);
+  if (has_steps(stmt.ast_) && stmt.owner_ == this && params.empty()) return ddl_in_steps(stmt, opts);
   auto lock = enter();
   try {
     auto out = execute_locked(stmt, params, opts);
@@ -2773,11 +2795,14 @@ auto cascade_notices(const Ddl& ddl, const Catalog& base, bool changed) -> std::
            drop.detail([](const Catalog::SchemaDrop::Object& o) { return "drop cascades to " + o.described; })}};
 }
 
-// A DDL's notices, in PostgreSQL's order: what IF EXISTS skipped, then what
-// CASCADE dropped. `before` is the catalog the DDL was bound against, `base`
-// the one it ran against.
-auto ddl_notices(const Ddl& ddl, const Catalog& before, const Catalog& base, bool changed) -> std::vector<Notice> {
-  auto out = skip_notices(ddl, before, changed);
+// A DDL's notices, in PostgreSQL's order: what reading its constants raised,
+// what IF EXISTS skipped, then what CASCADE dropped. `before` is the catalog
+// the DDL was bound against, `base` the one it ran against.
+auto ddl_notices(const bound::Bound& bound, const Catalog& before, const Catalog& base, bool changed) -> std::vector<Notice> {
+  const auto& ddl = std::get<Ddl>(bound.stmt);
+  std::vector<Notice> out;
+  for (const auto& n : bound.notices) out.push_back({n.sqlstate, n.message, n.detail});
+  std::ranges::move(skip_notices(ddl, before, changed), std::back_inserter(out));
   std::ranges::move(cascade_notices(ddl, base, changed), std::back_inserter(out));
   return out;
 }
@@ -2805,9 +2830,8 @@ auto Database::execute_ddl(const Statement& stmt, const std::vector<Value>& para
   if (stmt.query_) return create_table_as(stmt, params, opts);
   {
     if (!params.empty()) throw ParamError("DDL takes no parameters");
-    // Its elements are bound one at a time, each against the catalog the
-    // ones before made: schema_with_elements.
-    if (has_schema_elements(stmt.ast_)) throw std::logic_error("CREATE SCHEMA with elements runs as a transaction");
+    // Each step is bound against the catalog the ones before made: ddl_in_steps.
+    if (has_steps(stmt.ast_)) throw std::logic_error("a DDL of several steps runs as a transaction");
     auto before = live_->current();
     auto bound = bound::bind(stmt.ast_, *before);
     const auto& ddl = std::get<Ddl>(bound.stmt);
@@ -2815,13 +2839,13 @@ auto Database::execute_ddl(const Statement& stmt, const std::vector<Value>& para
     // What CASCADE drops is reported from the catalog it ran against, but
     // worked out before the commit too: a failure after it must not report
     // a committed DROP as failed.
-    out.notices = ddl_notices(ddl, *before, *before, true);
+    out.notices = ddl_notices(bound, *before, *before, true);
     const auto applied = run_ddl(ddl);
     if (!applied.changed) {
-      out.notices = skip_notices(ddl, *before, false);
+      out.notices = ddl_notices(bound, *before, *before, false);
     } else if (applied.base != before) {
       try {
-        out.notices = ddl_notices(ddl, *before, *applied.base, true);
+        out.notices = ddl_notices(bound, *before, *applied.base, true);
       } catch (const std::bad_alloc&) {  // NOLINT(bugprone-empty-catch): the notice is dropped, not the outcome
       }
     }
@@ -2830,29 +2854,31 @@ auto Database::execute_ddl(const Statement& stmt, const std::vector<Value>& para
   }
 }
 
-auto Database::serializable_ctas(const Statement& stmt, const std::vector<Value>& params, const ExecutionOptions& opts)
-    -> Rows {
-  // Retried on a fresh snapshot as an autocommit statement is: kMaxRetries
-  // attempts in all. Each counts as its transaction.
+auto Database::in_transaction(const Statement& stmt, const std::vector<Value>& params, const ExecutionOptions& opts,
+                              const TransactionOptions& options, std::uint32_t attempts) -> Rows {
   for (std::uint32_t attempt = 1;; ++attempt) {
-    auto t = begin({.isolation = Isolation::Serializable, .user = std::string{opts.user}});
+    auto t = begin(options);
     try {
       auto out = t.execute(stmt, params, opts);
-      (void)t.commit();
+      // execute() throws where it aborts the transaction, so it is open here;
+      // a statement is never reported as done when nothing was written.
+      if (t.commit() == CommitOutcome::RolledBack) throw std::logic_error("the statement's transaction was rolled back");
       return out;
     } catch (const SerializationFailure&) {
-      if (attempt >= kMaxRetries) throw;
+      if (attempt >= attempts) throw;
     }
   }
 }
 
-auto Database::schema_with_elements(const Statement& stmt, const ExecutionOptions& opts) -> Rows {
-  auto t = begin({.user = std::string{opts.user}});
-  auto out = t.execute(stmt, {}, opts);
-  // execute() throws where it aborts the transaction, so it is open here;
-  // a statement is never reported as done when nothing was written.
-  if (t.commit() == CommitOutcome::RolledBack) throw std::logic_error("CREATE SCHEMA's transaction was rolled back");
-  return out;
+auto Database::serializable_ctas(const Statement& stmt, const std::vector<Value>& params, const ExecutionOptions& opts)
+    -> Rows {
+  return in_transaction(stmt, params, opts, {.isolation = Isolation::Serializable, .user = std::string{opts.user}}, kMaxRetries);
+}
+
+auto Database::ddl_in_steps(const Statement& stmt, const ExecutionOptions& opts) -> Rows {
+  if (has_schema_elements(stmt.ast_)) return in_transaction(stmt, {}, opts, {.user = std::string{opts.user}}, 1);
+  // It rewrites the table's rows, bounded as a DDL's backfill is.
+  return in_transaction(stmt, {}, opts, {.max_bytes = live_->backfill_limit(), .user = std::string{opts.user}}, kMaxRetries);
 }
 
 auto Database::run_ddl(const Ddl& ddl) -> LiveCatalog::Applied {
@@ -2868,13 +2894,6 @@ auto Database::run_ddl(const Ddl& ddl) -> LiveCatalog::Applied {
 }
 
 namespace {
-
-// Whether a relation of the catalog has the name: a table, view, index or
-// sequence, which CREATE TABLE AS looks for before it plans its query.
-auto relation_taken(const Catalog& cat, const QualifiedName& name) -> bool {
-  return cat.table(name) != nullptr || cat.view(name) != nullptr || cat.index(name).first != nullptr ||
-         cat.sequence(name) != nullptr;
-}
 
 // The table CREATE TABLE AS makes of a query's result columns, in
 // PostgreSQL's order of refusals: more names than columns (42601), then a
@@ -2923,9 +2942,18 @@ auto ctas_columns(const ast::CreateTableAs& ctas, const std::vector<std::string>
   return out;
 }
 
-// A result row as its table stores it: a CHAR(n) without the trailing
-// spaces a result pads it with. Each value is checked against its column's
-// type, as an INSERT's is.
+// How CREATE TABLE AS runs its query: a tsvector or a tsquery in its binary
+// form, which holds a query that its text does not.
+auto ctas_options(const ExecutionOptions& opts) -> ExecutionOptions {
+  static constexpr std::int16_t kBinary[]{1};
+  auto out = opts;
+  out.result_formats = kBinary;
+  return out;
+}
+
+// A row of ctas_options' result as its table stores it: a CHAR(n) without
+// the trailing spaces a result pads it with. Each value is checked against
+// its column's type, as an INSERT's is.
 auto ctas_row(const std::vector<ColumnSpec>& columns, std::vector<Value> values) -> std::vector<Datum> {
   for (std::size_t i = 0; i < values.size(); ++i) {
     const auto& c = columns.at(i);
@@ -2941,6 +2969,16 @@ auto ctas_row(const std::vector<ColumnSpec>& columns, std::vector<Value> values)
       auto r = jsonb::parse_value(std::string_view{reinterpret_cast<const char*>(b->data()), b->size()}, value);
       if (!r.ok()) throw ExecError("a jsonb result that does not parse back", BC_E_CORRUPT);
       *b = std::move(value);
+    }
+    if (auto* b = std::get_if<Bytes>(&values[i]);
+        b != nullptr && (c.sql.kind == SqlKind::TsVector || c.sql.kind == SqlKind::TsQuery)) {
+      constexpr auto simple = tsearch::Config::Simple;  // read from no document
+      const std::string_view binary{reinterpret_cast<const char*>(b->data()), b->size()};
+      auto r = c.sql.kind == SqlKind::TsVector ? tsearch::vector(tsearch::VectorFrom::Binary, simple, binary, tsearch::Form::Value)
+                                               : tsearch::query(tsearch::QueryFrom::Binary, simple, binary, tsearch::Form::Value);
+      if (!r) throw ExecError("a " + sql_type_name(c.sql) + " result that does not read back", BC_E_CORRUPT);
+      auto value = std::as_bytes(std::span{*r});
+      b->assign(value.begin(), value.end());
     }
     if (auto why = out_of_range(c.sql, values[i])) {
       throw ExecError(*why, BC_E_CONSTRAINT, ConstraintDetail{BC_C_RANGE, 0}.encode());
@@ -2961,7 +2999,7 @@ auto Database::create_table_as(const Statement& stmt, const std::vector<Value>& 
   ddl.if_not_exists = ctas.if_not_exists;
   // As PostgreSQL: a relation of the name is found before the query is
   // planned, and IF NOT EXISTS then skips the statement.
-  if (relation_taken(*live_->current(), ddl.name)) {
+  if (live_->current()->relation_taken(ddl.name)) {
     if (!ctas.if_not_exists) throw DdlRefused("relation \"" + ctas.table.name + "\" already exists", kDuplicateTable);
     out.notices.push_back(skipped(Ddl{ddl}, *live_->current()));
     return out;
@@ -2984,7 +3022,7 @@ auto Database::create_table_as(const Statement& stmt, const std::vector<Value>& 
     check_params(*c, params);
     ddl.columns = ctas_columns(ctas, c->columns, c->column_types);
     if (ctas.with_data) {
-      auto rows = run_auto(cx, [&] { return query_plan(query); }, params, clock_now(), opts);
+      auto rows = run_auto(cx, [&] { return query_plan(query); }, params, clock_now(), ctas_options(opts));
       out.notices = std::move(rows.notices);
       ddl.columns = ctas_columns(ctas, rows.columns, rows.types);
       ddl.rows.reserve(rows.rows.size());
@@ -3289,12 +3327,15 @@ auto Database::run_auto(bc_ctx* cx, const std::function<std::shared_ptr<const Co
 }
 
 auto Database::run_txn(bc_ctx* cx, const Compiled& c, const std::vector<Value>& params, bc_txn* txn,
-                       const Reading& r, const ExecutionOptions& opts, WindowRows* window, RowWindow range) -> Rows {
+                       const Reading& r, const ExecutionOptions& opts, WindowRows* window, RowWindow range,
+                       std::optional<std::uint64_t> memory) -> Rows {
   tsearch::Scope search{search_limits(opts)};
   add_notices(c.plan->notices);
   check_params(c, params);
   auto bp = plan_params(c, params, r);
-  bc_ctx_begin_txn(cx, txn, &bp, budget_for(opts));
+  auto budget = budget_for(opts);
+  if (memory) budget.max_bytes = *memory;
+  bc_ctx_begin_txn(cx, txn, &bp, budget);
   bc_ctx_set_foreign_keys(cx, opts.check_foreign_keys);
   bc_ctx_set_result_formats(cx, opts.result_formats);
   if (window != nullptr) bc_ctx_window(cx, range.skip, range.limit);
@@ -4104,9 +4145,28 @@ auto Transaction::run_ddl(const Target& t, const ast::Statement& st, const std::
   check_in_use(ddl, *cat);
   Rows out;
   const auto changed = step_ddl(ddl, *cat);
-  out.notices = ddl_notices(ddl, *cat, *cat, changed);
+  out.notices = ddl_notices(bound, *cat, *cat, changed);
+  if (adds_generated(st)) std::ranges::move(fill_generated(std::get<AddColumnDdl>(ddl), opts), std::back_inserter(out.notices));
   out.affected = 0;
   return out;
+}
+
+auto Transaction::fill_generated(const AddColumnDdl& ddl, const ExecutionOptions& opts) -> std::vector<Notice> {
+  auto& h = *h_;
+  const auto cat = bc_txn_catalog(h.txn);
+  const auto* table = cat->table(ddl.table);
+  const auto* column = table == nullptr ? nullptr : table->column(ddl.column.name);
+  if (column == nullptr) throw std::logic_error("ADD COLUMN left no column");
+  Database::Compiled c;
+  db_->compile_bound(c, bound::bind_generated_column(*table, *column, *cat), "ADD COLUMN " + column->name, *cat);
+  try {
+    return db_->run_txn(h.cx, c, {}, h.txn, db_->reading(h.started_us, h.user, opts.text_search_config), opts, nullptr, {}, h.max_bytes)
+        .notices;
+  } catch (const ExecError& e) {
+    if (const auto why = e.constraint(); !why || why->constraint != BC_C_NOT_NULL) throw;
+    // PostgreSQL's words for a row the table already has.
+    throw ExecError("column \"" + column->name + "\" of relation \"" + table->name + "\" contains null values", BC_E_CONSTRAINT, e.detail());
+  }
 }
 
 auto Transaction::create_schema_elements(const ast::Statement& st, const ast::CreateSchema& cs, const Catalog& cat)
@@ -4133,7 +4193,7 @@ auto Transaction::create_schema_elements(const ast::Statement& st, const ast::Cr
     const auto& ddl = std::get<Ddl>(bound.stmt);
     check_in_use(ddl, *at);
     const auto changed = step_ddl(ddl, *at);
-    auto notices = ddl_notices(ddl, *at, *at, changed);
+    auto notices = ddl_notices(bound, *at, *at, changed);
     std::ranges::move(notices, std::back_inserter(out.notices));
   }
   return out;
@@ -4186,7 +4246,7 @@ auto Transaction::create_table_as(const Target& t, const ast::CreateTableAs& cta
   ddl.if_not_exists = ctas.if_not_exists;
   // As PostgreSQL: a relation of the name is found before the query is
   // planned, and IF NOT EXISTS then skips the statement.
-  if (relation_taken(*cat, ddl.name)) {
+  if (cat->relation_taken(ddl.name)) {
     if (!ctas.if_not_exists) throw DdlRefused("relation \"" + ctas.table.name + "\" already exists", kDuplicateTable);
     out.notices.push_back(skipped(Ddl{ddl}, *cat));
     return out;
@@ -4209,7 +4269,7 @@ auto Transaction::create_table_as(const Target& t, const ast::CreateTableAs& cta
   Database::check_params(c, params);
   ddl.columns = ctas_columns(ctas, c.columns, c.column_types);
   if (ctas.with_data) {
-    auto rows = db_->run_txn(h.cx, c, params, h.txn, db_->reading(h.started_us, h.user, opts.text_search_config), opts);
+    auto rows = db_->run_txn(h.cx, c, params, h.txn, db_->reading(h.started_us, h.user, opts.text_search_config), ctas_options(opts));
     out.notices = std::move(rows.notices);
     ddl.rows.reserve(rows.rows.size());
     for (auto& r : rows.rows) ddl.rows.push_back(ctas_row(ddl.columns, std::move(r)));
@@ -5124,12 +5184,26 @@ auto Database::table_rows(std::string_view table) const -> Rows {
     }
     auto values = decode_row(layout, row);
     if (!values) throw corrupt("column " + std::to_string(values.error()) + " does not decode");
-    // A jsonb is its text at every edge, here as in a result.
+    // A jsonb and a text search value are their text at every edge, here as
+    // in a result.
     for (std::size_t i = 0; i < values->size(); ++i) {
       auto* b = std::get_if<Bytes>(&(*values)[i]);
-      if (b == nullptr || out.types[i].kind != SqlKind::Jsonb) continue;
+      if (b == nullptr) continue;
+      const auto kind = out.types[i].kind;
       std::string text;
-      if (!jsonb::value_text(*b, text).ok()) throw corrupt("a jsonb value that does not decode");
+      if (kind == SqlKind::Jsonb) {
+        if (!jsonb::value_text(*b, text).ok()) throw corrupt("a jsonb value that does not decode");
+      } else if (kind == SqlKind::TsVector || kind == SqlKind::TsQuery) {
+        const std::string_view value{reinterpret_cast<const char*>(b->data()), b->size()};
+        const auto whole = kind == SqlKind::TsVector ? tsearch::is_vector(value) : tsearch::is_query(value).value_or(false);
+        if (!whole) throw corrupt("a " + sql_type_name(out.types[i]) + " value that does not decode");
+        constexpr auto kSimple = tsearch::Config::Simple;
+        text = (kind == SqlKind::TsVector ? tsearch::vector(tsearch::VectorFrom::Value, kSimple, value, tsearch::Form::Text)
+                                          : tsearch::query(tsearch::QueryFrom::Value, kSimple, value, tsearch::Form::Text))
+                   .value();
+      } else {
+        continue;
+      }
       auto tb = std::as_bytes(std::span{text.data(), text.size()});
       *b = Bytes(tb.begin(), tb.end());
     }

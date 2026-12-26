@@ -276,7 +276,7 @@ void text_search(bc_ctx* cx) {
   bc_tsv v = bc_tsv_concat(cx, bc_tsv_of(cx, config, word), bc_tsv_in(cx, word));
   v = bc_tsv_setweight_of(cx, bc_tsv_setweight(cx, v, word), word, bc_tarr_in(cx, bc_param_bytes(cx, 2), 0));
   bc_tsq q = bc_tsq_of(cx, BC_TS_TO, config, word);
-  q = bc_tsq_join(cx, BC_TS_OR, q, bc_tsq_not(cx, bc_tsq_in(cx, word, false)), 0);
+  q = bc_tsq_join(cx, BC_TS_OR, q, bc_tsq_not(cx, bc_tsq_in(cx, word)), 0);
   bc_emit_begin(cx);
   bc_emit_tsv(cx, bc_tsv_of_jsonb(cx, config, bc_jsonb_in(cx, bc_param_bytes(cx, 4))));
   bc_emit_bytes(cx, bc_tsv_text(cx, v));
@@ -286,6 +286,13 @@ void text_search(bc_ctx* cx) {
   bc_emit_bytes(cx, bc_ts_headline(cx, config, word, q, true, bc_empty(cx)));
   bc_emit_i64(cx, bc_tsv_length(cx, v) + bc_tsq_nodes(cx, q) + (bc_ts_match(cx, v, q) ? 10 : 0));
   bc_emit_i64(cx, bc_ts_rank(cx, false, true, bc_param_bytes(cx, 3), v, q, 0) > 0 ? 1 : 0);
+  // Each value of its bytes again, equal to it, and a key of both.
+  bc_tsv v2 = bc_tsv_of_bytes(cx, bc_tsv_bytes(cx, v));
+  bc_tsq q2 = bc_tsq_of_bytes(cx, bc_tsq_bytes(cx, q));
+  bc_sort_key a = bc_sort_key_begin(cx);
+  bc_sort_key_tsv(cx, a, v2, BC_SORT_ASC, BC_SORT_NULLS_LAST);
+  bc_sort_key_tsq(cx, a, q2, BC_SORT_DESC, BC_SORT_NULLS_LAST);
+  bc_emit_i64(cx, bc_tsv_cmp(cx, v, v2) == 0 && bc_tsq_cmp(cx, q, q2) == 0 && bc_octet_length(cx, bc_sort_key_end(cx, a)) > 0 ? 1 : 0);
   bc_emit_end(cx);
 }
 // NULL for the NOT NULL id: by parameter, by bc_row_set_null, left unset.
@@ -383,10 +390,11 @@ TEST_CASE("plan API: an allocation failure in any call is BC_E_MEMORY, never an 
       {"text search",
        text_search,
        {bytes("cats"), bytes("pg_catalog.english"), bytes("{cat,dog}"), bytes("{0.1,0.2,0.4,1}"), bytes(R"(["The cats", {"a": "dogs"}])")},
-       {PhysType::TsVector, PhysType::Bytes, PhysType::Bytes, PhysType::Bytes, PhysType::Bytes, PhysType::Bytes, PhysType::I64, PhysType::I64},
+       {PhysType::TsVector, PhysType::Bytes, PhysType::Bytes, PhysType::Bytes, PhysType::Bytes, PhysType::Bytes, PhysType::I64, PhysType::I64,
+        PhysType::I64},
        BC_OK,
        {{bytes("'cat':2 'dog':4"), bytes("'cat':1C 'cats'"), bytes("'cat' 'cats'"), bytes("'cat' | !'cats'"), bytes("T"), bytes("<b>cats</b>"),
-         std::int64_t{16}, std::int64_t{1}}}},
+         std::int64_t{16}, std::int64_t{1}, std::int64_t{1}}}},
       {"update, qty + $2 leaves BIGINT",
        add_to_qty,
        {std::int64_t{3}, std::numeric_limits<std::int64_t>::max()},

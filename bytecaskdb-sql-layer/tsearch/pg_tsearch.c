@@ -342,10 +342,16 @@ static Datum analyzed(PGFunction function, const struct Source* s) {
   return DirectFunctionCall2(function, ObjectIdGetDatum((Oid)s->config), text_of((struct pg_ts_bytes){s->data, s->size}));
 }
 
+// A tsvector that has the one layout the others here give, tsvectorin's:
+// tsvectorrecv keeps the words where they came, and twice if they came twice.
+static Datum received_vector(const struct Source* s) {
+  return DirectFunctionCall1(tsvectorin, DirectFunctionCall1(tsvectorout, received(tsvectorrecv, s)));
+}
+
 static Datum vector_of(const struct Source* s) {
   switch ((enum pg_ts_vector_source)s->from) {
     case PG_TS_VECTOR_TEXT: return input(tsvectorin, s);
-    case PG_TS_VECTOR_BINARY: return received(tsvectorrecv, s);
+    case PG_TS_VECTOR_BINARY: return received_vector(s);
     case PG_TS_VECTOR_VALUE: return varlena_of(s->data, s->size);
     case PG_TS_TO_TSVECTOR: return analyzed(to_tsvector_byid, s);
   }
@@ -368,6 +374,7 @@ static Datum query_of(const struct Source* s) {
 static void give(Datum value, enum pg_ts_form as, PGFunction out, PGFunction send) {
   switch (as) {
     case PG_TS_TEXT:
+    case PG_TS_EXACT:
       call.result.data = DatumGetCString(DirectFunctionCall1(out, value));
       call.result.size = strlen(call.result.data);
       return;
@@ -383,53 +390,256 @@ static void make_vector(const void* arg) {
   give(vector_of(s), s->as, tsvectorout, tsvectorsend);
 }
 
-// Where an operand is in the text tsqueryout writes, as tsqueryin comes to it.
-struct Place {
-  uint8 waiting;       // the operators before it, back to a parenthesis, that wait for their right operand
-  uint8 last;          // the priority of the last of them
-  uint8 around;        // the priority of the operator it is an operand of
-  bool right_of_phrase;
-};
-
-// The layer keeps values as their text between plans, and PostgreSQL makes
-// two kinds of query whose text its own input refuses. Here each is the
-// error that input gives:
-// - It adds up the distances on both sides of a stop word it drops, past the
-//   most the input takes, or past an int16.
-// - It writes !(!(x)) as !!x, and tsqueryin lets 32 operators wait for their
-//   right operand (tsquery.c's STACKDEPTH). Where parentheses go is infix's
-//   rule there, and which operators wait is cleanOpStack's.
-static void check_reads_back(TSQuery query) {
-  enum { kMaxWaiting = 32 };
-  if (query->size == 0) return;
+// PostgreSQL adds up the distances on both sides of a stop word it drops, past
+// the most tsqueryin takes, or past an int16. Every tsquery here has a text
+// that reads back (PG_TS_EXACT), so such a one is the error tsqueryin gives.
+static void check_distances(TSQuery query) {
   const QueryItem* items = GETQUERY(query);
-  struct Place* places = palloc0(sizeof *places * (Size)query->size);
-  for (int32 i = 0; i < query->size; ++i) {  // an operator is before its operands
-    if (items[i].type != QI_OPR) continue;
+  for (int32 i = 0; i < query->size; ++i) {
     const QueryOperator* op = &items[i].qoperator;
-    const uint8 priority = (uint8)QO_PRIORITY(op);
-    const bool phrase = op->oper == OP_PHRASE;
-    if (phrase && (op->distance < 0 || op->distance > MAXENTRYPOS)) {
+    if (items[i].type == QI_OPR && op->oper == OP_PHRASE && (op->distance < 0 || op->distance > MAXENTRYPOS)) {
       ereport(ERROR, (errcode(ERRCODE_INVALID_PARAMETER_VALUE),
                       errmsg("distance in phrase operator must be an integer value between zero and %d inclusive", MAXENTRYPOS)));
     }
-    struct Place at = places[i];
-    if (priority < at.around || (phrase && at.right_of_phrase)) at = (struct Place){0};  // in parentheses
-    uint8 waiting = at.waiting;
-    if (op->oper != OP_NOT) {
-      if (at.last == priority) --waiting;  // a | b | c is (a | b) | c
-      places[i + (int32)op->left] = (struct Place){.waiting = at.waiting, .last = at.last, .around = priority};
+  }
+}
+
+// The one layout of a tsquery here, so that equal queries are equal bytes:
+// the operands' strings in the order the query's text has them, which is the
+// items' from the last to the first, and 0 in every bit that says nothing.
+// PostgreSQL's functions leave the strings in the order they came to them;
+// tsqueryin's is this one, so a text it takes has offsets that fit.
+static TSQuery laid_out(TSQuery query) {
+  const QueryItem* items = GETQUERY(query);
+  const char* strings = GETOPERAND(query);
+  Size string_bytes = 0;
+  for (int32 i = 0; i < query->size; ++i) {
+    if (items[i].type == QI_VAL) string_bytes += items[i].qoperand.length + 1;
+  }
+  Size size = COMPUTESIZE((Size)query->size, string_bytes);
+  TSQuery out = palloc0(size);
+  SET_VARSIZE(out, size);
+  out->size = query->size;
+  char* to = GETOPERAND(out);
+  for (int32 i = query->size - 1; i >= 0; --i) {
+    QueryItem* item = GETQUERY(out) + i;
+    item->type = items[i].type;
+    if (item->type == QI_VAL) {
+      const QueryOperand* from = &items[i].qoperand;
+      if (to - GETOPERAND(out) > MAXSTRPOS) {
+        ereport(ERROR, (errcode(ERRCODE_PROGRAM_LIMIT_EXCEEDED), errmsg("tsquery is too large")));
+      }
+      item->qoperand.weight = from->weight;
+      item->qoperand.prefix = from->prefix;
+      item->qoperand.valcrc = from->valcrc;
+      item->qoperand.length = from->length;
+      item->qoperand.distance = (uint32)(to - GETOPERAND(out));
+      memcpy(to, strings + from->distance, from->length + 1);
+      to += from->length + 1;
+    } else {
+      const QueryOperator* from = &items[i].qoperator;
+      item->qoperator.oper = from->oper;
+      item->qoperator.distance = from->oper == OP_PHRASE ? from->distance : 0;
+      item->qoperator.left = from->oper == OP_NOT ? 1 : from->left;
     }
-    if (waiting == kMaxWaiting) ereport(ERROR, (errcode(ERRCODE_PROGRAM_LIMIT_EXCEEDED), errmsg("tsquery is too complex")));
-    places[i + 1] = (struct Place){.waiting = (uint8)(waiting + 1), .last = priority, .around = priority, .right_of_phrase = phrase};
+  }
+  return out;
+}
+
+static void write_operand(StringInfo out, const QueryOperand* operand, const char* strings) {
+  appendStringInfoCharMacro(out, '\'');
+  for (const char* s = strings + operand->distance; *s != '\0'; ++s) {
+    if (*s == '\'' || *s == '\\') appendStringInfoCharMacro(out, *s);
+    appendStringInfoCharMacro(out, *s);
+  }
+  appendStringInfoCharMacro(out, '\'');
+  if (operand->weight == 0 && !operand->prefix) return;
+  appendStringInfoCharMacro(out, ':');
+  if (operand->prefix) appendStringInfoCharMacro(out, '*');
+  for (int weight = 3; weight >= 0; --weight) {
+    if (operand->weight & (1 << weight)) appendStringInfoCharMacro(out, "DCBA"[weight]);
+  }
+}
+
+// How many operators tsqueryin holds at once in one pair of parentheses,
+// each waiting for its right operand (tsquery.c, STACKDEPTH).
+enum { kOperatorsWaiting = 32 };
+
+// The query whose first item is `item`, as PG_TS_EXACT: the fewest
+// parentheses tsqueryin reads the same query back from, so it reads the text
+// of any query it read before. tsqueryout's text leaves out more: a | (b | c)
+// it writes as a | b | c, which reads back as (a | b) | c, and an operand of
+// 33 NOTs without a pair in between, which tsqueryin refuses. `waiting` is how
+// many operators before this one wait for it in the same parentheses.
+static void write_exact(StringInfo out, const QueryItem* item, const char* strings, int waiting);
+
+static void write_exact_operand(StringInfo out, const QueryItem* item, const char* strings, int waiting, bool parentheses) {
+  if (item->type == QI_OPR && (parentheses || waiting == kOperatorsWaiting)) {
+    appendStringInfoCharMacro(out, '(');
+    write_exact(out, item, strings, 0);
+    appendStringInfoCharMacro(out, ')');
+  } else {
+    write_exact(out, item, strings, waiting);
+  }
+}
+
+static void write_exact(StringInfo out, const QueryItem* item, const char* strings, int waiting) {
+  check_stack_depth();
+  if (item->type == QI_VAL) {
+    write_operand(out, &item->qoperand, strings);
+    return;
+  }
+  const QueryOperator* op = &item->qoperator;
+  if (op->oper != OP_NOT) {
+    const QueryItem* left = item + op->left;
+    write_exact_operand(out, left, strings, waiting, left->type == QI_OPR && QO_PRIORITY(left) < QO_PRIORITY(op));
+  }
+  switch (op->oper) {
+    case OP_NOT: appendStringInfoCharMacro(out, '!'); break;
+    case OP_AND: appendStringInfoString(out, " & "); break;
+    case OP_OR: appendStringInfoString(out, " | "); break;
+    case OP_PHRASE: appendStringInfo(out, " <%d> ", op->distance); break;
+    default: elog(ERROR, "unrecognized operator type: %d", op->oper);
+  }
+  // Of two operators of one priority the left one is read first, but for NOT.
+  const QueryItem* right = item + 1;
+  write_exact_operand(out, right, strings, waiting + 1,
+                      right->type == QI_OPR && QO_PRIORITY(right) <= QO_PRIORITY(op) && right->qoperator.oper != OP_NOT);
+}
+
+static void give_exact(TSQuery query) {
+  StringInfoData out;
+  initStringInfo(&out);
+  if (query->size > 0) write_exact(&out, GETQUERY(query), GETOPERAND(query), 0);
+  call.result.data = out.data;
+  call.result.size = (size_t)out.len;
+}
+
+// A tsquery made here, in the form asked for.
+static void give_query(Datum made, enum pg_ts_form as) {
+  TSQuery query = DatumGetTSQuery(made);
+  check_distances(query);
+  if (as == PG_TS_EXACT) {
+    give_exact(query);
+  } else {
+    give(as == PG_TS_VALUE ? PointerGetDatum(laid_out(query)) : made, as, tsqueryout, tsquerysend);
   }
 }
 
 static void make_query(const void* arg) {
   const struct Source* s = arg;
-  Datum query = query_of(s);
-  if (s->from != PG_TS_QUERY_VALUE) check_reads_back(DatumGetTSQuery(query));
-  give(query, s->as, tsqueryout, tsquerysend);
+  give_query(query_of(s), s->as);
+}
+
+// Whether `size` bytes are an int32 count, `count`'s, and as many items after it.
+static bool holds_items(const char* data, size_t size, size_t item, int32* count) {
+  if (size < sizeof *count) return false;
+  memcpy(count, data, sizeof *count);
+  return *count >= 0 && (size - sizeof *count) / item >= (size_t)*count;
+}
+
+// Whether they are tsvectorin's layout of words in order, their positions in
+// order and none 0. That a word is UTF-8 is not looked at.
+bool pg_ts_is_vector(const char* data, size_t size) {
+  int32 count;
+  if (!holds_items(data, size, sizeof(WordEntry), &count)) return false;
+  const char* entries = data + sizeof count;
+  const char* strings = entries + (size_t)count * sizeof(WordEntry);
+  const size_t string_bytes = (size_t)(data + size - strings);
+  size_t at = 0;
+  WordEntry before = {0};
+  for (int32 i = 0; i < count; ++i) {
+    WordEntry e;
+    memcpy(&e, entries + (size_t)i * sizeof e, sizeof e);
+    if (e.pos != at || e.len == 0 || e.len > string_bytes - at) return false;
+    if (i > 0 && tsCompareString((char*)strings + before.pos, before.len, (char*)strings + e.pos, e.len, false) >= 0) return false;
+    before = e;
+    at += e.len;
+    if (!e.haspos) continue;
+    if (at != SHORTALIGN(at) && (at == string_bytes || strings[at++] != '\0')) return false;
+    uint16 positions;
+    if (string_bytes - at < sizeof positions) return false;
+    memcpy(&positions, strings + at, sizeof positions);
+    at += sizeof positions;
+    if (positions == 0 || positions > MAXNUMPOS || (string_bytes - at) / sizeof(WordEntryPos) < positions) return false;
+    for (int last = 0; positions > 0; --positions, at += sizeof(WordEntryPos)) {
+      WordEntryPos p;
+      memcpy(&p, strings + at, sizeof p);
+      if (WEP_GETPOS(p) <= last) return false;
+      last = WEP_GETPOS(p);
+    }
+  }
+  return at == string_bytes;
+}
+
+struct Bytes {
+  const char* data;
+  size_t size;
+};
+
+// Whether the bytes of a QueryItem are one laid_out writes, by its type, its
+// flags and the bytes no field has: looked at before they are read as fields,
+// since a `bool` of another byte is not a value.
+static bool is_item(const char* bytes) {
+  unsigned char b[sizeof(QueryItem)];
+  memcpy(b, bytes, sizeof b);
+  if (b[0] == QI_VAL) return b[offsetof(QueryOperand, weight)] <= 0xF && b[offsetof(QueryOperand, prefix)] <= 1 && b[3] == 0;
+  return b[0] == QI_OPR && b[8] == 0 && b[9] == 0 && b[10] == 0 && b[11] == 0;
+}
+_Static_assert(sizeof(QueryItem) == 12 && offsetof(QueryOperand, prefix) == 2 && offsetof(QueryOperand, valcrc) == 4 &&
+                   offsetof(QueryOperator, left) == 4 && sizeof(QueryOperator) == 8,
+               "the unused bytes of a QueryItem are the ones is_item looks at");
+
+// Whether they are laid_out's: its items in prefix order, each operator's
+// left operand where the right one ends. That a word is UTF-8, and its CRC, is
+// not looked at.
+static bool is_query(const char* data, size_t size) {
+  int32 count;
+  if (!holds_items(data, size, sizeof(QueryItem), &count)) return false;
+  if (count == 0) return size == sizeof count;
+  for (int32 i = 0; i < count; ++i) {
+    if (!is_item(data + sizeof count + (size_t)i * sizeof(QueryItem))) return false;
+  }
+  const QueryItem* items = palloc((Size)count * sizeof *items);
+  memcpy((void*)items, data + sizeof count, (size_t)count * sizeof *items);
+  const char* strings = data + sizeof count + (size_t)count * sizeof *items;
+  const size_t string_bytes = (size_t)(data + size - strings);
+  size_t at = 0;
+  for (int32 i = count - 1; i >= 0; --i) {
+    if (items[i].type != QI_VAL) continue;
+    const QueryOperand* operand = &items[i].qoperand;
+    if (operand->distance != at || operand->length == 0 || operand->length >= string_bytes - at) return false;
+    if (memchr(strings + at, '\0', operand->length + 1) != strings + at + operand->length) return false;
+    at += operand->length + 1;
+  }
+  if (at != string_bytes) return false;
+  int32* extent = palloc((Size)count * sizeof *extent);  // the items of the query that starts at each
+  for (int32 i = count - 1; i >= 0; --i) {
+    extent[i] = 1;
+    if (items[i].type == QI_VAL) continue;
+    const QueryOperator* op = &items[i].qoperator;
+    if (i + 1 == count) return false;
+    extent[i] += extent[i + 1];
+    if (op->distance < 0 || op->distance > (op->oper == OP_PHRASE ? MAXENTRYPOS : 0)) return false;
+    if (op->oper == OP_NOT) {
+      if (op->left != 1) return false;
+      continue;
+    }
+    if (op->oper != OP_AND && op->oper != OP_OR && op->oper != OP_PHRASE) return false;
+    if (op->left != (uint32)extent[i] || extent[i] >= count - i) return false;
+    extent[i] += extent[i + extent[i]];
+  }
+  return extent[0] == count;
+}
+
+static void check_query(const void* arg) {
+  const struct Bytes* bytes = arg;
+  call.result.matches = is_query(bytes->data, bytes->size);
+}
+
+struct pg_ts_result pg_ts_is_query(struct pg_ts_limits limits, const char* data, size_t size) {
+  const struct Bytes bytes = {.data = data, .size = size};
+  return run(limits, check_query, &bytes);
 }
 
 struct Match {
@@ -516,13 +726,6 @@ static Datum headline_of(const struct pg_ts_arguments* a) {
   return DirectFunctionCall4(ts_headline_byid_opt, ObjectIdGetDatum((Oid)a->config), text_of(a->text), first_of(a), options);
 }
 
-// One a function made of others: joining them can nest it past what its text
-// may (check_reads_back).
-static void give_query(Datum query) {
-  check_reads_back(DatumGetTSQuery(query));
-  give_value(query);
-}
-
 static void call_one(const void* arg) {
   const struct pg_ts_arguments* a = ((const struct Call*)arg)->args;
   switch (((const struct Call*)arg)->function) {
@@ -535,11 +738,11 @@ static void call_one(const void* arg) {
     case PG_TS_CONCAT: give_value(DirectFunctionCall2(tsvector_concat, first_of(a), second_of(a))); return;
     case PG_TS_NUMNODE: call.result.number = DatumGetInt32(DirectFunctionCall1(tsquery_numnode, first_of(a))); return;
     case PG_TS_QUERYTREE: give_value(DirectFunctionCall1(tsquerytree, first_of(a))); return;
-    case PG_TS_AND: give_query(DirectFunctionCall2(tsquery_and, first_of(a), second_of(a))); return;
-    case PG_TS_OR: give_query(DirectFunctionCall2(tsquery_or, first_of(a), second_of(a))); return;
-    case PG_TS_NOT: give_query(DirectFunctionCall1(tsquery_not, first_of(a))); return;
+    case PG_TS_AND: give_query(DirectFunctionCall2(tsquery_and, first_of(a), second_of(a)), PG_TS_VALUE); return;
+    case PG_TS_OR: give_query(DirectFunctionCall2(tsquery_or, first_of(a), second_of(a)), PG_TS_VALUE); return;
+    case PG_TS_NOT: give_query(DirectFunctionCall1(tsquery_not, first_of(a)), PG_TS_VALUE); return;
     case PG_TS_PHRASE:
-      give_query(DirectFunctionCall3(tsquery_phrase_distance, first_of(a), second_of(a), Int32GetDatum(a->number)));
+      give_query(DirectFunctionCall3(tsquery_phrase_distance, first_of(a), second_of(a), Int32GetDatum(a->number)), PG_TS_VALUE);
       return;
     case PG_TS_RANK: call.result.rank = DatumGetFloat4(rank_of(ts_rank_wttf, a)); return;
     case PG_TS_RANK_CD: call.result.rank = DatumGetFloat4(rank_of(ts_rankcd_wttf, a)); return;

@@ -544,10 +544,14 @@ struct Insert {
   std::vector<Expr> returning;  // RETURNING's: one result row per row written, over the row as written
   std::optional<std::uint32_t> arbiter;  // logical::Insert's: its count is then the rows written
   // ON CONFLICT DO UPDATE's: a SET list per row, as Update's `set`, over the
-  // row that holds the key; its count is then the rows inserted or updated.
+  // row that holds the key, and one for all of them over the row proposed;
+  // its count is then the rows inserted or updated.
   std::vector<std::vector<std::pair<ColumnRef, Expr>>> update;
+  std::vector<std::pair<ColumnRef, Expr>> excluded;  // logical::Insert's
   std::vector<logical::ViewCheck> view_checks;  // logical::Insert's, over each row once written
   std::vector<logical::PartialIndex> partial;  // logical::Insert's: the membership mask each write passes
+  logical::Generated generated;                // logical::Insert's, over the row being written
+  logical::Generated update_generated;         // logical::Insert's
 };
 
 // INSERT … SELECT: each row its input, an Emit, gives, written as a row of
@@ -575,6 +579,7 @@ struct InsertFrom {
   std::optional<std::uint32_t> arbiter;
   std::vector<logical::ViewCheck> view_checks;
   std::vector<logical::PartialIndex> partial;  // as Insert's
+  logical::Generated generated;                // as Insert's
 };
 
 // UPDATE and DELETE write each row their input gives, read from the
@@ -586,13 +591,13 @@ struct Update {
   std::vector<Expr> checks;  // logical::Update's
   std::vector<Expr> returning;  // as Insert's, over the row as updated
   std::vector<logical::PartialIndex> partial;  // logical::Update's: over the row as read, and as written
+  logical::Generated generated;                // logical::Update's
 };
 
 struct Delete {
   NodePtr input;
   std::uint32_t table{0};
   std::vector<Expr> returning;  // as Insert's, over the row as it was
-  std::vector<std::uint32_t> partial;  // logical::Delete's
 };
 
 struct Node {
@@ -728,6 +733,15 @@ struct Plan {
   std::vector<logical::SetOp::Order> set_order;
   std::vector<Sub> subs;  // run in order, before anything else
   std::vector<Catalog::PlanConstant> constants;  // its tables', in the catalog's order
+  // Of the table a write writes, its partial indexes and generated columns:
+  // the plan names each, whether or not it has a row to evaluate it for, so
+  // that one created later makes the plan incompatible
+  // (docs/plan_api_design.md, *Partial indexes*).
+  struct Maintained {
+    std::vector<std::uint32_t> partial;
+    std::vector<ColumnRef> generated;
+  };
+  Maintained maintained;
   std::uint64_t catalog_version{0};
   std::vector<PhysType> param_types;
   // The parameters a NULL of which matches no row: the plan ends before it
@@ -809,6 +823,7 @@ public:
       if (p_.set_limit && *p_.set_limit < 0) broken("a negative LIMIT");
       for (const auto& o : p_.set_order) {
         if (o.column >= p_.set->types.size()) broken("a set operation ordered by a column it does not have");
+        if (!ordered(phys_type(p_.set->types[o.column]))) broken("a set operation ordered by a value no sort key orders");
       }
       // Columns it does not return are ORDER BY keys only.
       if (p_.result.size() > p_.set->types.size() || (p_.result.size() < p_.set->types.size() && p_.set_order.empty())) {
@@ -971,8 +986,8 @@ private:
       broken("an array_agg of DISTINCT values ordered by other than its value");
     }
     for (const auto& k : keys) {
-      if (!sortable(k.phys()) || (k.kind != Expr::Kind::Column && k.type.kind == SqlKind::Char)) {
-        broken("an array_agg ordered by a value no sort key holds");
+      if (!ordered(k.phys()) || (k.kind != Expr::Kind::Column && k.type.kind == SqlKind::Char)) {
+        broken("an array_agg ordered by a value no sort key orders");
       }
     }
     for (const auto& x : a.args) {
@@ -981,11 +996,11 @@ private:
     }
   }
 
-  // An UPDATE's SET list, or ON CONFLICT DO UPDATE's: each column of
-  // `table` once (the binder orders them by column), from a value over
-  // `table`'s columns alone (the row as read), held as the column is.
+  // An UPDATE's SET list, or ON CONFLICT DO UPDATE's, or a write's generated
+  // columns: each column of `table` once (the binder orders them by column),
+  // from a value over `table`'s columns alone (the row as read, or as built so
+  // far), held as the column is.
   void set_list(std::uint32_t table, const std::vector<std::pair<ColumnRef, Expr>>& set) const {
-    if (set.empty()) broken("an update that sets no column");
     for (std::size_t i = 0; i < set.size(); ++i) {
       const auto& [col, e] = set[i];
       if (col.table != table) broken("an update of a column of another table");
@@ -998,9 +1013,15 @@ private:
       std::vector<ColumnRef> cols;
       logical::columns_of(e, cols);
       if (std::ranges::any_of(cols, [&](const ColumnRef& c) { return c.table != table; })) {
-        broken("a SET value over a column of another table than the one written");
+        broken("a value set over a column of another table than the one written");
       }
     }
+  }
+
+  // A write that sets no column is one of a table with a generated column: the
+  // statement gave that alone, as DEFAULT.
+  void sets_none(const std::string& write) const {
+    if (p_.maintained.generated.empty()) broken("an " + write + " that sets no column");
   }
 
   // A write's partial predicates: BOOLEAN values, at most
@@ -1060,6 +1081,10 @@ private:
         {
           auto held = [](const Expr& x) { return x.kind == Expr::Kind::Column ? x.col.type : x.phys(); };
           if (held(e.args[0]) != held(e.args[1])) broken("a comparison of values of types it does not relate");
+          // But a bound of a subquery's values, which is in the plan's own order: x <> ANY (…).
+          if (e.op != logical::Op::Eq && !ordered(held(e.args[0])) && e.args[1].kind != Expr::Kind::Param) {
+            broken("an order of values that have none");
+          }
         }
         break;
       case Expr::Kind::IsNull:
@@ -1957,7 +1982,7 @@ private:
                 if (!known || (x != nullptr && x->expr.kind == Expr::Kind::Aggregate && x->expr.fn == Expr::Fn::Avg)) {
                   broken("a sort of groups by other than a key or an aggregate of them");
                 }
-                if (x != nullptr && !sortable(x->expr.phys())) broken("a sort of groups by a value no sort key holds");
+                if (!ordered(c != nullptr ? c->type : x->expr.phys())) broken("a sort of groups by a value no sort key orders");
               }
               node(*op.input, &n);
               return;
@@ -1977,9 +2002,11 @@ private:
             for (const auto& k : op.keys) {
               std::vector<ColumnRef> cols;
               if (const auto* c = std::get_if<ColumnRef>(&k.key)) {
+                if (!ordered(c->type)) broken("a sort by a value no sort key orders");
                 cols.push_back(*c);
               } else {
                 const auto& x = std::get<ExprTarget>(k.key).expr;
+                if (!ordered(x.phys())) broken("a sort by a value no sort key orders");
                 value(x);
                 params(x);
                 logical::columns_of(x, cols);
@@ -2126,8 +2153,11 @@ private:
           } else if constexpr (std::is_same_v<T, Insert>) {
             if (op.rows.empty()) broken("an insert of no row");
             for (const auto& row : op.rows) {
-              if (row.empty()) broken("an insert that sets no column");
-              for (const auto& [col, e] : row) params(e);
+              if (row.empty()) sets_none("insert");
+              set_list(op.table, row);
+              std::vector<ColumnRef> read;
+              for (const auto& [col, e] : row) logical::columns_of(e, read);
+              if (!read.empty()) broken("an insert of a value over a column");
             }
             for (const auto& c : op.checks) params(c);
             partial(op.partial);
@@ -2136,8 +2166,19 @@ private:
             if (!op.update.empty()) {
               if (!op.arbiter) broken("an insert's update with no arbiter");
               if (op.update.size() != op.rows.size()) broken("an insert's update lists not one per row");
-              for (const auto& set : op.update) set_list(op.table, set);
+              for (const auto& set : op.update) {
+                if (set.empty() && op.excluded.empty()) sets_none("update");
+                set_list(op.table, set);
+                if (std::ranges::any_of(set, [&](const auto& s) { return std::ranges::contains(op.excluded, s.first, &std::pair<ColumnRef, Expr>::first); })) {
+                  broken("an insert's update that sets a column twice");
+                }
+              }
+            } else if (!op.excluded.empty()) {
+              broken("an insert's columns from the row proposed with no update");
             }
+            set_list(op.table, op.excluded);
+            set_list(op.table, op.generated);
+            set_list(op.table, op.update_generated);
           } else if constexpr (std::is_same_v<T, InsertFrom>) {
             if (parent != nullptr) broken("an insert of a query's rows under another operator");
             const auto* e = std::get_if<Emit>(&op.input->op);
@@ -2167,6 +2208,7 @@ private:
               param(x.param);
             }
             for (const auto& c : op.checks) params(c);
+            set_list(op.table, op.generated);
             partial(op.partial);
             view_checks(op.view_checks, op.arbiter);
             returned(op.table, op.returning);
@@ -2175,7 +2217,9 @@ private:
             returned(op.table, op.returning);
             for (const auto& c : op.checks) params(c);
             partial(op.partial);
+            if (op.set.empty()) sets_none("update");
             set_list(op.table, op.set);
+            set_list(op.table, op.generated);
             node(*op.input, &n);
           } else if constexpr (std::is_same_v<T, Delete>) {
             returned(op.table, op.returning);

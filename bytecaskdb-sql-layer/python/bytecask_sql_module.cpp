@@ -58,7 +58,6 @@
 
 
 import bytecask.sql.api;
-import bytecask.sql.jsonb;
 import bytecask.sql.text;
 
 namespace nb = nanobind;
@@ -214,14 +213,9 @@ auto catalog(const sql::Database& db) -> nb::list {
       col["name"] = c.name;
       col["type"] = sql::sql_type_name(c.sql);
       col["nullable"] = c.nullable;
-      // A jsonb's default is held as its stored value: its text here.
-      if (const auto* b = std::get_if<sql::Bytes>(&c.default_value); b != nullptr && c.sql.kind == sql::SqlKind::Jsonb) {
-        std::string text;
-        if (!sql::jsonb::value_text(*b, text).ok()) throw std::runtime_error("default of jsonb column " + c.name + " does not decode");
-        col["default"] = nb::str(text.data(), text.size());
-      } else {
-        col["default"] = to_python(c.default_value, c.sql);
-      }
+      col["default"] = to_python(sql::default_as_text(c.sql, c.default_value), c.sql);
+      // GENERATED ALWAYS AS (…) STORED: its expression's text, else None.
+      col["generated"] = c.generated.empty() ? nb::object{nb::none()} : nb::object{nb::str(c.generated.data(), c.generated.size())};
       columns.append(col);
     }
     nb::list pk;
@@ -351,7 +345,7 @@ NB_MODULE(bytecask_sql, m) {
       .def("execute", &execute, "sql"_a, "params"_a = nb::tuple(),
            "Runs one statement: a dict of columns, rows (tuples) and affected.")
       .def("close", &sql::Database::close, "Closes the engine; a later call raises Closed, a second close() nothing.")
-      .def("catalog", &catalog, "Every table: its id, name, columns (id, name, type, nullable, default) and primary key.")
+      .def("catalog", &catalog, "Every table: its id, name, columns (id, name, type, nullable, default, generated) and primary key.")
       .def(
           "table_rows",
           [](const sql::Database& db, std::string_view table) { return to_python(db.table_rows(table)); },

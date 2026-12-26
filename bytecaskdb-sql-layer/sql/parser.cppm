@@ -1003,47 +1003,90 @@ auto foreign_key(const PgQuery__Constraint* c) -> ForeignKeyAst {
   return f;
 }
 
+// Owns libpg_query's scan of a text, its tokens; `tree` is null when the
+// scanner refused it.
+struct TokenScan {
+  PgQueryScanResult raw{};
+  PgQuery__ScanResult* tree{nullptr};
+  explicit TokenScan(const std::string& text) : raw{pg_query_scan(text.c_str())} {
+    if (raw.error == nullptr) {
+      tree = pg_query__scan_result__unpack(nullptr, raw.pbuf.len, reinterpret_cast<const std::uint8_t*>(raw.pbuf.data));
+    }
+  }
+  TokenScan(const TokenScan&) = delete;
+  TokenScan& operator=(const TokenScan&) = delete;
+  ~TokenScan() {
+    if (tree != nullptr) pg_query__scan_result__free_unpacked(tree, nullptr);
+    pg_query_free_scan_result(raw);
+  }
+};
+
+auto is_ignored(const PgQuery__ScanToken* t) -> bool {
+  return t->token == PG_QUERY__TOKEN__SQL_COMMENT || t->token == PG_QUERY__TOKEN__C_COMMENT || t->token == PG_QUERY__TOKEN__ASCII_59;
+}
+
+// A statement's text, its tokens scanned when first asked for.
+class StatementText {
+public:
+  struct Part {
+    std::string text;
+    std::int32_t pos;
+  };
+
+  explicit StatementText(std::string_view sql) : sql_{sql} {}
+
+  // What is written between the first parenthesis at or after `at`, where a
+  // clause of one expression starts, and the one that closes it, the space
+  // and the comments at its ends left out. nullopt when the scan cannot give it.
+  auto in_parentheses(std::int32_t at) -> std::optional<Part> {
+    if (!scan_) scan_.emplace(sql_);
+    if (scan_->tree == nullptr) return std::nullopt;
+    const std::span<PgQuery__ScanToken* const> tokens{scan_->tree->tokens, scan_->tree->n_tokens};
+    auto open = tokens.size();
+    auto depth = 0;
+    for (std::size_t i = 0; i < tokens.size(); ++i) {
+      if (tokens[i]->start < at) continue;
+      if (tokens[i]->token == PG_QUERY__TOKEN__ASCII_40 && depth++ == 0) open = i;
+      if (tokens[i]->token != PG_QUERY__TOKEN__ASCII_41 || --depth != 0) continue;
+      auto first = open + 1;
+      auto last = i;
+      while (first < last && is_ignored(tokens[first])) ++first;
+      while (last > first && is_ignored(tokens[last - 1])) --last;
+      if (first == last) return std::nullopt;
+      const auto from = static_cast<std::size_t>(tokens[first]->start);
+      return Part{sql_.substr(from, static_cast<std::size_t>(tokens[last - 1]->end) - from), tokens[first]->start};
+    }
+    return std::nullopt;
+  }
+
+private:
+  std::string sql_;
+  std::optional<TokenScan> scan_;
+};
+
 // A CHECK constraint as it is accepted: not NO INHERIT, not NOT VALID. Its
 // expression is kept as the text written between the CHECK's parentheses
-// (the catalog stores the text, as a view stores its definition); `sql` is
-// the statement, and the constraint's location the start of its CONSTRAINT
-// or CHECK keyword, so the first parenthesis outside a quoted name opens it.
-auto check_constraint(const PgQuery__Constraint* c, std::string_view sql) -> CheckAst {
+// (the catalog stores the text, as a view stores its definition).
+auto check_constraint(const PgQuery__Constraint* c, StatementText& sql) -> CheckAst {
   if (c->is_no_inherit || c->skip_validation || c->deferrable || c->initdeferred) {
     reject("a CHECK that is NO INHERIT, NOT VALID or DEFERRABLE is not supported", c->location);
   }
-  auto at = static_cast<std::size_t>(std::max(c->location, 0));
-  auto open = std::string_view::npos;
-  for (auto i = at; i < sql.size() && open == std::string_view::npos; ++i) {
-    if (sql[i] == '"') {
-      i = sql.find('"', i + 1);
-      if (i == std::string_view::npos) break;
-    } else if (sql[i] == '(') {
-      open = i;
-    }
-  }
-  if (open == std::string_view::npos) reject("CHECK without an expression", c->location);
-  auto depth = 0;
-  for (auto i = open; i < sql.size(); ++i) {
-    auto ch = sql[i];
-    if (ch == '\'' || ch == '"') {
-      i = sql.find(ch, i + 1);  // a doubled quote reads as two strings in a row, which is the same text
-      if (i == std::string_view::npos) break;
-    } else if (ch == '(') {
-      ++depth;
-    } else if (ch == ')' && --depth == 0) {
-      return {c->conname, std::string{sql.substr(open + 1, i - open - 1)}, c->location, {}};
-    }
-  }
-  reject("CHECK without a closing parenthesis", c->location);
+  auto written = sql.in_parentheses(c->location);
+  if (!written) reject("CHECK without an expression", c->location);
+  return {c->conname, std::move(written->text), written->pos, {}};
 }
 
 // Adds each PRIMARY KEY constraint on the column to `primary_keys`, so a
 // repeated one counts twice.
-auto column_def(const PgQuery__ColumnDef* cd, int& primary_keys, std::string_view sql) -> ColumnDefAst {
+auto column_def(const PgQuery__ColumnDef* cd, int& primary_keys, const std::string& table, StatementText& sql) -> ColumnDefAst {
   auto col = type_ast(cd->type_name, cd->colname, cd->location, TypeNameUse::Column);
   col.not_null = cd->is_not_null != 0;
   if (cd->coll_clause != nullptr) reject("COLLATE is not supported", cd->location);
+  auto has_default = false;
+  // PostgreSQL refuses the clause that follows one it cannot be beside.
+  auto conflicting = [&](std::string_view what, std::int32_t at) {
+    reject(std::string{what} + " specified for column \"" + col.name + "\" of table \"" + table + "\"", at);
+  };
   for (std::size_t k = 0; k < cd->n_constraints; ++k) {
     const auto* c = cd->constraints[k]->constraint;
     if (c->contype == PG_QUERY__CONSTR_TYPE__CONSTR_PRIMARY) {
@@ -1052,7 +1095,20 @@ auto column_def(const PgQuery__ColumnDef* cd, int& primary_keys, std::string_vie
       ++primary_keys;
     } else if (c->contype == PG_QUERY__CONSTR_TYPE__CONSTR_NOTNULL) {
       col.not_null = true;
+    } else if (c->contype == PG_QUERY__CONSTR_TYPE__CONSTR_GENERATED) {
+      if (col.generated) conflicting("multiple generation clauses", c->location);
+      if (has_default) conflicting("both default and generation expression", c->location);
+      auto written = sql.in_parentheses(c->location);
+      if (!written) reject("a generated column without an expression", c->location);
+      col.generated = GeneratedAst{std::move(written->text), written->pos};
+    } else if (c->contype == PG_QUERY__CONSTR_TYPE__CONSTR_IDENTITY) {
+      if (col.generated) conflicting("both identity and generation expression", c->location);
+      if (has_default) conflicting("both default and identity", c->location);
+      reject("an identity column is not supported yet", c->location, kFeatureNotSupported);
     } else if (c->contype == PG_QUERY__CONSTR_TYPE__CONSTR_DEFAULT) {
+      if (has_default) conflicting("multiple default values", c->location);
+      if (col.generated) conflicting("both default and generation expression", c->location);
+      has_default = true;
       const auto* d = c->raw_expr;
       auto now = d->node_case == PG_QUERY__NODE__NODE_FUNC_CALL && d->func_call->n_args == 0 &&
                  call_clock(str(d->func_call->funcname[d->func_call->n_funcname - 1])) != nullptr;
@@ -1095,6 +1151,7 @@ auto create_table(const PgQuery__CreateStmt* s, std::int32_t pos, std::string_vi
   }
   CreateTable t{relation(s->relation), {}, {}, pos};
   t.if_not_exists = s->if_not_exists;
+  StatementText text{sql};
   // One PRIMARY KEY, on a column or on the table: PostgreSQL refuses a
   // second (42P16), so two column-level ones are not a composite key.
   auto primary_keys = 0;
@@ -1119,7 +1176,7 @@ auto create_table(const PgQuery__CreateStmt* s, std::int32_t pos, std::string_vi
           continue;
         }
         if (c->contype == PG_QUERY__CONSTR_TYPE__CONSTR_CHECK) {
-          t.checks.push_back(check_constraint(c, sql));
+          t.checks.push_back(check_constraint(c, text));
           continue;
         }
         if (c->contype != PG_QUERY__CONSTR_TYPE__CONSTR_PRIMARY) reject("table constraint not supported", c->location);
@@ -1130,7 +1187,7 @@ auto create_table(const PgQuery__CreateStmt* s, std::int32_t pos, std::string_vi
         continue;
       }
       if (el->node_case != PG_QUERY__NODE__NODE_COLUMN_DEF) reject("table element not supported", -1);
-      t.columns.push_back(column_def(el->column_def, primary_keys, sql));
+      t.columns.push_back(column_def(el->column_def, primary_keys, t.table.name, text));
       at_most_one(t.columns.back().pos);
       for (const auto& name : t.columns.back().unique) t.unique.push_back({name, {t.columns.back().name}, t.columns.back().pos});
       for (auto& f : t.columns.back().references) t.foreign_keys.push_back(std::move(f));
@@ -1156,7 +1213,7 @@ auto create_table(const PgQuery__CreateStmt* s, std::int32_t pos, std::string_vi
   return t;
 }
 
-auto index_predicate(const std::string& text) -> std::string;
+auto index_predicate(const std::string& text) -> std::optional<StatementText::Part>;
 
 // `text` is the statement's: a partial index's WHERE is kept as its text,
 // which the binder binds (docs/catalog_design.md, *Partial indexes*).
@@ -1210,8 +1267,10 @@ auto create_index(const PgQuery__IndexStmt* s, std::int32_t pos, const std::stri
   }
   CreateIndex ix{s->idxname, relation(s->relation), {}, s->unique != 0, pos, {}};
   if (s->where_clause != nullptr) {
-    ix.predicate = index_predicate(text);
-    if (ix.predicate.empty()) reject("an index's WHERE whose text cannot be read", s->relation->location);
+    auto written = index_predicate(text);
+    if (!written) reject("an index's WHERE whose text cannot be read", s->relation->location);
+    ix.predicate = std::move(written->text);
+    ix.predicate_pos = written->pos;
   }
   for (std::size_t i = 0; i < s->n_index_params; ++i) {
     const auto* e = s->index_params[i]->index_elem;
@@ -1478,7 +1537,10 @@ auto alter_table(const PgQuery__AlterTableStmt* s, std::int32_t pos, std::string
     reject("only ALTER TABLE … ADD COLUMN is supported", pos);
   }
   auto primary_keys = 0;  // the binder refuses ADD COLUMN … PRIMARY KEY
-  return AddColumn{relation(s->relation), column_def(cmd->def->column_def, primary_keys, sql), pos};
+  auto table = relation(s->relation);
+  StatementText text{sql};
+  auto column = column_def(cmd->def->column_def, primary_keys, table.name, text);
+  return AddColumn{std::move(table), std::move(column), pos};
 }
 
 // RETURNING's list: its expressions, each with its AS name, as a select
@@ -2565,23 +2627,17 @@ struct ParseResources {
   }
 };
 
-// Owns libpg_query's scan of a text, its tokens; `tree` is null when the
-// scanner refused it.
-struct TokenScan {
-  PgQueryScanResult raw{};
-  PgQuery__ScanResult* tree{nullptr};
-  explicit TokenScan(const std::string& text) : raw{pg_query_scan(text.c_str())} {
-    if (raw.error == nullptr) {
-      tree = pg_query__scan_result__unpack(nullptr, raw.pbuf.len, reinterpret_cast<const std::uint8_t*>(raw.pbuf.data));
-    }
+// Where in `text` libpg_query's error is, as a byte offset, or -1: it counts
+// the characters before it, from 1, as PostgreSQL reports a position.
+auto error_offset(const PgQueryError& e, std::string_view text) -> std::int32_t {
+  if (e.cursorpos <= 0) return -1;
+  std::size_t at = 0;
+  for (auto left = e.cursorpos - 1; left > 0 && at < text.size(); --left) {
+    ++at;
+    while (at < text.size() && (static_cast<unsigned char>(text[at]) & 0xC0) == 0x80) ++at;
   }
-  TokenScan(const TokenScan&) = delete;
-  TokenScan& operator=(const TokenScan&) = delete;
-  ~TokenScan() {
-    if (tree != nullptr) pg_query__scan_result__free_unpacked(tree, nullptr);
-    pg_query_free_scan_result(raw);
-  }
-};
+  return static_cast<std::int32_t>(at);
+}
 
 // The byte range of each of CREATE SCHEMA's elements in its text
 // (docs/catalog_design.md, *Schema DDL batches and transactional DDL*): from
@@ -2597,17 +2653,13 @@ auto element_ranges(const std::string& text, std::size_t count) -> std::vector<s
   TokenScan scan{text};
   if (scan.tree == nullptr) return out;
   const std::span<PgQuery__ScanToken* const> tokens{scan.tree->tokens, scan.tree->n_tokens};
-  auto ignored = [](const PgQuery__ScanToken* t) {
-    return t->token == PG_QUERY__TOKEN__SQL_COMMENT || t->token == PG_QUERY__TOKEN__C_COMMENT ||
-           t->token == PG_QUERY__TOKEN__ASCII_59;
-  };
   std::vector<std::size_t> starts;
   auto depth = 0;
   auto own = true;  // the statement's CREATE SCHEMA
   auto previous = PG_QUERY__TOKEN__NUL;  // the last token not ignored
   for (std::size_t i = 0; i < tokens.size(); ++i) {
     const auto token = tokens[i]->token;
-    const auto before = std::exchange(previous, ignored(tokens[i]) ? previous : token);
+    const auto before = std::exchange(previous, is_ignored(tokens[i]) ? previous : token);
     if (token == PG_QUERY__TOKEN__ASCII_40) ++depth;
     if (token == PG_QUERY__TOKEN__ASCII_41) --depth;
     if (depth != 0 || (token != PG_QUERY__TOKEN__CREATE && token != PG_QUERY__TOKEN__GRANT)) continue;
@@ -2617,7 +2669,7 @@ auto element_ranges(const std::string& text, std::size_t count) -> std::vector<s
   }
   for (std::size_t k = 0; k < count && k < starts.size(); ++k) {
     auto last = k + 1 < starts.size() ? starts[k + 1] : tokens.size();
-    while (last > starts[k] + 1 && ignored(tokens[last - 1])) --last;
+    while (last > starts[k] + 1 && is_ignored(tokens[last - 1])) --last;
     out[k] = {static_cast<std::size_t>(tokens[starts[k]]->start), static_cast<std::size_t>(tokens[last - 1]->end)};
   }
   return out;
@@ -2625,15 +2677,11 @@ auto element_ranges(const std::string& text, std::size_t count) -> std::vector<s
 
 // The text of CREATE INDEX's WHERE: from the token after its WHERE, the
 // one outside parentheses, to the statement's last token, comments and a
-// closing semicolon left out. Empty when the scan cannot give it.
-auto index_predicate(const std::string& text) -> std::string {
+// closing semicolon left out. nullopt when the scan cannot give it.
+auto index_predicate(const std::string& text) -> std::optional<StatementText::Part> {
   TokenScan scan{text};
-  if (scan.tree == nullptr) return {};
+  if (scan.tree == nullptr) return std::nullopt;
   const std::span<PgQuery__ScanToken* const> tokens{scan.tree->tokens, scan.tree->n_tokens};
-  auto ignored = [](const PgQuery__ScanToken* t) {
-    return t->token == PG_QUERY__TOKEN__SQL_COMMENT || t->token == PG_QUERY__TOKEN__C_COMMENT ||
-           t->token == PG_QUERY__TOKEN__ASCII_59;
-  };
   auto depth = 0;
   for (std::size_t i = 0; i < tokens.size(); ++i) {
     const auto token = tokens[i]->token;
@@ -2641,15 +2689,15 @@ auto index_predicate(const std::string& text) -> std::string {
     if (token == PG_QUERY__TOKEN__ASCII_41) --depth;
     if (token != PG_QUERY__TOKEN__WHERE || depth != 0) continue;
     auto first = i + 1;
-    while (first < tokens.size() && ignored(tokens[first])) ++first;
+    while (first < tokens.size() && is_ignored(tokens[first])) ++first;
     auto last = tokens.size();
-    while (last > first && ignored(tokens[last - 1])) --last;
-    if (first == last) return {};
+    while (last > first && is_ignored(tokens[last - 1])) --last;
+    if (first == last) return std::nullopt;
     auto from = static_cast<std::size_t>(tokens[first]->start);
     auto to = static_cast<std::size_t>(tokens[last - 1]->end);
-    return text.substr(from, to - from);
+    return StatementText::Part{text.substr(from, to - from), tokens[first]->start};
   }
-  return {};
+  return std::nullopt;
 }
 
 // The bytes of a protobuf-c message's member at `offset`: protobuf-c's
@@ -2812,6 +2860,7 @@ auto schema_element(PgQuery__Node* n, const std::string& schema, const std::stri
   } else if (n->node_case == PG_QUERY__NODE__NODE_INDEX_STMT) {
     auto element = range.second > range.first ? text.substr(range.first, range.second - range.first) : std::string{};
     auto index = create_index(n->index_stmt, pos, element);
+    if (index.predicate_pos >= 0) index.predicate_pos += static_cast<std::int32_t>(range.first);
     place(index.table, n->index_stmt->relation->location);
     out.statement = std::move(index);
   } else if (n->node_case == PG_QUERY__NODE__NODE_GRANT_STMT) {
@@ -2886,7 +2935,7 @@ auto parse_cursor(std::string_view sql) -> std::optional<CursorStatement> {
   ParseResources res;
   res.raw = pg_query_parse_protobuf(text.c_str());
   if (res.raw.error != nullptr) {
-    reject(res.raw.error->message, res.raw.error->cursorpos > 0 ? res.raw.error->cursorpos - 1 : -1);
+    reject(res.raw.error->message, error_offset(*res.raw.error, text));
   }
   res.tree = pg_query__parse_result__unpack(nullptr, res.raw.parse_tree.len,
                                             reinterpret_cast<const std::uint8_t*>(res.raw.parse_tree.data));
@@ -2932,7 +2981,7 @@ auto parse_call(std::string_view sql) -> std::optional<Call> {
   ParseResources res;
   res.raw = pg_query_parse_protobuf(text.c_str());
   if (res.raw.error != nullptr) {
-    reject(res.raw.error->message, res.raw.error->cursorpos > 0 ? res.raw.error->cursorpos - 1 : -1);
+    reject(res.raw.error->message, error_offset(*res.raw.error, text));
   }
   res.tree = pg_query__parse_result__unpack(nullptr, res.raw.parse_tree.len,
                                             reinterpret_cast<const std::uint8_t*>(res.raw.parse_tree.data));
@@ -2959,7 +3008,7 @@ auto parse_savepoint(std::string_view sql) -> std::optional<SavepointStatement> 
   ParseResources res;
   res.raw = pg_query_parse_protobuf(text.c_str());
   if (res.raw.error != nullptr) {
-    reject(res.raw.error->message, res.raw.error->cursorpos > 0 ? res.raw.error->cursorpos - 1 : -1);
+    reject(res.raw.error->message, error_offset(*res.raw.error, text));
   }
   res.tree = pg_query__parse_result__unpack(nullptr, res.raw.parse_tree.len,
                                             reinterpret_cast<const std::uint8_t*>(res.raw.parse_tree.data));
@@ -2980,7 +3029,7 @@ auto parse_variable(std::string_view sql) -> std::optional<VariableStatement> {
   ParseResources res;
   res.raw = pg_query_parse_protobuf(text.c_str());
   if (res.raw.error != nullptr) {
-    reject(res.raw.error->message, res.raw.error->cursorpos > 0 ? res.raw.error->cursorpos - 1 : -1);
+    reject(res.raw.error->message, error_offset(*res.raw.error, text));
   }
   res.tree = pg_query__parse_result__unpack(nullptr, res.raw.parse_tree.len,
                                             reinterpret_cast<const std::uint8_t*>(res.raw.parse_tree.data));
@@ -3031,7 +3080,7 @@ void check_syntax(std::string_view sql) {
   ParseResources res;
   res.raw = pg_query_parse_protobuf(text.c_str());
   if (res.raw.error != nullptr) {
-    reject(res.raw.error->message, res.raw.error->cursorpos > 0 ? res.raw.error->cursorpos - 1 : -1);
+    reject(res.raw.error->message, error_offset(*res.raw.error, text));
   }
 }
 
@@ -3067,7 +3116,7 @@ auto parse(std::string_view sql) -> Statement {
     auto state = std::string_view{res.raw.error->message} == "CREATE SCHEMA IF NOT EXISTS cannot include schema elements"
                      ? kFeatureNotSupported
                      : kSyntaxError;
-    reject(res.raw.error->message, res.raw.error->cursorpos > 0 ? res.raw.error->cursorpos - 1 : -1, state);
+    reject(res.raw.error->message, error_offset(*res.raw.error, text), state);
   }
   res.tree = pg_query__parse_result__unpack(nullptr, res.raw.parse_tree.len,
                                             reinterpret_cast<const std::uint8_t*>(res.raw.parse_tree.data));

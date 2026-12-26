@@ -775,19 +775,21 @@ TEST_CASE("jsonb sort key: a damaged node is Corrupt, never a key; its stack is 
 TEST_CASE("PhysType: every predicate answers for every value of the enum, a jsonb a type that sorts but keys nothing", "[sql][jsonb]") {
   struct Row {
     PhysType t;
-    bool fixed, key;
+    bool fixed, key, sort, order;
     SqlKind plain;
   };
-  for (const auto& r : {Row{PhysType::I64, true, true, SqlKind::BigInt}, Row{PhysType::F64, true, true, SqlKind::Double},
-                        Row{PhysType::Bool, true, true, SqlKind::Boolean}, Row{PhysType::Bytes, false, true, SqlKind::Bytea},
-                        Row{PhysType::Num, false, false, SqlKind::Numeric}, Row{PhysType::Jsonb, false, false, SqlKind::Jsonb},
-                        Row{PhysType::TextArray, false, true, SqlKind::TextArray},
-                        Row{PhysType::TsVector, false, false, SqlKind::TsVector},
-                        Row{PhysType::TsQuery, false, false, SqlKind::TsQuery}}) {
+  for (const auto& r : {Row{PhysType::I64, true, true, true, true, SqlKind::BigInt}, Row{PhysType::F64, true, true, true, true, SqlKind::Double},
+                        Row{PhysType::Bool, true, true, true, true, SqlKind::Boolean}, Row{PhysType::Bytes, false, true, true, true, SqlKind::Bytea},
+                        Row{PhysType::Num, false, false, false, false, SqlKind::Numeric},
+                        Row{PhysType::Jsonb, false, false, true, true, SqlKind::Jsonb},
+                        Row{PhysType::TextArray, false, true, true, true, SqlKind::TextArray},
+                        Row{PhysType::TsVector, false, false, true, false, SqlKind::TsVector},
+                        Row{PhysType::TsQuery, false, false, true, false, SqlKind::TsQuery}}) {
     INFO(static_cast<int>(r.t));
     CHECK(is_fixed(r.t) == r.fixed);
     CHECK(keyable(r.t) == r.key);
-    CHECK(sortable(r.t) == (r.key || r.t == PhysType::Jsonb));
+    CHECK(sortable(r.t) == r.sort);
+    CHECK(ordered(r.t) == r.order);
     CHECK(phys_type_known(r.t));
     CHECK(plain_sql_type(r.t).kind == r.plain);
     CHECK(fixed_width_valid(r.t, 8) == (r.t == PhysType::I64 || r.t == PhysType::F64));

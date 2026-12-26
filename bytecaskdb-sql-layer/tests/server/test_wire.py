@@ -72,7 +72,7 @@ def bind(params: list[str | bytes | None], statement: str = "", portal: str = ""
     """A str parameter is sent as its UTF-8 bytes, a bytes one as it is."""
     body = cstr(portal) + cstr(statement) + struct.pack("!h", len(formats))
     body += b"".join(struct.pack("!h", f) for f in formats)
-    body += struct.pack("!h", len(params))
+    body += struct.pack("!H", len(params))
     for p in params:
         raw = p.encode() if isinstance(p, str) else p
         body += struct.pack("!i", -1) if raw is None else struct.pack("!i", len(raw)) + raw
@@ -445,6 +445,56 @@ def test_a_syntax_error_carries_its_position_in_characters(server):
     out = c.until_ready()
     f = fields(out[0][1])
     assert f["C"] == "42601" and int(f["P"]) > 0
+    for sql, at in (("SELECT 'eee', , 1", 15), ("SELECT 'ééé', , 1", 15), ("SELECT '€𝄞é' x y", 16)):
+        c.send(query(sql))
+        f = fields(c.until_ready()[0][1])
+        assert (f["C"], int(f["P"])) == ("42601", at), sql
+
+
+def test_an_error_in_an_expression_a_table_keeps_is_at_its_place_in_the_statement(server):
+    """PostgreSQL 17's positions, in a CHECK, an index's WHERE and a generated column."""
+    c = connect(server)
+    q(c, "CREATE TABLE pz (a INTEGER, d DATE, t TEXT)")
+    for sql, state, at in (
+        ("CREATE INDEX pzi ON pz (a) WHERE nosuch > 0", "42703", 34),
+        ("CREATE INDEX pzi ON pz (a) WHERE a > 0 AND a = 'x'", "22P02", 48),
+        ("CREATE INDEX pzi ON pz (a) WHERE t = 'é' AND nosuch > 0", "42703", 46),
+        ("CREATE INDEX pzi ON pz (a) WHERE a IN (SELECT 1)", "0A000", 36),
+        ("CREATE INDEX pzi ON pz (a) WHERE sum(a) > 1", "42803", 34),
+        ("CREATE INDEX pzi ON pz (a) WHERE d > now()", "42P17", None),
+        ("CREATE INDEX pzi ON pz (a) WHERE a", "42804", 34),
+        ("CREATE TABLE pz2 (a int, CHECK (a > 0 AND nosuch > 0))", "42703", 43),
+        ("CREATE TABLE pz2 (a int CHECK (nosuch > 0))", "42703", 32),
+        ("CREATE TABLE pz2 (a int, CHECK (upper(a) = 'x'))", "42883", 33),
+        ("CREATE TABLE pz2 (a int, CHECK (a))", "42804", 33),
+        ("CREATE TABLE pz2 (a int, CHECK ( /* c */ a > $1))", "42P02", 46),
+        ("CREATE TABLE pz2 (a int, CHECK (max(a) > 1))", "42803", 33),
+        ("CREATE TABLE pz2 (a int, g int GENERATED ALWAYS AS (nosuch) STORED)", "42703", 53),
+        ("CREATE SCHEMA pzs CREATE TABLE t (a int, CHECK (nosuch > 0))", "42703", 49),
+        ("CREATE SCHEMA pzs CREATE TABLE t (a int) CREATE INDEX i ON t (a) WHERE nosuch > 0", "42703", 72),
+    ):
+        c.send(query(sql))
+        f = fields(c.until_ready()[0][1])
+        assert (f["C"], int(f["P"]) if "P" in f else None) == (state, at), (sql, f)
+
+
+def test_a_statement_takes_65535_parameters(server):
+    c = connect(server)
+    q(c, "CREATE TABLE many (k INTEGER PRIMARY KEY, a INTEGER)")
+
+    def insert(params: int):
+        rows = ", ".join(f"(${n}, ${n + 1})" for n in range(1, params, 2))
+        c.send(parse(f"INSERT INTO many VALUES {rows}"), bind([str(n) for n in range(params)]), execute(), SYNC)
+        return c.until_ready()
+
+    out = insert(65_534)
+    assert states(out) == [] and fields_tag(out) == "INSERT 0 32767"
+    assert data(q(c, "SELECT count(*), max(k), max(a) FROM many")) == [["32767", "65532", "65533"]]
+    # Each with a format of its own, and one count that is wrong.
+    q(c, "DELETE FROM many")
+    c.send(parse("SELECT 1"), bind(["1"] * 40_000), execute(), SYNC)
+    got = c.until_ready()
+    assert states(got) == ["08P01"] and "supplies 40000 parameters" in fields(got[1][1])["M"]
 
 
 def test_a_binder_error_carries_its_sqlstate_on_the_wire(server):
@@ -733,6 +783,40 @@ def test_text_search_values_on_the_wire(server):
     assert states(c.until_ready()) == ["0A000"]
 
 
+def test_stored_text_search_values_on_the_wire(server):
+    """Columns of the two types, and one generated: described by their OIDs,
+    written from a parameter of either format, and read back in both as they
+    were written."""
+    c = connect(server)
+    q(c, "CREATE TABLE ts (k INTEGER PRIMARY KEY, body TEXT, v tsvector, s tsquery, g tsvector GENERATED ALWAYS AS (to_tsvector('english', body)) STORED)")
+    c.send(parse("INSERT INTO ts (k, body, v, s) VALUES ($1, $2, $3, $4)", name="put"), describe("S", "put"), SYNC)
+    assert struct.unpack("!hiiii", c.until_ready()[1][1]) == (4, 23, 25, 3614, 3615)
+    vector, search = bytes.fromhex("0000000261000001c00162000000"), bytes.fromhex("0000000502030203010000630001000062000100006100")
+    rows = [("1", "fat cats", "b a:1A", "a & !b"), ("2", None, None, None)]
+    for row in rows:
+        c.send(bind(list(row), statement="put"), execute(), SYNC)
+        assert states(c.until_ready()) == []
+    c.send(bind(["3", "", vector, search], formats=[0, 0, 1, 1], statement="put"), execute(), SYNC)
+    assert states(c.until_ready()) == []
+    c.send(bind(["4", "", vector[:-2], search], formats=[0, 0, 1, 1], statement="put"), execute(), SYNC)
+    assert states(c.until_ready()) == ["08P01"]
+    c.send(parse("SELECT v, s, g FROM ts ORDER BY k"), bind([]), describe("P"), execute(), SYNC)
+    out = c.until_ready()
+    assert row_description(next(b for t, b in out if t == b"T")) == [("v", 3614), ("s", 3615), ("g", 3614)]
+    assert data(out) == [["'a':1A 'b'", "'a' & !'b'", "'cat':2 'fat':1"], [None, None, None], ["'a':1A 'b'", "'a' | 'b' | 'c'", ""]]
+    c.send(parse("SELECT v, s, g FROM ts ORDER BY k"), bind([], results=[1]), execute(), SYNC)
+    got = raw_columns(c.until_ready())
+    # a | (b | c), as the client sent it: its binary form is stored, not its text.
+    assert got[1:] == [[None, None, None], [vector, search, struct.pack("!i", 0)]]
+    assert got[0][0] == vector and got[0][2] == struct.pack("!i", 2) + b"cat\0" + struct.pack("!HH", 1, 2) + b"fat\0" + struct.pack("!HH", 1, 1)
+    # What a client reads is what it may write.
+    c.send(bind(["5", "x", got[0][0], got[0][1]], formats=[0, 0, 1, 1], statement="put"), execute(), SYNC)
+    assert states(c.until_ready()) == []
+    c.send(parse("SELECT a.k FROM ts a JOIN ts b ON a.v = b.v AND a.s = b.s WHERE b.k = 1 ORDER BY a.k"), bind([]), execute(), SYNC)
+    assert data(c.until_ready()) == [["1"], ["5"]]
+    assert states(q(c, "UPDATE ts SET g = 'x'")) == ["428C9"]
+
+
 def test_a_configuration_and_weights_as_parameters_on_the_wire(server):
     """docs/text_search_design.md: a regconfig and a real[] of a client that
     declares a string are the text it sends, in either format. A bad one is
@@ -953,6 +1037,18 @@ def test_binary_parameters_are_read_by_the_client_s_type(server):
     assert states(c.until_ready()) == ["22023"]
     c.send(parse("SELECT k, n FROM ct"), bind([], results=[1, 1, 1]), SYNC)
     assert states(c.until_ready()) == ["08P01"]
+
+
+def test_a_binary_float8_past_a_real_is_an_error(server):
+    c = connect(server)
+    q(c, "CREATE TABLE narrow (r REAL)")
+    for value, state in ((1e300, "22003"), (-1e39, "22003"), (1e-50, "22003"), (0.1, None), (float("inf"), None), (0.0, None), (1e-40, None)):
+        c.send(parse("INSERT INTO narrow VALUES ($1)", types=[701]), bind([struct.pack("!d", value)], formats=[1]), execute(), SYNC)
+        out = c.until_ready()
+        assert states(out) == ([state] if state else []), value
+    c.send(parse("INSERT INTO narrow VALUES ($1)", types=[701]), bind([struct.pack("!d", 1e39)], formats=[1]), execute(), SYNC)
+    assert fields(c.until_ready()[1][1])["M"] == "value out of range: overflow"
+    assert sorted(data(q(c, "SELECT r FROM narrow"))) == [["0"], ["0.1"], ["1e-40"], ["Infinity"]]
 
 
 def test_binary_parameters_are_converted_as_postgresql_casts_them(server):

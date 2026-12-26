@@ -229,7 +229,9 @@ TEST_CASE("binder: an assigned constant out of its column's type is refused, the
   // As PostgreSQL: the string's column comes first, so its error is the one.
   CHECK(state("INSERT INTO v VALUES (1, 2, 'abcde', -1000000000000000000)") ==
         "22001 value too long for type character varying(4)");
-  CHECK(state("INSERT INTO v (d, c) VALUES (12345.5, 'abcde')") == "22003 numeric field overflow");
+  CHECK(state("INSERT INTO v (d, c) VALUES (12345.5, 'abcde')") == "22001 value too long for type character varying(4)");
+  // Of more rows than one, the first as written.
+  CHECK(state("INSERT INTO v (d, c, k) VALUES (12345.5, 'abcde', 1), (1, 'a', 2)") == "22003 numeric field overflow");
   CHECK(state("UPDATE v SET c = 'abcde' WHERE k = 1") == "22001 value too long for type character varying(4)");
 }
 
@@ -2353,11 +2355,10 @@ TEST_CASE("binder: $n::T in a value types $n as T; a SELECT without FROM binds a
   }
   CHECK(state("UPDATE t SET qty = $1::bigint WHERE id = 1") == "bound");
   CHECK(state("UPDATE t SET qty = qty::bigint WHERE id = 1") == "bound");
-  CHECK(state("INSERT INTO t VALUES ($1::integer, NULL, 1)") ==
-        "42601 a cast of a parameter to other than its column's type is not supported yet");
-  {
-    // $n::T of another type than its column's is a T, assigned (#904 S1).
-    auto b = bind_sql(cat, "UPDATE t SET qty = $1::integer WHERE id = 1");
+  // $n::T of another type than its column's is a T, assigned (#904 S1).
+  for (auto sql : {"UPDATE t SET qty = $1::integer WHERE id = 1", "INSERT INTO t VALUES ($1::integer, NULL, 1)"}) {
+    INFO(sql);
+    auto b = bind_sql(cat, sql);
     REQUIRE(!b.params.empty());
     CHECK(b.params[0].type == SqlType{SqlKind::Integer});
   }
@@ -2916,7 +2917,14 @@ TEST_CASE("binder: a SET value is any value expression, assigned by PostgreSQL 1
   CHECK(state("UPDATE s SET n = sum(n)") == "42803 aggregate functions are not allowed in UPDATE @17");
   CHECK(state("UPDATE s SET n = (SELECT 1)").starts_with("42601"));
   CHECK(state("UPDATE s SET n = n + (SELECT 1)").starts_with("42601"));
-  CHECK(state("INSERT INTO s (id, n) VALUES (1, n + 1)").starts_with("42601 INSERT values must be parameters or constants"));
+  // An INSERT's values are expressions of no column; EXCLUDED gives one of another type as a cast of it does.
+  CHECK(state("INSERT INTO s (id, n) VALUES (1, n + 1)") == "42703 column \"n\" does not exist @33");
+  CHECK(state("INSERT INTO s (id, n) VALUES (1, s.n)").starts_with("42P01 invalid reference to FROM-clause entry for table \"s\""));
+  CHECK(state("INSERT INTO s (id, n) VALUES (1, sum(1))") == "42803 aggregate functions are not allowed in VALUES @33");
+  CHECK(state("INSERT INTO s (id, n) VALUES (1, (SELECT 1))").starts_with("42601"));
+  CHECK(state("INSERT INTO s (id, n, t) VALUES (1, length($1) + 1, upper($1))") == "bound");
+  CHECK(state("INSERT INTO s (id, n) VALUES (1, 1) ON CONFLICT (id) DO UPDATE SET t = excluded.n") == "bound");
+  CHECK(state("INSERT INTO s (id, n) VALUES (1, 1) ON CONFLICT (id) DO UPDATE SET n = excluded.t").starts_with("42804"));
   CHECK(state("INSERT INTO s (id, n) VALUES (1, 1) ON CONFLICT (id) DO UPDATE SET n = s.n + excluded.n")
             .starts_with("42601 EXCLUDED in an expression is not supported yet"));
   CHECK(state("INSERT INTO s (id, n) VALUES (1, 1) ON CONFLICT (id) DO UPDATE SET n = s.n * 2, t = upper(s.t)") == "bound");

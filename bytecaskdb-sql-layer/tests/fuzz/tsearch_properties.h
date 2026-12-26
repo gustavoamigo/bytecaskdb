@@ -8,11 +8,11 @@
 //
 // Any bytes, as a document, a search text, and each type's text and binary
 // form, give a value or an error with a SQLSTATE, never undefined behaviour
-// or a hang. A value's text and binary forms read back as a value of the
-// same text, and a value matches or not, without an error. Not its bytes:
-// PostgreSQL's receive functions keep the words in the order they came. Each
-// function over the values gives one that reads back so too, or a rank that
-// is a number, and a headline an error only for a text it cannot parse. A
+// or a hang. A value's exact and binary forms read back as the same bytes,
+// and a value matches or not, without an error. Each function over the values
+// gives one that reads back so too, or a rank that is a number, and a
+// headline an error only for a text it cannot parse. Any bytes are a value,
+// or are said to be none. A
 // query may nest too deep for a step after the one that made it (54001),
 // sooner under a sanitizer, whose stack frames are larger.
 
@@ -41,15 +41,16 @@ inline auto settled(const std::expected<std::string, ts::Failure>& r, bool binar
   return r.has_value() || (binary && r.error().why == Why::Memory) || (r.error().why == Why::Error && !r.error().message.empty());
 }
 
+// Equal values are equal bytes: each form a value reads back from gives the
+// value's own.
 inline auto vector_holds(const std::string& value) -> bool {
   using enum ts::VectorFrom;
   constexpr auto kSimple = ts::Config::Simple;
+  if (!ts::is_vector(value)) return false;
   auto text = ts::vector(Value, kSimple, value, ts::Form::Text, kLimits);
   auto binary = ts::vector(Value, kSimple, value, ts::Form::Binary, kLimits);
-  if (!text || !binary || ts::vector(Binary, kSimple, *binary, ts::Form::Text, kLimits) != *text) return false;
-  auto again = ts::vector(Text, kSimple, *text, ts::Form::Text, kLimits);
-  // tsvectorrecv takes a position of 0, whose text tsvectorin refuses.
-  return again ? *again == *text : again.error().message.starts_with("wrong position info in tsvector");
+  return text && binary && ts::vector(Text, kSimple, *text, ts::Form::Value, kLimits) == value &&
+         ts::vector(Binary, kSimple, *binary, ts::Form::Value, kLimits) == value;
 }
 
 template <typename T>
@@ -60,14 +61,20 @@ auto too_deep(const std::expected<T, ts::Failure>& r) -> bool {
 inline auto query_holds(const std::string& value) -> bool {
   using enum ts::QueryFrom;
   constexpr auto kSimple = ts::Config::Simple;
+  if (!ts::is_query(value, kLimits).value_or(false)) return false;
+  auto reads_back = [&](ts::QueryFrom from, ts::Form as) {
+    auto form = ts::query(Value, kSimple, value, as, kLimits);
+    if (!form) return too_deep(form);
+    auto again = ts::query(from, kSimple, *form, ts::Form::Value, kLimits);
+    return again ? *again == value : too_deep(again);
+  };
+  if (!reads_back(Text, ts::Form::Exact) || !reads_back(Binary, ts::Form::Binary)) return false;
+  // PostgreSQL's text loses parentheses, so it reads back as a query of the
+  // same text, or has too many NOTs in a row.
   auto text = ts::query(Value, kSimple, value, ts::Form::Text, kLimits);
   if (!text) return too_deep(text);
-  auto reads_back = [&](ts::QueryFrom from, const std::string& form) {
-    auto again = ts::query(from, kSimple, form, ts::Form::Text, kLimits);
-    return again ? *again == *text : too_deep(again);
-  };
-  auto binary = ts::query(Value, kSimple, value, ts::Form::Binary, kLimits);
-  return binary && reads_back(Text, *text) && reads_back(Binary, *binary);
+  auto again = ts::query(Text, kSimple, *text, ts::Form::Text, kLimits);
+  return again ? *again == *text : too_deep(again) || again.error().message == "tsquery is too complex";
 }
 
 // What each function gives of a document's value, a query's and the text.
@@ -86,8 +93,7 @@ inline auto functions_hold(ts::Config config, std::string_view data, const std::
                                        std::pair{Phrase, Args{.first = query, .second = query, .number = 16384}},
                                        std::pair{Not, Args{.first = query}}}) {
     auto made = ts::call(function, args, kLimits);
-    // Or too many NOTs in one another for a text that reads back.
-    if (made ? !query_holds(made->data) : !too_deep(made) && made.error().message != "tsquery is too complex") return false;
+    if (made ? !query_holds(made->data) : !too_deep(made)) return false;
   }
   for (auto function : {Rank, RankCd}) {
     for (auto method : {0, 63}) {
@@ -105,6 +111,8 @@ inline auto functions_hold(ts::Config config, std::string_view data, const std::
 }
 
 inline auto holds(ts::Config config, std::string_view data) -> bool {
+  if (ts::is_vector(data) && !vector_holds(std::string{data})) return false;
+  if (ts::is_query(data, kLimits).value_or(false) && !query_holds(std::string{data})) return false;
   std::string document;
   for (auto from : {ts::VectorFrom::Document, ts::VectorFrom::Text, ts::VectorFrom::Binary}) {
     auto v = ts::vector(from, config, data, ts::Form::Value, kLimits);
