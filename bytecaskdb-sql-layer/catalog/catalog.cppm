@@ -1116,8 +1116,9 @@ public:
   [[nodiscard]] auto backfill_limit() const noexcept -> std::size_t { return backfill_limit_; }
 
   // The next row id of `t`, a table whose primary key is its hidden row id:
-  // one past every id it has handed out, which starts one past the
-  // greatest id the engine holds for the table (from 1 for none). Ids are
+  // past every id it has handed out, every id the engine held for the table
+  // at its first draw, and every id `view` holds: the snapshot the insert
+  // checks its key in, which may hold rows deleted since. From 1 for none. Ids are
   // drawn, never returned: an insert that fails or rolls back leaves a gap,
   // and none is handed out twice while this catalog lives. The data file is
   // the only record, so after a reopen the ids of rows deleted from the end
@@ -1125,7 +1126,7 @@ public:
   // open DB (only tests make one) counts on its own; the engine's check of
   // every written key refuses an id both draw. Thread-safe. Throws
   // std::length_error past INT64_MAX, and as the engine's reads throw.
-  [[nodiscard]] auto next_row_id(const Table& t) -> std::int64_t;
+  [[nodiscard]] auto next_row_id(const Table& t, const Snapshot& view) -> std::int64_t;
   // CREATE TABLE AS writes its n rows under row ids 1..n itself, before
   // its table is published (in a transaction's overlay, or in its batch):
   // for `ddl`, one, the next id `next`'s table hands out is past n. An id
@@ -1157,12 +1158,19 @@ private:
   // Odd from just before a DDL's batch reaches the engine until current_
   // is swapped (or the commit fails).
   mutable std::atomic<std::uint64_t> gen_{0};
-  // Per table with a row id, the next id to hand out; a table enters at its
-  // first insert. Held only to find and advance an entry, and to seed one.
+  // `next` is past every id drawn and every id a snapshot from sequence
+  // `past_from` on holds. Until the first draw no id is added, only deleted,
+  // so what an older snapshot adds is its own greatest id, read once.
+  struct RowIds {
+    std::int64_t next;
+    std::uint64_t past_from;
+  };
+  // Per table with a row id; a table enters at its first insert. Held only
+  // to find and advance an entry, and to read a greatest id.
   std::mutex row_ids_mu_;
-  std::map<std::uint32_t, std::int64_t> row_ids_;
-  // Under row_ids_mu_: `t`'s entry, seeded from the engine if it has none.
-  auto seeded_row_id_locked(const Table& t) -> std::map<std::uint32_t, std::int64_t>::iterator;
+  std::map<std::uint32_t, RowIds> row_ids_;
+  // Under row_ids_mu_: `t`'s entry, past what the engine and `view` hold.
+  auto row_ids_locked(const Table& t, const Snapshot& view) -> RowIds&;
 };
 
 // The key of the catalog version counter, which every DDL that changes the
@@ -4677,13 +4685,14 @@ auto LiveCatalog::head_version() const -> std::uint64_t { return snapshot_versio
 
 auto catalog_version_key() -> Bytes { return counter_key(kCounterVersion); }
 
-auto LiveCatalog::next_row_id(const Table& t) -> std::int64_t {
-  constexpr auto kLast = std::numeric_limits<std::int64_t>::max();  // never handed out: next would overflow
-  auto used_up = [&] { return std::length_error("table " + t.name + " has used every row id"); };
+auto LiveCatalog::next_row_id(const Table& t, const Snapshot& view) -> std::int64_t {
   std::lock_guard<std::mutex> lock{row_ids_mu_};
-  auto it = seeded_row_id_locked(t);
-  if (it->second == kLast) throw used_up();
-  return it->second++;
+  auto& ids = row_ids_locked(t, view);
+  // INT64_MAX is never handed out: next would overflow.
+  if (ids.next == std::numeric_limits<std::int64_t>::max()) {
+    throw std::length_error("table " + t.name + " has used every row id");
+  }
+  return ids.next++;
 }
 
 void LiveCatalog::reserve_row_ids(const Catalog& next, const Ddl& ddl) {
@@ -4692,30 +4701,35 @@ void LiveCatalog::reserve_row_ids(const Catalog& next, const Ddl& ddl) {
   const auto* t = next.table(ct->name);
   if (t == nullptr) throw std::logic_error("CREATE TABLE AS of no table");
   std::lock_guard<std::mutex> lock{row_ids_mu_};
-  auto it = seeded_row_id_locked(*t);
-  it->second = std::max<std::int64_t>(it->second, std::ssize(ct->rows) + 1);
+  auto& ids = row_ids_locked(*t, db_.snapshot());
+  ids.next = std::max<std::int64_t>(ids.next, std::ssize(ct->rows) + 1);
 }
 
-auto LiveCatalog::seeded_row_id_locked(const Table& t) -> std::map<std::uint32_t, std::int64_t>::iterator {
-  constexpr auto kLast = std::numeric_limits<std::int64_t>::max();
-  auto used_up = [&] { return std::length_error("table " + t.name + " has used every row id"); };
+auto LiveCatalog::row_ids_locked(const Table& t, const Snapshot& view) -> RowIds& {
+  auto past_greatest = [&](const Snapshot& snap) -> std::int64_t {
+    auto prefix = row_prefix(t.id);
+    auto last = snap.rkeys_from({}, key_successor(prefix));
+    auto k = last.begin();
+    if (k == last.end() || !has_prefix(*k, prefix)) return 1;
+    KeyReader r{*k, prefix.size()};
+    auto id = r.read_i64(KeyPart{PhysType::I64});
+    if (!id || !r.at_end()) throw std::runtime_error("malformed row key in table " + t.name);
+    if (*id == std::numeric_limits<std::int64_t>::max()) {
+      throw std::length_error("table " + t.name + " has used every row id");
+    }
+    return std::max<std::int64_t>(*id + 1, 1);
+  };
   auto it = row_ids_.find(t.id);
   if (it == row_ids_.end()) {
-    // Seeded from the engine's latest state, not a statement's snapshot: no
-    // id of this catalog's is out yet, so every id in use is committed.
-    std::int64_t next = 1;
-    auto prefix = row_prefix(t.id);
-    auto last = db_.rkeys_from({}, key_successor(prefix));
-    if (auto k = last.begin(); k != last.end() && has_prefix(*k, prefix)) {
-      KeyReader r{*k, prefix.size()};
-      auto id = r.read_i64(KeyPart{PhysType::I64});
-      if (!id || !r.at_end()) throw std::runtime_error("malformed row key in table " + t.name);
-      if (*id == kLast) throw used_up();
-      next = std::max<std::int64_t>(*id + 1, 1);
-    }
-    it = row_ids_.emplace(t.id, next).first;
+    auto latest = db_.snapshot();
+    it = row_ids_.emplace(t.id, RowIds{past_greatest(latest), latest.sequence()}).first;
   }
-  return it;
+  auto& ids = it->second;
+  if (view.sequence() < ids.past_from) {
+    ids.next = std::max(ids.next, past_greatest(view));
+    ids.past_from = view.sequence();
+  }
+  return ids;
 }
 
 auto LiveCatalog::pin() const -> Pinned {
