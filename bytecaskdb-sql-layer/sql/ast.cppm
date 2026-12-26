@@ -78,6 +78,9 @@ public:
   // folded, when the statement is planned (1/0).
   [[nodiscard]] auto at_analysis() const noexcept -> bool { return at_analysis_; }
   void mark_at_analysis() noexcept { at_analysis_ = true; }
+  // Whether it refuses what PostgreSQL takes, a form the layer does not have yet.
+  [[nodiscard]] auto unsupported() const noexcept -> bool { return unsupported_; }
+  void mark_unsupported() noexcept { unsupported_ = true; }
   // Whether PostgreSQL raises it as it plans the statement, folding a
   // constant: any other data exception, and an error marked, a text search
   // function's, of any class.
@@ -107,6 +110,7 @@ private:
   SqlState sqlstate_;
   std::int32_t constant_pos_{-1};
   bool at_analysis_{false};
+  bool unsupported_{false};
   std::shared_ptr<const Notes> notes_;
 };
 
@@ -363,8 +367,8 @@ struct ForeignKeyAst {
 };
 
 // A CHECK constraint of CREATE TABLE, on a column or on the table: its name,
-// "" for none, and the text of its expression, as written between the
-// parentheses. `column` is the column a column CHECK is written on, "" for
+// "" for none, the text of its expression, as written between the
+// parentheses, and where that starts in the statement. `column` is the column a column CHECK is written on, "" for
 // a table's.
 struct CheckAst {
   std::string name;
@@ -467,6 +471,7 @@ struct CreateIndex {
   bool unique{false};
   std::int32_t pos{-1};
   std::string predicate;  // a partial index's WHERE, as written; empty for none
+  std::int32_t predicate_pos{-1};  // where it starts in the statement
 };
 
 struct DropTable {

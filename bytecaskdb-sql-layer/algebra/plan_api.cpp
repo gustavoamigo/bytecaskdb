@@ -3648,12 +3648,13 @@ void lock_row(bc_ctx* cx, BytesView pk, BytesView row) {
 // No entry has this unique index prefix in the view, and no earlier write
 // of this execution gave a row it, or BC_C_UNIQUE on the index; the range
 // guard covers the race, since a duplicate is another row's entry, a key
-// this plan does not write.
+// this plan does not write. With `vacated`, a prefix this execution's update
+// took from a row (unique_vacated) is free, as holder() has it, and no claim.
 // The guard and the claim it records are pruned at commit by
 // Overlay::puts_under (bc_txn_commit, conflict_or_duplicate): they count only
 // while the transaction's final writes put an entry under this prefix. That
 // depends on the entry-key layout, the index prefix first.
-[[nodiscard]] auto unique_free(bc_ctx* cx, const Index& ix, const Entry& entry) -> bool {
+[[nodiscard]] auto unique_free(bc_ctx* cx, const Index& ix, const Entry& entry, bool vacated) -> bool {
   auto prefix = entry.prefix();
   if (!cx->charge()) return false;
   if (!record_unique(cx, ix, prefix)) {
@@ -3665,8 +3666,11 @@ void lock_row(bc_ctx* cx, BytesView pk, BytesView row) {
   auto taken = prefix_taken(cx, prefix, end, claim);
   if (!taken) return false;
   if (*taken) {
-    cx->raise(BC_C_UNIQUE, ix.id);
-    return false;
+    if (!vacated || !cx->unique_vacated.contains({ix.id, Bytes(prefix.begin(), prefix.end())})) {
+      cx->raise(BC_C_UNIQUE, ix.id);
+      return false;
+    }
+    claim = false;
   }
   cx->push_effect(EffectKind::GuardUniqueRange, prefix, std::move(end));
   return !claim || cx->push_claim(ix.id, entry.key, entry.prefix_len);
@@ -10876,7 +10880,8 @@ void insert_row(bc_ctx* cx, NewRow& n, std::span<const std::uint32_t> arbiters) 
     const auto& ix = t.indexes[i];
     // Nulls are distinct: an entry with a null part collides with nothing.
     if (!ix.unique || !n.entries[i].held || n.entries[i].has_null) continue;
-    if (!(arbiter_covers(arbiters, ix.id) ? take_arbiter_prefix(cx, ix, n.entries[i]) : unique_free(cx, ix, n.entries[i]))) {
+    if (!(arbiter_covers(arbiters, ix.id) ? take_arbiter_prefix(cx, ix, n.entries[i])
+                                          : unique_free(cx, ix, n.entries[i], !arbiters.empty()))) {
       return;
     }
   }
@@ -11090,7 +11095,7 @@ void bc_update(bc_ctx* cx, uint32_t table, bc_view old, bc_view row, uint64_t ol
   for (const auto& m : moves) {
     // A row never collides with itself: checked only when the prefix changed.
     if (!m.ix->unique || (m.from.held && m.to.held && std::ranges::equal(m.from.prefix(), m.to.prefix()))) continue;
-    if (m.to.held && !m.to.has_null && !unique_free(cx, *m.ix, m.to)) return;
+    if (m.to.held && !m.to.has_null && !unique_free(cx, *m.ix, m.to, false)) return;
     if (m.from.held && !m.from.has_null && !vacate_unique(cx, *m.ix, m.from.prefix())) return;
   }
   if (!queue_child(cx, *t, moved_pk ? pk_new : pk_old, *n, *o) || !queue_parent(cx, *t, *o, *n)) return;

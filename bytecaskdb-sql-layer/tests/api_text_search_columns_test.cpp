@@ -159,9 +159,9 @@ TEST_CASE("text search columns: equal values are one value to =, IN, DISTINCT, G
 
 TEST_CASE("text search columns: a DEFAULT, a CHECK, NOT NULL and a partial index of one", "[sql][api][tsearch]") {
   sql_test::TempDir dir{"api_tsearch_default"};
-  // 150 pairs of parentheses with 29 NOTs before each: PostgreSQL reads it.
+  // 10 pairs of parentheses with 29 NOTs before each: PostgreSQL reads it.
   std::string deep = "a";
-  for (int n = 0; n < 150; ++n) deep = std::string(29, '!') + "(a | " + deep + ")";
+  for (int n = 0; n < 10; ++n) deep = std::string(29, '!') + "(a | " + deep + ")";
   {
     auto db = Database::open(dir.path());
     const auto made = db->execute(

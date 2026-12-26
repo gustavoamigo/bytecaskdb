@@ -965,7 +965,7 @@ bool bc_insert_on_conflict(bc_ctx *, uint32_t table, bc_view row, uint32_t arbit
    `arbiter` is taken, *existing is the row the view holds at that key, of the primary key first,
    then of the unique indexes in their order: the row the plan then updates with bc_update. A key a
    row this execution wrote holds, or one a row it wrote held in the view and kept, is
-   BC_E_CARDINALITY: one statement affects a row once. A key its writes vacated is free. *existing is the empty view when the row is inserted or an
+   BC_E_CARDINALITY: one statement affects a row once. A key its writes vacated is free, one of another unique index too. *existing is the empty view when the row is inserted or an
    error is set. */
 bool bc_insert_or_existing(bc_ctx *, uint32_t table, bc_view row, uint32_t arbiter, uint64_t partial_in,
                            bc_view *existing);

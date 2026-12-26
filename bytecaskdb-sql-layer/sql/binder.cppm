@@ -160,11 +160,6 @@ struct Bound {
 // path (the new schema, then public): the first holding a relation of the
 // name, of any kind, or, for GRANT ON DOMAIN or TYPE, a type. Throws the
 // element's deferred refusal (42P16) first.
-// The UPDATE that computes generated column `column` of `table` for each of
-// its rows, setting nothing else: what follows the ADD COLUMN of one, in its
-// transaction. `cat` is the catalog with the column.
-[[nodiscard]] auto bind_generated_column(const Table& table, const Column& column, const Catalog& cat) -> Bound;
-
 [[nodiscard]] auto bind_schema_element(const ast::SchemaElement& element, std::uint32_t schema, const Catalog& cat)
     -> Bound;
 // The same with $1 .. $n of the types `fixed_params` gives, as PostgreSQL
@@ -175,6 +170,11 @@ struct Bound {
 // operators take it, and range-checked as its own type; any other use the
 // type does not fit is the binder's error, 42883 across type classes.
 [[nodiscard]] auto bind(const ast::Statement& stmt, const Catalog& cat, std::span<const SqlType> fixed_params) -> Bound;
+
+// The UPDATE that computes generated column `column` of `table` for each of
+// its rows, setting nothing else: what follows the ADD COLUMN of one, in its
+// transaction. `cat` is the catalog with the column.
+[[nodiscard]] auto bind_generated_column(const Table& table, const Column& column, const Catalog& cat) -> Bound;
 
 // CREATE TABLE AS's query, its parameters wanted although folding one of its
 // constants raised a data exception at `pos` (docs/frontend_design.md, *The
@@ -297,27 +297,46 @@ private:
 // PostgreSQL 17 has as STABLE, which PostgreSQL does not fold: the fold
 // leaves its value alone, and an expression stored with a table may not hold
 // one (Binder::calls_mutable).
+class MutableScope;
 #pragma clang diagnostic push
 #pragma clang diagnostic ignored "-Wexit-time-destructors"
-// TLS: scratch — a pointer into the innermost MutableScope on this thread's
-// stack, null outside one (its destructor restores it).
-thread_local bool* folded_mutable = nullptr;
+// TLS: scratch — the innermost MutableScope on this thread's stack, null
+// outside one (its destructor restores it).
+thread_local MutableScope* mutable_scope = nullptr;
 #pragma clang diagnostic pop
 
 class MutableScope {
 public:
-  MutableScope() noexcept : prev_{folded_mutable} { folded_mutable = &met_; }
+  // `stored`: of an expression to be stored with a table that one such call
+  // refuses (refuses()), as every scope inside it is. What it met, the scope
+  // around it met.
+  explicit MutableScope(bool stored = false) noexcept
+      : prev_{mutable_scope}, stored_{stored || (prev_ != nullptr && prev_->stored_)}, passes_on_{stored} {
+    mutable_scope = this;
+  }
   MutableScope(const MutableScope&) = delete;
   MutableScope& operator=(const MutableScope&) = delete;
-  ~MutableScope() { folded_mutable = prev_; }
+  ~MutableScope() {
+    mutable_scope = prev_;
+    note(passes_on_ && met_);
+  }
   static void note(bool is_mutable = true) {
-    if (is_mutable && folded_mutable != nullptr) *folded_mutable = true;
+    if (is_mutable && mutable_scope != nullptr) mutable_scope->met_ = true;
+  }
+  // note(), and whether the call is not to be made, a NULL standing for its
+  // value: PostgreSQL does not run it to refuse the expression, so what it
+  // would raise is no error of the statement.
+  [[nodiscard]] static auto refuses(bool is_mutable) -> bool {
+    note(is_mutable);
+    return is_mutable && mutable_scope != nullptr && mutable_scope->stored_;
   }
   [[nodiscard]] auto met() const -> bool { return met_; }
 
 private:
   bool met_{false};
-  bool* prev_;
+  MutableScope* prev_;
+  bool stored_;
+  bool passes_on_;
 };
 
 // An enum named `c` in the catalog of the bind in progress, unqualified in
@@ -545,8 +564,7 @@ auto fold_default(const ast::Literal& l, SqlType t, std::string_view column) -> 
     case SqlKind::Varchar:
     case SqlKind::Char:
     case SqlKind::Name:
-    case SqlKind::Text:
-    case SqlKind::Bytea: {
+    case SqlKind::Text: {
       if (l.kind != K::String) bad();
       auto b = std::as_bytes(std::span{l.text.data(), l.text.size()});
       if (auto why = out_of_range(t, b)) {
@@ -600,10 +618,11 @@ auto fold_default(const ast::Literal& l, SqlType t, std::string_view column) -> 
     case SqlKind::Time:
     case SqlKind::TimeTz:
       throw SqlError{"a DEFAULT for type " + sql_type_name(t) + " is not supported yet", l.pos};
+    case SqlKind::Bytea:
     case SqlKind::TextArray:
     case SqlKind::Enum: {
-      // A label, read as enum_in reads it (22P02 for one the type lacks);
-      // an array's text, as array_in reads it.
+      // Its bytes, as byteain reads them; a label, as enum_in reads it (22P02
+      // for one the type lacks); an array's text, as array_in reads it.
       if (l.kind != K::String) bad();
       try {
         return from_text(l.text, t, true);
@@ -761,11 +780,17 @@ auto clock_words(const ast::Expr& e) -> std::string {
 }
 
 // A form the layer does not take yet: 42601, where PostgreSQL runs it.
-[[noreturn]] void not_yet(const std::string& what, std::int32_t pos) { throw SqlError{what + " is not supported yet", pos}; }
+[[noreturn]] void not_yet(const std::string& what, std::int32_t pos) {
+  SqlError refused{what + " is not supported yet", pos};
+  refused.mark_unsupported();
+  throw refused;
+}
 // A gap PostgreSQL's dialect has and the layer refuses as PostgreSQL refuses
 // a feature it lacks (0A000).
 [[noreturn]] void not_supported(const std::string& what, std::int32_t pos) {
-  throw SqlError{what + " is not supported yet", pos, kFeatureNotSupported};
+  SqlError refused{what + " is not supported yet", pos, kFeatureNotSupported};
+  refused.mark_unsupported();
+  throw refused;
 }
 
 // A type qualified by a user schema, as PostgreSQL 17 refuses it: 3F000
@@ -1744,7 +1769,7 @@ auto fold_cast(const Constant& arg, SqlType t, std::int32_t pos) -> Constant {
   auto result = [&](Datum v) -> Constant { return {std::move(v), t, false, {}, pos}; };
   if (std::holds_alternative<std::monostate>(arg.value)) return result(std::monostate{});
   if (kind == CastKind::Relabel) return result(arg.value);
-  MutableScope::note(cast_mutable(arg.type.kind, t.kind));
+  if (MutableScope::refuses(cast_mutable(arg.type.kind, t.kind))) return result(std::monostate{});
   try {
     const auto& v = arg.value;
     if (is_string(t)) return result(bytes_of(cast_to_text(v, arg.type, t)));
@@ -2771,7 +2796,7 @@ auto fold_jsonb_call(const std::string& name, bool op, std::vector<FoldArg> args
   auto boolean = [&](bool v) -> Constant { return {v, SqlType{SqlKind::Boolean}, false, {}, pos}; };
   auto strict = sig.fn != J::SetLax && sig.fn != J::BuildArray && sig.fn != J::BuildObject;
   if (strict && std::ranges::any_of(args, [](const FoldArg& a) { return is_null(a.c); })) return result_null();
-  MutableScope::note(logical::is_stable(sig.fn));
+  if (MutableScope::refuses(logical::is_stable(sig.fn))) return result_null();
   switch (sig.fn) {
     case J::Contains: {
       auto v = false;
@@ -3202,7 +3227,9 @@ auto written_search_arg(const ast::Expr& a) -> std::optional<SearchArg> {
         // A typed text read as a configuration or as weights: regconfigin and
         // array_in are STABLE, "char"'s input is not.
         const auto t = out.c->type;
-        MutableScope::note(slot != SearchSlot::Weight && !out.c->unknown && is_string(t) && !is_null(*out.c));
+        if (MutableScope::refuses(slot != SearchSlot::Weight && !out.c->unknown && is_string(t) && !is_null(*out.c))) {
+          out.c = null_constant(SqlKind::Text, a.pos);
+        }
         if (!out.c->unknown && !is_string(t) && !(slot == SearchSlot::Config && is_integer(t))) {
           throw SqlError{"cannot cast type " + pg_type_name(t) + " to " + out.type, a.pos, kCannotCoerce};
         }
@@ -3621,7 +3648,7 @@ auto fold_function(const ast::Expr& e) -> Constant {
     arity(2, 2);
     auto args = bind_args(name, given, std::vector{Slot::Text, Slot::Text}, false, e.pos);
     if (auto n = strict(args, SqlKind::TimestampTz)) return *n;
-    MutableScope::note();
+    if (MutableScope::refuses(true)) return null_constant(SqlKind::TimestampTz, e.pos);
     if (text_of(args[1]) != "YYYYMMDDHH24MISS") not_yet("TO_TIMESTAMP of another format than 'YYYYMMDDHH24MISS'", e.pos);
     auto t = text_of(args[0]);
     if (t.size() != 14 || !std::ranges::all_of(t, [](char ch) { return ch >= '0' && ch <= '9'; })) {
@@ -3649,11 +3676,16 @@ auto fold(const ast::Expr& e) -> Constant {
     case K::Neg: {
       auto c = fold(*e.rhs);
       if (c.unknown) not_yet(std::string{"unary "} + (e.kind == K::Plus ? "+" : "-") + " of a string literal or NULL", e.pos);
-      if (!is_integer(c.type) && c.type.kind != SqlKind::Decimal) {
+      if (!is_integer(c.type) && c.type.kind != SqlKind::Decimal && !is_float(c.type)) {
         throw SqlError{std::string{"operator does not exist: "} + (e.kind == K::Plus ? "+ " : "- ") + pg_type_name(c.type), e.pos,
                        kUndefinedFunction};
       }
       if (e.kind == K::Plus || std::holds_alternative<std::monostate>(c.value)) return c;
+      if (auto* d = std::get_if<double>(&c.value)) {
+        *d = -*d;
+        c.pos = e.pos;
+        return c;
+      }
       auto v = std::get<std::int64_t>(c.value);
       if (v == std::numeric_limits<std::int64_t>::min() || (is_integer(c.type) && out_of_range(c.type, -v))) {
         throw SqlError{pg_type_name(c.type) + " out of range", e.pos, kNumericValueOutOfRange};
@@ -4270,6 +4302,10 @@ void check_foreign_key(const CreateTableDdl& t, const ast::ForeignKeyAst& f, con
   }
 }
 
+// A call of random(), refused as it is written: the binder takes it in a few
+// places and forms alone.
+auto is_random(const ast::Expr& e) -> bool { return e.kind == ast::Expr::Kind::Func && e.func == "random"; }
+
 // Calls `visit` with `e` and every expression in it, but a subquery's.
 template <typename Visit>
 void each_expression(const ast::Expr& e, const Visit& visit) {
@@ -4487,6 +4523,7 @@ public:
     std::string name;
   };
   auto subquery(const ast::Select& written, logical::Subquery::Kind kind, std::int32_t pos, bool elements = false) -> BoundSubquery {
+    if (!stored_in_.empty()) throw SqlError{"cannot use subquery in " + stored_in_, pos, kFeatureNotSupported};
     if (depth_ > 0) not_yet("a subquery inside a subquery", pos);
     if (written.for_update) not_yet("FOR UPDATE in a subquery", pos);
     // A GROUP BY output name is the subquery's item, never a column of the
@@ -4981,7 +5018,10 @@ public:
       case K::Not:
       case K::And:
       case K::Or: return boolean_value(e, resolve);
-      case K::Aggregate: not_yet("an aggregate inside an expression", e.pos);
+      case K::Aggregate:
+        if (stored_in_.empty()) not_yet("an aggregate inside an expression", e.pos);
+        for (const auto& a : e.args) (void)value(a, resolve);  // an error in one is raised first
+        throw SqlError{"aggregate functions are not allowed in " + stored_in_ + "s", e.pos, kGroupingError};
       case K::Star: throw SqlError{"syntax error at or near \"*\"", e.pos};
       case K::Plus:
       case K::Neg: return sign_value(e, resolve);
@@ -4990,8 +5030,11 @@ public:
         // cast; a cast of anything else is computed per row (cast_value).
         if (!param_cast(e)) return cast_value(e, resolve);
         if (e.cast_type == "numeric" && e.cast_typmods.empty()) refuse_numeric("a cast of a parameter to NUMERIC", e.pos);
-        if (modified_cast(e)) not_yet("a cast of a parameter to DECIMAL, VARCHAR(n), CHAR(n) or VARCHAR(n)[]", e.pos);
-        return typed_param(*e.rhs, cast_type(e), Use::Operand);
+        const auto type = cast_type(e);
+        // A parameter that is of the type already has nothing rounded or cut.
+        const auto fixed = e.rhs->param < fixed_params_ && params_[e.rhs->param].first->col->sql == type;
+        if (modified_cast(e) && !fixed) not_yet("a cast of a parameter to DECIMAL, VARCHAR(n), CHAR(n) or VARCHAR(n)[]", e.pos);
+        return typed_param(*e.rhs, type, Use::Operand);
       }
       case K::Case:
       case K::Coalesce:
@@ -5563,6 +5606,7 @@ public:
         throw SqlError{"function " + std::string{two ? "pg_catalog." : ""} + e.func + "(" + types + ") does not exist", e.pos,
                        kUndefinedFunction};
       }
+      if (f->second == Text::OctetLength && args[0].type.kind == SqlKind::Char) return padded_octets(std::move(args[0]), e.pos);
       auto counts = f->second == Text::CharLength || f->second == Text::OctetLength || two;
       auto out = logical::expr(logical::Expr::Kind::TextFn, SqlType{counts ? SqlKind::Integer : SqlKind::Text});
       out.text = bytes ? Text::OctetLength : f->second;
@@ -5570,20 +5614,46 @@ public:
       return out;
     }
     if (e.func == "random") {
-      // PostgreSQL 17's random(min, max) of integers, both bounds included.
-      if (e.args.size() != 2) not_yet("random() other than random(min, max) of integers", e.pos);
-      auto lo = arg(e.args[0], SqlType{SqlKind::Integer});
-      auto hi = arg(e.args[1], SqlType{SqlKind::Integer});
-      auto integer = [](SqlType t) { return t.kind == SqlKind::SmallInt || t.kind == SqlKind::Integer || t.kind == SqlKind::BigInt; };
-      if (!integer(lo.type) || !integer(hi.type)) {
-        throw SqlError{"function random(" + pg_type_name(lo.type) + ", " + pg_type_name(hi.type) + ") does not exist", e.pos,
-                       kUndefinedFunction};
+      std::vector<logical::Expr> args;
+      std::string types;
+      for (const auto& a : e.args) {
+        args.push_back(arg(a, SqlType{SqlKind::Integer}));
+        types += (types.empty() ? "" : ", ") + pg_type_name(args.back().type);
       }
-      auto big = lo.type.kind == SqlKind::BigInt || hi.type.kind == SqlKind::BigInt;
-      return logical::binary(logical::Expr::Kind::Random, std::move(lo), std::move(hi),
-                             SqlType{big ? SqlKind::BigInt : SqlKind::Integer});
+      // PostgreSQL 17's random(min, max) of integers, both bounds included.
+      if (args.size() == 2 && std::ranges::all_of(args, [](const logical::Expr& a) { return is_integer(a.type); })) {
+        auto big = std::ranges::any_of(args, [](const logical::Expr& a) { return a.type.kind == SqlKind::BigInt; });
+        return logical::binary(logical::Expr::Kind::Random, std::move(args[0]), std::move(args[1]),
+                               SqlType{big ? SqlKind::BigInt : SqlKind::Integer});
+      }
+      if (!args.empty() && (args.size() != 2 || !std::ranges::all_of(args, [](const logical::Expr& a) { return is_number(a.type); }))) {
+        throw SqlError{"function random(" + types + ") does not exist", e.pos, kUndefinedFunction};
+      }
+      if (stored_in_.empty()) not_yet("random() other than random(min, max) of integers", e.pos);
+      // Refused once the expression is bound (calls_mutable).
+      auto out = logical::expr(logical::Expr::Kind::Random, SqlType{args.empty() ? SqlKind::Double : SqlKind::Numeric});
+      out.args = std::move(args);
+      return out;
     }
     not_yet(e.func + " of other than constants", e.pos);
+  }
+
+  // octet_length of a CHAR(n), which PostgreSQL measures with its padding, a
+  // byte for each character the value lacks: a column's, whose values have n.
+  // What else is of the type may hold fewer (COALESCE(c, 'x')).
+  static auto padded_octets(logical::Expr v, std::int32_t pos) -> logical::Expr {
+    using K = logical::Expr::Kind;
+    if (v.kind != K::Column) not_supported("octet_length of a CHAR(n) value that is no column's", pos);
+    const auto integer = SqlType{SqlKind::Integer};
+    const auto n = std::int64_t{v.type.length};
+    auto measured = [&](logical::Expr::Text fn) {
+      auto out = logical::expr(K::TextFn, integer);
+      out.text = fn;
+      out.args.push_back(v);
+      return out;
+    };
+    auto lacking = logical::binary(K::Sub, logical::constant(n, integer), measured(logical::Expr::Text::CharLength), integer);
+    return logical::binary(K::Add, measured(logical::Expr::Text::OctetLength), std::move(lacking), integer);
   }
 
   auto conditional_value(const ast::Expr& e, const Resolve& resolve) -> logical::Expr {
@@ -5809,15 +5879,28 @@ public:
     }
   }
 
-  // Whether x is a jsonb value: a column of jsonb, a cast to jsonb, or ->
-  // or #> (whose own binding refuses a left operand that is no jsonb).
+  // Whether x is a jsonb value: a column of jsonb, a cast to jsonb, -> or #>
+  // (whose own binding refuses a left operand that is no jsonb), or a
+  // conditional with such a branch.
   auto jsonb_operand(const ast::Expr& x, const Resolve& resolve) -> bool {
     using K = ast::Expr::Kind;
     if (const auto left = left_type(x)) return left->kind == SqlKind::Jsonb;
     switch (x.kind) {
-      case K::Column: return resolve(x).second->sql.kind == SqlKind::Jsonb;
+      case K::Column:
+        try {
+          return resolve(x).second->sql.kind == SqlKind::Jsonb;
+        } catch (const SqlError&) {
+          return false;  // raised as the operand is bound, after the errors of what is left of it
+        }
       case K::Cast: return x.cast_type == "jsonb" && x.cast_schema.empty();
-      case K::Sub: return jsonb_operand(*x.lhs, resolve);
+      case K::Sub:
+      case K::NullIf: return jsonb_operand(*x.lhs, resolve);
+      case K::Coalesce: return std::ranges::any_of(x.args, [&](const ast::Expr& a) { return jsonb_operand(a, resolve); });
+      case K::Case:
+        for (std::size_t i = 1; i < x.args.size(); i += 2) {
+          if (jsonb_operand(x.args[i], resolve)) return true;
+        }
+        return x.rhs != nullptr && jsonb_operand(*x.rhs, resolve);
       case K::Func:
         if (x.func == "||") return std::ranges::any_of(x.args, [&](const ast::Expr& a) { return jsonb_operand(a, resolve); });
         return x.func == "->" || x.func == "#>" || x.func == "#-" ||
@@ -5831,12 +5914,9 @@ public:
       case K::Div:
       case K::Compare:
       case K::IsNull:
-      case K::NullIf:
-      case K::Coalesce:
       case K::Not:
       case K::And:
       case K::Or:
-      case K::Case:
       case K::Param:
       case K::Aggregate:
       case K::Star:
@@ -6561,27 +6641,62 @@ public:
     return logical::predicate_of(kind, std::move(args));
   }
 
+  // The FROM of `t` alone, for an expression over its columns the catalog
+  // keeps as text, which may qualify one by the table's name and schema.
+  static auto from_own(const Table& t, const Catalog& cat) -> std::string {
+    auto quoted = [](const std::string& name) {
+      std::string out{"\""};
+      for (auto c : name) out.append(c == '"' ? 2 : 1, c);
+      return out + "\"";
+    };
+    return " FROM " + quoted(cat.schema_name(t.schema)) + "." + quoted(t.name) + " ";
+  }
+
+  // What is parsed before the text of a CHECK's or a generated column's
+  // expression, whose positions, and an error's, are past it.
+  static constexpr std::string_view kBeforeExpression = "SELECT (";
+
   // A CHECK's condition, parsed from its text.
-  static auto check_expression(const std::string& text, std::int32_t pos) -> ast::Expr {
-    auto stmt = ast::parse("SELECT (" + text + "\n)");
+  static auto check_expression(const Table& t, const std::string& text, const Catalog& cat) -> ast::Expr {
+    auto stmt = ast::parse(std::string{kBeforeExpression} + text + "\n)" + from_own(t, cat));
     auto* q = std::get_if<ast::Select>(&stmt);
-    if (q == nullptr || q->targets.size() != 1 || !q->from.empty() || !q->where.empty() || q->set) {
-      throw SqlError{"syntax error in the CHECK constraint", pos};
+    if (q == nullptr || q->targets.size() != 1 || q->from.size() != 1 || !q->where.empty() || q->set) {
+      throw SqlError{"syntax error in the CHECK constraint", -1};
     }
     return std::move(q->targets[0]);
+  }
+
+  // `bind`, of an expression stored with a table, a `what` (`check
+  // constraint`): what no row gives it a value for is refused where it is
+  // met, in PostgreSQL's words.
+  template <typename Bind>
+  auto stored(std::string what, const Bind& bind) {
+    auto was = std::exchange(stored_in_, std::move(what));
+    auto out = bind();
+    stored_in_ = std::move(was);
+    return out;
+  }
+  // The same of one that calls nothing but what is immutable, which was
+  // checked as it was stored: a branch no row reaches may still.
+  template <typename Bind>
+  auto stored_immutable(std::string what, const Bind& bind) {
+    const MutableScope scope{true};
+    return stored(std::move(what), bind);
   }
 
   // The condition of a CHECK constraint, from its text, over the columns of
   // `t`: a BOOLEAN value of columns and constants, as a select list gives
   // one. What a write cannot evaluate over the row it has built (a
   // parameter, a subquery, the clock, an aggregate) is refused.
-  auto check(const Table& t, const std::string& text, std::int32_t pos) -> logical::Expr {
-    const auto written = check_expression(text, pos);
+  auto check(const Table& t, const std::string& text) -> logical::Expr {
+    const auto written = check_expression(t, text, cat_);
     refuse_in_check(written);
     const Table* rels[] = {&t};
-    auto e = value(written, [&](const ast::Expr& c) { return std::pair{&t, column(rels, c).second}; });
+    auto e = stored("check constraint", [&] {
+      return value(written, [&](const ast::Expr& c) { return std::pair{&t, column(rels, c).second}; });
+    });
     if (e.type.kind != SqlKind::Boolean) {
-      throw SqlError{"argument of CHECK must be type boolean, not type " + pg_type_name(e.type), pos, kDatatypeMismatch};
+      throw SqlError{"argument of CHECK must be type boolean, not type " + pg_type_name(e.type), written.pos, kDatatypeMismatch};
     }
     return e;
   }
@@ -6637,11 +6752,11 @@ public:
   static void refuse_in_check(const ast::Expr& e) {
     using K = ast::Expr::Kind;
     switch (e.kind) {
-      case K::Param: throw SqlError{"there is no parameter $" + std::to_string(e.param + 1) + " in a CHECK constraint", e.pos, kUndefinedParameter};
-      case K::Subquery: not_yet("a subquery in a CHECK constraint", e.pos);
+      case K::Param: throw SqlError{"there is no parameter $" + std::to_string(e.param + 1), e.pos, kUndefinedParameter};
       case K::Clock: refuse_clock(e, "in a CHECK constraint");
-      case K::Aggregate: throw SqlError{"aggregate functions are not allowed in check constraints", e.pos, kGroupingError};
       case K::Star: throw SqlError{"syntax error at or near \"*\"", e.pos};
+      case K::Subquery:   // refused as it is bound (stored)
+      case K::Aggregate:
       case K::Column:
       case K::Const:
       case K::Literal:
@@ -6667,17 +6782,12 @@ public:
     for (const auto& a : e.args) refuse_in_check(a);
   }
 
-  // What generation_expression parses before a generated column's text.
-  static constexpr std::string_view kBeforeGeneration = "SELECT (";
-
-  // The expression of a generated column, parsed from its text: what no row
-  // gives a value for refused, in PostgreSQL's words. Its positions, and an
-  // error's, are past kBeforeGeneration.
-  static auto generation_expression(const std::string& text) -> ast::Expr {
-    auto stmt = ast::parse(std::string{kBeforeGeneration} + text + "\n)");
+  // The expression of a generated column, parsed from its text.
+  static auto generation_expression(const Table& t, const std::string& text, const Catalog& cat) -> ast::Expr {
+    auto stmt = ast::parse(std::string{kBeforeExpression} + text + "\n)" + from_own(t, cat));
     auto* q = std::get_if<ast::Select>(&stmt);
     // unnest(…) is a select list's alone, which the parser makes a FROM item.
-    if (q != nullptr && !q->from.empty()) {
+    if (q != nullptr && q->from.size() > 1) {
       throw SqlError{"set-returning functions are not allowed in column generation expressions", -1, kFeatureNotSupported};
     }
     if (q == nullptr || q->targets.size() != 1 || !q->where.empty() || q->set) {
@@ -6687,10 +6797,6 @@ public:
     each_expression(e, [](const ast::Expr& x) {
       using K = ast::Expr::Kind;
       if (x.kind == K::Param) throw SqlError{"there is no parameter $" + std::to_string(x.param + 1), x.pos, kUndefinedParameter};
-      if (x.kind == K::Subquery) throw SqlError{"cannot use subquery in column generation expression", x.pos, kFeatureNotSupported};
-      if (x.kind == K::Aggregate) {
-        throw SqlError{"aggregate functions are not allowed in column generation expressions", x.pos, kGroupingError};
-      }
       if (x.kind == K::Star) throw SqlError{"syntax error at or near \"*\"", x.pos};
       if (x.kind == K::Default) throw SqlError{"DEFAULT is not allowed in this context", x.pos};
     });
@@ -6718,15 +6824,21 @@ public:
   // Expression `e` of a generated column over `row` (row_being_built).
   auto generation_value(const Table& row, const ast::Expr& e) -> logical::Expr {
     const auto rows = std::exchange(arrays_as_rows_, false);
-    auto v = value(e, [&](const ast::Expr& x) -> std::pair<const Table*, const Column*> { return {&row, generation_input(row, x)}; });
+    auto v = stored_immutable("column generation expression", [&] {
+      return value(e, [&](const ast::Expr& x) -> std::pair<const Table*, const Column*> { return {&row, generation_input(row, x)}; });
+    });
     arrays_as_rows_ = rows;
     return v;
   }
 
   // It assigned to the column, as SET assigns a value.
   auto generation_assigned(const Table& row, const ast::Expr& e, const Column& c) -> logical::Expr {
-    // A constant is assigned as one: a number literal of any digits to a NUMERIC.
-    if (is_constant(e)) return value(row, e, c, Assigned::Values);
+    // A literal is read as the column's type, a number of any digits as a
+    // NUMERIC; another constant is assigned by a cast that may be stable.
+    if (e.kind == ast::Expr::Kind::Literal) return value(row, e, c, Assigned::Values);
+    if (is_constant(e)) {
+      return assigned_constant(stored_immutable("column generation expression", [&] { return fold(e); }), c);
+    }
     return assignment(generation_value(row, e), c, e.pos, "a generated value");
   }
 
@@ -6739,7 +6851,7 @@ public:
     const auto row = row_being_built(t);
     for (const auto& c : row.columns) {
       if (c.generated.empty()) continue;
-      const auto e = generation_expression(c.generated);
+      const auto e = generation_expression(t, c.generated, cat_);
       if (computed(c, e)) out.emplace_back(logical::column_of(t.id, *t.column(c.id)).col, generation_assigned(row, e, c));
     }
     return out;
@@ -6786,14 +6898,17 @@ public:
   // The table's CHECK constraints, bound for a write to it.
   auto checks(const Table& t) -> std::vector<logical::Expr> {
     std::vector<logical::Expr> out;
-    for (const auto& c : t.checks) out.push_back(check(t, c.expr, -1));
+    for (const auto& c : t.checks) out.push_back(check(t, c.expr));
     return out;
   }
 
-  static auto parsed_predicate(const std::string& text) -> ast::Select {
-    auto stmt = ast::parse("SELECT 1 WHERE " + text);
+  // What parsed_predicate parses before an index predicate's text.
+  static auto before_predicate(const Table& t, const Catalog& cat) -> std::string { return "SELECT 1" + from_own(t, cat) + "WHERE "; }
+
+  static auto parsed_predicate(const Table& t, const std::string& text, const Catalog& cat) -> ast::Select {
+    auto stmt = ast::parse(before_predicate(t, cat) + text);
     auto* q = std::get_if<ast::Select>(&stmt);
-    if (q == nullptr || !q->from.empty() || q->set || q->where.empty()) {
+    if (q == nullptr || q->from.size() != 1 || q->set || q->where.empty()) {
       throw SqlError{"syntax error in the index predicate " + text, -1};
     }
     return std::move(*q);
@@ -6801,9 +6916,9 @@ public:
 
   // Whether a partial index's predicate searches a text, a constant's
   // included, which binding it folds away.
-  static auto searches_text(const std::string& predicate) -> bool {
+  static auto searches_text(const ast::Select& predicate) -> bool {
     auto found = false;
-    for (const auto& w : parsed_predicate(predicate).where) {
+    for (const auto& w : predicate.where) {
       each_expression(w, [&](const ast::Expr& e) {
         if (e.kind != ast::Expr::Kind::Func) return;
         std::vector<Shape> args;
@@ -6817,10 +6932,10 @@ public:
   // A partial index's predicate over `t`, its text bound as a WHERE of `t`
   // alone is: its conjuncts (docs/catalog_design.md, *Partial indexes*).
   auto index_predicate(const Table& t, const std::string& text) -> std::vector<logical::Expr> {
-    const auto q = parsed_predicate(text);
+    const auto q = parsed_predicate(t, text, cat_);
     if (select_param_count(q) != 0) throw SqlError{"there is no parameter $1", -1, kUndefinedParameter};
     arrays_as_rows_ = false;
-    auto out = where(t, q.where);
+    auto out = stored_immutable("index predicate", [&] { return where(t, q.where); });
     arrays_as_rows_ = true;
     return out;
   }
@@ -6895,8 +7010,10 @@ public:
   // target's WHERE, a partial unique index whose predicate's conjuncts are
   // all among the WHERE's, or one of every row. The runtime makes every
   // unique key of every row over those columns an arbiter. A column the
-  // table lacks is 42703; no such constraint, 42P10.
-  auto arbiter(const Table& t, const ast::Insert::OnConflict& oc) -> std::uint32_t {
+  // table lacks is 42703; none where no constraint is such, whose 42P10
+  // (no_arbiter) PostgreSQL's planner raises, after every other error of the
+  // statement.
+  auto arbiter(const Table& t, const ast::Insert::OnConflict& oc) -> std::optional<std::uint32_t> {
     if (oc.columns.empty()) return logical::kAnyArbiter;
     std::set<std::uint32_t> target;
     for (const auto& name : oc.columns) target.insert(Binder::column(t, name, oc.pos)->id);
@@ -6916,8 +7033,10 @@ public:
       for (const auto& p : ix.parts) cols.push_back(p.col_id);
       if (same(cols)) return ix.id;
     }
-    throw SqlError{"there is no unique or exclusion constraint matching the ON CONFLICT specification", oc.pos,
-                   kInvalidColumnReference};
+    return std::nullopt;
+  }
+  static auto no_arbiter(const ast::Insert::OnConflict& oc) -> SqlError {
+    return {"there is no unique or exclusion constraint matching the ON CONFLICT specification", oc.pos, kInvalidColumnReference};
   }
 
   // The table an UPDATE or DELETE writes; a view is refused (#678).
@@ -7454,6 +7573,15 @@ public:
     Set,     // UPDATE's or ON CONFLICT DO UPDATE's SET: any over the row as read
   };
 
+  // A constant assigned to column `target`: out of the column's type, it is
+  // refused here, before anything runs, as PostgreSQL's planner folds its
+  // assignment cast.
+  auto assigned_constant(const Constant& k, const Column& target) -> logical::Expr {
+    auto v = coerce(k, target, true, "=");
+    if (auto why = out_of_range(target.sql, v)) out_of_type(*why, k.pos, target.sql);
+    return fixed(std::move(v), target.sql);
+  }
+
   // A value assigned to column `target` of `t`, an expression's by
   // PostgreSQL 17's assignment cast (assignment).
   auto value(const Table& t, const ast::Expr& e, const Column& target, Assigned as) -> logical::Expr {
@@ -7463,14 +7591,7 @@ public:
         (e.literal.kind == ast::Literal::Kind::Integer || e.literal.kind == ast::Literal::Kind::Number)) {
       return fixed(numeric_bytes(e.literal.text, e.pos), target.sql);
     }
-    if (is_constant(e)) {
-      // Out of the column's type, it is refused here, before anything runs,
-      // as PostgreSQL's planner folds its assignment cast.
-      auto k = fold(e);
-      auto v = coerce(k, target, true, "=");
-      if (auto why = out_of_range(target.sql, v)) out_of_type(*why, k.pos, target.sql);
-      return fixed(std::move(v), target.sql);
-    }
+    if (is_constant(e)) return assigned_constant(fold(e), target);
     // $n::T assigned to a column of type T binds as $n, as in a WHERE; to
     // one of another type, $n is T and its value is assigned.
     if (param_cast(e)) {
@@ -7759,7 +7880,7 @@ public:
         throw SqlError{std::string{"aggregate functions are not allowed in "} + (w.on != 0 ? "JOIN conditions" : "WHERE"), e.pos,
                        kGroupingError};
       }
-      if (e.kind == ast::Expr::Kind::Func && e.func == "random") not_yet("random() in a WHERE, ON or HAVING", e.pos);
+      if (is_random(e)) not_yet("random() in a WHERE, ON or HAVING", e.pos);
     });
   }
 
@@ -7770,7 +7891,7 @@ public:
   // shape is made.
   auto predicate(const ast::Compare& w, const Resolve& resolve, bool top = true) -> logical::Expr {
     using K = ast::Compare::Kind;
-    if (top) filter_refusals(w);
+    if (top && stored_in_.empty()) filter_refusals(w);
     auto tree = [&](logical::Expr::Kind kind) {
       auto e = logical::expr(kind, SqlType{SqlKind::Boolean});
       for (const auto& a : w.args) e.args.push_back(predicate(a, resolve, false));
@@ -9821,6 +9942,7 @@ private:
   std::vector<SqlType> fixed_sql_;
   std::vector<ClockSlot> clocks_;
   std::vector<logical::Subquery> subqueries_;  // in the order bound; InSet names one by its index
+  std::string stored_in_;  // what the expression bound is, one stored with a table (stored); else empty
   bool arrays_as_rows_{true};                  // whether ANY of an array may be a subquery (array_as_rows)
   int depth_{0};                               // inside a subquery: one more is refused
   std::vector<const Table*> scope_;            // the tables of the query being bound
@@ -11486,14 +11608,14 @@ public:
             if (st.on_conflict) not_supported("INSERT … ON CONFLICT in a procedure", st.on_conflict->pos);
             for (auto& row : st.rows) {
               for (auto& v : row) names(v);
-              for (auto& v : row) expr(v);
+              for (auto& v : row) item(v);
             }
           } else if constexpr (std::is_same_v<T, ast::Update>) {
             if (!st.returning.empty()) not_yet("RETURNING in a procedure", st.pos);
             scope_.insert(lookup_name(st.table, cat_));
             for (auto& a : st.set) names(a.value);
             for (auto& c : st.where) names(c);
-            for (auto& a : st.set) expr(a.value);
+            for (auto& a : st.set) item(a.value);
             for (auto& c : st.where) expr(c);
             if (!st.current_of.empty()) not_yet("WHERE CURRENT OF in a procedure", st.pos);
           } else if constexpr (std::is_same_v<T, ast::Delete>) {
@@ -11512,6 +11634,54 @@ public:
   [[nodiscard]] auto params() const -> const std::vector<std::uint32_t>& { return vars_; }
 
 private:
+  // An item of VALUES or SET. A variable that is the whole of it is assigned
+  // as it is; one inside an expression is a value of its declared type there,
+  // as in PL/pgSQL, where a parameter would take one from what is beside it.
+  void item(ast::Expr& e) {
+    typed_ = e.kind != ast::Expr::Kind::Column;
+    expr(e);
+    typed_ = false;
+  }
+
+  // $n as a value of the declared type `t`, by a cast to it: to text of a
+  // VARCHAR(n), whose operators and functions are text's. A CHAR(n), which
+  // an expression reads without its spaces, stays a parameter.
+  static void as_declared(ast::Expr& param, SqlType t) {
+    auto cast = [&](std::string type, std::vector<std::int32_t> typmods = {}) {
+      const auto pos = param.pos;
+      auto operand = std::make_unique<ast::Expr>(std::move(param));
+      param = ast::Expr{ast::Expr::Kind::Cast, {}, 0, nullptr, std::move(operand), pos};
+      param.cast_type = std::move(type);
+      param.cast_typmods = std::move(typmods);
+    };
+    switch (t.kind) {
+      case SqlKind::SmallInt: return cast("int2");
+      case SqlKind::Integer: return cast("int4");
+      case SqlKind::BigInt: return cast("int8");
+      case SqlKind::Real: return cast("float4");
+      case SqlKind::Double: return cast("float8");
+      case SqlKind::Decimal: return cast("numeric", {t.precision, t.scale});
+      case SqlKind::Boolean: return cast("bool");
+      case SqlKind::Bytea: return cast("bytea");
+      case SqlKind::Text:
+      case SqlKind::Varchar: return cast("text");
+      case SqlKind::Date: return cast("date");
+      case SqlKind::Time: return cast("time");
+      case SqlKind::TimeTz: return cast("timetz");
+      case SqlKind::Timestamp: return cast("timestamp");
+      case SqlKind::TimestampTz: return cast("timestamptz");
+      case SqlKind::Char:
+      case SqlKind::Numeric:
+      case SqlKind::Name:
+      // Of which no variable is.
+      case SqlKind::Jsonb:
+      case SqlKind::TextArray:
+      case SqlKind::TsVector:
+      case SqlKind::TsQuery:
+      case SqlKind::Enum: return;
+    }
+  }
+
   // The tables and views a statement names, in every FROM, subqueries' included.
   void names(const ast::Select& q) {
     for (const auto& f : q.from) {
@@ -11560,6 +11730,7 @@ private:
         auto pos = e.pos;
         auto name = e.alias.empty() ? e.column : e.alias;  // a select item keeps its output name
         e = ast::Expr{ast::Expr::Kind::Param, {}, k, nullptr, nullptr, pos};
+        if (typed_) as_declared(e, var->sql);
         e.alias = std::move(name);
         return;
       }
@@ -11631,6 +11802,7 @@ private:
   const Catalog& cat_;
   std::set<QualifiedName> scope_;  // the relations a statement names
   std::vector<std::uint32_t> vars_;  // $k+1's variable
+  bool typed_{false};  // inside an expression of VALUES or SET
 };
 
 // Each constant of `e` from `first` on, and each variable its slot.
@@ -11724,7 +11896,10 @@ auto bind_procedure_statement(const std::string& sql, const Table& frame, const 
   auto stmt = ast::parse(sql);
   VariableRewriter vars{frame, cat};
   vars.statement(stmt);
-  ProcedureStatement out{bound::bind(stmt, cat), vars.params()};
+  // Each variable is of its declared type wherever it stands, as in PL/pgSQL.
+  std::vector<SqlType> types;
+  for (auto slot : vars.params()) types.push_back(frame.column(slot)->sql);
+  ProcedureStatement out{bound::bind(stmt, cat, types), vars.params()};
   if (std::ranges::any_of(out.bound.subqueries, [](const logical::Subquery& s) { return s.correlated(); })) {
     not_yet("a correlated subquery in a procedure's statement", -1);
   }
@@ -11782,17 +11957,18 @@ void refuse_generated_given(const Column* c) {
   if (c != nullptr) throw generated_given("cannot insert a non-DEFAULT value into column \"" + c->name + "\"", *c);
 }
 
-// The data exceptions of folding SET's constants (1/0, a constant out of its
-// column's type), which PostgreSQL's planner raises, after the statement
-// is analysed and in the column order its rewriter sorts SET into: each is
-// recorded on its item as the items are bound in written order, and the
-// one on the lowest-numbered column raised, with no position, once the
-// statement is bound (raise). An error of analysis, a literal's input
+// The data exceptions of folding the constants of SET and of VALUES (1/0, a
+// constant out of its column's type), which PostgreSQL's planner raises,
+// after the statement is analysed and in the order it folds them in, which
+// for SET is the column order its rewriter sorts SET into: each is recorded
+// under its item's place in that order as the items are bound in written
+// order, and the first raised, with no position, once the statement is bound
+// (raise). An error of analysis, a literal's input
 // function's among them, is thrown as it is met.
 class FoldedErrors {
 public:
-  // v bound by `bind`, or nullopt with its folding error recorded at
-  // column number `at`.
+  // v bound by `bind`, or nullopt with its folding error recorded at `at`,
+  // its place in the order PostgreSQL folds them in.
   template <typename F>
   auto bind(std::size_t at, F&& bind) -> std::optional<logical::Expr> {
     try {
@@ -11849,10 +12025,9 @@ struct ListScope {
 };
 
 // UPDATE's SET: each column from any value expression over the row as
-// read (Binder::value, computed), but a generated column's DEFAULT, which
-// is left out, in the table's column order, so the
-// plan computes and stores them in it and a row's error is the
-// lowest-numbered column's, as PostgreSQL's. A column assigned twice is
+// read, but a generated column's DEFAULT, which is left out, in the table's
+// column order, so the plan computes and stores them in it and a row's error
+// is the lowest-numbered column's, as PostgreSQL's. A column assigned twice is
 // raised with the folding errors (FoldedErrors::assign). PostgreSQL types
 // the parameters of the WHERE and RETURNING before the SET.
 auto update_set(Binder& b, const Table& t, const ast::Update& u, FoldedErrors& folded)
@@ -11896,6 +12071,43 @@ void refuse_other_enum(const Table& t, const ast::Expr& e, const std::string& wh
   not_supported(where + " naming an enum type no column of the table has", pos);
 }
 
+// `error`, met in a text parsed `before` bytes into a statement of its own,
+// at its place in the text that starts at `at` in the client's: at none for
+// an error at none or before the text, or `at` -1.
+auto at_stored_text(const SqlError& error, std::size_t before, std::int32_t at) -> SqlError {
+  const auto from = bytecask::sql::narrow<std::int32_t>(before);
+  return error.at(error.pos() < from || at < 0 ? -1 : at + error.pos() - from);
+}
+
+// CREATE TABLE's check of a CHECK constraint's expression, `at` as
+// check_index_predicate's.
+void check_constraint(const Table& t, const std::string& text, const Catalog& cat, std::int32_t at) {
+  try {
+    (void)Binder{cat, 0}.check(t, text);
+    each_expression(Binder::check_expression(t, text, cat), [&](const ast::Expr& e) { refuse_other_enum(t, e, "a CHECK constraint", e.pos); });
+  } catch (const SqlError& error) {
+    throw at_stored_text(error, Binder::kBeforeExpression.size(), at);
+  }
+}
+
+// random() or a reading of the clock or of the session, whatever is made of it.
+void note_mutable(const ast::Expr& e) { MutableScope::note(is_random(e) || e.kind == ast::Expr::Kind::Clock); }
+
+// The check of an expression only what is immutable may be called in, its
+// text placed as at_stored_text says. `binds` gives whether what it bound
+// calls something else, which is `refused`; so is what a constant's fold met,
+// and a form the layer lacks beside one, which PostgreSQL does not.
+template <typename Binds>
+void check_immutable(const SqlError& refused, std::size_t before, std::int32_t at, const Binds& binds) {
+  const MutableScope folded{true};
+  try {
+    if (binds(folded) || folded.met()) throw refused;
+  } catch (const SqlError& error) {
+    if (error.unsupported() && folded.met()) throw refused;
+    throw at_stored_text(error, before, at);
+  }
+}
+
 // A partial index's predicate binds as a WHERE of its table and, as
 // PostgreSQL requires, reads only the row: no subquery (0A000), and no
 // function that is not IMMUTABLE (42P17; the clock, random(), the text of a
@@ -11904,20 +12116,21 @@ void refuse_other_enum(const Table& t, const ast::Expr& e, const std::string& wh
 // for a search yet: a later analyzer may find other words in it, and the
 // index records no version of one (docs/text_search_design.md, *The
 // analyzer version*).
-void check_index_predicate(const Table& t, const std::string& text, const Catalog& cat, std::int32_t pos) {
+// `at` is where the text starts in the statement.
+void check_index_predicate(const Table& t, const std::string& text, const Catalog& cat, std::int32_t at) {
   Binder b{cat, 0};
-  if (Binder::searches_text(text)) not_supported("a text search in an index predicate", pos);
-  const auto refused = SqlError{"functions in index predicate must be marked IMMUTABLE", pos, kInvalidObjectDefinition};
-  for (const auto& w : Binder::parsed_predicate(text).where) {
-    each_expression(w, [&](const ast::Expr& e) {
-      if (e.kind == ast::Expr::Kind::Func && e.func == "random") throw refused;  // which no WHERE holds
-      refuse_other_enum(t, e, "an index predicate", pos);
-    });
-  }
-  const MutableScope folded;
-  const auto conjuncts = b.index_predicate(t, text);
-  if (!b.take_subqueries().empty()) throw SqlError{"cannot use subquery in index predicate", pos, kFeatureNotSupported};
-  if (folded.met() || std::ranges::any_of(conjuncts, [&](const logical::Expr& e) { return b.calls_mutable(e); })) throw refused;
+  const auto parsed = Binder::parsed_predicate(t, text, cat);
+  if (Binder::searches_text(parsed)) not_supported("a text search in an index predicate", at);
+  const auto refused = SqlError{"functions in index predicate must be marked IMMUTABLE", -1, kInvalidObjectDefinition};
+  check_immutable(refused, Binder::before_predicate(t, cat).size(), at, [&](const MutableScope&) {
+    for (const auto& w : parsed.where) {
+      each_expression(w, [&](const ast::Expr& e) {
+        note_mutable(e);
+        refuse_other_enum(t, e, "an index predicate", e.pos);
+      });
+    }
+    return std::ranges::any_of(b.index_predicate(t, text), [&](const logical::Expr& e) { return b.calls_mutable(e); });
+  });
 }
 
 // CREATE TABLE's and ADD COLUMN's check of the expression of `c`, a column to
@@ -11929,16 +12142,19 @@ void check_index_predicate(const Table& t, const std::string& text, const Catalo
 void check_generated(const Table& t, const Column& c, std::int32_t at, const Catalog& cat) {
   Binder b{cat, 0};
   const auto row = Binder::row_being_built(t);
-  try {
-    const auto e = Binder::generation_expression(c.generated);
-    each_expression(e, [&](const ast::Expr& x) { refuse_other_enum(t, x, "a generation expression", x.pos); });
+  const auto refused = SqlError{"generation expression is not immutable", -1, kInvalidObjectDefinition};
+  check_immutable(refused, Binder::kBeforeExpression.size(), at, [&](const MutableScope& folded) {
+    const auto e = Binder::generation_expression(t, c.generated, cat);
+    each_expression(e, [&](const ast::Expr& x) {
+      note_mutable(x);
+      refuse_other_enum(t, x, "a generation expression", x.pos);
+    });
     // A bare literal calls nothing, and is read as the column's type.
     if (e.kind != ast::Expr::Kind::Literal && e.kind != ast::Expr::Kind::Const) {
       const tsearch::Scope quiet{tsearch::Scope::limits()};  // its NOTICEs are those of the binding below
-      const MutableScope folded;
-      const auto v = b.generation_value(row, e);
-      if (folded.met() || b.calls_mutable(v)) throw SqlError{"generation expression is not immutable", -1, kInvalidObjectDefinition};
+      if (b.calls_mutable(b.generation_value(row, e)) || folded.met()) return true;
     }
+    const MutableScope assigned;  // its cast to the column's type may be stable
     try {
       (void)b.generation_assigned(row, e, c);
     } catch (const SqlError& error) {
@@ -11948,10 +12164,8 @@ void check_generated(const Table& t, const Column& c, std::int32_t at, const Cat
                      -1, kDatatypeMismatch}
           .with_notes("", "You will need to rewrite or cast the expression.");
     }
-  } catch (const SqlError& error) {
-    constexpr auto kBefore = static_cast<std::int32_t>(Binder::kBeforeGeneration.size());
-    throw error.at(error.pos() < kBefore || at < 0 ? -1 : at + error.pos() - kBefore);
-  }
+    return false;
+  });
 }
 
 // ON CONFLICT DO UPDATE's SET, one list per row of VALUES (`rows`, the
@@ -11964,13 +12178,15 @@ void check_generated(const Table& t, const Column& c, std::int32_t at, const Cat
 // of its type. An unqualified column is
 // ambiguous (42702), as both relations have it. EXCLUDED inside an
 // expression is not supported yet (#908). The items are stored in column
-// order and their folding errors raised as UPDATE's (FoldedErrors).
+// order; what the caller raises once the statement is bound is recorded in
+// `folded`, a folding error after the `before` first places.
 struct ConflictUpdate {
   std::vector<std::vector<std::pair<logical::ColumnRef, logical::Expr>>> rows;
   std::vector<std::pair<logical::ColumnRef, logical::Expr>> excluded;
 };
 auto conflict_update(Binder& b, const Table& t, const std::vector<ast::Assignment>& set,
-                     const std::vector<std::vector<std::optional<logical::Expr>>>& rows) -> ConflictUpdate {
+                     const std::vector<std::vector<std::optional<logical::Expr>>>& rows, FoldedErrors& folded, std::size_t before)
+    -> ConflictUpdate {
   constexpr std::string_view kExcluded = "excluded";
   auto excluded_column = [&](const ast::Expr& e) {
     const auto* c = t.column(e.column);
@@ -12007,7 +12223,6 @@ auto conflict_update(Binder& b, const Table& t, const std::vector<ast::Assignmen
   };
   std::vector<Item> items;
   ConflictUpdate out;
-  FoldedErrors folded;
   ListScope list{b, set, set_value, {}};
   for (const auto& a : set) {
     const auto* c = t.column(a.column);
@@ -12030,10 +12245,11 @@ auto conflict_update(Binder& b, const Table& t, const std::vector<ast::Assignmen
     }
     if (!c->generated.empty() && e.kind == ast::Expr::Kind::Default) continue;  // as update_set
     qualified(e);
-    if (auto v = folded.bind(at, [&] { return assigned_value(b, t, e, *c, Binder::Assigned::Set); })) items.push_back({at, target, std::move(v), nullptr});
+    if (auto v = folded.bind(before + at, [&] { return assigned_value(b, t, e, *c, Binder::Assigned::Set); })) {
+      items.push_back({at, target, std::move(v), nullptr});
+    }
     if (!c->generated.empty()) folded.generated(*c);
   }
-  folded.raise();
   std::ranges::stable_sort(items, {}, &Item::at);
   std::ranges::stable_sort(out.excluded, {}, [](const auto& s) { return s.first.col; });
   // A column the rows leave out proposes its default, bound once.
@@ -12087,6 +12303,7 @@ auto insert_query(Binder& b, const Table& t, const ast::Insert& s) -> logical::N
   logical::InsertFrom out{std::move(rows), &t, {}, {}, b.checks(t), b.returning(t, s.returning), {}, b.view_checks(t, s.view_checks),
                           b.partial_predicates(t)};
   if (s.on_conflict) out.arbiter = b.arbiter(t, *s.on_conflict);
+  const auto found = out.arbiter || !s.on_conflict;
   const auto filled = b.take_assigned();
   // Columns of `t`, so the first by address is the lowest-numbered.
   const Column* given = nullptr;
@@ -12095,6 +12312,7 @@ auto insert_query(Binder& b, const Table& t, const ast::Insert& s) -> logical::N
     if (!c->generated.empty() && (given == nullptr || c < given)) given = c;
   }
   refuse_generated_given(given);
+  if (!found) throw Binder::no_arbiter(*s.on_conflict);
   out.generated = b.generated(t);
   for (const auto& c : t.columns) {
     if (c.clock_default && !std::ranges::contains(filled, &c)) {
@@ -12176,8 +12394,7 @@ auto bind_statement(const ast::Statement& stmt, const Catalog& cat, std::span<co
           // PostgreSQL skips the statement before it reads the definition,
           // so a wrong one is skipped too.
           auto name = created_name(s.table, true, cat, s.pos);
-          if (s.if_not_exists && (cat.table(name) != nullptr || cat.view(name) != nullptr ||
-                                  cat.index(name).first != nullptr || cat.sequence(name) != nullptr)) {
+          if (s.if_not_exists && cat.relation_taken(name)) {
             return {Ddl{CreateTableDdl{name, {}, {}, {}, {}, true}}, s.pos};
           }
           if (s.refusal) throw *s.refusal;
@@ -12193,8 +12410,11 @@ auto bind_statement(const ast::Statement& stmt, const Catalog& cat, std::span<co
           if (generated || !s.checks.empty()) {
             // Bound over the table as it will be, to refuse what a write could not
             // evaluate; the text is what the catalog keeps.
+            // A name taken is PostgreSQL's error before either.
+            if (cat.relation_taken(name)) throw SqlError{"relation \"" + name.name + "\" already exists", -1, kDuplicateTable};
             Table scratch;
-            scratch.name = s.table.name;
+            scratch.schema = name.schema;
+            scratch.name = name.name;
             for (const auto& c : out.columns) {
               if (scratch.column(c.name) != nullptr) {
                 throw SqlError{"column \"" + c.name + "\" specified more than once", -1, kDuplicateColumn};
@@ -12205,11 +12425,8 @@ auto bind_statement(const ast::Statement& stmt, const Catalog& cat, std::span<co
             for (std::size_t i = 0; i < s.columns.size(); ++i) {
               if (s.columns[i].generated) check_generated(scratch, scratch.columns[i], s.columns[i].generated->pos, cat);
             }
-            Binder checker{cat, 0};
             for (const auto& c : s.checks) {
-              (void)checker.check(scratch, c.text, c.pos);
-              each_expression(Binder::check_expression(c.text, c.pos),
-                                      [&](const ast::Expr& e) { refuse_other_enum(scratch, e, "a CHECK constraint", c.pos); });
+              check_constraint(scratch, c.text, cat, c.pos);
               out.checks.push_back({c.name, c.text, c.column});
             }
           }
@@ -12230,7 +12447,7 @@ auto bind_statement(const ast::Statement& stmt, const Catalog& cat, std::span<co
             (void)Binder::column(*t, c.name, s.pos);
             out.columns.push_back({c.name, c.desc, c.lower});
           }
-          if (!s.predicate.empty()) check_index_predicate(*t, s.predicate, cat, s.pos);
+          if (!s.predicate.empty()) check_index_predicate(*t, s.predicate, cat, s.predicate_pos);
           return {Ddl{std::move(out)}, s.pos};
         } else if constexpr (std::is_same_v<T, ast::DropTable>) {
           auto name = dropped_name(s.table, s.if_exists, cat, s.pos);
@@ -12375,6 +12592,11 @@ auto bind_statement(const ast::Statement& stmt, const Catalog& cat, std::span<co
           // Each row is written as one INSERT of it would be, in order. A
           // column left out with a clock default takes the statement's reading.
           const Column* given = nullptr;  // the lowest-numbered generated column given a value
+          // PostgreSQL's planner folds one row's values first, in column
+          // order; more rows' last, as they are written.
+          FoldedErrors folded;
+          const auto width_of_table = t->columns.size();
+          const auto one = s.rows.size() == 1;
           for (const auto& values : s.rows) {
             ListScope list{b, values, row_value, {}};
             auto& row = out.rows.emplace_back(t->columns.size());
@@ -12384,7 +12606,9 @@ auto bind_statement(const ast::Statement& stmt, const Catalog& cat, std::span<co
                 if (given == nullptr || targets[i] < given) given = targets[i];
               }
               auto at = static_cast<std::size_t>(targets[i] - t->columns.data());
-              row[at] = b.value(*t, values[i], *targets[i], Binder::Assigned::Values);
+              const auto place = one ? at : width_of_table + (out.rows.size() - 1) * width + i;
+              row[at] = folded.bind(place, [&] { return b.value(*t, values[i], *targets[i], Binder::Assigned::Values); });
+              if (!row[at]) row[at] = b.fixed(Datum{}, targets[i]->sql);  // until the error is raised
             }
             for (std::size_t at = 0; at < t->columns.size(); ++at) {
               const auto& c = t->columns[at];
@@ -12399,10 +12623,17 @@ auto bind_statement(const ast::Statement& stmt, const Catalog& cat, std::span<co
           out.view_checks = b.view_checks(*t, s.view_checks);
           out.returning = b.returning(*t, s.returning);
           if (s.on_conflict) out.arbiter = b.arbiter(*t, *s.on_conflict);
-          refuse_generated_given(given);
-          out.generated = b.generated(*t);
+          const auto found = out.arbiter || !s.on_conflict;
+          std::optional<ConflictUpdate> updated;
           if (s.on_conflict && s.on_conflict->update) {
-            auto update = conflict_update(b, *t, *s.on_conflict->update, out.rows);
+            updated = conflict_update(b, *t, *s.on_conflict->update, out.rows, folded, one ? width_of_table : 0);
+          }
+          refuse_generated_given(given);
+          folded.raise();
+          if (!found) throw Binder::no_arbiter(*s.on_conflict);
+          out.generated = b.generated(*t);
+          if (updated) {
+            auto& update = *updated;
             auto set = update.excluded;
             std::ranges::copy(update.rows.front(), std::back_inserter(set));
             out.update_generated = b.regenerated(*t, set);
@@ -12483,11 +12714,7 @@ auto bind_generated_column(const Table& table, const Column& column, const Catal
 
 auto bind_schema_element(const ast::SchemaElement& element, std::uint32_t schema, const Catalog& cat) -> Bound {
   if (element.refusal) throw *element.refusal;
-  auto relation_in = [&](std::uint32_t at, const std::string& name) {
-    const QualifiedName q{at, name};
-    return cat.table(q) != nullptr || cat.view(q) != nullptr || cat.index(q).first != nullptr ||
-           cat.sequence(q) != nullptr;
-  };
+  auto relation_in = [&](std::uint32_t at, const std::string& name) { return cat.relation_taken({at, name}); };
   // Public's is the default: only a name the new schema holds is marked.
   auto relation_on_path = [&](ast::ObjectName& n) {
     if (n.schema.empty() && relation_in(schema, n.name)) n.path_schema = schema;

@@ -517,12 +517,11 @@ TEST_CASE("embedded API: a function in FROM that is not taken is refused as itse
            Refused{"SELECT id FROM u WHERE EXISTS (SELECT 1 FROM length(x) k, u z WHERE z.m = k)",
                    "a function in FROM that reads a column of the query around it, whose name a later item of its FROM has,"},
            Refused{"SELECT x FROM length('abc') x(c)", "the name of a function in FROM as its row, for the name of its column"},
-           // Where no query is expanded.
-           Refused{"CREATE INDEX px ON t (id) WHERE id IN (SELECT k FROM length('abc') k)", "a function in FROM here"},
        }) {
     INFO(r.sql);
     CHECK(failure(r.sql) == "0A000 " + std::string{r.why} + " is not supported yet");
   }
+  CHECK(failure("CREATE INDEX px ON t (id) WHERE id IN (SELECT k FROM length('abc') k)") == "0A000 cannot use subquery in index predicate");
   (void)db->execute("CREATE PROCEDURE p(INOUT n BIGINT) LANGUAGE plpgsql AS $$ BEGIN SELECT k INTO n FROM t, length(title) k WHERE id = 1; END $$");
   CHECK(state_of([&] { (void)db->call("p", {i(0)}); }) == "0A000");
   // A view has no parameters, a function's arguments among them.

@@ -56,3 +56,27 @@
       expected: [[1, 10]]
   teardown:
     - DROP TABLE oc3
+
+- name: "DO UPDATE frees every unique key it moves its row from"
+  features: [E101-01]
+  setup:
+    - "CREATE TABLE ocv (a INTEGER PRIMARY KEY, i INTEGER UNIQUE)"
+    - "INSERT INTO ocv VALUES (2, 5)"
+    - "CREATE TABLE ocg (a INTEGER UNIQUE, g BIGINT GENERATED ALWAYS AS (a * 10) STORED UNIQUE)"
+    - "INSERT INTO ocg (a) VALUES (3)"
+  steps:
+    - sql: "INSERT INTO ocv VALUES (2, 5), (3, 5) ON CONFLICT (a) DO UPDATE SET i = 8 RETURNING a, i"
+      expected: [[2, 8], [3, 5]]
+    - sql: "INSERT INTO ocv VALUES (2, 8), (4, 9), (5, 9) ON CONFLICT (a) DO UPDATE SET i = 9"
+      error: "23505"
+    - sql: "INSERT INTO ocv VALUES (3, 1), (6, 5), (7, 5) ON CONFLICT (a) DO UPDATE SET i = 6"
+      error: "23505"
+    - sql: "INSERT INTO ocv VALUES (2, 0), (3, 0), (4, 8) ON CONFLICT (a) DO UPDATE SET i = ocv.i + 10 RETURNING a, i"
+      expected: [[2, 18], [3, 15], [4, 8]]
+    - sql: "INSERT INTO ocg (a) VALUES (3), (3) ON CONFLICT (g) DO UPDATE SET a = 1 RETURNING a, g"
+      expected: [[1, 10], [3, 30]]
+    - sql: "SELECT a, i FROM ocv ORDER BY a"
+      expected: [[2, 18], [3, 15], [4, 8]]
+  teardown:
+    - "DROP TABLE ocv"
+    - "DROP TABLE ocg"

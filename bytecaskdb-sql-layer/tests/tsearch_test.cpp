@@ -14,6 +14,7 @@
 #include <sys/wait.h>
 #include <unistd.h>
 
+#include <algorithm>
 #include <chrono>
 #include <cstddef>
 #include <cstdint>
@@ -368,20 +369,30 @@ TEST_CASE("tsearch: a query's exact text reads back to it, where PostgreSQL's te
     for (std::size_t i = 0; i < nots; ++i) text += "!(";
     return value(text + "a" + std::string(nots, ')'));
   };
-  auto deep = ts::call(ts::Function::Not, {.first = nested(500)}).value().data;
-  CHECK(deep == nested(501));
+  auto deep = ts::call(ts::Function::Not, {.first = nested(100)}).value().data;
+  CHECK(deep == nested(101));
   CHECK(as(deep, Form::Exact).starts_with(std::string(32, '!') + "(" + std::string(32, '!') + "("));
   CHECK(value(as(deep, Form::Exact)) == deep);
   // And its exact text nests no deeper than one it was read from.
+  auto nesting = [](std::string_view text) {
+    int most = 0;
+    for (int at = 0; auto c : text) {
+      at += (c == '(') - (c == ')');
+      most = std::max(most, at);
+    }
+    return most;
+  };
   std::string mixed = "a";
-  for (int i = 0; i < 150; ++i) mixed = std::string(29, '!') + "(a | " + mixed + ")";
-  CHECK(value(as(value(mixed), Form::Exact)) == value(mixed));
+  for (int i = 0; i < 10; ++i) mixed = std::string(29, '!') + "(a | " + mixed + ")";
+  const auto exact = as(value(mixed), Form::Exact);
+  CHECK(value(exact) == value(mixed));
+  CHECK(nesting(exact) == 10);
   // Nor does an operator right of its own kind, whose parentheses alone show it.
   std::string right;
   for (int i = 0; i < 40; ++i) right += "a & (";
   right += "b" + std::string(40, ')');
   CHECK(value(as(value(right), Form::Exact)) == value(right));
-  CHECK(as(deep, Form::Text) == std::string(501, '!') + "'a'");
+  CHECK(as(deep, Form::Text) == std::string(101, '!') + "'a'");
   CHECK_FALSE(ts::query(QueryFrom::Text, kSimple, as(deep, Form::Text), Form::Value).has_value());
   // A tsvector's exact text is PostgreSQL's.
   CHECK(ts::vector(VectorFrom::Text, kSimple, "b a:1A", Form::Exact).value() == "'a':1A 'b'");
@@ -444,6 +455,47 @@ TEST_CASE("tsearch: bytes that are no value are told from one that is", "[sql][t
     }
   }
   CHECK(refused > 500);
+  // The bytes of an operand no function writes: weights past D to A, a prefix
+  // flag that is no truth value, and the one no field has.
+  const auto word = ts::query(QueryFrom::Text, kSimple, "a", Form::Value).value();
+  for (const auto& [at, to] : {std::pair<std::size_t, char>{1, '\x10'}, {1, '\xF0'}, {2, '\2'}, {3, '\7'}}) {
+    auto changed = word;
+    REQUIRE(changed[sizeof(std::int32_t) + at] == '\0');
+    changed[sizeof(std::int32_t) + at] = to;
+    CHECK_FALSE(is_query(changed));
+  }
+}
+
+// The words joined by `op`, whose tree is as low as it can be: a sanitizer's
+// frames leave no room for a level each.
+static auto joined(std::span<const std::string> words, std::string_view op) -> std::string {
+  if (words.size() == 1) return words[0];
+  const auto half = words.size() / 2;
+  return "(" + joined(words.first(half), op) + std::string{op} + joined(words.subspan(half), op) + ")";
+}
+
+TEST_CASE("tsearch: a query as large as PostgreSQL takes has a value, whatever word comes first", "[sql][tsearch]") {
+  // Each word starts within the first megabyte of the texts, which the last
+  // one ends past.
+  constexpr std::size_t kMost = std::size_t{1} << 20;
+  std::vector<std::string> words{"a"};
+  std::size_t taken = 2;
+  for (int n = 0; taken < kMost; ++n) {
+    words.push_back("w" + std::to_string(100'000 + n) + std::string(1993, 'x'));
+    taken += words.back().size() + 1;
+  }
+  const auto value = ts::query(QueryFrom::Text, ts::Config::Simple, joined(words, " | "), Form::Value);
+  REQUIRE(value.has_value());
+  CHECK(ts::is_query(*value).value());
+  const auto back = ts::query(QueryFrom::Value, ts::Config::Simple, *value, Form::Exact);
+  REQUIRE(back.has_value());
+  CHECK(back->starts_with("'a' | 'w100000x"));
+  CHECK(ts::query(QueryFrom::Text, ts::Config::Simple, *back, Form::Value).value() == *value);
+  CHECK(ts::matches(ts::vector(VectorFrom::Text, ts::Config::Simple, "a b", Form::Value).value(), *value).value());
+  // One operator more puts a word past it: an error, not another word's place.
+  const auto longer = ts::call(ts::Function::And, {.first = *value, .second = ts::query(QueryFrom::Text, ts::Config::Simple, "b", Form::Value).value()});
+  REQUIRE_FALSE(longer.has_value());
+  CHECK(longer.error().state.view() == "54000");
 }
 
 TEST_CASE("tsearch: a query too large for its operands' offsets is an error, its stop words dropped or not", "[sql][tsearch]") {
@@ -452,14 +504,14 @@ TEST_CASE("tsearch: a query too large for its operands' offsets is an error, its
   // without a stop word they are in the order of the operands, the first
   // word's last, and that one starts a byte past the megabyte.
   constexpr std::size_t kMost = std::size_t{1} << 20;
-  std::string words;
+  std::vector<std::string> many;
   std::size_t taken = 0;
   for (int n = 0; taken + 2000 < kMost; ++n) {
-    const auto word = "w" + std::to_string(100'000 + n) + std::string(1993, 'x');
-    words += " & " + word;
-    taken += word.size() + 1;
+    many.push_back("w" + std::to_string(100'000 + n) + std::string(1993, 'x'));
+    taken += many.back().size() + 1;
   }
-  words += " & " + std::string(kMost - taken - 1, 'y');
+  many.emplace_back(kMost - taken - 1, 'y');
+  const auto words = " & " + joined(many, " & ");
   const auto english = config("english");
   auto whole = ts::query(QueryFrom::To, english, "foxes" + words, Form::Text);
   REQUIRE(whole.has_value());

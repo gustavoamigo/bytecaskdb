@@ -11,11 +11,15 @@
 
 #include <catch2/catch_test_macros.hpp>
 
+#include <pthread.h>
+
 #include <array>
 #include <cstddef>
 #include <cstdint>
 #include <exception>
 #include <format>
+#include <functional>
+#include <iterator>
 #include <random>
 #include <string>
 #include <string_view>
@@ -66,6 +70,21 @@ auto failure_of(Database& db, std::string_view sql, const std::vector<Value>& pa
 
 auto state_of(Database& db, std::string_view sql, const std::vector<Value>& params = {}) -> std::string {
   return failure_of(db, sql, params).substr(0, 5);
+}
+
+// `run` on a thread with a stack of `bytes`.
+void on_stack(std::size_t bytes, std::function<void()> run) {
+  pthread_attr_t attributes;
+  REQUIRE(pthread_attr_init(&attributes) == 0);
+  REQUIRE(pthread_attr_setstacksize(&attributes, bytes) == 0);
+  pthread_t thread;
+  constexpr auto kRun = [](void* f) -> void* {
+    (*static_cast<std::function<void()>*>(f))();
+    return nullptr;
+  };
+  REQUIRE(pthread_create(&thread, &attributes, kRun, &run) == 0);
+  REQUIRE(pthread_join(thread, nullptr) == 0);
+  pthread_attr_destroy(&attributes);
 }
 
 constexpr std::string_view kGiven = "428C9 cannot insert a non-DEFAULT value into column \"g\"";
@@ -126,14 +145,15 @@ TEST_CASE("generated columns: a value given one is 428C9, after what else the st
     CHECK(failure_of(*db, given) == kGiven);
   }
   CHECK(failure_of(*db, "INSERT INTO t (id, g) VALUES (1, $1)", {std::int64_t{1}}) == kGiven);
-  for (auto set : {"UPDATE t SET g = 1", "UPDATE t SET g = NULL", "UPDATE t SET g = g", "UPDATE t SET a = 1, g = a WHERE false", "UPDATE v SET g = 1",
+  for (auto set : {"UPDATE t SET g = 1", "UPDATE t SET g = NULL", "UPDATE t SET g = g", "UPDATE t SET a = 1, g = a WHERE false",
                    "INSERT INTO t (id) VALUES (1) ON CONFLICT (id) DO UPDATE SET g = 1",
                    "INSERT INTO t (id) VALUES (1) ON CONFLICT (id) DO UPDATE SET g = EXCLUDED.g",
                    "INSERT INTO t (id) VALUES (1) ON CONFLICT (id) DO UPDATE SET g = EXCLUDED.a"}) {
     INFO(set);
-    // An UPDATE through a view is refused whatever it sets (#678).
-    CHECK((failure_of(*db, set) == kSet || std::string_view{set}.starts_with("UPDATE v")));
+    CHECK(failure_of(*db, set) == kSet);
   }
+  // An UPDATE through a view is refused whatever it sets (#678).
+  CHECK(state_of(*db, "UPDATE v SET g = 1") == "0A000");
   // The lowest-numbered column given one is named, in whatever order.
   CHECK(failure_of(*db, "INSERT INTO t (g, h, id) VALUES (1, 2, 3)") == "428C9 cannot insert a non-DEFAULT value into column \"h\"");
   CHECK(state_of(*db, "INSERT INTO t (id, g) VALUES (1, 'x')") == "22P02");
@@ -338,6 +358,12 @@ TEST_CASE("generated columns: adding one to a table larger than a statement's me
   }
   CHECK(failure_of(*db, "ALTER TABLE t ADD COLUMN n INTEGER GENERATED ALWAYS AS (length(d)) STORED") == "ran");
   CHECK(lines(db->execute("SELECT count(*), sum(n) FROM t")) == Lines{std::format("80|{}", 80 << 20)});
+  // Past what a backfill may hold nothing is changed.
+  db->live_catalog_for_testing().set_backfill_limit_for_testing(16 << 20);
+  const auto version = db->catalog()->version();
+  CHECK(failure_of(*db, "ALTER TABLE t ADD COLUMN m INTEGER GENERATED ALWAYS AS (length(d)) STORED").starts_with("54000"));
+  CHECK(db->catalog()->version() == version);
+  CHECK(state_of(*db, "SELECT m FROM t") == "42703");
 }
 
 TEST_CASE("generated columns: an expression that could give a row another value later is 42P17, one the row does not hold is refused",
@@ -448,7 +474,9 @@ TEST_CASE("generated columns: an enum type an expression names is one a column o
   CHECK(state_of(*db, "CREATE TABLE t (id INTEGER PRIMARY KEY, CHECK ('ok'::mood > 'sad'::mood))") == "0A000");
   (void)db->execute("CREATE TABLE t (id INTEGER PRIMARY KEY, e mood, g BOOLEAN GENERATED ALWAYS AS (e = 'ok'::mood) STORED, "
                     "o mood GENERATED ALWAYS AS (coalesce(e, 'sad')) STORED, CHECK (e <> 'sad'::mood))");
-  CHECK(state_of(*db, "CREATE TYPE other AS ENUM ('a'); CREATE INDEX i ON t (id) WHERE 'a'::other = 'a'::other").starts_with("42"));
+  CHECK(state_of(*db, "CREATE TYPE other AS ENUM ('a')") == "ran");
+  CHECK(state_of(*db, "CREATE INDEX i ON t (id) WHERE 'a'::other = 'a'::other") == "0A000");
+  CHECK(state_of(*db, "CREATE INDEX i ON t (id) WHERE e = 'ok'::mood") == "ran");
   CHECK(lines(db->execute("INSERT INTO t (id, e) VALUES (1, 'ok'), (2, NULL) RETURNING g, o")) == Lines{"t|ok", "NULL|sad"});
   CHECK(state_of(*db, "DROP TYPE mood") == "2BP01");
 }
@@ -547,4 +575,52 @@ TEST_CASE("INSERT VALUES: an expression over parameters, assigned to its column 
   CHECK(fails("INSERT INTO t (id, w) VALUES (9, $1 || 'cd')", {bytes("ab")}).starts_with("22001"));
   CHECK(fails("INSERT INTO t (id) VALUES (nullif(length($1), 1))", {bytes("x")}).starts_with("23502"));
   CHECK(run("SELECT count(*) FROM t WHERE id = 9") == Lines{"0"});
+}
+
+TEST_CASE("INSERT VALUES: thousands of computed rows are one statement, whose stack does not grow with them", "[sql][api][generated]") {
+  sql_test::TempDir dir{"api_insert_many"};
+  auto db = Database::open(dir.path());
+  (void)db->execute("CREATE TABLE t (id INTEGER PRIMARY KEY, a INTEGER, s TEXT, g INTEGER GENERATED ALWAYS AS (a * 2) STORED)");
+  constexpr int kRows = 12'000;
+  // Row `wrong` divides by zero, none at -1.
+  auto insert = [](int wrong) {
+    std::string sql = "INSERT INTO t VALUES ";
+    for (int i = 0; i < kRows; ++i) {
+      std::format_to(std::back_inserter(sql), "{}({}, 7 / ($1 - {}), lower(coalesce(nullif($2::text, ''), 'none')) || '{}')", i > 0 ? ", " : "", i, i == wrong ? 1 : 0, i);
+    }
+    return sql;
+  };
+  const std::vector<Value> params{std::int64_t{1}, bytes("ROW ")};
+  CHECK(failure_of(*db, insert(kRows - 1), params).starts_with("22012"));
+  CHECK(lines(db->execute("SELECT count(*) FROM t")) == Lines{"0"});
+  // Every row's locals together are several times this stack.
+  std::string inserted;
+  on_stack(1 << 20, [&] { inserted = failure([&] { return db->execute(insert(-1), params); }); });
+  CHECK(inserted == "ran");
+  const Lines all{std::format("{}|{}|{}", kRows, 7 * kRows, 14 * kRows)};
+  CHECK(lines(db->execute("SELECT count(*), sum(a), sum(g) FROM t")) == all);
+  CHECK(lines(db->execute("SELECT s FROM t WHERE id IN (0, 11999) ORDER BY id")) == Lines{"row 0", "row 11999"});
+  // Each row's own count, whether inserted, updated or skipped, and its RETURNING.
+  CHECK(db->execute(insert(-1) + " ON CONFLICT DO NOTHING", params).affected == 0);
+  (void)db->execute("DELETE FROM t WHERE id >= 6000");
+  CHECK(db->execute(insert(-1) + " ON CONFLICT DO NOTHING", params).affected == kRows / 2);
+  const auto updated = db->execute(insert(-1) + " ON CONFLICT (id) DO UPDATE SET a = EXCLUDED.a RETURNING id, g", params);
+  CHECK(updated.affected == kRows);
+  REQUIRE(updated.rows.size() == kRows);
+  CHECK(lines(updated).back() == "11999|14");
+  CHECK(lines(db->execute("SELECT count(*), sum(a), sum(g) FROM t")) == all);
+}
+
+TEST_CASE("INSERT VALUES and SET: a procedure's variable is of its declared type in an expression", "[sql][api][procedure]") {
+  sql_test::TempDir dir{"api_procedure_values"};
+  auto db = Database::open(dir.path());
+  (void)db->execute("CREATE TABLE t (id INTEGER PRIMARY KEY, a INTEGER, s TEXT, n NUMERIC(8,2), g INTEGER GENERATED ALWAYS AS (a * 2) STORED)");
+  (void)db->execute(R"(CREATE PROCEDURE put(k INTEGER, x INTEGER, w TEXT, m NUMERIC(6,2)) LANGUAGE plpgsql AS $$ BEGIN
+    INSERT INTO t (id, a, s, n) VALUES (k, k + x, k || w, m + m), (k + x, x - k, w || k, k * m);
+    UPDATE t SET a = k * x, s = w || '?', n = m * k WHERE id = k; END $$)");
+  (void)db->call("put", {std::int64_t{3}, std::int64_t{4}, bytes("w"), std::int64_t{150}});
+  CHECK(lines(db->execute("SELECT * FROM t ORDER BY id")) == Lines{"3|12|w?|4.50|24", "7|1|w3|4.50|2"});
+  // What PostgreSQL's operators do not take of the types is refused as a client's statement is.
+  (void)db->execute("CREATE PROCEDURE wrong(k INTEGER, w TEXT) LANGUAGE plpgsql AS $$ BEGIN INSERT INTO t (id, a) VALUES (k, k + w); END $$");
+  CHECK(failure([&] { return db->call("wrong", {std::int64_t{1}, bytes("w")}); }).starts_with("42883"));
 }

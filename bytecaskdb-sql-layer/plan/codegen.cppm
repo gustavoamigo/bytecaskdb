@@ -242,10 +242,11 @@ auto comment_line(std::string_view s) -> std::string {
 // which objects and columns it read or set.
 class Writer {
 public:
-  explicit Writer(const physical::Plan& p, std::string sub_prefix = "sub") : p_{p}, sub_prefix_{std::move(sub_prefix)} {}
+  // `prefix` begins the names of the functions printed beside the plan's own.
+  explicit Writer(const physical::Plan& p, std::string prefix = {}) : p_{p}, prefix_{std::move(prefix)} {}
 
   // The name of the plan's subquery function `i`.
-  [[nodiscard]] auto sub(std::size_t i) const -> std::string { return sub_prefix_ + std::to_string(i); }
+  [[nodiscard]] auto sub(std::size_t i) const -> std::string { return prefix_ + "sub" + std::to_string(i); }
 
   void line(const std::string& s) { body_ += std::string(2 * depth_, ' ') + s + "\n"; }
   void open(const std::string& s) {
@@ -327,6 +328,23 @@ public:
   }
 
   [[nodiscard]] auto body() const -> const std::string& { return body_; }
+
+  // Moves what body() has from byte `from` on, printed at the plan's own
+  // depth, to a function of its own, which gives the int64_t `result` where
+  // it is not empty: the expression that calls it.
+  auto outline(std::size_t from, const std::string& result) -> std::string {
+    const auto name = prefix_ + "rows" + std::to_string(outlined_++);
+    functions_ += "\nstatic " + std::string{result.empty() ? "void " : "int64_t "} + name + "(bc_ctx *cx) {\n";
+    if (!result.empty()) functions_ += "  int64_t " + result + " = 0;\n";
+    functions_.append(body_, from);
+    if (!result.empty()) functions_ += "  return " + result + ";\n";
+    functions_ += "}\n";
+    body_.resize(from);
+    return name + "(cx)";
+  }
+  // The functions outline() made, which stand before the plan's.
+  [[nodiscard]] auto functions() const -> const std::string& { return functions_; }
+
   [[nodiscard]] auto p() const -> const physical::Plan& { return p_; }
 
   // The lines another writer printed, indented to this one's depth; what that
@@ -369,7 +387,9 @@ private:
   }
 
   const physical::Plan& p_;
-  std::string sub_prefix_;
+  std::string prefix_;
+  std::string functions_;
+  std::size_t outlined_{0};
   std::string body_;
   std::size_t depth_{1};
   int keys_{0};
@@ -3820,10 +3840,20 @@ private:
     // so the rows after one that fails are not written.
     // With ON CONFLICT DO NOTHING the count is the rows written.
     // With DO UPDATE it is the rows inserted or updated.
+    // TinyCC gives each block's locals their own place in the function's
+    // frame, so many rows are a function for each kPieceOfRows of C, and the
+    // stack a statement takes does not grow with them.
+    constexpr std::size_t kPieceOfRows = 64 << 10;
     const std::string count = s.arbiter ? "inserted" : "";
     if (s.arbiter) w_.line("int64_t " + count + " = 0;");
     const auto blocks = s.rows.size() > 1;
+    auto piece = w_.body().size();
     for (std::size_t i = 0; i < s.rows.size(); ++i) {
+      if (w_.body().size() - piece >= kPieceOfRows) {
+        const auto call = w_.outline(piece, count);
+        w_.line((count.empty() ? "" : count + " += ") + call + ";");
+        piece = w_.body().size();
+      }
       if (blocks) w_.open("");
       w_.line("bc_row r = bc_row_begin(cx, " + w_.tbl(s.table) + ");");
       for (const auto& [col, e] : s.rows[i]) set(col, e, "");  // which reads no row
@@ -4315,7 +4345,7 @@ auto print_plan(physical::Plan& p, const std::vector<PhysType>& param_types, std
   out.param_types = p.param_types;
   out.catalog_version = p.catalog_version;
   auto own = fn == "plan";
-  Writer w{p, own ? std::string{"sub"} : std::string{fn} + "_sub"};
+  Writer w{p, own ? std::string{} : std::string{fn} + "_"};
   // Each subquery as a function of its own: a miss in it returns from it.
   std::string subs;
   for (std::size_t i = 0; i < p.subs.size(); ++i) {
@@ -4325,6 +4355,7 @@ auto print_plan(physical::Plan& p, const std::vector<PhysType>& param_types, std
     subs += "\nstatic void " + w.sub(i) + "(bc_ctx *cx) {\n" + sw.body() + "}\n";
   }
   print_body(w, p);
+  subs += w.functions();
   for (auto ix : p.maintained.partial) w.reads(ix);
   for (const auto& c : p.maintained.generated) w.names(c);
   if (p.set) {

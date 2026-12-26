@@ -252,16 +252,20 @@ elements' n, 0 for `TEXT`, `kVarcharElements` for a `VARCHAR` without one.
 ## CHAR(n)
 
 PostgreSQL's `char(n)` pads a value with spaces to `n` and ignores the
-trailing spaces when it compares, converts to text or measures it. The
-layer keeps the part that is observable and stores no padding: **a `CHAR(n)`
-value is stored without its trailing spaces, and returned padded to `n` code
-points.** The padding is added where a result row is decoded
-(`Database::results`), so the embedded API and the wire protocol return it
-alike (OID 1042, modifier `n + 4`); a NULL is not padded. Every write passes
+trailing spaces when it compares, converts to text or counts its
+characters; `octet_length` counts them. The layer keeps the part that is
+observable and stores no padding: **a `CHAR(n)` value is stored without its
+trailing spaces, and returned padded to `n` code points.** The padding is
+added where a result row is decoded (`Database::results`), so the embedded
+API and the wire protocol return it alike (OID 1042, modifier `n + 4`); a
+NULL is not padded. Every write passes
 `RowWriter::set_bytes`, which cuts the spaces, and the binder cuts them from
 a constant compared with or assigned to a `CHAR(n)` column. The consequences
 are PostgreSQL's:
 
+- `octet_length` of a `CHAR(n)` column is its value's bytes and one for each
+  character it lacks of `n` (`Binder::padded_octets`). Of any other value of
+  the type it is 0A000: `COALESCE(c, 'x')` is one byte in PostgreSQL.
 - `'ab'` and `'ab   '` are one value: they compare equal, group, sort and
   `DISTINCT` together, and compare as the shorter run of the other's
   characters. Two `CHAR`s of different `n` compare the same way.

@@ -229,7 +229,9 @@ TEST_CASE("binder: an assigned constant out of its column's type is refused, the
   // As PostgreSQL: the string's column comes first, so its error is the one.
   CHECK(state("INSERT INTO v VALUES (1, 2, 'abcde', -1000000000000000000)") ==
         "22001 value too long for type character varying(4)");
-  CHECK(state("INSERT INTO v (d, c) VALUES (12345.5, 'abcde')") == "22003 numeric field overflow");
+  CHECK(state("INSERT INTO v (d, c) VALUES (12345.5, 'abcde')") == "22001 value too long for type character varying(4)");
+  // Of more rows than one, the first as written.
+  CHECK(state("INSERT INTO v (d, c, k) VALUES (12345.5, 'abcde', 1), (1, 'a', 2)") == "22003 numeric field overflow");
   CHECK(state("UPDATE v SET c = 'abcde' WHERE k = 1") == "22001 value too long for type character varying(4)");
 }
 

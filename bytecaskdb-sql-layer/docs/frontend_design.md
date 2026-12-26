@@ -1454,14 +1454,13 @@ That includes:
 - `ON CONFLICT ON CONSTRAINT`, an
   expression, a collation or an operator class in `ON CONFLICT`'s target,
   `DO UPDATE … WHERE`, and `ON CONFLICT` into a view or in a procedure
-  (0A000); `INSERT … SELECT … ON CONFLICT DO UPDATE`, `excluded` inside an
-  expression (#908), and `excluded.col` into a column of another type
-  PostgreSQL assigns to (42601, not yet);
+  (0A000); `INSERT … SELECT … ON CONFLICT DO UPDATE` and `excluded` inside
+  an expression (#908, 42601);
 - `INSERT … SELECT` of an aggregated, grouped or `DISTINCT` query or a set
   operation (#682), or in a procedure (0A000); a `REAL` or `DOUBLE
   PRECISION` value assigned to a string column, and `NUMERIC` of no
   precision assigned into or out of another type, by `INSERT … SELECT` or
-  `SET` (0A000); a subquery in a `SET` value (42601);
+  `SET` (0A000); a subquery in a `SET` or `VALUES` value (42601);
 - `CASE` or `COALESCE` of a float beside another number, a `BETWEEN` or
   `IN` as a value, `GREATEST` and `LEAST`, `CASE` outside the plain select
   list (#685);
@@ -3239,7 +3238,12 @@ DECIMAL literal that would rescale past 18 digits refused at bind.
   elsewhere it stays 42601.
 - **INSERT VALUES** of anything but a constant, a parameter, `DEFAULT` or
   the clock was 42601 before it was bound until #933, which gives a VALUES
-  item the general path, with no column to read (`Binder::Assigned`).
+  item the general path, with no column to read (`Binder::Assigned`). Its
+  folding errors are recorded as `SET`'s are, in the order PG 17's planner
+  meets them: one row's by column, then those of `ON CONFLICT`'s `SET`; of
+  several rows, those of the `SET` first, then the rows' as written. Then
+  comes 42P10, a target no constraint matches, which is the planner's too.
+  A generated column given a value (428C9) is the rewriter's, before both.
 - **The arithmetic operator's 42883** names an untyped operand `unknown`
   and carries PostgreSQL's HINT, in a select list and a `SET` alike
   (`SET b = b - $1` of a bytea is `operator does not exist: bytea -

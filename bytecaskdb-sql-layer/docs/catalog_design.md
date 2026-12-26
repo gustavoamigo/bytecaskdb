@@ -21,7 +21,7 @@ share this one only if it adopted the layer's formats (#488).
 | `name` | As the parser hands it over: an unquoted identifier folded to lower case by PostgreSQL's rules, a quoted one exactly as written, so `"Foo"` and `foo` are two tables. Plans never paste a name into C: their constants are named from ids (`TBL_1`, `IDX_3`, `COL_1_2`, `PART_3_0`), so a name need not be an identifier and two objects' constants cannot collide. The plan's header lists what each constant stands for, in `//` lines whose user bytes outside printable ASCII, `\` and `?` are `\xNN` escapes. |
 | `version` | Per-table counter, bumped by every DDL on the table. Not checked by plans (see *Compatibility*); kept for several schema versions (*Several schema versions*). |
 | `next_col_id` | The next column id. Column ids are permanent and never reused, even after a column is dropped. |
-| columns | Each: permanent `id`, `name`, SQL type (kind, `VARCHAR` length, `DECIMAL` precision and scale), nullability, default, and whether it is hidden: the row id of a table declared without a primary key (*Tables without a primary key*). The physical type follows from the SQL type (`types_design.md`, *Types*). |
+| columns | Each: permanent `id`, `name`, SQL type (kind, `VARCHAR` length, `DECIMAL` precision and scale), nullability, default, the text of its expression for a generated column (*Generated columns*), and whether it is hidden: the row id of a table declared without a primary key (*Tables without a primary key*). The physical type follows from the SQL type (`types_design.md`, *Types*). |
 | primary key | Column ids, in key order. Always ascending; a primary key column is never null. For a table declared without one, its hidden row id. |
 | indexes | Each: permanent `id`, `name`, unique or not, parts as (column id, `ASC`/`DESC`). |
 | checks | Each `CHECK` constraint: its name and the text of its expression (*CHECK constraints*). Empty for most tables. |
@@ -276,6 +276,13 @@ not NULL. A unique one checks uniqueness among those rows alone.
   (*Generated columns* has the rule). A text search is 0A000, since an index
   can't say which release's analyzer chose its rows (`text_search_design.md`).
   A parameter is 42P02.
+- **Differences from PostgreSQL 17.** The plan evaluates the predicates of a
+  proposed row before the runtime looks for its keys, so one that fails for
+  the row (`t::int > 0`) is the statement's error where PostgreSQL gives the
+  duplicate key's, or skips or updates the row `ON CONFLICT` names; nothing
+  is written either way. A typed NULL beside a value it compares with by the
+  time zone (`d IN (NULL::timestamptz, …)`) is taken, where PostgreSQL's is
+  42P17; it is NULL in any zone.
 - **What it is not.** A partial unique index is no key a `FOREIGN KEY` may
   reference, as in PostgreSQL. `ON CONFLICT (cols)` infers one only with a
   `WHERE` that contains its predicate (`frontend_design.md`, *ON CONFLICT*).
@@ -472,7 +479,8 @@ row, whatever statement wrote the row.
 - **The text is the definition,** as a CHECK constraint's is
   (`Column::generated`): the expression as written between the parentheses,
   from its first token to its last. Each `INSERT` and `UPDATE` binds it
-  again, and the plan holds the result. `information_schema.columns` shows it
+  again, over the table alone under its schema and name, so `public.t.a` is
+  a column of it, and the plan holds the result. `information_schema.columns` shows it
   as `generation_expression`, with `is_generated` `ALWAYS`.
 - **What it may read** is PostgreSQL's rule: the row's other ordinary
   columns. The column itself or another generated one is 42P17, a parameter
@@ -486,7 +494,9 @@ row, whatever statement wrote the row.
   `cast_mutable`, `compare_mutable`): a search in the session's configuration,
   `to_jsonb`, `array_to_string`, a timestamp with a time zone read as a date
   or as text. A call of constants alone is gone from the bound expression, so
-  what folding one met is noted as it is folded (`MutableScope`).
+  what folding one met is noted as it is folded (`MutableScope`). A stable
+  one is not made at all, nor is it in an index predicate, so what it would
+  raise does not hide the 42P17.
 - **Text search is taken.** A new analyzer version may make other words of
   the same text. A row keeps those it was written with until a statement
   writes a column the expression reads, as in PostgreSQL after an upgrade.

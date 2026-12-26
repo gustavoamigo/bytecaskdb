@@ -174,6 +174,12 @@ a variable used as a `$n`, assigned a value, or given a column by `INTO`
 must have the same physical type and decimal scale as the other side, and
 be an integer of any width, text of any length, or of the same kind
 (`bound::assignable`). A narrower side is checked when the value is stored.
+A statement is bound with each variable's declared type as its parameter's,
+and inside an expression of `VALUES` or `SET` a variable is a value of that
+type: `k + x` and `k || name` are typed as PostgreSQL types them. In a
+`WHERE` and a select list a variable takes the type of what is beside it, as
+a client's untyped parameter does, so an operator over two variables alone is
+refused there (42725).
 One conversion is built, for an assignment (`x := expr`) only: an integer
 or a `DECIMAL` assigned to a `DECIMAL` variable of another scale is brought
 to its scale, times a power of ten or, for a coarser one, rounded half away

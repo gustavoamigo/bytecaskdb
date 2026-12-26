@@ -2895,13 +2895,6 @@ auto Database::run_ddl(const Ddl& ddl) -> LiveCatalog::Applied {
 
 namespace {
 
-// Whether a relation of the catalog has the name: a table, view, index or
-// sequence, which CREATE TABLE AS looks for before it plans its query.
-auto relation_taken(const Catalog& cat, const QualifiedName& name) -> bool {
-  return cat.table(name) != nullptr || cat.view(name) != nullptr || cat.index(name).first != nullptr ||
-         cat.sequence(name) != nullptr;
-}
-
 // The table CREATE TABLE AS makes of a query's result columns, in
 // PostgreSQL's order of refusals: more names than columns (42601), then a
 // name twice (42701). A column of no type a table holds yet is refused
@@ -3006,7 +2999,7 @@ auto Database::create_table_as(const Statement& stmt, const std::vector<Value>& 
   ddl.if_not_exists = ctas.if_not_exists;
   // As PostgreSQL: a relation of the name is found before the query is
   // planned, and IF NOT EXISTS then skips the statement.
-  if (relation_taken(*live_->current(), ddl.name)) {
+  if (live_->current()->relation_taken(ddl.name)) {
     if (!ctas.if_not_exists) throw DdlRefused("relation \"" + ctas.table.name + "\" already exists", kDuplicateTable);
     out.notices.push_back(skipped(Ddl{ddl}, *live_->current()));
     return out;
@@ -4253,7 +4246,7 @@ auto Transaction::create_table_as(const Target& t, const ast::CreateTableAs& cta
   ddl.if_not_exists = ctas.if_not_exists;
   // As PostgreSQL: a relation of the name is found before the query is
   // planned, and IF NOT EXISTS then skips the statement.
-  if (relation_taken(*cat, ddl.name)) {
+  if (cat->relation_taken(ddl.name)) {
     if (!ctas.if_not_exists) throw DdlRefused("relation \"" + ctas.table.name + "\" already exists", kDuplicateTable);
     out.notices.push_back(skipped(Ddl{ddl}, *cat));
     return out;

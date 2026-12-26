@@ -923,6 +923,8 @@ public:
   [[nodiscard]] auto enum_users(std::uint32_t id) const -> std::vector<std::string>;
   [[nodiscard]] auto sequences() const -> const std::map<std::uint32_t, Sequence>& { return sequences_; }
   [[nodiscard]] auto sequence(const QualifiedName& name) const -> const Sequence*;
+  // Whether a table, index, view or sequence has the name.
+  [[nodiscard]] auto relation_taken(const QualifiedName& name) const -> bool { return names_.contains(name); }
   [[nodiscard]] auto roles() const -> const std::map<std::uint32_t, Role>& { return roles_; }
   // Every schema but public, which has no record.
   [[nodiscard]] auto schemas() const -> const std::map<std::uint32_t, Schema>& { return schemas_; }

@@ -160,3 +160,170 @@
       expected: [[25, 25]]
   teardown:
     - "DROP TABLE t"
+
+- name: "a generation expression names its column by the table's schema too"
+  features: [T175]
+  setup:
+    - "CREATE SCHEMA gcs"
+    - "CREATE TABLE gcs.t (id INTEGER PRIMARY KEY, a INTEGER, g INTEGER GENERATED ALWAYS AS (gcs.t.a + t.a) STORED, CHECK (gcs.t.a < 100))"
+  steps:
+    - sql: "ALTER TABLE gcs.t ADD COLUMN h INTEGER GENERATED ALWAYS AS (gcs.t.a) STORED"
+    - sql: "INSERT INTO gcs.t (id, a) VALUES (1, 4) RETURNING g, h"
+      expected: [[8, 4]]
+    - sql: "UPDATE gcs.t SET a = 100"
+      error: "23514"
+    - sql: "UPDATE gcs.t SET a = 5 RETURNING g, h"
+      expected: [[10, 5]]
+    - sql: "ALTER TABLE gcs.t ADD COLUMN w INTEGER GENERATED ALWAYS AS (other.t.a) STORED"
+      error: "42P01"
+    - sql: "ALTER TABLE gcs.t ADD COLUMN w INTEGER GENERATED ALWAYS AS (gcs.u.a) STORED"
+      error: "42P01"
+  teardown:
+    - "DROP SCHEMA gcs CASCADE"
+
+- name: "the name of a table is taken before its generation expressions are read"
+  features: [T175]
+  setup:
+    - "CREATE TABLE t (id INTEGER PRIMARY KEY, a INTEGER)"
+  steps:
+    - sql: "CREATE TABLE t (id INTEGER PRIMARY KEY, g INTEGER GENERATED ALWAYS AS (nosuch) STORED)"
+      error: "42P07"
+    - sql: "CREATE TABLE t (id INTEGER PRIMARY KEY, g TIMESTAMPTZ GENERATED ALWAYS AS (now()) STORED)"
+      error: "42P07"
+    - sql: "CREATE TABLE t (id INTEGER PRIMARY KEY, CHECK (nosuch > 1))"
+      error: "42P07"
+  teardown:
+    - "DROP TABLE t"
+
+- name: "a generation expression calls random()"
+  features: [T175]
+  steps:
+    - sql: "CREATE TABLE t (id INTEGER PRIMARY KEY, g DOUBLE PRECISION GENERATED ALWAYS AS (random()) STORED)"
+      error: "42P17"
+    - sql: "CREATE TABLE t (id INTEGER PRIMARY KEY, g INTEGER GENERATED ALWAYS AS (id + (random() * 10)::int) STORED)"
+      error: "42P17"
+
+- name: "a generated column given a value, before the arbiter ON CONFLICT names"
+  features: [T175]
+  setup:
+    - "CREATE TABLE t (id INTEGER PRIMARY KEY, a INTEGER, g INTEGER GENERATED ALWAYS AS (a * 2) STORED)"
+  steps:
+    - sql: "INSERT INTO t (id, g) VALUES (2, 1) ON CONFLICT (a) DO NOTHING"
+      error: "428C9"
+    - sql: "INSERT INTO t (id, g) SELECT 2, 1 ON CONFLICT (a) DO NOTHING"
+      error: "428C9"
+    - sql: "INSERT INTO t (id, a) VALUES (2, 1) ON CONFLICT (a) DO UPDATE SET g = 1"
+      error: "428C9"
+    - sql: "INSERT INTO t (id, a) VALUES (2, 1 / 0) ON CONFLICT (a) DO NOTHING"
+      error: "22012"
+    - sql: "INSERT INTO t (id, a) VALUES (2, 1) ON CONFLICT (a) DO UPDATE SET a = nosuch"
+      error: "42703"
+    - sql: "INSERT INTO t (id, a) VALUES (2, 1) ON CONFLICT (a) DO NOTHING"
+      error: "42P10"
+  teardown:
+    - "DROP TABLE t"
+
+- name: "INSERT … VALUES raises an error of the statement before one of a constant's value"
+  features: [E101-01]
+  setup:
+    - "CREATE TABLE t (id INTEGER PRIMARY KEY, a INTEGER, b BIGINT, s SMALLINT, v VARCHAR(4), n NUMERIC(5,2))"
+  steps:
+    - sql: "INSERT INTO t (id, a, b) VALUES (2, 1/0, nosuch)"
+      error: "42703"
+    - sql: "INSERT INTO t (id, a, b) VALUES (2, 1/0, 'abc')"
+      error: "22P02"
+    - sql: "INSERT INTO t (id, a, b) VALUES (2, 2147483647 + 1, true)"
+      error: "42804"
+    - sql: "INSERT INTO t (id, s, a) VALUES (2, 20000 + 20000, true)"
+      error: "42804"
+    - sql: "INSERT INTO t VALUES (8, 1/0) RETURNING nosuch"
+      error: "42703"
+    - sql: "INSERT INTO t (id, a) VALUES (8, 1/0) ON CONFLICT (id) DO UPDATE SET a = nosuch"
+      error: "42703"
+    - sql: "INSERT INTO t (id, n) VALUES (8, 1000), (9, nosuch)"
+      error: "42703"
+    - sql: "INSERT INTO t (id, s, a) VALUES (2, 20000 + 20000, 1/0)"
+      error: "22012"
+    - sql: "INSERT INTO t (id, a, s) VALUES (2, 1/0, 20000 + 20000)"
+      error: "22012"
+    - sql: "INSERT INTO t (id, s, a) VALUES (2, 20000 + 20000, 1/0), (3, 1, 1)"
+      error: "22003"
+    - sql: "INSERT INTO t (id, a) VALUES (2, 1/0) ON CONFLICT (id) DO UPDATE SET s = 20000 + 20000"
+      error: "22012"
+    - sql: "INSERT INTO t (id, a) VALUES (2, 1), (3, 1/0) ON CONFLICT (id) DO UPDATE SET s = 20000 + 20000"
+      error: "22003"
+    - sql: "SELECT count(*) FROM t"
+      expected: [[0]]
+  teardown:
+    - "DROP TABLE t"
+
+- name: "INSERT … VALUES of a negated floating-point constant and of a jsonb a conditional gives"
+  features: [E101-01]
+  setup:
+    - "CREATE TABLE t (id INTEGER PRIMARY KEY, d DOUBLE PRECISION, r REAL, j JSONB)"
+  steps:
+    - sql: "INSERT INTO t (id, d, r) VALUES (1, -1.5::double precision, -(0.25::real)), (2, +2.5::double precision, -(-3::real)) RETURNING d, r"
+      expected: [["-1.5", "-0.25"], ["2.5", 3]]
+    - sql: "SELECT id FROM t WHERE d = -1.5::double precision"
+      expected: [[1]]
+    - sql: "INSERT INTO t (id, j) VALUES (3, coalesce($1::jsonb, $2::jsonb) - 'a') RETURNING j"
+      params: [null, '{"a": 1, "b": 2}']
+      expected: [["{\"b\": 2}"]]
+    - sql: "INSERT INTO t (id, j) VALUES (4, (CASE WHEN $1::boolean THEN $2::jsonb END) - 'a') RETURNING j"
+      params: [true, '{"a": 1, "c": 2}']
+      expected: [["{\"c\": 2}"]]
+    - sql: "UPDATE t SET j = coalesce(j, '{\"x\": 0, \"y\": 1}') - 'x' WHERE id > 1 RETURNING id, j"
+      expected: [[2, "{\"y\": 1}"], [3, "{\"b\": 2}"], [4, "{\"c\": 2}"]]
+    - sql: "SELECT nullif(j, '{}') - 'b'::text FROM t WHERE id = 3"
+      expected: [["{}"]]
+  teardown:
+    - "DROP TABLE t"
+
+- name: "the errors of a generation expression come in the order it is read"
+  features: [T175]
+  steps:
+    - sql: "CREATE TABLE ge (a INTEGER, g BIGINT GENERATED ALWAYS AS (sum(nosuch)) STORED)"
+      error: "42703"
+    - sql: "CREATE TABLE ge (a INTEGER, g INTEGER GENERATED ALWAYS AS (upper(a) || sum(a)) STORED)"
+      error: "42883"
+    - sql: "CREATE TABLE ge (a INTEGER, g INTEGER GENERATED ALWAYS AS (nosuch + (SELECT 1)) STORED)"
+      error: "42703"
+    - sql: "CREATE TABLE ge (a INTEGER, g INTEGER GENERATED ALWAYS AS (sum(a) + nosuch) STORED)"
+      error: "42803"
+    - sql: "CREATE TABLE ge (a INTEGER, g INTEGER GENERATED ALWAYS AS (CASE WHEN a > 1 THEN count(*) ELSE 2 END) STORED)"
+      error: "42803"
+    - sql: "CREATE TABLE ge (a INTEGER, g BOOLEAN GENERATED ALWAYS AS (EXISTS (SELECT 1)) STORED)"
+      error: "0A000"
+    - sql: "CREATE TABLE ge (a INTEGER, t TEXT, g INTEGER GENERATED ALWAYS AS (random(t)) STORED)"
+      error: "42883"
+    - sql: "CREATE TABLE ge (a INTEGER, g INTEGER GENERATED ALWAYS AS (random(1, 2) + nosuch) STORED)"
+      error: "42703"
+    - sql: "CREATE TABLE ge (a INTEGER, g DOUBLE PRECISION GENERATED ALWAYS AS (random()) STORED)"
+      error: "42P17"
+    - sql: "CREATE TABLE ge (a INTEGER, g INTEGER GENERATED ALWAYS AS (random(1, a)) STORED)"
+      error: "42P17"
+
+- name: "a stable call over constants is refused, whatever it would give"
+  features: [T175]
+  steps:
+    - sql: "CREATE TABLE gs (a INTEGER, g DATE GENERATED ALWAYS AS (('abc'::text)::date) STORED)"
+      error: "42P17"
+    - sql: "CREATE TABLE gs (a INTEGER, g DATE GENERATED ALWAYS AS (('2020-01-01'::text)::date) STORED)"
+      error: "42P17"
+    - sql: "CREATE TABLE gs (a INTEGER, g TEXT[] GENERATED ALWAYS AS ('abc'::text::text[]) STORED)"
+      error: "42P17"
+    - sql: "CREATE TABLE gs (a INTEGER, g TSQUERY GENERATED ALWAYS AS (to_tsquery('english'::text::regconfig, 'the cats')) STORED)"
+      error: "42P17"
+    - sql: "CREATE TABLE gs (a INTEGER, t TEXT, g TSVECTOR GENERATED ALWAYS AS (to_tsvector('nosuch'::text::regconfig, t)) STORED)"
+      error: "42P17"
+    - sql: "CREATE TABLE gs (a INTEGER, g JSONB GENERATED ALWAYS AS (jsonb_build_object('a')) STORED)"
+      error: "42P17"
+    - sql: "CREATE TABLE gs (a INTEGER, g BOOLEAN GENERATED ALWAYS AS (('2020-01-01'::text)::date > '2020-01-01'::date AND 1/0 > 0) STORED)"
+      error: "22012"
+    - sql: "CREATE TABLE gs (a INTEGER, g BOOLEAN GENERATED ALWAYS AS (('abc'::text)::date > '2020-01-01'::date AND nosuch > 0) STORED)"
+      error: "42703"
+    - sql: "CREATE TABLE gs (a INTEGER, g INTEGER GENERATED ALWAYS AS (coalesce(1, extract(year from ('abc'::text)::date)::int)) STORED, d DATE GENERATED ALWAYS AS (TIMESTAMPTZ '2020-01-01 10:00+00') STORED, e TEXT GENERATED ALWAYS AS (DATE '2020-01-02') STORED)"
+    - sql: "INSERT INTO gs (a) VALUES (7) RETURNING a, g, d, e"
+      expected: [[7, 1, "2020-01-01", "2020-01-02"]]
+  teardown:
+    - "DROP TABLE gs"

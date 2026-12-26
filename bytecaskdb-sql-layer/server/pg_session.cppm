@@ -2243,9 +2243,9 @@ private:
   void parse(Body& body) {
     auto name = std::string{body.cstr()};
     auto text = std::string{body.cstr()};
-    auto n = body.i16();
+    const std::size_t n = body.count();
     std::vector<std::int32_t> client_types;
-    for (std::int16_t i = 0; i < n; ++i) client_types.push_back(body.i32());
+    for (std::size_t i = 0; i < n; ++i) client_types.push_back(body.i32());
     if (!name.empty() && statements_.contains(name)) {
       throw SessionError("prepared statement \"" + name + "\" already exists", "42P05");
     }
@@ -2291,18 +2291,18 @@ private:
     const auto& p = find_statement(statement);
     // Parameter formats: none (all text), one for all, or one each; checked
     // in PostgreSQL 17's exec_bind_message order.
-    auto formats = body.i16();
+    const std::size_t formats = body.count();
     std::vector<std::int16_t> format_codes;
-    for (std::int16_t i = 0; i < formats; ++i) format_codes.push_back(body.i16());
+    for (std::size_t i = 0; i < formats; ++i) format_codes.push_back(body.i16());
     auto reads = refit_given(p, Use::Bind);  // binds where it runs, with the types Parse fixed
     auto infos = p.record ? p.record->params : std::vector<ParamInfo>{};
-    auto n = body.i16();
-    if (format_codes.size() > 1 && std::ssize(format_codes) != n) {
+    const std::size_t n = body.count();
+    if (format_codes.size() > 1 && format_codes.size() != n) {
       throw SessionError("bind message has " + std::to_string(format_codes.size()) + " parameter formats but " +
                              std::to_string(n) + " parameters",
                          "08P01");
     }
-    if (n < 0 || static_cast<std::size_t>(n) != infos.size()) {
+    if (n != infos.size()) {
       throw SessionError("bind message supplies " + std::to_string(n) + " parameters, but prepared statement \"" +
                              statement + "\" requires " + std::to_string(infos.size()),
                          "08P01");
@@ -2311,8 +2311,7 @@ private:
       refuse_if_failed();
     }
     Portal out{p, {}, std::move(reads), savepoints_.size()};
-    for (std::int16_t i = 0; i < n; ++i) {
-      const auto at = static_cast<std::size_t>(i);
+    for (std::size_t at = 0; at < n; ++at) {
       auto len = body.i32();
       // A NULL's format is checked too, as PostgreSQL checks it.
       const auto code = format_codes.empty() ? std::int16_t{0} : format_codes[format_codes.size() == 1 ? 0 : at];
@@ -2327,8 +2326,8 @@ private:
     }
     // Result formats, checked as PostgreSQL 17's PortalSetResultFormat does:
     // codes here, their count against the columns once they are known.
-    auto results = body.i16();
-    for (std::int16_t i = 0; i < results; ++i) {
+    const std::size_t results = body.count();
+    for (std::size_t i = 0; i < results; ++i) {
       const auto code = body.i16();
       if (code != 0 && code != 1) throw SessionError("unsupported format code: " + std::to_string(code), "22023");
       out.result_formats.push_back(code);

@@ -696,6 +696,7 @@ The index:
 | Widened | The same of ranking, headlines and the functions that build a `tsvector` or a `tsquery`, and of a configuration named as the statement runs | 3 |
 | Added | A function in `FROM` is a value beside each row, as PostgreSQL's | 3 |
 | Added | A generated column holds its expression over its row, whatever statement wrote the row | 4 |
+| Widened | A column may be a `tsvector` or a `tsquery`, and `INSERT`'s `VALUES` take any expression `SET` takes | 4 |
 | Added | A statement returns the same rows with a search index as without it, in a transaction that wrote some of them too | 5 |
 | Added | A search index adds no write conflict: keeping one never fails a transaction | 5 |
 | Widened | Index expressions: `USING gin` over a `tsvector` is taken | 5 |

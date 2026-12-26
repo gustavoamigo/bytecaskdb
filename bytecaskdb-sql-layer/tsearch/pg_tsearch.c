@@ -405,9 +405,10 @@ static void check_distances(TSQuery query) {
 }
 
 // The one layout of a tsquery here, so that equal queries are equal bytes:
-// the operands' strings in the order of their items, and 0 in every bit that
-// says nothing. PostgreSQL's functions leave the strings in the order they
-// came to them.
+// the operands' strings in the order the query's text has them, which is the
+// items' from the last to the first, and 0 in every bit that says nothing.
+// PostgreSQL's functions leave the strings in the order they came to them;
+// tsqueryin's is this one, so a text it takes has offsets that fit.
 static TSQuery laid_out(TSQuery query) {
   const QueryItem* items = GETQUERY(query);
   const char* strings = GETOPERAND(query);
@@ -420,11 +421,14 @@ static TSQuery laid_out(TSQuery query) {
   SET_VARSIZE(out, size);
   out->size = query->size;
   char* to = GETOPERAND(out);
-  for (int32 i = 0; i < query->size; ++i) {
+  for (int32 i = query->size - 1; i >= 0; --i) {
     QueryItem* item = GETQUERY(out) + i;
     item->type = items[i].type;
     if (item->type == QI_VAL) {
       const QueryOperand* from = &items[i].qoperand;
+      if (to - GETOPERAND(out) > MAXSTRPOS) {
+        ereport(ERROR, (errcode(ERRCODE_PROGRAM_LIMIT_EXCEEDED), errmsg("tsquery is too large")));
+      }
       item->qoperand.weight = from->weight;
       item->qoperand.prefix = from->prefix;
       item->qoperand.valcrc = from->valcrc;
@@ -573,6 +577,19 @@ struct Bytes {
   size_t size;
 };
 
+// Whether the bytes of a QueryItem are one laid_out writes, by its type, its
+// flags and the bytes no field has: looked at before they are read as fields,
+// since a `bool` of another byte is not a value.
+static bool is_item(const char* bytes) {
+  unsigned char b[sizeof(QueryItem)];
+  memcpy(b, bytes, sizeof b);
+  if (b[0] == QI_VAL) return b[offsetof(QueryOperand, weight)] <= 0xF && b[offsetof(QueryOperand, prefix)] <= 1 && b[3] == 0;
+  return b[0] == QI_OPR && b[8] == 0 && b[9] == 0 && b[10] == 0 && b[11] == 0;
+}
+_Static_assert(sizeof(QueryItem) == 12 && offsetof(QueryOperand, prefix) == 2 && offsetof(QueryOperand, valcrc) == 4 &&
+                   offsetof(QueryOperator, left) == 4 && sizeof(QueryOperator) == 8,
+               "the unused bytes of a QueryItem are the ones is_item looks at");
+
 // Whether they are laid_out's: its items in prefix order, each operator's
 // left operand where the right one ends. That a word is UTF-8, and its CRC, is
 // not looked at.
@@ -580,12 +597,15 @@ static bool is_query(const char* data, size_t size) {
   int32 count;
   if (!holds_items(data, size, sizeof(QueryItem), &count)) return false;
   if (count == 0) return size == sizeof count;
+  for (int32 i = 0; i < count; ++i) {
+    if (!is_item(data + sizeof count + (size_t)i * sizeof(QueryItem))) return false;
+  }
   const QueryItem* items = palloc((Size)count * sizeof *items);
   memcpy((void*)items, data + sizeof count, (size_t)count * sizeof *items);
   const char* strings = data + sizeof count + (size_t)count * sizeof *items;
   const size_t string_bytes = (size_t)(data + size - strings);
   size_t at = 0;
-  for (int32 i = 0; i < count; ++i) {
+  for (int32 i = count - 1; i >= 0; --i) {
     if (items[i].type != QI_VAL) continue;
     const QueryOperand* operand = &items[i].qoperand;
     if (operand->distance != at || operand->length == 0 || operand->length >= string_bytes - at) return false;
@@ -598,7 +618,7 @@ static bool is_query(const char* data, size_t size) {
     extent[i] = 1;
     if (items[i].type == QI_VAL) continue;
     const QueryOperator* op = &items[i].qoperator;
-    if (items[i].type != QI_OPR || i + 1 == count) return false;
+    if (i + 1 == count) return false;
     extent[i] += extent[i + 1];
     if (op->distance < 0 || op->distance > (op->oper == OP_PHRASE ? MAXENTRYPOS : 0)) return false;
     if (op->oper == OP_NOT) {
