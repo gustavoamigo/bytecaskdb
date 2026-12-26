@@ -2442,8 +2442,9 @@ Four kinds of code use the stack, and each has its check:
   hold. Each count times the stack one level takes, measured and rounded
   up, must fit. The counts are upper bounds, so a statement that would just
   fit can be refused. What nests in nothing is not counted: comments, the
-  operands of one list, `AND` and `OR`, parentheses straight inside others,
-  and each element of `CREATE SCHEMA`, a statement of its own.
+  operands of one list, parentheses straight inside others, and each element
+  of `CREATE SCHEMA`, a statement of its own. A chain of `AND`, or of `OR`,
+  is one node around its operands, however long.
 - **TinyCC's parser**, which recurses per bracket of the plan's text.
   `TccPlan::build` counts the brackets, and codegen refuses a block deeper
   than that before it prints the rest (`Writer::open`).

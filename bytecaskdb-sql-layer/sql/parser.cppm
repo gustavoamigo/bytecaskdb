@@ -2476,9 +2476,10 @@ constexpr std::size_t kMessageStack = 1200;
 
 // No fewer than the nodes that nest in the parse tree of `text`, from its
 // tokens alone. Each token nests at most one more node, and one that ends an
-// operand nests none around what follows it: a comma, AND and OR (the
-// grammar keeps a chain of either flat; BETWEEN's AND ends none), the parts
-// of a CASE, a join's ON and USING. What is in brackets nests in what is
+// operand nests none around what follows it: a comma, AND and OR, the parts
+// of a CASE, a join's ON and USING. The grammar keeps a chain of AND, or of
+// OR, flat, so each is one node more around all of what its brackets hold
+// (BETWEEN's AND is no such node). What is in brackets nests in what is
 // around them. A keyword after a dot or AS is a name (t.or), as JOIN may be
 // anywhere (a function's), which so counts as a join and as any other token.
 auto nodes_nested(const std::string& text) -> std::size_t {
@@ -2490,6 +2491,7 @@ auto nodes_nested(const std::string& text) -> std::size_t {
     bool grouping{false};  // parentheses straight inside others: no node, unless a comma makes them a row
     std::size_t betweens{0};  // those whose AND is still to come
     std::size_t clauses{0};  // the JOINs and set operations, each around the ones before it
+    bool ands{false}, ors{false};
     std::size_t tokens{0};
     std::size_t inner{0};
     std::size_t deepest{0};
@@ -2500,7 +2502,7 @@ auto nodes_nested(const std::string& text) -> std::size_t {
     // A query's list, target and expression are nodes of its own.
     auto nested() -> std::size_t {
       end_operand();
-      return deepest + clauses + (query ? 10 : grouping ? 0 : 2);
+      return deepest + clauses + (ands ? 1 : 0) + (ors ? 1 : 0) + (query ? 10 : grouping ? 0 : 2);
     }
   };
   TokenScan scan{text};
@@ -2520,8 +2522,10 @@ auto nodes_nested(const std::string& text) -> std::size_t {
     const auto before = std::exchange(previous, token);
     auto& level = open.back();
     switch (token) {
+      case PG_QUERY__TOKEN__ASCII_91:  // [, a subscript's node around its array
+        ++level.tokens;
+        [[fallthrough]];
       case PG_QUERY__TOKEN__ASCII_40:  // (
-      case PG_QUERY__TOKEN__ASCII_91:  // [
         open.emplace_back().grouping = before == PG_QUERY__TOKEN__ASCII_40 && token == before;
         continue;
       case PG_QUERY__TOKEN__ASCII_41:  // )
@@ -2548,10 +2552,14 @@ auto nodes_nested(const std::string& text) -> std::size_t {
         if (level.betweens > 0) {
           --level.betweens;
         } else {
+          level.ands = true;
           level.end_operand();
         }
         break;
       case PG_QUERY__TOKEN__OR:
+        level.ors = true;
+        level.end_operand();
+        break;
       case PG_QUERY__TOKEN__WHEN:
       case PG_QUERY__TOKEN__THEN:
       case PG_QUERY__TOKEN__ELSE:
