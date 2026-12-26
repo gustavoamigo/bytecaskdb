@@ -277,14 +277,14 @@ TEST_CASE("plan cache: threads that push each other's statements out all get the
   const auto work = [&](std::int64_t thread) {
     for (std::int64_t n = 0; n < 40; ++n) {
       try {
+        // Compiled by every thread at once the first time: each is given the one kept.
+        const auto& shared = db->prepare(text(500 + n % 5));
         // Texts the threads share, and one of its own.
         if (db->execute(text(n % 7)).rows != rows(n % 7)) ++wrong;
         if (db->execute(text(1000 * (thread + 1) + n)).rows != rows(1000 * (thread + 1) + n)) ++wrong;
         if (db->execute(held, {i(2)}).rows != Grid{{i(20)}}) ++wrong;
-        // Prepared by every thread at once, and run by text too.
-        const auto& shared = db->prepare(text(500 + n % 5));
-        if (db->execute(text(500 + (n + 1) % 5)).rows != rows(500 + (n + 1) % 5)) ++wrong;
         if (db->execute(shared, {}).rows != rows(500 + n % 5)) ++wrong;
+        if (&db->prepare(text(500 + n % 5)) != &shared) ++wrong;
         auto t = db->begin();
         auto c = t.open_cursor(text(n % 5), ResultCheck::none(), {});
         if (c.fetch(2).rows != rows(n % 5)) ++wrong;
