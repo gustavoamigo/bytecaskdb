@@ -90,7 +90,7 @@ stored procedure.
 pgtcl's `pg_exec_prepared` needs a statement made by SQL `PREPARE`, and
 its `pg_prepare` does not call `PQprepare`. The driver uses neither. Each
 call therefore sends its statement's text again. The server's `Parse` then
-costs one lookup in `Database::prepare`'s cache, keyed by the exact text.
+costs one lookup in the plan cache, keyed by the exact text.
 
 ## The server
 
@@ -178,8 +178,41 @@ once with `53200` (`out of memory: the statements and transactions in
 progress would hold more than the memory cap of N bytes`), and in a block
 fails the block; nothing waits for memory. Each statement reserves it in
 steps of 1 MiB, so it can refuse up to 1 MiB per running statement early.
-It counts neither the connections' I/O buffers nor the snapshots
-transactions hold (`session_design.md`, *Bounds*). 0 is refused at startup.
+It counts neither the connections' I/O buffers, nor the snapshots
+transactions hold (`session_design.md`, *Bounds*), nor the plan cache below.
+0 is refused at startup.
+
+**The plan cache.** A text is compiled when it is first run, and its plan is
+kept by the exact text, for every session (`StatementCache`,
+`api/database.cppm`). What the cached statements hold is bounded at 128 MiB,
+about 2,600 point queries. Past it, statements not used lately are dropped,
+and compile again when their text is next run. The oldest goes first, but one
+looked up since the cache last considered it is passed over once ("second
+chance"), so a lookup sets a flag and moves nothing.
+
+- A statement counts as 40 KiB plus 16 bytes for each byte of its text or of
+  the C its plan is compiled from, whichever is longer. It is an estimate:
+  measured, a point query holds 44 KB and an `INSERT` of 2,000 rows 4.4 MB.
+- The bound is a constant, not an option, because memory is not all a plan
+  takes: each takes two of the process's memory mappings, and Linux allows
+  65,530 (`vm.max_map_count`). Before the bound, the server refused every new
+  text with XX000 after about 32,700 different ones, until it restarted
+  (#549). A larger cache could reach that again.
+- A client that writes its values into the text pays a compile per
+  statement, and pushes out the texts other clients run less often than it
+  sends new ones. Parameters avoid both.
+- A dropped statement is freed once no run, cursor or open transaction holds
+  it, and one that a DDL replaced is freed the same way. The plans of
+  procedures that a DDL left behind are freed when a procedure is next
+  compiled.
+- Not counted, and not bounded: the statements `Database::prepare` returned,
+  which an embedded caller may hold until `close()` (the server calls it for
+  none), and one plan per stored procedure.
+- The plans a transaction compiled for itself alone, as it does after its own
+  DDL, count in its own memory bound instead (`transaction_design.md`, *The
+  plan map*): about 3,900 small ones, then 54000. That bounds each
+  transaction, not all of them: nine or more open at once with that many
+  plans each would reach the mapping limit, until they end.
 
 **Threading, sessions and the worker pool** (`docs/session_design.md`). Three
 things, each with one owner:
@@ -563,7 +596,8 @@ column by its lower-case name.
 The extended protocol accepts these words too: `Parse` of `BEGIN` makes a
 statement the session runs at `Execute`.
 
-**Every other statement** goes to `Database::prepare`.
+**Every other statement** is run by its text, through the plan cache (*The
+plan cache*).
 - Inside a transaction it runs with `Transaction::execute`. Outside one,
   a `Query` runs it with `Database::execute`, which commits it alone. An
   `Execute` runs it in the block's implicit transaction (*Extended
@@ -1563,9 +1597,11 @@ No microbenchmarks: the gate's numbers are HammerDB's.
 - A result is built whole by the embedded API before its first `DataRow`
   is sent. Streaming rows waits on the API streaming them, part of the
   transport design (#487, *Next*).
-- `Database::prepare`'s cache keeps every distinct text until close, so a
-  client sending ever-new literal text grows it. The driver sends a fixed
-  set (#549).
+- Plans are shared by every session and kept by their text, a simple
+  `Query`'s too, where PostgreSQL plans each simple `Query` again and keeps
+  a prepared statement's plan in its session. A prepared statement whose
+  plan the cache dropped compiles again at its next `Execute` (*The plan
+  cache*).
 - PostgreSQL has no server-wide memory cap: past `--max-memory-bytes` a
   statement is `53200` where PostgreSQL would run it, or be ended by the
   operating system.
