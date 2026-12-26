@@ -2813,8 +2813,8 @@ TEST_CASE("embedded API: a $n only ORDER BY names is one of the statement's para
   CHECK(state("INSERT INTO t VALUES (1, 'a') ON CONFLICT (k) WHERE nosuch = 1 DO NOTHING") == "42703");
   // One the layer cannot bind yet does not stand beside a constraint of
   // every row, unless a $n of it is then left without a type.
-  CHECK(state("INSERT INTO p VALUES (1, 'a') ON CONFLICT (k) WHERE k > 1.5 DO NOTHING") == "ran");
-  CHECK(state("INSERT INTO p VALUES (1, 'a') ON CONFLICT (k) WHERE random() > 0.5 DO NOTHING") == "ran");
+  CHECK(state("INSERT INTO t VALUES (1, 'a') ON CONFLICT (k) WHERE k > 1.5 DO NOTHING") == "ran");
+  CHECK(state("INSERT INTO t VALUES (1, 'a') ON CONFLICT (k) WHERE random() > 0.5 DO NOTHING") == "ran");
   CHECK(state("INSERT INTO p VALUES (1, 'a') ON CONFLICT (k) WHERE k = 'x' DO NOTHING") == "22P02");
   CHECK(state("INSERT INTO p VALUES (1, 'a') ON CONFLICT (k) WHERE s = 1 DO NOTHING") == "42883");
   CHECK(state("INSERT INTO p VALUES (1, 'a') ON CONFLICT (k) WHERE count(*) = 1 DO NOTHING") == "42803");
