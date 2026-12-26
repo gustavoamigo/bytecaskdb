@@ -697,24 +697,27 @@ TEST_CASE("embedded API: a slow rank and a slow headline end at their cancel fla
   for (int n = 0; n < 64 * 255; ++n) words += std::string(40, 'a') + std::to_string(n % 64) + " ";
   for (std::size_t n = 1; n <= 40; ++n) query += (n == 1 ? "" : " & ") + std::string(n, 'a') + ":*";
   std::string pairs;
-  for (int n = 0; n < 40'000; ++n) pairs += "a b ";
+  for (int n = 0; n < 160'000; ++n) pairs += "a b ";
   struct Slow {
     const char* sql;
+    const char* before_loops;  // the same text through what comes before them: the parser, the words' positions
     std::vector<Value> params;
   };
-  const Slow kSlow[] = {{"SELECT ts_rank(to_tsvector('simple', $1), to_tsquery('simple', $2))", {bytes(words), bytes(query)}},
+  const Slow kSlow[] = {{"SELECT ts_rank(to_tsvector('simple', $1), to_tsquery('simple', $2))",
+                         "SELECT to_tsvector('simple', $1) IS NULL, to_tsquery('simple', $2) IS NULL", {bytes(words), bytes(query)}},
                         {"SELECT ts_headline('simple', $1, 'a <-> b'::tsquery, 'MaxFragments=2000000000, MaxWords=2, MinWords=1, ShortWord=0')",
-                         {bytes(pairs)}}};
+                         "SELECT ts_headline('simple', $1, 'c'::tsquery)", {bytes(pairs)}}};
   for (const auto& slow : kSlow) {
     INFO(slow.sql);
-    const auto& s = db->prepare(slow.sql);
-    // Past what comes before the loops: the parser, the words' positions.
     auto now = std::chrono::steady_clock::now;
     const auto started = now();
-    CHECK(state_of([&] { (void)db->execute(s, slow.params, {.deadline = started + std::chrono::milliseconds{700}}); }) == "57014");
+    (void)db->execute(slow.before_loops, slow.params);
+    const auto in_loops = 2 * (now() - started) + std::chrono::milliseconds{50};
+    const auto& s = db->prepare(slow.sql);
+    CHECK(state_of([&] { (void)db->execute(s, slow.params, {.deadline = now() + in_loops}); }) == "57014");
     CancelFlag flag;
     std::jthread other{[&] {
-      std::this_thread::sleep_for(std::chrono::milliseconds{700});
+      std::this_thread::sleep_for(in_loops);
       flag.cancel();
     }};
     CHECK(state_of([&] { (void)db->execute(s, slow.params, {.cancel = &flag}); }) == "57014");
