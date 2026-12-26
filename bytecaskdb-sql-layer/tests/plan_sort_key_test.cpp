@@ -91,6 +91,8 @@ void encode_keys(bc_ctx* cx) {
         case PhysType::Num: FAIL("no sort key part is a NUMERIC"); break;
         case PhysType::Jsonb: FAIL("no sort key part is a jsonb"); break;
         case PhysType::TextArray: FAIL("no sort key part is an array"); break;
+        case PhysType::TsVector:
+        case PhysType::TsQuery: FAIL("no sort key part is a search value"); break;
       }
     }
     bc_emit_begin(cx);
@@ -173,6 +175,8 @@ auto pg_cmp(const bc_value& a, const bc_value& b, const SortPart& part) -> std::
     case PhysType::Num: FAIL("no sort key part is a NUMERIC"); break;
     case PhysType::Jsonb: FAIL("no sort key part is a jsonb"); break;
     case PhysType::TextArray: FAIL("no sort key part is an array"); break;
+    case PhysType::TsVector:
+    case PhysType::TsQuery: FAIL("no sort key part is a search value"); break;
   }
   if (part.dir == BC_SORT_ASC || std::is_eq(c)) return c;
   return std::is_lt(c) ? std::weak_ordering::greater : std::weak_ordering::less;
@@ -330,8 +334,10 @@ TEST_CASE("sort key: random keys of one to three parts sort as PostgreSQL's rule
         return b;
       }
       case PhysType::Num:
-      case PhysType::Jsonb: break;  // no sort key part is one
-      case PhysType::TextArray: break;  // no sort key part is one
+      case PhysType::Jsonb:
+      case PhysType::TextArray:
+      case PhysType::TsVector:
+      case PhysType::TsQuery: break;  // no sort key part is one
     }
     return kNull;
   };

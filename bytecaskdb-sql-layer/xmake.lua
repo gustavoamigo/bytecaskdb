@@ -16,6 +16,10 @@ package("libpg_query")
     set_homepage("https://github.com/pganalyze/libpg_query")
     set_urls("https://github.com/pganalyze/libpg_query.git")
     add_versions("6.2.5", "17-6.2.5")
+    -- The PostgreSQL headers its own files are built with, for pg_tsearch
+    -- (below), which runs on its runtime. A config, so that an install made
+    -- before they were added is not reused.
+    add_configs("server_headers", {description = "Install PostgreSQL's server headers.", default = true, type = "boolean", readonly = true})
     on_install("linux", "macosx", function (package)
         -- pg_query_parse_plpgsql leaks its parse's stderr buffer (one byte)
         -- when a body does not parse or the input holds no function: freed
@@ -38,12 +42,71 @@ package("libpg_query")
         os.cp("postgres_deparse.h", package:installdir("include") .. "/")
         os.cp("protobuf/pg_query.pb-c.h", package:installdir("include", "protobuf") .. "/")
         os.cp("vendor/protobuf-c/protobuf-c.h", package:installdir("include", "protobuf-c") .. "/")
+        os.cp("src/postgres/include/*", package:installdir("server") .. "/")
     end)
     on_test(function (package)
         assert(package:has_cfuncs("pg_query_parse_protobuf", {includes = "pg_query.h"}))
     end)
 package_end()
 add_requires("libpg_query 6.2.5")
+
+-- PostgreSQL's text search sources (docs/text_search_design.md, *The
+-- analyzer*): the files pg_tsearch compiles, unmodified, and the headers
+-- they need. The version is the proof machine's, to the minor
+-- (.github/workflows/sql-layer.yml): raise the two together, with the
+-- analyzer version. Under the PostgreSQL licence, but for the stemmer,
+-- BSD-3-Clause.
+package("postgresql_tsearch")
+    set_homepage("https://www.postgresql.org")
+    set_urls("https://ftp.postgresql.org/pub/source/v$(version)/postgresql-$(version).tar.bz2")
+    add_versions("17.12", "9cf136a703d8ee2f83465c43be4e9e8e7930c82b0bfba13be7e2537be769ac55")
+    set_policy("package.install_always", false)
+    on_install(function (package)
+        local sources = {
+            "backend/tsearch/wparser_def.c", "backend/tsearch/ts_parse.c", "backend/tsearch/to_tsany.c",
+            "backend/tsearch/ts_locale.c", "backend/utils/adt/tsvector.c", "backend/utils/adt/tsvector_parser.c",
+            "backend/utils/adt/tsvector_op.c", "backend/utils/adt/tsquery.c", "backend/utils/adt/tsquery_util.c",
+            "backend/utils/adt/tsquery_cleanup.c", "backend/utils/hash/pg_crc.c", "port/qsort_arg.c",
+            "common/unicode_category.c", "common/unicode_case.c", "backend/snowball/libstemmer/api.c",
+            "backend/snowball/libstemmer/utilities.c", "backend/snowball/libstemmer/stem_UTF_8_*.c",
+        }
+        for _, source in ipairs(sources) do
+            os.cp(path.join("src", source), package:installdir("src") .. "/")
+        end
+        -- Headers in two directories, since libpg_query's stand between
+        -- them: `first` holds what its copies, of another minor, must not
+        -- hide; `rest` is read for what it does not have.
+        local first = package:installdir("first")
+        os.cp("src/include/tsearch", first .. "/")
+        os.cp("src/include/snowball", first .. "/")
+        os.cp("src/include/mb/pg_wchar.h", path.join(first, "mb") .. "/")
+        os.cp("src/include/common/unicode_*.h", path.join(first, "common") .. "/")
+        os.cp("src/include/*", package:installdir("rest") .. "/")
+        -- The stop words as C strings, in byte order, which pg_tsearch.c
+        -- searches: a list for each language that has a stemmer, empty for
+        -- those without a file.
+        local lists = {}
+        for _, stemmer in ipairs(os.files("src/backend/snowball/libstemmer/stem_UTF_8_*.c")) do
+            local language = path.basename(stemmer):match("^stem_UTF_8_(%l+)$")
+            local file = "src/backend/snowball/stopwords/" .. language .. ".stop"
+            local words = {}
+            for word in (os.isfile(file) and io.readfile(file) or ""):gmatch("%S+") do
+                assert(not word:find('["\\]'), file .. ": a word that is no C string: " .. word)
+                table.insert(words, word)
+            end
+            table.sort(words, function (a, b)
+                for i = 1, math.min(#a, #b) do
+                    if a:byte(i) ~= b:byte(i) then return a:byte(i) < b:byte(i) end
+                end
+                return #a < #b
+            end)
+            for i, word in ipairs(words) do words[i] = '"' .. word .. '", ' end
+            table.insert(lists, "static const char* const stop_words_" .. language .. "[] = {" .. table.concat(words) .. "NULL};\n")
+        end
+        io.writefile(path.join(first, "stop_words.inc"), table.concat(lists))
+    end)
+package_end()
+add_requires("postgresql_tsearch 17.12")
 
 -- TinyCC: compiles plans in process (the run-time tier, #493). LGPL-2.1;
 -- linked statically here, which is acceptable for a prototype that does not
@@ -83,6 +146,35 @@ add_requires("tinycc 2026.09.26", {configs = {selinux = selinux_enabled()}})
 -- MIT-licensed C; linked only into the server binary.
 add_requires("libuv")
 
+-- PostgreSQL's text search as a C library (tsearch/pg_tsearch.h): its files
+-- from the package above, and the layer's own, over libpg_query's runtime.
+-- PostgreSQL's code relies on signed overflow wrapping and on aliasing. A
+-- sanitizer instruments it as it does the layer, so that the fuzzer sees its
+-- branches; but for MSan, to which every store of libpg_query's, a prebuilt
+-- package, is an uninitialized read.
+target("pg_tsearch")
+    set_kind("static")
+    set_default(false)
+    set_languages("gnu17")
+    add_files("tsearch/*.c", {force = {cflags = {"-Wno-everything", "-Wall", "-Wextra"}}})
+    add_packages("libpg_query", "postgresql_tsearch", {links = {}})
+    add_cflags("-fwrapv", "-fno-strict-aliasing", "-fPIC", {force = true})
+    on_config(function (t)
+        local sanitizer = get_config("sanitizer") or ""
+        if sanitizer ~= "" and not sanitizer:find("memory", 1, true) then
+            t:add("cflags", "-fsanitize=" .. sanitizer, "-fno-sanitize-recover=undefined", {force = true})
+        end
+        local sources = t:pkg("postgresql_tsearch")
+        local runtime = t:pkg("libpg_query")
+        if not sources or not runtime then return end  -- not installed yet
+        local pg = sources:installdir()
+        t:add("files", path.join(pg, "src", "*.c"), {force = {cflags = {"-w", "-include", "pg_tsearch_port.h"}}})
+        t:add("includedirs", path.join(os.scriptdir(), "tsearch"))
+        t:add("sysincludedirs", path.join(pg, "first"), path.join(pg, "first", "snowball"),
+              path.join(pg, "first", "snowball", "libstemmer"), path.join(runtime:installdir(), "server"),
+              path.join(pg, "rest"))
+    end)
+
 -- C++23 modules, as the engine (the root sets the modules policy for every
 -- target): one interface unit per module (bytecask.sql.<name>), holding its
 -- declarations and definitions, public so sql_layer_tests imports them. The
@@ -99,6 +191,8 @@ local function sql_layer_library(name, testing)
         set_kind("static")
         set_default(false)
         add_deps("bytecask")
+        add_deps("pg_tsearch", {public = true})
+        add_linkorders(name, "pg_tsearch", "pg_query", {public = true})  -- each calls the next
         add_rules("bytecask.native_flags")
         add_includedirs("..", {public = true})
         add_files("codec/*.cppm", "catalog/*.cppm", "algebra/*.cppm", "sql/*.cppm", "plan/*.cppm", "api/*.cppm",
@@ -173,17 +267,18 @@ target("sql_layer_bench")
     add_files("bench/*.cpp")
 
 -- libFuzzer targets of jsonb's decoder and parser (docs/jsonb_design.md,
--- *Tests of jsonb by stage*): their properties also run, over generated
--- mutations, in sql_layer_tests. Not built by default and not run in CI.
+-- *Tests of jsonb by stage*) and of text search (docs/text_search_design.md,
+-- *Tests*): their properties also run, over generated mutations, in
+-- sql_layer_tests. Not built by default and not run in CI.
 -- Build: CLANG_TARGET_TRIPLE=$(clang --print-target-triple) xmake f --sanitizer=fuzzer,address -m debug --sql_layer=y -y
---        xmake build fuzz_sql_jsonb_decode   (or fuzz_sql_jsonb_parse)
-for _, name in ipairs({"decode", "parse"}) do
-    target("fuzz_sql_jsonb_" .. name)
+--        xmake build fuzz_sql_jsonb_decode   (or fuzz_sql_jsonb_parse, fuzz_sql_tsearch)
+for _, name in ipairs({"jsonb_decode", "jsonb_parse", "tsearch"}) do
+    target("fuzz_sql_" .. name)
         set_kind("binary")
         set_default(false)
         add_deps("sql_layer")
         add_rules("bytecask.native_flags")
-        add_files("tests/fuzz/fuzz_jsonb_" .. name .. ".cpp")
+        add_files("tests/fuzz/fuzz_" .. name .. ".cpp")
     target_end()
 end
 

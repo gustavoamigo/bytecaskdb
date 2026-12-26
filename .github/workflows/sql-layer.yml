@@ -79,9 +79,12 @@ jobs:
     container:
       image: fedora:43
     # The proof tests' oracle (tests/proof/, #515), reached as host "postgres".
+    # Its minor version is that of the text search code the layer compiles in
+    # (postgresql_tsearch in bytecaskdb-sql-layer/xmake.lua): raise them
+    # together.
     services:
       postgres:
-        image: postgres:17
+        image: postgres:17.12
         env:
           POSTGRES_PASSWORD: postgres
         options: >-

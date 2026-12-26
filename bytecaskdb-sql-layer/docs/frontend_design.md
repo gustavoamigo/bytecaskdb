@@ -432,10 +432,10 @@ kind the transformer doesn't take is refused with its position.
 - **`||` and the string functions** fold constants. Of a column, a
   parameter or a procedure's variable, `||`, `SUBSTRING` (and `substr`,
   its call form), `UPPER`, `LOWER`, `TRIM`, `POSITION`, `CHAR_LENGTH`,
-  `CHARACTER_LENGTH` and `OCTET_LENGTH` are select-list values built per
-  row (`Expr::Kind::Concat`, `Substr`, `TextFn`; `bc_concat`,
+  `CHARACTER_LENGTH`, `OCTET_LENGTH` and `TRANSLATE` are select-list values
+  built per row (`Expr::Kind::Concat`, `Substr`, `TextFn`; `bc_concat`,
   `bc_number_text`, `bc_substr`, `bc_text_case`, `bc_trim`,
-  `bc_char_length`, `bc_octet_length`, `bc_position`): `||` of text with
+  `bc_char_length`, `bc_octet_length`, `bc_position`, `bc_translate`): `||` of text with
   text, or with an integer or a `DECIMAL` through its text as PostgreSQL
   prints it (`12.50`); the others as below, the constant folds and the
   plan API sharing one implementation (`sql/text.cppm`). A `$n` beside `||`
@@ -468,6 +468,9 @@ kind the transformer doesn't take is refused with its position.
     a start below 1 is 22011, and a resume position past `integer` is
     22003.
   - `POSITION` of an empty substring is 1, of one not found 0.
+  - `TRANSLATE(s, from, to)` makes each character of `s` that is in `from`
+    the one at its place in `to`, or drops it where `to` is shorter; the
+    first of a repeated character in `from` counts.
   - `random(lo, hi)` is PostgreSQL 17's: an integer drawn uniformly from
     `lo` to `hi`, both included, anew at each evaluation (never folded);
     `lo > hi` is 22023. `random()` of no arguments, a `double precision`,
@@ -1331,6 +1334,37 @@ input value, its first row's (`INTERSECT`: the right arm's). PostgreSQL's
 errors stay: a comparison with another type 42883, a set operation with
 another type 42804, `MIN` and `MAX` 42883. Not built with them: `GREATEST`
 and `LEAST` (42601, as for every type).
+
+**Text search** (`text_search_design.md`, stage 2). `to_tsvector([config,]
+text)`, `to_tsquery`, `plainto_tsquery`, `phraseto_tsquery` and
+`websearch_to_tsquery` (also `pg_catalog.`-qualified), `@@`, and casts of a
+string to and from `tsvector` and `tsquery`, of columns, `$n` and constants,
+wherever an expression goes; `@@` is a boolean, taken in a `WHERE` or `ON`
+under `NOT`, `AND` and `OR` too. Constants are folded as the statement is
+compiled, their notices given at each run. An operand of `AND` or `OR` the
+others decide, and a branch of `CASE` or `COALESCE` not taken, raises neither
+its error nor its notice in a select list's constant `AND` or `OR`, and in a
+constant `CASE` or `COALESCE` of `@@` or of the two types. Elsewhere (in a
+`WHERE`, beside a column, in a `CASE` of texts) it raises one, as any constant
+there does (`true OR 1/0 = id`).
+
+- **`@@` resolves as PostgreSQL's operators do.** `tsvector @@ tsquery`
+  either way round; a `text` on the left is a document, read as
+  `to_tsvector(text)`, and a `text` against a `text` a search, read as
+  `plainto_tsquery(text)`. A text beside a NULL is not read: no error, notice
+  or work comes of it. An unknown literal or `$n` beside a `tsvector` is a
+  `tsquery`; before a `tsquery` it is a `text`, after one a `tsvector`; beside
+  another it is a `text`. Any other pair is 42883.
+- **The configuration** is an unknown literal, or one cast to `regconfig`,
+  read as PostgreSQL reads a name: folded to lower case unless quoted,
+  qualified by `pg_catalog` or not. One it does not install is 42704, a name
+  of no form 42602; a configuration that is not a constant is 0A000.
+- Refused (0A000): a column of either type, `ORDER BY`, `GROUP BY`,
+  `DISTINCT` and comparisons of them, `@@` with `ANY` or `ALL`, tsquery's
+  `&&`, `||`, `!!`, `<->`, `@>` and `<@`, `unnest` of a `tsvector`, the
+  functions of later stages, `USING gin` and `USING gist`, an index of a
+  `to_tsvector`, a text search in a partial index's predicate (one of
+  constants included), and `CREATE TEXT SEARCH`.
 
 **NAME.** `NAME` declares a column of PostgreSQL's identifier type
 (`types_design.md`, *NAME*): text of at most 63 bytes, a longer value cut

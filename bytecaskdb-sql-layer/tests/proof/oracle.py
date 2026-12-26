@@ -368,7 +368,7 @@ def run_layer(db, sql: str, params=()) -> Outcome:
         # layout, a limit, memory, a conflict) is the layer failing: the test
         # fails on it.
         if e.constraint is None and (e.sqlstate in (SQLSTATE["cardinality"], "22025") or e.code == BC_E_DATA):
-            return Outcome(error=e.sqlstate, detail=str(e), sqlstate=e.sqlstate)
+            return Outcome(error=error_kind(e.sqlstate, sql), detail=str(e), sqlstate=e.sqlstate)
         if e.constraint is None:
             raise
         return Outcome(error=layer_sqlstate(e), detail=str(e), sqlstate=e.sqlstate)

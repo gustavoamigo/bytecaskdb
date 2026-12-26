@@ -78,10 +78,10 @@ struct KeyOrder {
 // expressions) only.
 struct Expr {
   enum class Kind { Column, Param, Const, Add, Sub, Mul, Div, Compare, Aggregate, And, Or, Not, IsNull, Like, Truth, InSet, Case, Coalesce,
-                    Concat, Substr, Random, Mod, Neg, Abs, TextFn, Extract, Cast, Jsonb, Array, ArrayAny, ArrayFn, GroupKey };
+                    Concat, Substr, Random, Mod, Neg, Abs, TextFn, Extract, Cast, Jsonb, Array, ArrayAny, ArrayFn, Search, GroupKey };
   enum class Fn { Count, Sum, Min, Max, Avg, ArrayAgg };
   // TextFn's function: PostgreSQL's of the same name, over UTF-8 text.
-  enum class Text { Upper, Lower, CharLength, OctetLength, Btrim, Ltrim, Rtrim, Position };
+  enum class Text { Upper, Lower, CharLength, OctetLength, Btrim, Ltrim, Rtrim, Position, Translate };
   // Jsonb's function (docs/jsonb_design.md, stage 3): -> and ->> by key
   // (Field) and by index (Element), #> and #>> (Path), jsonb_typeof,
   // jsonb_array_length; PathIn and PathArray make the path #> takes, from a
@@ -100,6 +100,9 @@ struct Expr {
   // Array of it), a[i], array_length, cardinality, array_position,
   // array_remove, array_replace, array_to_string and string_to_array.
   enum class Array { Contains, Overlaps, Concat, Element, Length, Cardinality, Position, Remove, Replace, Join, Split };
+  // Search's function (docs/text_search_design.md): PostgreSQL's of the
+  // same name, of a text and a configuration, or @@ (Match).
+  enum class Search { ToTsvector, ToTsquery, PlaintoTsquery, PhrasetoTsquery, WebsearchToTsquery, Match };
   Kind kind{Kind::Param};
   SqlType type{};
   ColumnRef col{};              // Column
@@ -107,12 +110,14 @@ struct Expr {
   std::int64_t constant{0};     // Const: in its type's representation, a DECIMAL's scaled; a BOOLEAN's 0 or 1;
                                 // Like: the escape's code point, -1 for none; InSet: its subquery;
                                 // Extract: the field, a DateField (bc_plan.h's bc_date_field);
+                                // Search: the configuration, a tsearch::Config, of its texts;
                                 // GroupKey: the index of its key in Aggregate::group_by
   Op op{Op::Eq};                // Compare
   Fn fn{Fn::Count};             // Aggregate
   Text text{Text::Upper};       // TextFn
   Jsonb jsonb{Jsonb::Field};    // Jsonb
   Array array{Array::Contains};  // ArrayFn
+  Search search{Search::Match}; // Search
   bool distinct{false};         // Aggregate: COUNT(DISTINCT arg)
   std::vector<KeyOrder> order;  // Aggregate, ArrayAgg: the ORDER BY keys after its value in `args`, one each;
                                 // with `distinct`, the value itself, once at least
@@ -126,7 +131,7 @@ struct Expr {
                                 // text); Substr: the text, the start, and the count if given (INTEGERs);
                                 // Random: its two bounds, both included; Mod: two, of the result's type and scale;
                                 // Neg, Abs: one, of the result's type; TextFn: the text, then the trim's
-                                // characters if given, or POSITION's needle; Extract: one, a DATE, TIME,
+                                // characters if given, POSITION's needle, or TRANSLATE's from and to; Extract: one, a DATE, TIME,
                                 // TIMESTAMP or TIMESTAMPTZ; Cast: one, its operand, cast to the
                                 // expression's type by a pair cast_kind (sql/text.cppm) has and the layer
                                 // takes; a relabel only over another Cast, whose type it keeps;
@@ -143,7 +148,9 @@ struct Expr {
                                 // text values; ArrayAny (x op ANY (array)): x, a text value, and the
                                 // text[], `constant` the operator, an ast::ValueCompare, BOOLEAN; ArrayFn:
                                 // the function's arguments in PostgreSQL's order, Join's and Split's
-                                // null_string always given, a NULL one for none;
+                                // null_string always given, a NULL one for none; Search: a text, or
+                                // Match's tsvector and tsquery, or the text of a document and of a plain
+                                // search in place of either, analyzed where neither operand is NULL;
                                 // GroupKey: none
 
   [[nodiscard]] auto phys() const -> PhysType { return phys_type(type); }

@@ -12,6 +12,7 @@ module;
 #include <algorithm>
 #include <cstddef>
 #include <cstdint>
+#include <iterator>
 #include <map>
 #include <optional>
 #include <stdexcept>
@@ -24,6 +25,7 @@ export module bytecask.sql.procedure;
 
 export import bytecask.sql.codegen;
 import bytecask.sql.plpgsql;
+import bytecask.sql.tsearch;
 
 export namespace bytecask::sql {
 
@@ -54,6 +56,9 @@ struct GeneratedProcedure {
   std::vector<SqlType> slot_types;
   std::vector<std::string> var_names;
   std::vector<Datum> constants;
+  // What folding those constants reported: a CALL's own, whether or not it
+  // runs the statement an expression is of.
+  std::vector<tsearch::Notice> notices;
   std::uint32_t found{0};
 };
 
@@ -132,6 +137,7 @@ private:
       out_.constants.push_back(std::move(k.values[i]));
       out_.slot_types.push_back(k.types[i]);
     }
+    std::ranges::move(k.notices, std::back_inserter(out_.notices));
     return e;
   }
 

@@ -31,6 +31,7 @@ export module bytecask.sql.physical;
 
 export import bytecask.sql.logical;
 import bytecask.sql.text;
+import bytecask.sql.tsearch;
 
 export namespace bytecask::sql::physical {
 
@@ -269,6 +270,7 @@ struct Filter {
     case Expr::Kind::Array:
     case Expr::Kind::ArrayAny:
     case Expr::Kind::ArrayFn:
+    case Expr::Kind::Search:
     case Expr::Kind::GroupKey:
     case Expr::Kind::Mod:
     case Expr::Kind::Neg:
@@ -314,6 +316,7 @@ struct Filter {
     case Expr::Kind::Array:
     case Expr::Kind::ArrayAny:
     case Expr::Kind::ArrayFn:
+    case Expr::Kind::Search:
     case Expr::Kind::GroupKey:
     case Expr::Kind::Mod:
     case Expr::Kind::Neg:
@@ -643,6 +646,7 @@ template <typename T>
     case Expr::Kind::Array:
     case Expr::Kind::ArrayAny:
     case Expr::Kind::ArrayFn:
+    case Expr::Kind::Search:
     case Expr::Kind::Mod:
     case Expr::Kind::Neg:
     case Expr::Kind::Abs:
@@ -1113,8 +1117,13 @@ private:
         }
         break;
       }
+      case Expr::Kind::Search: search_value(e); break;
       case Expr::Kind::TextFn:
-        operands(1, 2);
+        if (e.text == Expr::Text::Translate) {
+          operands(3, 3);
+        } else {
+          operands(1, 2);
+        }
         for (const auto& a : e.args) {
           if (a.phys() != PhysType::Bytes) broken("a string function of other than text");
         }
@@ -1159,6 +1168,30 @@ private:
       }
     }
     for (const auto& a : e.args) value(a);
+  }
+
+  // A text search function or @@: its operands as codegen prints them, and
+  // a configuration this build has.
+  void search_value(const Expr& e) const {
+    using S = Expr::Search;
+    auto n = e.args.size();
+    auto is = [&](std::size_t i, PhysType t) { return n > i && e.args[i].phys() == t; };
+    const auto configured =
+        std::in_range<std::uint8_t>(e.constant) && !tsearch::config_name(static_cast<tsearch::Config>(e.constant)).empty();
+    auto of_text = [&](PhysType result) { return n == 1 && is(0, PhysType::Bytes) && e.phys() == result && configured; };
+    auto ok = false;
+    switch (e.search) {
+      case S::ToTsvector: ok = of_text(PhysType::TsVector); break;
+      case S::ToTsquery:
+      case S::PlaintoTsquery:
+      case S::PhrasetoTsquery:
+      case S::WebsearchToTsquery: ok = of_text(PhysType::TsQuery); break;
+      case S::Match:
+        ok = n == 2 && (is(0, PhysType::TsVector) || is(0, PhysType::Bytes)) && (is(1, PhysType::TsQuery) || is(1, PhysType::Bytes)) &&
+             e.phys() == PhysType::Bool && configured;
+        break;
+    }
+    if (!ok) broken("a text search function of other operands than its own, or of no known configuration");
   }
 
   // A jsonb accessor or function: its operands as codegen prints them.
@@ -1376,6 +1409,7 @@ private:
       case Expr::Kind::Array:
       case Expr::Kind::ArrayAny:
       case Expr::Kind::ArrayFn:
+      case Expr::Kind::Search:
       case Expr::Kind::GroupKey:
       case Expr::Kind::Mod:
       case Expr::Kind::Neg:

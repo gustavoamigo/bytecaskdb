@@ -104,6 +104,11 @@ inline constexpr SqlState kStatementTooComplex{"54001"};
 inline constexpr SqlState kArraySubscriptError{"2202E"};
 // A call of more than 100 arguments (FUNC_MAX_ARGS).
 inline constexpr SqlState kTooManyArguments{"54023"};
+// Text search's (sql/tsearch.cppm): a malformed binary value, and a
+// statement cancelled or timed out before it runs.
+inline constexpr SqlState kInvalidBinaryRepresentation{"22P03"};
+inline constexpr SqlState kProtocolViolation{"08P01"};
+inline constexpr SqlState kQueryCanceled{"57014"};
 
 // The five characters `packed` holds (SqlState::packed), or nullopt for 0,
 // for bits past the 30 it uses, and for a character outside 0-9 and A-Z,
@@ -129,7 +134,7 @@ inline constexpr SqlState kTooManyArguments{"54023"};
                  kInvalidRowCountInLimit, kInvalidRowCountInOffset, kReservedName, kInvalidGrantOperation,
                  kInvalidSavepointSpecification, kReadOnlySqlTransaction, kActiveSqlTransaction, kObjectInUse, kInvalidSchemaName,
                  kDuplicateSchema, kInvalidName, kInsufficientPrivilege, kInvalidSchemaDefinition, kWithCheckOptionViolation, kInternalError,
-                 kUntranslatableCharacter, kProgramLimitExceeded, kStatementTooComplex, kArraySubscriptError, kTooManyArguments}) {
+                 kUntranslatableCharacter, kProgramLimitExceeded, kStatementTooComplex, kArraySubscriptError, kTooManyArguments, kInvalidBinaryRepresentation, kProtocolViolation, kQueryCanceled}) {
     if (s.view() == code) return s;
   }
   return std::nullopt;

@@ -90,7 +90,9 @@ auto exact_scale(const SqlType& t) -> std::optional<std::uint8_t> {
     case SqlKind::Numeric:
     case SqlKind::Jsonb:
     case SqlKind::Enum:
-    case SqlKind::TextArray: return std::nullopt;
+    case SqlKind::TextArray:
+    case SqlKind::TsVector:
+    case SqlKind::TsQuery: return std::nullopt;
   }
   return std::nullopt;
 }
@@ -194,6 +196,7 @@ auto fold(Expr& e) -> bool {
     case Kind::Array:
     case Kind::ArrayAny:
     case Kind::ArrayFn:
+    case Kind::Search:
     case Kind::GroupKey:
     case Kind::Mod:
     case Kind::Neg:

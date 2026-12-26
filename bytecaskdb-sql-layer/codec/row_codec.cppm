@@ -117,8 +117,13 @@ enum class SqlKind : std::uint8_t {
   // which is also its part of a key (docs/arrays_design.md).
   // Appended; a catalog that holds it is closed to an earlier build.
   TextArray,
+  // PostgreSQL's text search types (docs/text_search_design.md): the type
+  // of an expression, a parameter or a result, never of a stored column.
+  // Its value is the text its output function writes.
+  TsVector,
+  TsQuery,
 };
-static_assert(static_cast<int>(SqlKind::TextArray) == 21);
+static_assert(static_cast<int>(SqlKind::TsQuery) == 23);
 
 // NAMEDATALEN - 1: the most bytes a NAME holds.
 inline constexpr std::size_t kNameBytes = 63;
@@ -439,7 +444,9 @@ auto widen(PhysType type, std::uint64_t raw, std::uint32_t width) -> std::uint64
     case PhysType::Bytes:
     case PhysType::Num:
     case PhysType::Jsonb:
-    case PhysType::TextArray: return 0;
+    case PhysType::TextArray:
+    case PhysType::TsVector:
+    case PhysType::TsQuery: return 0;
   }
   return 0;
 }
@@ -523,6 +530,8 @@ auto phys_type(SqlType t) -> PhysType {
     case SqlKind::Char:
     case SqlKind::Name: return PhysType::Bytes;
     case SqlKind::TextArray: return PhysType::TextArray;
+    case SqlKind::TsVector: return PhysType::TsVector;
+    case SqlKind::TsQuery: return PhysType::TsQuery;
     case SqlKind::Numeric: return PhysType::Num;
     case SqlKind::Jsonb: return PhysType::Jsonb;
   }
@@ -551,7 +560,9 @@ auto fixed_width(SqlType t) -> std::uint32_t {
     case SqlKind::Name:
     case SqlKind::Numeric:
     case SqlKind::Jsonb:
-    case SqlKind::TextArray: return 0;
+    case SqlKind::TextArray:
+    case SqlKind::TsVector:
+    case SqlKind::TsQuery: return 0;
   }
   return 0;
 }
@@ -574,6 +585,8 @@ auto plain_sql_type(PhysType t) -> SqlType {
     case PhysType::Num: return {SqlKind::Numeric};
     case PhysType::Jsonb: return {SqlKind::Jsonb};
     case PhysType::TextArray: return {SqlKind::TextArray};
+    case PhysType::TsVector: return {SqlKind::TsVector};
+    case PhysType::TsQuery: return {SqlKind::TsQuery};
   }
   return {SqlKind::Bytea};
 }
@@ -770,7 +783,9 @@ auto phys_type_known(PhysType t) -> bool {
     case PhysType::Bytes:
     case PhysType::Num:
     case PhysType::Jsonb:
-    case PhysType::TextArray: return true;
+    case PhysType::TextArray:
+    case PhysType::TsVector:
+    case PhysType::TsQuery: return true;
   }
   return false;  // a code no build knows: a damaged record
 }

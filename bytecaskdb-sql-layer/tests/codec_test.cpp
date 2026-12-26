@@ -408,6 +408,8 @@ TEST_CASE("key codec: malformed keys are reported, not over-read", "[sql][codec]
       case PhysType::Num: FAIL("no key part is a NUMERIC"); break;
       case PhysType::Jsonb: FAIL("no key part is a jsonb"); break;
       case PhysType::TextArray: CHECK(key_put_text_array(k, "{a,NULL,\"\"}", part)); break;
+      case PhysType::TsVector:
+      case PhysType::TsQuery: FAIL("no key part is a search value"); break;
     }
     for (std::size_t n = 0; n < k.size(); ++n) {
       KeyReader r{BytesView{k}.first(n)};
@@ -951,8 +953,10 @@ TEST_CASE("row format: fixed columns take their declared widths and hold their t
         }
         case PhysType::Bytes:
         case PhysType::Num:
-        case PhysType::Jsonb: break;
-        case PhysType::TextArray: break;
+        case PhysType::Jsonb:
+        case PhysType::TextArray:
+        case PhysType::TsVector:
+        case PhysType::TsQuery: break;
       }
     }
     Bytes row;

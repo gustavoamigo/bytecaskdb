@@ -13,6 +13,7 @@ module;
 #include <bit>
 #include <cmath>
 #include <cstdint>
+#include <expected>
 #include <format>
 #include <limits>
 #include <optional>
@@ -24,6 +25,7 @@ module;
 export module bytecask.sql.pg_text;
 
 import bytecask.sql.api;
+import bytecask.sql.tsearch;
 export import bytecask.sql.text;
 
 export namespace bytecask::sql::pg {
@@ -41,10 +43,11 @@ struct TypeInfo {
 using bytecask::sql::TextError;
 
 // A parameter's text as its type's value (sql::from_text): a DECIMAL finer
-// than its scale is rounded only for a parameter every use assigns.
-[[nodiscard]] inline auto from_text(std::string_view text, const ParamInfo& p) -> Value {
-  return sql::from_text(text, p.type, p.assigned_only);
-}
+// than its scale is rounded only for a parameter every use assigns. The type
+// `client_oid` names does not change what the statement reads, so a tsvector
+// or a tsquery it reads as another type is 0A000: beside a tsquery, @@ makes
+// a document of a text, and finds other words in it.
+[[nodiscard]] auto from_text(std::string_view text, const ParamInfo& p, std::int32_t client_oid = 0) -> Value;
 
 // json's type OID: a client naming it sends jsonb's text without the
 // version byte.
@@ -103,7 +106,7 @@ auto wire_of_oid(std::int32_t oid) -> std::optional<Wire> {
 
 // A parameter type's family: a binary value of one family is read only as
 // a type of the same family, or as PostgreSQL converts it (check_readable).
-enum class Family { String, Bytea, Json, Bool, Integer, Float, Numeric, Date, Time, TimeTz, Timestamp, TextArray, Other };
+enum class Family { String, Bytea, Json, Bool, Integer, Float, Numeric, Date, Time, TimeTz, Timestamp, TextArray, TsVector, TsQuery, Other };
 
 auto family_of_oid(std::int32_t oid) -> Family {
   switch (oid) {
@@ -131,6 +134,8 @@ auto family_of_oid(std::int32_t oid) -> Family {
     case 1009:   // text[]
     case 1015:   // varchar[]
       return Family::TextArray;
+    case 3614: return Family::TsVector;
+    case 3615: return Family::TsQuery;
     default: return Family::Other;
   }
 }
@@ -146,6 +151,8 @@ auto oid_name(std::int32_t oid) -> std::string {
     case 3802: return "jsonb";
     case 1009: return "text[]";
     case 1015: return "character varying[]";
+    case 3614: return "tsvector";
+    case 3615: return "tsquery";
     case 16: return "boolean";
     case 21: return "smallint";
     case 23: return "integer";
@@ -162,19 +169,23 @@ auto oid_name(std::int32_t oid) -> std::string {
   }
 }
 
+// The type the statement reads a parameter as.
+auto inferred_oid(const ParamInfo& p) -> std::int32_t { return p.path ? 1009 : type_info(p.type).oid; }
+
 // Throws unless a binary value of the client's type may be read as the
 // inferred one: the same family, between the numbers, or a date as a
-// timestamp, as PostgreSQL converts them. A string read as anything else
-// is PostgreSQL's 42804. Anything read as a string, and the datetime casts
+// timestamp, as PostgreSQL converts them, or a string's text cast to a
+// search type. A string read as anything else is PostgreSQL's 42804. Anything read as a string, and the datetime casts
 // this layer leaves out, are 0A000: PostgreSQL assigns those (into a
 // string by its output text, in an INSERT or UPDATE only).
-void check_readable(std::int32_t client, std::int32_t inferred) {
+// `format` begins the message: "binary ", or nothing.
+void check_readable(std::int32_t client, std::int32_t inferred, std::string_view format = "binary ") {
   const auto c = family_of_oid(client);
   const auto k = family_of_oid(inferred);
   if (c == Family::Other) {
     throw TextError("binary format is not supported for a parameter of type " + oid_name(client), "0A000");
   }
-  if (c == k) return;
+  if (c == k || (c == Family::String && (k == Family::TsVector || k == Family::TsQuery))) return;
   auto number = [](Family f) { return f == Family::Integer || f == Family::Float || f == Family::Numeric; };
   auto datetime = [](Family f) {
     return f == Family::Date || f == Family::Time || f == Family::TimeTz || f == Family::Timestamp;
@@ -182,7 +193,7 @@ void check_readable(std::int32_t client, std::int32_t inferred) {
   if (number(c) && number(k)) return;
   if (c == Family::Date && k == Family::Timestamp) return;
   const auto cast = c != Family::String && (k == Family::String || (datetime(c) && datetime(k)));
-  throw TextError("binary parameter of type " + oid_name(client) + " cannot be read as " + oid_name(inferred),
+  throw TextError(std::string{format} + "parameter of type " + oid_name(client) + " cannot be read as " + oid_name(inferred),
                   cast ? "0A000" : "42804");
 }
 
@@ -402,6 +413,8 @@ auto float_text(double d, bool float4, SqlType target) -> std::string {
     case Family::TimeTz:
     case Family::Timestamp:
     case Family::TextArray:
+    case Family::TsVector:
+    case Family::TsQuery:
     case Family::Other: break;
   }
   return text_of(d, target.kind == SqlKind::Double ? SqlKind::Double : SqlKind::Real);
@@ -481,8 +494,20 @@ auto wire_text(Wire w, Reader& r, SqlType target) -> std::string {
 
 }  // namespace
 
+auto from_text(std::string_view text, const ParamInfo& p, std::int32_t client_oid) -> Value {
+  const auto family = family_of_oid(client_oid);
+  if (family == Family::TsVector || family == Family::TsQuery) check_readable(client_oid, inferred_oid(p), "");
+  if (family == Family::Json && p.searched) {
+    throw TextError("text search in a parameter of type " + oid_name(client_oid) + " is not supported", "0A000");
+  }
+  auto value = sql::from_text(text, p.type, p.assigned_only);
+  // As the client wrote it, checked: the NOTICE of an empty query quotes it.
+  if (p.type.kind == SqlKind::TsQuery) return search_value(std::string{text});
+  return value;
+}
+
 auto from_binary(std::string_view bytes, const ParamInfo& p, std::int32_t client_oid) -> Value {
-  const auto inferred = p.path ? 1009 : type_info(p.type).oid;
+  const auto inferred = inferred_oid(p);
   // Unspecified and unknown: the bytes are the inferred type's.
   const auto client = client_oid == 0 || client_oid == 705 ? inferred : client_oid;
   if (p.type.kind == SqlKind::Enum && client == inferred) return from_text(bytes, p);  // enum_recv: the label's text
@@ -514,6 +539,11 @@ auto from_binary(std::string_view bytes, const ParamInfo& p, std::int32_t client
       // namerecv refuses what namein would truncate.
       if (client == 19 && bytes.size() >= 64) throw TextError("identifier too long", "42622");
       return from_text(bytes, p);  // textrecv's bytes
+    // tsvectorrecv and tsqueryrecv; their configuration reads documents only.
+    case Family::TsVector:
+      return search_value(tsearch::vector(tsearch::VectorFrom::Binary, tsearch::Config::Simple, bytes, tsearch::Form::Text));
+    case Family::TsQuery:
+      return search_value(tsearch::query(tsearch::QueryFrom::Binary, tsearch::Config::Simple, bytes, tsearch::Form::Text));
     case Family::Bool:
     case Family::Integer:
     case Family::Float:
@@ -560,6 +590,8 @@ auto to_binary(const Value& v, SqlType t) -> std::string {
     case SqlKind::Timestamp:
     case SqlKind::TimestampTz: return big_endian(integer() - static_cast<std::uint64_t>(kPgEpochMicros), 8);
     case SqlKind::TextArray: return text_array_send(sql::to_text(v, t), t);
+    case SqlKind::TsVector:
+    case SqlKind::TsQuery: return sql::to_text(v, t);  // tsvectorsend, tsquerysend: made as the statement ran
   }
   return {};
 }
@@ -593,6 +625,8 @@ auto type_info(SqlType t) -> TypeInfo {
     case SqlKind::TimeTz: return {1266, 12, -1};
     case SqlKind::Numeric: return {1700, -1, -1};
     case SqlKind::Jsonb: return {3802, -1, -1};
+    case SqlKind::TsVector: return {3614, -1, -1};
+    case SqlKind::TsQuery: return {3615, -1, -1};
     case SqlKind::Enum: return {enum_oid(t), 4, -1};
     // _text and _varchar, the typmod its elements'.
     case SqlKind::TextArray:

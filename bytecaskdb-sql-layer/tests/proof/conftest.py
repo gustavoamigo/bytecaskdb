@@ -102,3 +102,27 @@ def c_dsn(dsn: str) -> str:
             except psycopg.errors.DuplicateDatabase:
                 pass
     return make_conninfo(dsn, dbname=C_DATABASE)
+
+
+C_UTF8_DATABASE = "bytecask_proof_c_utf8"
+
+
+@pytest.fixture
+def c_utf8_dsn(dsn: str) -> str:
+    """The oracle in a database whose LC_CTYPE is C.UTF-8, whose character
+    classes and case text search has (docs/text_search_design.md). Made from
+    template0 when the oracle's own is another, and kept for later runs."""
+    import psycopg
+    from psycopg.conninfo import make_conninfo
+
+    with psycopg.connect(dsn, autocommit=True) as conn:
+        (ctype,) = conn.execute("SELECT datctype FROM pg_database WHERE datname = current_database()").fetchone()
+        if ctype in ("C.UTF-8", "C.utf8"):
+            return dsn
+        if conn.execute("SELECT 1 FROM pg_database WHERE datname = %s", [C_UTF8_DATABASE]).fetchone() is None:
+            try:
+                conn.execute(f"CREATE DATABASE {C_UTF8_DATABASE} TEMPLATE template0 ENCODING 'UTF8' LOCALE_PROVIDER libc "
+                             "LOCALE 'C.UTF-8'")
+            except psycopg.errors.DuplicateDatabase:
+                pass
+    return make_conninfo(dsn, dbname=C_UTF8_DATABASE)

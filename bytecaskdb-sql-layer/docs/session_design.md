@@ -170,7 +170,8 @@ cancels nothing, and no `BackendKeyData` is sent. With sessions:
 - a `CancelRequest` naming both, on a new connection as the protocol sends
   it, marks the session's running statement cancelled;
 - a running statement sees the mark where the runtime already checks its
-  budget's deadline (`bc_budget::cancel` beside `deadline_ns`), and fails
+  budget's deadline (`bc_budget::cancel` beside `deadline_ns`), or as a
+  text search reads its document, and fails
   with SQLSTATE 57014 (`query_canceled`), as in PostgreSQL;
 - a `CancelRequest` for a session that is not running a statement does
   nothing, as in PostgreSQL. The session is idle from `ReadyForQuery` until

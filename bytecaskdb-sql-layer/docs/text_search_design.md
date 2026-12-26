@@ -1,9 +1,9 @@
 # Text search
 
-Status: **design, approved by the owner on 2026-12-25** (#933), then widened
-at their request from Mattermost's searches to PostgreSQL applications in
-general. The index is as approved. Nothing is built. *Stages* says which PR
-builds what.
+Status: **stage 2 of 7 built**: searches over a table scan. The design was
+approved by the owner on 2026-12-25 (#933), then widened at their request
+from Mattermost's searches to PostgreSQL applications in general; the index
+is as approved. *Stages* says which PR builds what.
 
 PostgreSQL 17's full-text search in the SQL layer, with PostgreSQL's results,
 and one kind of search index behind `CREATE INDEX … USING gin`. Three
@@ -64,7 +64,7 @@ ORDER BY CreateAt DESC LIMIT 100
 | Casts | `text` to and from both types, with PostgreSQL's input grammar | 2 |
 | In a `tsquery` | `& \| !`, `<->`, `<N>`, `:*`, weights `:A` to `:D`, parentheses | 2 |
 | Configurations | All 29 that PostgreSQL installs: `simple` and 28 languages, named by a constant, qualified by `pg_catalog` or not, with or without a cast to `regconfig` | 2 |
-| Text | `translate(text, text, text)`, which the layer lacks | 2 |
+| Text | `translate(text, text, text)` | 2 |
 | Ranking | `ts_rank`, `ts_rank_cd`, with weights and normalization | 3 |
 | Highlighting | `ts_headline` of `text`, with its options | 3 |
 | Building a `tsvector` | `setweight`, `tsvector \|\| tsvector`, `strip`, `length`, `to_tsvector(jsonb)` | 3 |
@@ -74,23 +74,28 @@ ORDER BY CreateAt DESC LIMIT 100
 | Stored | columns of both types, `=`, `<>`, `DISTINCT`, `GROUP BY` and set operations of them, and generated columns (*Values and stored columns*) | 4 |
 
 - The form without a configuration uses `default_text_search_config`:
-  `pg_catalog.english`, and read-only until PR 3 (`server_design.md`). A plan
-  holds the configuration it was compiled with, so the setting becomes part of
-  the plan cache's key.
+  `pg_catalog.english`, and read-only until PR 3 (`server_design.md`), when
+  the setting becomes part of the plan cache's key: a plan holds the
+  configuration it was compiled with.
+- Until PR 3 a configuration is a constant or the statement is 0A000.
 - A configuration PostgreSQL does not install is 42704, as there.
 - The errors are PostgreSQL's: 42601 for a malformed `tsquery`, 22023 for a
   phrase distance over 16,384, 54000 for a query or a word past its size
   limits or a document over 1 MB of lexemes. Its NOTICEs (a
-  query of only stop words, a word too long to be indexed) are reported
-  through the result's notices.
+  query of only stop words, a word too long to be indexed) are the
+  statement's: `Rows::notices`, and a cursor's `describe` and `fetch`.
 
 ### Values and stored columns
 
 - **A value's bytes** are PostgreSQL's own for the type, without the length
-  header, in an expression and in a row alike. `@@` and `ts_rank` read them
+  header, in a plan and in a row alike. `@@` and `ts_rank` read them
   where they lie, and PostgreSQL keeps the format from one release to the
   next. They are a little-endian host's; the analyzer does not compile on
-  another.
+  another. Outside a plan, as a constant, a parameter or a result, a value is
+  its output function's text, whatever form the client sent. A result column
+  the client reads in binary is its send function's bytes instead, made from
+  the value while the statement runs, within its memory, its deadline and its
+  cancel (`ExecutionOptions::result_formats`).
 - **A column** of either type takes a value of that type, a literal or a
   parameter. It can't be a key, `UNIQUE` or a part of an ordinary index.
   Equal values have equal bytes, so a `SELECT DISTINCT` of a whole row works.
@@ -109,7 +114,8 @@ ORDER BY CreateAt DESC LIMIT 100
 
 ### Refused
 
-All are 0A000. None needs a change to the index.
+Each function, operator and type of search index here is 0A000. None needs
+a change to the index.
 
 | Refused | Why |
 |---|---|
@@ -140,30 +146,36 @@ The analyzer is the code that turns text into lexemes. It is PostgreSQL
   the 17.12 release and its checksum. All but the stemmers is under the
   PostgreSQL licence.
 - **The version is the proof machine's PostgreSQL, to the minor:** 17.7
-  drops a 2,047-byte word that 17.12 keeps. CI runs the floating image
-  `postgres:17` today; it is pinned to 17.12, and the two are raised
-  together.
+  drops a 2,047-byte word that 17.12 keeps. CI's image is `postgres:17.12`,
+  and the two are raised together.
 - **The runtime is libpg_query's.** It already carries `palloc`, `ereport`
-  and most encoding functions. About 200 lines of C of ours supply the rest:
-  calling one function from another, `text` values, four encoding functions,
-  and the dictionaries and configurations, which PostgreSQL reads from its
-  catalog, as fixed tables and functions.
+  and most encoding functions. `tsearch/`, about 800 lines of C of ours,
+  supplies the rest: calling one function from another, `text` values, the
+  binary forms' reads and writes, character classes, and the dictionaries and
+  configurations, which PostgreSQL reads from its catalog, as constant tables
+  and functions.
 - **One module, `sql/tsearch.cppm`,** is the only importer of it. An error
   raised inside comes out as a value holding its SQLSTATE and message; no
   `longjmp` crosses a C++ frame.
-
-A trial build compared about 100,000 inputs with PostgreSQL 17.12 and
-found no difference. It showed what a real version must add:
-
-- **A stack check that works.** libpg_query's `check_stack_depth` never
-  fires, and 50,000 nested parentheses crash. The files are compiled with a
-  check of ours: 54001, PostgreSQL's code.
+- **A checked stack.** libpg_query's `check_stack_depth` never fires, and
+  50,000 nested parentheses would crash. The files are compiled with a check
+  of ours: past 1 MB of stack, or what a smaller thread has to spare, 54001,
+  PostgreSQL's code.
 - **Cancellation.** The parser is quadratic on some inputs, in PostgreSQL
   too: 16,000 characters of repeated `a_` take about 2 s. It asks for
   interrupts as it goes (`CHECK_FOR_INTERRUPTS`), which libpg_query
-  ignores; ours asks the running statement whether it was cancelled.
+  ignores; ours asks the running statement whether it was cancelled or its
+  time is up. A constant is analyzed as its statement is compiled, so
+  compiling ends the same way.
 - **Memory.** What the analyzer allocates counts towards the statement's
-  budget.
+  budget while it runs: at the default 64 MB, about 4 MB of text in one
+  document.
+- **A query is not parsed at every row.** A plan keeps the last few texts it
+  made a query from, so `to_tsquery('english', $1)` is parsed once. A
+  document is analyzed at each row.
+
+The library was compared with PostgreSQL 17.12 on 178,000 inputs, 86,000 of
+them over the 29 configurations, with no difference.
 
 ### Characters: `C.UTF-8`
 
@@ -534,10 +546,55 @@ changed nothing here.
 
 ## Differences from PostgreSQL
 
-- `CREATE INDEX` in a block returns before the index is built. A row that
-  can't be indexed is then reported in the log, not to the client.
+Values and queries:
+
 - A character added to Unicode after 15.1 may be classified differently from
   a PostgreSQL on a newer glibc.
+- A query nested past the 1 MB of stack the check allows, or of 10,000 words
+  joined by `&`, is 54001 where PostgreSQL's default of 2 MB still takes it.
+- PostgreSQL adds up the distances around a stop word it drops, so
+  `to_tsquery('english', 'cat <9000> the <9000> dog')` is `'cat' <18000>
+  'dog'`, a text its own input refuses. It prints a `!` of a `!` without
+  parentheses, and its input refuses more than 32 of them in a row. Here such
+  a query is 22023 or 54000, the error that input gives, so every value has a
+  text that reads back.
+- A document past the statement's memory budget is 54000 (*Memory*).
+- A NOTICE that many rows raise is given once, the first 64 KB of different
+  ones are given, and a failed statement gives none.
+- A call whose arguments are all constants is computed as the statement is
+  compiled, so its error or NOTICE comes though no row reaches it. PostgreSQL
+  computes one without a configuration, and `text @@ text`, as it runs. It
+  also leaves out what constants decide wherever it stands, as in
+  `true OR body @@ to_tsquery('english', 'fox &')`; the layer does only in a
+  select list's constant `AND` or `OR`, and in a constant `CASE` or `COALESCE`
+  of `@@` or of the two types.
+- A prepared statement gives such a NOTICE at each execution, and a procedure
+  gives those of its body's own expressions at each `CALL`, reached or not.
+  PostgreSQL's cached plan gives them once.
+- A search text that is a parameter is read when a row first needs it, so a
+  malformed one is no error where none does, as in PostgreSQL's generic plan.
+  Its custom plan reads it as the statement is planned.
+- A parameter a client declares as `json` or `jsonb` is 0A000 as the text of a
+  search function or `@@`: PostgreSQL searches its strings.
+- A parameter the client declares as a `tsvector` or a `tsquery` is 0A000
+  where the statement reads another type: PostgreSQL would choose the operator
+  by the declared type, and the layer does not.
+- A binary `tsvector` with a position of 0 is 42601, which PostgreSQL stores
+  and then prints as text it refuses. One with a lexeme written twice, which
+  no output function writes, has the two merged.
+- A `tsquery` that is a constant or a parameter, or that a sort or a subquery
+  carries, is made from its text again until PR 4. PostgreSQL's text leaves
+  out the parentheses of `a | (b | c)`, so its binary form is then that of
+  `(a | b) | c`. It matches the same rows.
+- A configuration qualified by the database's name, or given by its OID, is
+  0A000.
+- A text search in a partial index's `WHERE` is 0A000: the index would hold
+  rows chosen by an analyzer whose version nothing records.
+
+The index:
+
+- `CREATE INDEX` in a block returns before the index is built. A row that
+  can't be indexed is then reported in the log, not to the client.
 - `CREATE INDEX CONCURRENTLY` drops the index if its build fails. PostgreSQL
   leaves it, marked invalid.
 

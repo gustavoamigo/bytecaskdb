@@ -114,6 +114,15 @@ void bc_ctx_set_database(bc_ctx* cx, std::string_view database);
 // *Who checks, and when*): writes queue nothing, and nothing is checked.
 void bc_ctx_set_foreign_keys(bc_ctx* cx, bool check);
 
+// The result columns of the context's statements that are asked for in
+// binary form, from its next statement until set again; none for a new
+// context. Format codes as the wire's Bind gives them: none, every column's
+// text; one, every column's; else one a column, 1 for binary. It changes a
+// BC_T_TSVECTOR's and a BC_T_TSQUERY's value alone, to tsvectorsend's or
+// tsquerysend's bytes: its text says less than the value, and reading one
+// back is slow.
+void bc_ctx_set_result_formats(bc_ctx* cx, std::span<const std::int16_t> formats);
+
 // The transaction's private plans (docs/transaction_design.md, *Mechanism:
 // plans compiled against the transaction's catalog). The API compiles them
 // against the catalog the transaction pinned, which bc_txn_pinned_catalog
@@ -232,6 +241,7 @@ export using ::bc_proc_fn;
 export using ::bc_ctx_begin_frame;
 export using ::bc_ctx_set_database;
 export using ::bc_ctx_set_foreign_keys;
+export using ::bc_ctx_set_result_formats;
 export using ::bc_ctx_affected;
 export using ::bc_txn_pinned_catalog;
 export using ::bc_txn_first_statement;
@@ -443,6 +453,8 @@ auto decode_row(const RowLayout& layout, BytesView row) -> std::expected<std::ve
       case PhysType::Bytes:
       case PhysType::Num:
       case PhysType::TextArray:
+      case PhysType::TsVector:
+      case PhysType::TsQuery:
       case PhysType::Jsonb: out.emplace_back(Bytes(v.bytes.begin(), v.bytes.end())); break;  // a result's jsonb is its text
     }
   }
@@ -480,6 +492,8 @@ auto plan_api_symbols() -> std::span<const ApiSymbol> {
       {"bc_param_bytes", fn_addr(bc_param_bytes)},
       {"bc_param_jsonb", fn_addr(bc_param_jsonb)},
       {"bc_param_tarr", fn_addr(bc_param_tarr)},
+      {"bc_param_tsv", fn_addr(bc_param_tsv)},
+      {"bc_param_tsq", fn_addr(bc_param_tsq)},
       {"bc_param_null", fn_addr(bc_param_null)},
       {"bc_emit_begin", fn_addr(bc_emit_begin)},
       {"bc_emit_i64", fn_addr(bc_emit_i64)},
@@ -489,6 +503,8 @@ auto plan_api_symbols() -> std::span<const ApiSymbol> {
       {"bc_emit_num", fn_addr(bc_emit_num)},
       {"bc_emit_jsonb", fn_addr(bc_emit_jsonb)},
       {"bc_emit_tarr", fn_addr(bc_emit_tarr)},
+      {"bc_emit_tsv", fn_addr(bc_emit_tsv)},
+      {"bc_emit_tsq", fn_addr(bc_emit_tsq)},
       {"bc_emit_null", fn_addr(bc_emit_null)},
       {"bc_emit_col", fn_addr(bc_emit_col)},
       {"bc_emit_key_part", fn_addr(bc_emit_key_part)},
@@ -538,6 +554,13 @@ auto plan_api_symbols() -> std::span<const ApiSymbol> {
       {"bc_tarr_replace", fn_addr(bc_tarr_replace)},
       {"bc_tarr_join", fn_addr(bc_tarr_join)},
       {"bc_tarr_split", fn_addr(bc_tarr_split)},
+      {"bc_tsv_of", fn_addr(bc_tsv_of)},
+      {"bc_tsq_of", fn_addr(bc_tsq_of)},
+      {"bc_tsv_in", fn_addr(bc_tsv_in)},
+      {"bc_tsq_in", fn_addr(bc_tsq_in)},
+      {"bc_tsv_text", fn_addr(bc_tsv_text)},
+      {"bc_tsq_text", fn_addr(bc_tsq_text)},
+      {"bc_ts_match", fn_addr(bc_ts_match)},
       {"bc_jsonb_path_text", fn_addr(bc_jsonb_path_text)},
       {"bc_jsonb_typeof", fn_addr(bc_jsonb_typeof)},
       {"bc_jsonb_array_length", fn_addr(bc_jsonb_array_length)},
@@ -586,6 +609,7 @@ auto plan_api_symbols() -> std::span<const ApiSymbol> {
       {"bc_char_length", fn_addr(bc_char_length)},
       {"bc_octet_length", fn_addr(bc_octet_length)},
       {"bc_position", fn_addr(bc_position)},
+      {"bc_translate", fn_addr(bc_translate)},
       {"bc_random", fn_addr(bc_random)},
       {"bc_extract", fn_addr(bc_extract)},
       {"bc_like", fn_addr(bc_like)},
@@ -601,6 +625,8 @@ auto plan_api_symbols() -> std::span<const ApiSymbol> {
       {"bc_sub_arg_bytes", fn_addr(bc_sub_arg_bytes)},
       {"bc_sub_arg_jsonb", fn_addr(bc_sub_arg_jsonb)},
       {"bc_sub_arg_tarr", fn_addr(bc_sub_arg_tarr)},
+      {"bc_sub_arg_tsv", fn_addr(bc_sub_arg_tsv)},
+      {"bc_sub_arg_tsq", fn_addr(bc_sub_arg_tsq)},
       {"bc_sub_has_i64", fn_addr(bc_sub_has_i64)},
       {"bc_sub_has_f64", fn_addr(bc_sub_has_f64)},
       {"bc_sub_has_bool", fn_addr(bc_sub_has_bool)},

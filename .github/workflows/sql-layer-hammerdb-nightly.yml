@@ -33,7 +33,7 @@ jobs:
       image: fedora:43
     services:
       postgres:
-        image: postgres:17
+        image: postgres:17.12
         env:
           POSTGRES_PASSWORD: postgres
         options: >-

@@ -302,6 +302,7 @@ auto use_of(const Expr& c, const Tables& here, const Tables& other) -> Use {
     case Expr::Kind::Array:
     case Expr::Kind::ArrayAny:
     case Expr::Kind::ArrayFn:
+    case Expr::Kind::Search:
     case Expr::Kind::GroupKey:
     case Expr::Kind::Mod:
     case Expr::Kind::Neg:
@@ -547,6 +548,8 @@ auto least_part_bytes(PhysType t, bool may_be_null) -> std::uint64_t {
     case PhysType::I64:
     case PhysType::F64: return 9;
     case PhysType::Num: throw std::logic_error{"search: a sort key part that is a NUMERIC"};
+    case PhysType::TsVector:
+    case PhysType::TsQuery: throw std::logic_error{"search: a sort key part that is a text search value"};
   }
   std::unreachable();
 }
@@ -2412,6 +2415,7 @@ private:
         case Expr::Kind::Array:
         case Expr::Kind::ArrayAny:
         case Expr::Kind::ArrayFn:
+        case Expr::Kind::Search:
         case Expr::Kind::GroupKey:
         case Expr::Kind::Mod:
         case Expr::Kind::Neg:

@@ -678,6 +678,95 @@ def test_binary_parameters_of_text_arrays(server):
         assert states(c.until_ready()) == [state], raw
 
 
+def test_text_search_values_on_the_wire(server):
+    """docs/text_search_design.md: a tsvector is OID 3614 and a tsquery 3615,
+    as results and as parameters, in text and in tsvectorsend's and
+    tsquerysend's binary, damaged forms refused as the recv functions do."""
+    c = connect(server)
+    sql = "SELECT $1::tsvector, $2::tsquery, $1::tsvector @@ $2::tsquery"
+    c.send(parse(sql), describe("S"), SYNC)
+    out = c.until_ready()
+    assert struct.unpack("!hii", out[1][1]) == (2, 3614, 3615)
+    assert row_description(out[2][1]) == [("tsvector", 3614), ("tsquery", 3615), ("?column?", 16)]
+    vector, search = bytes.fromhex("0000000261000001c00162000000"), bytes.fromhex("000000040202020101000063000104016100")
+    c.send(parse(sql), bind(["b a:1A", "a:*B & !c"]), execute(), SYNC)
+    assert data(c.until_ready()) == [["'a':1A 'b'", "'a':*B & !'c'", "f"]]
+    c.send(parse(sql), bind(["b a:1A", "a:*B & !c"], results=[1]), execute(), SYNC)
+    assert raw_columns(c.until_ready()) == [[vector, search, b"\0"]]
+    for types in ([], [3614, 3615]):
+        c.send(parse(sql, types=types), bind([vector, search], formats=[1]), execute(), SYNC)
+        assert data(c.until_ready()) == [["'a':1A 'b'", "'a':*B & !'c'", "f"]]
+    # The binary form is the value's own, not its text read again: PostgreSQL
+    # writes a | (b | c) without the parentheses. One format a column.
+    nested = bytes.fromhex("0000000502030203010000630001000062000100006100")
+    c.send(parse("SELECT to_tsquery('simple', $1), $1::text, to_tsquery('simple', $1)"), bind(["a | (b | c)"], results=[1, 0, 0]), execute(), SYNC)
+    assert raw_columns(c.until_ready()) == [[nested, b"a | (b | c)", b"'a' | 'b' | 'c'"]]
+    # In a transaction, and from a cursor, whose FETCH is asked in binary.
+    q(c, "CREATE TABLE tsb (k INTEGER PRIMARY KEY)")
+    q(c, "INSERT INTO tsb VALUES (1), (2), (3)")
+    q(c, "BEGIN")
+    c.send(parse("SELECT to_tsquery('simple', $1) FROM tsb"), bind(["a | (b | c)"], results=[1]), execute(), SYNC)
+    assert raw_columns(c.until_ready()) == [[nested]] * 3
+    c.send(parse("DECLARE ts CURSOR FOR SELECT to_tsquery('simple', $1)"), bind(["a | (b | c)"]), execute(),
+           parse("FETCH ALL FROM ts"), bind([], results=[1]), execute(), SYNC)
+    assert raw_columns(c.until_ready()) == [[nested]]
+    q(c, "ROLLBACK")
+    # A bad text or a damaged binary form fails the statement.
+    for first, formats, state in (("a:", [], "42601"), (b"", [1], "08P01"), (b"\xff\xff\xff\xff", [1], "XX000"),
+                                  (vector[:-2], [1], "08P01"), (vector + b"x", [1], "22P03")):
+        c.send(parse("SELECT $1::tsvector"), bind([first], formats=formats), execute(), SYNC)
+        assert states(c.until_ready()) == [state], first
+    # A parameter the client declares as one of the types, where the statement
+    # reads another: PostgreSQL resolves the operator by the declared type.
+    # A string's binary form is its text, which a cast reads.
+    for oid in (25, 1043):
+        c.send(parse("SELECT $1::tsvector, $2::tsquery", types=[oid, oid]), bind(["b a", "a|b"], formats=[1]), execute(), SYNC)
+        assert data(c.until_ready()) == [["'a' 'b'", "'a' | 'b'"]]
+    # A client's json is not searched as its text: PostgreSQL searches its strings.
+    for oid in (114, 3802):
+        for sql in ("SELECT to_tsvector('english', $1)", "SELECT $1 @@ 'a'::tsquery"):
+            c.send(parse(sql, types=[oid]), bind(['{"a": "b"}']), execute(), SYNC)
+            assert states(c.until_ready()) == ["0A000"], (oid, sql)
+    c.send(parse("SELECT to_tsvector('english', $1::text)", types=[3802]), bind(['{"a": "b"}']), execute(), SYNC)
+    assert states(c.until_ready()) == []
+    c.send(parse("SELECT $1 @@ 'a'::tsquery", types=[3614]), bind(["a"]), execute(), SYNC)
+    assert states(c.until_ready()) == ["0A000"]
+
+
+def test_text_search_notices_reach_the_client_before_the_command_tag(server):
+    """docs/text_search_design.md: a query of stop words alone is a NOTICE, in
+    either protocol, of DECLARE, FETCH and CALL too, and once per statement."""
+    stop_words = "text-search query contains only stop words or doesn't contain lexemes, ignored"
+    c = connect(server)
+    q(c, "CREATE TABLE tsn (k INTEGER PRIMARY KEY, w TEXT)")
+    q(c, "INSERT INTO tsn VALUES (1, 'cat'), (2, 'the'), (3, 'of')")
+    q(c, "CREATE PROCEDURE tsn_find(word TEXT, INOUT n BIGINT) LANGUAGE plpgsql AS "
+         "$$ BEGIN SELECT count(*) INTO n FROM tsn WHERE to_tsvector('english', w) @@ to_tsquery('english', word); END $$")
+
+    def notices(messages) -> list[str]:
+        assert states(messages) == [], messages
+        assert kinds(messages).rfind(b"N") < kinds(messages).find(b"C")
+        return [fields(b)["M"] for k, b in messages if k == b"N"]
+
+    constant = "SELECT k FROM tsn WHERE to_tsvector('english', w) @@ to_tsquery('english', 'the')"
+    for _ in range(2):  # compiled, then from the cache
+        assert notices(q(c, constant)) == [stop_words]
+        assert notices(run(c, constant)) == [stop_words]
+    assert notices(run(c, constant.replace("'the'", "$1"), ["the"])) == [stop_words]
+    assert notices(q(c, "SELECT to_tsquery('english', w) FROM tsn")) == [stop_words]
+    assert notices(q(c, "CALL tsn_find('the', 0)")) == [stop_words]
+    # An argument's own notice, and one the body raises again.
+    assert notices(q(c, "CALL tsn_find(to_tsquery('english', 'the')::text || 'cat', 0)")) == [stop_words]
+    assert notices(q(c, "CALL tsn_find(to_tsquery('english', 'the')::text || 'of', 0)")) == [stop_words]
+    q(c, "BEGIN")
+    assert notices(q(c, f"DECLARE a CURSOR FOR {constant}")) == [stop_words]
+    assert notices(q(c, "FETCH ALL FROM a")) == []
+    q(c, "DECLARE b CURSOR FOR SELECT to_tsquery('english', w) FROM tsn ORDER BY k")
+    assert notices(q(c, "FETCH 1 FROM b")) == []
+    assert notices(q(c, "FETCH ALL FROM b")) == [stop_words]
+    q(c, "COMMIT")
+
+
 def test_binary_parameters_are_read_by_the_client_s_type(server):
     """A binary parameter's bytes mean what the client typed them as: an
     int8 for an INTEGER column is read as int8recv reads it, then checked as
@@ -1876,6 +1965,43 @@ def test_binary_forms_match_postgresql(server, sql_type, forms):
         ours.close()
 
 
+# Text forms of a tsvector and a tsquery, read by a cast of a parameter: no
+# column holds one yet.
+SEARCH_FORMS = [
+    ("tsvector", ["", "a fat cat", "b:2A,1 a:3b,3 b:1c", "'it''s' '\\\\back' c:16383,16384", "café:1 日本語:2D", "a:x", "a:", "'a",
+                  "a:0", "x" * 2047, "x" * 2048, " ".join(f"w{i}:{i + 1}" for i in range(300))]),
+    ("tsquery", ["", "a", "a & b | !c", "a <-> (b | c:*AB)", "a <12> b", "!(a <-> !b)", "'it''s' & 日本語:*", "a b", "a &", "(a", "a:x",
+                 "a <16385> b", "&", "!" * 500 + "a", "x" * 2047, " & ".join(f"w{i}" for i in range(300))]),
+]
+
+
+@pytest.mark.parametrize("sql_type, forms", SEARCH_FORMS, ids=[t for t, _ in SEARCH_FORMS])
+def test_text_search_forms_match_postgresql(server, sql_type, forms):
+    """Each form's text, binary and SQLSTATE, and its binary form sent back
+    as a parameter, are PostgreSQL 17's."""
+    import psycopg
+
+    dsn = os.environ.get("BYTECASK_SQL_ORACLE")
+    if not dsn:
+        pytest.skip("BYTECASK_SQL_ORACLE is not set: no PostgreSQL to compare with")
+    sql = f"SELECT $1::{sql_type}".encode()
+
+    def outcome(conn, form):
+        out = []
+        for result_format in (0, 1):
+            r = conn.pgconn.exec_params(sql, [form.encode()], result_format=result_format)
+            if r.status != psycopg.pq.ExecStatus.TUPLES_OK:
+                return ("refused", r.error_field(psycopg.pq.DiagnosticField.SQLSTATE))
+            out += [r.ftype(0), r.get_value(0, 0)]
+        back = conn.pgconn.exec_params(sql, [out[-1]], param_formats=[1])
+        return (*out, back.get_value(0, 0))
+
+    with (psycopg.connect(dsn, autocommit=True, prepare_threshold=None) as pg,
+          psycopg.connect(server.dsn(), autocommit=True, prepare_threshold=None) as ours):
+        for form in forms:
+            assert outcome(ours, form) == outcome(pg, form), f"{sql_type} {form[:80]!r}"
+
+
 def test_a_compared_decimal_finer_than_its_scale_and_nan_are_refused(server):
     """Known differences (docs/server_design.md): PostgreSQL compares such a
     value unrounded and stores NaN; a scaled integer holds neither."""
@@ -2262,6 +2388,88 @@ def test_a_cancel_request_fails_the_running_statement_with_57014_and_the_session
         shutil.rmtree(directory, ignore_errors=True)
 
 
+def test_a_cancel_request_and_the_statement_timeout_end_a_text_search_as_it_is_read():
+    """docs/text_search_design.md: PostgreSQL's parser takes time quadratic in
+    some documents. A constant's is analyzed as the statement is compiled, a
+    parameter's as it runs: both end, with 57014."""
+    if not server_binary():
+        pytest.skip("BYTECASK_SQL_SERVER is not set: no server to test")
+    slow = "a_" * 500_000
+    long_query = "&".join("a" * 200_000)
+    constant = f"SELECT to_tsvector('english', '{slow}')"
+    steps = {
+        "simple": [query(constant)],
+        "parse": [parse(constant), SYNC],
+        "execute": [parse("SELECT to_tsvector('english', $1)"), bind([slow]), execute(), SYNC],
+        "declare": [query(f"DECLARE d CURSOR FOR {constant}")],
+        "declare with a parameter": [parse("DECLARE d CURSOR FOR SELECT $1::tsquery"), bind([long_query]), execute(), SYNC],
+    }
+    for why, extra_args in (("user request", []), ("statement timeout", ["--statement-timeout-ms", "300"])):
+        directory = tempfile.mkdtemp(prefix="bytecask_sql_wire_")
+        s = Server(directory, extra_args=extra_args)
+        try:
+            c = Client(s)
+            key = backend_key(c.start())
+            for name, messages in steps.items():
+                declares = name.startswith("declare")
+                if declares:
+                    q(c, "BEGIN")
+                started = time.monotonic()
+                c.send(*messages)
+                if why == "user request":
+                    time.sleep(0.2)
+                    cancel(s, key)
+                out = c.until_ready()
+                assert states(out) == ["57014"], (name, why)
+                assert [fields(b)["M"] for k, b in out if k == b"E"] == [f"canceling statement due to {why}"]
+                assert time.monotonic() - started < 10
+                assert status(out) == ("E" if declares else "I")
+                q(c, "ROLLBACK")
+            assert data(run(c, "SELECT to_tsvector('english', $1)", ["cats"])) == [["'cat':1"]]
+        finally:
+            s.stop()
+            shutil.rmtree(directory, ignore_errors=True)
+
+
+def test_a_cancel_while_binary_rows_are_written_leaves_whole_messages_and_a_true_outcome():
+    """A tsvector's binary form is made as its statement runs: a cancel then
+    is 57014 with nothing written, and one after the write was committed
+    changes neither the rows nor the outcome."""
+    if not server_binary():
+        pytest.skip("BYTECASK_SQL_SERVER is not set: no server to test")
+    directory = tempfile.mkdtemp(prefix="bytecask_sql_wire_")
+    s = Server(directory)
+    try:
+        c = Client(s)
+        key = backend_key(c.start())
+        q(c, "CREATE TABLE src (k INT PRIMARY KEY, w TEXT)")
+        q(c, "CREATE TABLE dst (k INT PRIMARY KEY, w TEXT)")
+        words = " ".join(f"w{i}" for i in range(400))
+        c.send(parse("INSERT INTO src VALUES " + ", ".join(f"({k}, $1)" for k in range(200))), bind([words]), execute(), SYNC)
+        assert states(c.until_ready()) == []
+        copy = [parse("INSERT INTO dst SELECT k, w FROM src RETURNING k, to_tsvector('simple', w)"), bind([], results=[1]), execute(), SYNC]
+        started = time.monotonic()
+        c.send(*copy)
+        whole = c.until_ready()
+        took = time.monotonic() - started
+        rows = [data_row(b) for k, b in whole if k == b"D"]
+        assert len(rows) == 200 and rows[0][1][:4] == struct.pack("!i", 400)
+        for tenths in range(1, 11):
+            q(c, "DELETE FROM dst")
+            c.send(*copy)
+            time.sleep(took * tenths / 10)
+            cancel(s, key)
+            out = c.until_ready()
+            assert states(out) in ([], ["57014"]) and status(out) == "I"
+            written = data(q(c, "SELECT count(*) FROM dst"))[0][0]
+            assert written == ("0" if states(out) else "200"), tenths
+            if not states(out):
+                assert [data_row(b) for k, b in out if k == b"D"] == rows
+    finally:
+        s.stop()
+        shutil.rmtree(directory, ignore_errors=True)
+
+
 def test_a_cancel_request_is_taken_when_the_server_is_at_its_connection_limit():
     if not server_binary():
         pytest.skip("BYTECASK_SQL_SERVER is not set: no server to test")
@@ -2497,6 +2705,33 @@ def test_the_transaction_timeout_ends_a_busy_transaction():
         assert 0.5 <= time.monotonic() - started < 5
         assert c.closed()
         assert keys(connect(s)) == []  # rolled back
+    finally:
+        s.stop()
+        shutil.rmtree(directory, ignore_errors=True)
+
+
+def test_the_transaction_timeout_ends_a_bind_that_reads_a_tsquery():
+    """Bind reads a search parameter's text, in time quadratic in a long
+    one's operands: past the transaction's deadline the session ends there
+    too, as it does while the statement runs."""
+    if not server_binary():
+        pytest.skip("BYTECASK_SQL_SERVER is not set: no server to test")
+    directory = tempfile.mkdtemp(prefix="bytecask_sql_wire_")
+    s = Server(directory, extra_args=["--transaction-timeout-ms", "300"])
+    try:
+        long_query = "&".join("a" * 200_000)
+        for begin in ([], [query("BEGIN")]):
+            c = connect(s)
+            for m in begin:
+                c.send(m)
+                assert status(c.until_ready()) == "T"
+            started = time.monotonic()
+            c.send(parse("SELECT $1::tsquery"), bind([long_query]), execute(), SYNC)
+            f = fatal(until_ready_or_fatal(c))
+            assert f["C"] == "25P04"
+            assert f["M"] == "terminating connection due to transaction timeout"
+            assert time.monotonic() - started < 10
+            assert c.closed()
     finally:
         s.stop()
         shutil.rmtree(directory, ignore_errors=True)

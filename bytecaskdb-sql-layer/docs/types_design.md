@@ -8,7 +8,7 @@ call, and the two on-disk formats: the key encoding and the row format,
 which the MariaDB plugin would share (*What the plugin adopts*). Nothing in
 the engine changes for it.
 
-The plan API deals in `i64`, `f64`, `bool` and `bytes`, and `num`, a NUMERIC's text held as bytes are, and `jsonb`, a jsonb value behind its own handle (*jsonb*). Everything SQL knows
+The plan API deals in `i64`, `f64`, `bool` and `bytes`, and `num`, a NUMERIC's text held as bytes are, `jsonb`, a jsonb value behind its own handle (*jsonb*), and a text search type's (`text_search_design.md`). Everything SQL knows
 beyond those four is a rule the compiler applies: a scale, an epoch, a range
 check, a collation. Those rules live here.
 
@@ -37,6 +37,7 @@ qualified by `pg_catalog.`; the parser refuses any other qualifier
 | `TIME WITH TIME ZONE`, `TIMETZ` (precision 6) | `i64` | A `TIME` and its UTC offset, packed so that integer order is PostgreSQL's `timetz_cmp`, tag `SqlKind::TimeTz` (18) (*TIME WITH TIME ZONE*). |
 | An enum (`CREATE TYPE … AS ENUM`) | `i64` | Its label's position in the type, from 0, in 4 bytes in a row and in a key, tag `SqlKind::Enum` (20); the SqlType's `length` is the type's id (*Enums*). |
 | `jsonb` | `jsonb` (`PhysType::Jsonb`, a `bc_jsonb` in a plan) | The value in its binary layout (`jsonb_design.md`, *Binary layout of a jsonb value*): the format byte 0xF8, then one node, in a row's variable region. Tag `SqlKind::Jsonb` (19). Never a key part (*jsonb*). |
+| `tsvector`, `tsquery` | `PhysType::TsVector`, `TsQuery` (a `bc_tsv`, a `bc_tsq` in a plan) | Not stored yet: the types of an expression, a parameter and a result (`text_search_design.md`, *Values and stored columns*). Tags `SqlKind::TsVector` and `TsQuery`. A column of one is 0A000. |
 
 `AVG` of an integer or `DECIMAL` is a `NUMERIC` of no declared precision
 too, carried in a result row as its text, since its digits can pass 64
@@ -541,6 +542,8 @@ document fixes the set, not the signatures.
 | `OCTET_LENGTH` on bytes and text | a helper |
 | `LENGTH` (code points), `SUBSTRING` (by code point), `||`, `CONCAT` on text | helpers that walk UTF-8 in the API, not in the plan: the subset has no counted loop |
 | `SUBSTRING` by byte, `||` on `BYTEA` | the same helpers on bytes |
+| `TRANSLATE` on text | `bc_translate` |
+| `to_tsvector`, the `tsquery` functions, `@@` | `bc_tsv_of`, `bc_tsq_of`, `bc_ts_match` (`plan_api_design.md`, *Text search in the plan API*) |
 | `CURRENT_TIMESTAMP`, `NOW()`, `CURRENT_DATE` | a hidden parameter the runtime binds at `bc_ctx_begin`: a plan cannot see the clock, so every call in one statement sees one instant. Built for `CURRENT_DATE`, `LOCALTIME` and `LOCALTIMESTAMP`, as a hidden parameter bound by the API at each run, not by the plan API (`frontend_design.md`, *The time*); `CURRENT_TIMESTAMP[(p)]` and `NOW()` are `TIMESTAMP WITH TIME ZONE`, `CURRENT_TIME[(p)]` `TIME WITH TIME ZONE` |
 | `EXTRACT(field FROM x)` of a date, time or timestamp | `bc_extract`: integer arithmetic on the day count or microseconds and the civil-date helper, the result a `DECIMAL`'s scaled value (built: `frontend_design.md`, *The dialect*) |
 | `DATE_TRUNC` to a day or coarser | integer arithmetic on the microsecond value and a civil-date helper |

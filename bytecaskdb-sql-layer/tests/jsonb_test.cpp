@@ -781,7 +781,9 @@ TEST_CASE("PhysType: every predicate answers for every value of the enum, a json
   for (const auto& r : {Row{PhysType::I64, true, true, SqlKind::BigInt}, Row{PhysType::F64, true, true, SqlKind::Double},
                         Row{PhysType::Bool, true, true, SqlKind::Boolean}, Row{PhysType::Bytes, false, true, SqlKind::Bytea},
                         Row{PhysType::Num, false, false, SqlKind::Numeric}, Row{PhysType::Jsonb, false, false, SqlKind::Jsonb},
-                        Row{PhysType::TextArray, false, true, SqlKind::TextArray}}) {
+                        Row{PhysType::TextArray, false, true, SqlKind::TextArray},
+                        Row{PhysType::TsVector, false, false, SqlKind::TsVector},
+                        Row{PhysType::TsQuery, false, false, SqlKind::TsQuery}}) {
     INFO(static_cast<int>(r.t));
     CHECK(is_fixed(r.t) == r.fixed);
     CHECK(keyable(r.t) == r.key);
@@ -791,7 +793,7 @@ TEST_CASE("PhysType: every predicate answers for every value of the enum, a json
     CHECK(fixed_width_valid(r.t, 8) == (r.t == PhysType::I64 || r.t == PhysType::F64));
   }
   CHECK_FALSE(phys_type_known(static_cast<PhysType>(0)));
-  CHECK_FALSE(phys_type_known(static_cast<PhysType>(8)));
+  CHECK_FALSE(phys_type_known(static_cast<PhysType>(10)));
   CHECK(static_cast<int>(SqlKind::Jsonb) == 19);
   CHECK(phys_type(SqlType{SqlKind::Jsonb}) == PhysType::Jsonb);
   CHECK(fixed_width(SqlType{SqlKind::Jsonb}) == 0);
@@ -799,7 +801,7 @@ TEST_CASE("PhysType: every predicate answers for every value of the enum, a json
   // type code no build knows does not.
   auto layout = make_layout(std::vector<ColumnDef>{{0, SqlType{SqlKind::BigInt}, false}, {1, SqlType{SqlKind::Jsonb}, true}});
   CHECK(layout_valid(layout));
-  layout.columns[1].type = static_cast<PhysType>(8);
+  layout.columns[1].type = static_cast<PhysType>(10);
   CHECK_FALSE(layout_valid(layout));
 }
 

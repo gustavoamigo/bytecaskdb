@@ -43,6 +43,7 @@ export import bytecask.sql.binder;
 export import bytecask.sql.search;
 import bytecask.sql.rewrite;
 import bytecask.sql.text;
+import bytecask.sql.tsearch;
 
 export namespace bytecask::sql {
 
@@ -72,6 +73,7 @@ struct GeneratedPlan {
   // scan instead of replaying from the first row (docs/cursor_design.md,
   // *The replay cursor*). A whitelist: false until a shape is proven.
   bool resumable{false};
+  std::vector<tsearch::Notice> notices;  // bound::Bound::notices
   // The plan as a part of a procedure's file (docs/procedures_design.md):
   // its functions, the plan's named as asked and its subqueries' after it,
   // and the constants they use, each with its value.
@@ -181,16 +183,19 @@ auto suffix(PhysType t) -> std::string {
     case PhysType::Num: return "num";
     case PhysType::Jsonb: return "jsonb";
     case PhysType::TextArray: return "tarr";
+    case PhysType::TsVector: return "tsv";
+    case PhysType::TsQuery: return "tsq";
   }
   return "i64";
 }
 
 // The suffix of a sort key's or a set's call for a value of type t: a
-// NUMERIC is carried and emitted, never ordered, compared or deduplicated;
+// NUMERIC and a text search value are carried and emitted, never ordered,
+// compared or deduplicated;
 // a jsonb is by its jsonb sort key (bc_sort_key_jsonb, bc_sub_has_jsonb), an
 // array by its array sort key.
 auto key_suffix(PhysType t) -> std::string {
-  if (!sortable(t)) throw std::logic_error{"physical plan: a NUMERIC in a sort key or a set"};
+  if (!sortable(t)) throw std::logic_error{"physical plan: a " + suffix(t) + " in a sort key or a set"};
   return suffix(t);
 }
 
@@ -205,7 +210,9 @@ auto carry_suffix(PhysType t) -> std::string {
     case PhysType::Bool:
     case PhysType::Bytes:
     case PhysType::Jsonb:
-    case PhysType::TextArray: return suffix(t);
+    case PhysType::TextArray:
+    case PhysType::TsVector:
+    case PhysType::TsQuery: return suffix(t);
   }
   return suffix(t);
 }
@@ -379,7 +386,9 @@ auto zero(PhysType t) -> std::string {
     case PhysType::Bytes:
     case PhysType::Num: return "bc_empty(cx)";
     case PhysType::Jsonb:
-    case PhysType::TextArray: throw std::logic_error{"physical plan: a jsonb or an array has no zero expression: declared()"};
+    case PhysType::TextArray:
+    case PhysType::TsVector:
+    case PhysType::TsQuery: throw std::logic_error{"physical plan: a handle has no zero expression: declared()"};
   }
   return "INT64_C(0)";
 }
@@ -394,23 +403,29 @@ auto c_type(PhysType t) -> std::string {
     case PhysType::Num: return "bc_view";
     case PhysType::Jsonb: return "bc_jsonb";
     case PhysType::TextArray: return "bc_tarr";
+    case PhysType::TsVector: return "bc_tsv";
+    case PhysType::TsQuery: return "bc_tsq";
   }
   return "int64_t";
 }
 
 // Whether a value of type t is a handle of its own, with no empty value.
-auto is_handle(PhysType t) -> bool { return t == PhysType::Jsonb || t == PhysType::TextArray; }
+auto is_handle(PhysType t) -> bool {
+  return t == PhysType::Jsonb || t == PhysType::TextArray || t == PhysType::TsVector || t == PhysType::TsQuery;
+}
 
 // A handle's value `v` as its text, a bc_view, which a structure or a
 // sorter's row holds, and the value read back from it: the same value.
 auto handle_text(PhysType t, const std::string& v) -> std::string {
-  return (t == PhysType::Jsonb ? "bc_jsonb_text(cx, " : "bc_tarr_text(cx, ") + v + ")";
+  return "bc_" + suffix(t) + "_text(cx, " + v + ")";
 }
-auto handle_of_text(PhysType t, const std::string& text) -> std::string {
-  return t == PhysType::Jsonb ? "bc_jsonb_in(cx, " + text + ")" : "bc_tarr_in(cx, " + text + ", 0)";
+// `carried`: the text a plan wrote of a value, read back.
+auto handle_of_text(PhysType t, const std::string& text, bool carried) -> std::string {
+  const std::string_view rest = t == PhysType::TextArray ? ", 0)" : t != PhysType::TsQuery ? ")" : carried ? ", 1)" : ", 0)";
+  return "bc_" + suffix(t) + "_in(cx, " + text + std::string{rest};
 }
 
-// A local of type t named `name`, declared at its zero: a jsonb's or an array's
+// A local of type t named `name`, declared at its zero: a
 // handle field by field, since a struct initializer compiles to a memset call that a
 // plan cannot link.
 auto declared(PhysType t, const std::string& name) -> std::string {
@@ -535,6 +550,8 @@ auto compare_text(SqlType at, SqlType bt, Op op, const std::string& a, const std
   switch (x) {
     case PhysType::Bytes: return "bc_bytes_cmp(cx, " + a + ", " + b + ") " + op_text(op) + " 0";
     case PhysType::Num: throw std::logic_error{"physical plan: a comparison of a NUMERIC"};
+    case PhysType::TsVector:
+    case PhysType::TsQuery: throw std::logic_error{"physical plan: a comparison of a text search value"};
     case PhysType::Jsonb: return "bc_jsonb_cmp(cx, " + a + ", " + b + ") " + op_text(op) + " 0";
     case PhysType::TextArray: return "bc_tarr_cmp(cx, " + a + ", " + b + ") " + op_text(op) + " 0";
     case PhysType::F64:
@@ -709,6 +726,8 @@ public:
       case PhysType::Num: return "BC_T_NUM";
       case PhysType::Jsonb: return "BC_T_JSONB";
       case PhysType::TextArray: return "BC_T_TEXT_ARRAY";
+      case PhysType::TsVector: return "BC_T_TSVECTOR";
+      case PhysType::TsQuery: return "BC_T_TSQUERY";
     }
     return "BC_T_I64";
   }
@@ -923,6 +942,7 @@ private:
       case Expr::Kind::Array:
       case Expr::Kind::ArrayAny:
       case Expr::Kind::ArrayFn:
+      case Expr::Kind::Search:
       case Expr::Kind::GroupKey:
       case Expr::Kind::Mod:
       case Expr::Kind::Neg:
@@ -976,6 +996,7 @@ private:
       case Expr::Kind::Array:
       case Expr::Kind::ArrayAny:
       case Expr::Kind::ArrayFn:
+      case Expr::Kind::Search:
       case Expr::Kind::GroupKey:
       case Expr::Kind::Mod:
       case Expr::Kind::Neg:
@@ -1767,6 +1788,7 @@ private:
       case Expr::Kind::Array: return eval_array(e);
       case Expr::Kind::ArrayAny: return eval_array_any(e);
       case Expr::Kind::ArrayFn: return eval_array_function(e);
+      case Expr::Kind::Search: return eval_search(e);
       case Expr::Kind::Random: {
         auto lo = eval(e.args[0]);
         auto hi = eval(e.args[1]);
@@ -1876,6 +1898,7 @@ private:
       case Expr::Kind::Array:
       case Expr::Kind::ArrayAny:
       case Expr::Kind::ArrayFn:
+      case Expr::Kind::Search:
       case Expr::Kind::GroupKey:
       case Expr::Kind::Random:
       case Expr::Kind::Mod:
@@ -1989,9 +2012,11 @@ private:
       case SqlKind::Numeric: return "bc_jsonb_of_num(cx, " + x.value + ")";
       case SqlKind::Char:
       case SqlKind::Enum:
-      case SqlKind::TextArray: break;
+      case SqlKind::TextArray:
+      case SqlKind::TsVector:
+      case SqlKind::TsQuery: break;
     }
-    throw std::logic_error{"physical plan: to_jsonb of a CHAR(n), an enum or an array"};
+    throw std::logic_error{"physical plan: to_jsonb of a CHAR(n), an enum, an array or a text search value"};
   }
 
   // jsonb's operators and functions of stage 4: strict calls guarded by
@@ -2015,6 +2040,8 @@ private:
         case PhysType::Bytes: return guarded("bc_view", "bc_empty(cx)", null, call, type);
         case PhysType::Jsonb:
         case PhysType::TextArray:
+        case PhysType::TsVector:
+        case PhysType::TsQuery:
         case PhysType::I64:
         case PhysType::F64:
         case PhysType::Num: break;
@@ -2237,6 +2264,38 @@ private:
     return "BC_ANY_EQ";
   }
 
+  // A text search function or @@ (docs/text_search_design.md): NULL if an
+  // operand is. The configuration is the plan's own number for it.
+  auto eval_search(const Expr& e) -> Val {
+    using S = Expr::Search;
+    auto x = eval(e.args[0]);
+    auto config = std::to_string(e.constant);
+    auto query = [&](const char* from) {
+      return guarded("bc_tsq", "", x.null, "bc_tsq_of(cx, " + std::string{from} + ", " + config + ", " + x.value + ")", PhysType::TsQuery);
+    };
+    switch (e.search) {
+      case S::ToTsvector:
+        return guarded("bc_tsv", "", x.null, "bc_tsv_of(cx, " + config + ", " + x.value + ")", PhysType::TsVector);
+      case S::ToTsquery: return query("BC_TS_TO");
+      case S::PlaintoTsquery: return query("BC_TS_PLAIN");
+      case S::PhrasetoTsquery: return query("BC_TS_PHRASE");
+      case S::WebsearchToTsquery: return query("BC_TS_WEB");
+      case S::Match: {
+        auto q = eval(e.args[1]);
+        const auto null = either(x.null, q.null);
+        // A text is analyzed only where neither operand is NULL.
+        if (x.type == PhysType::Bytes) {
+          x = guarded("bc_tsv", "", null, "bc_tsv_of(cx, " + config + ", " + x.value + ")", PhysType::TsVector);
+        }
+        if (q.type == PhysType::Bytes) {
+          q = guarded("bc_tsq", "", null, "bc_tsq_of(cx, BC_TS_PLAIN, " + config + ", " + q.value + ")", PhysType::TsQuery);
+        }
+        return guarded("bool", "0", null, "bc_ts_match(cx, " + x.value + ", " + q.value + ")", PhysType::Bool);
+      }
+    }
+    throw std::logic_error{"physical plan: a text search function codegen does not print"};
+  }
+
   // EXTRACT(field FROM x): the plan API's bc_extract, its field the
   // binder's DateField code and its source x's type.
   auto eval_extract(const Expr& e) -> Val {
@@ -2296,7 +2355,9 @@ private:
       case SqlKind::Timestamp:
       case SqlKind::TimestampTz:
       case SqlKind::Enum:
-      case SqlKind::TextArray: throw std::logic_error{"physical plan: - or abs of other than an integer or a DECIMAL"};
+      case SqlKind::TextArray:
+      case SqlKind::TsVector:
+      case SqlKind::TsQuery: throw std::logic_error{"physical plan: - or abs of other than an integer or a DECIMAL"};
     }
     // The operand is a local or a column read: evaluated once, and the
     // negation only where it is taken.
@@ -2326,9 +2387,11 @@ private:
       case SqlKind::Name: return "BC_TYPE_NAME";
       case SqlKind::TimeTz: return "BC_TYPE_TIMETZ";
       case SqlKind::Jsonb: return "BC_TYPE_JSONB";
-      // An enum's labels are the binder's, and an array has calls of its own.
+      // An enum's labels are the binder's, and the others have calls of their own.
       case SqlKind::Enum:
-      case SqlKind::TextArray: break;
+      case SqlKind::TextArray:
+      case SqlKind::TsVector:
+      case SqlKind::TsQuery: break;
     }
     throw std::logic_error{"physical plan: an unknown SQL type"};
   }
@@ -2380,6 +2443,14 @@ private:
     }
     if (from.kind == K::TextArray) {
       auto text = "bc_tarr_text(cx, " + v.value + ")";
+      return view(to.kind == K::Name ? "bc_text_in_bytes(cx, " + text + ", BC_TYPE_NAME)" : text);
+    }
+    // A tsvector's or a tsquery's text in and out.
+    if (to.kind == K::TsVector || to.kind == K::TsQuery) {
+      return guarded(c_type(e.phys()), "", v.null, handle_of_text(e.phys(), v.value, false), e.phys());
+    }
+    if (from.kind == K::TsVector || from.kind == K::TsQuery) {
+      auto text = handle_text(phys_type(from), v.value);
       return view(to.kind == K::Name ? "bc_text_in_bytes(cx, " + text + ", BC_TYPE_NAME)" : text);
     }
     // To a string type: a CHAR(n)'s value without its trailing spaces, a
@@ -2498,6 +2569,7 @@ private:
       case T::Ltrim: return trim("BC_TRIM_LEADING");
       case T::Rtrim: return trim("BC_TRIM_TRAILING");
       case T::Position: return number("bc_position(cx, " + s + ", " + args[1].value + ")");
+      case T::Translate: return text("bc_translate(cx, " + s + ", " + args[1].value + ", " + args[2].value + ")");
     }
     throw std::logic_error{"physical plan: a string function codegen does not print"};
   }
@@ -2565,7 +2637,9 @@ private:
       case PhysType::Bytes:
       case PhysType::Num: w_.line("bc_view v" + id + "; v" + id + ".i = 0; v" + id + ".g = 0;"); break;
       case PhysType::Jsonb:
-      case PhysType::TextArray: w_.line(declared(e.phys(), "v" + id)); break;
+      case PhysType::TextArray:
+      case PhysType::TsVector:
+      case PhysType::TsQuery: w_.line(declared(e.phys(), "v" + id)); break;
     }
     w_.line("bool n" + id + " = 1;");
     return id;
@@ -2883,7 +2957,7 @@ private:
       if (e.phys() == PhysType::Bool) value = "(" + value + " != 0)";
       // A jsonb's or an array's key is held as its first row's text, read
       // back: that value, a jsonb's scale kept (fold_into_structure).
-      if (is_handle(e.phys())) value = handle_of_text(e.phys(), value);
+      if (is_handle(e.phys())) value = handle_of_text(e.phys(), value, true);
       return {"bc_agg_null" + at, value};
     }
     if (e.kind == Expr::Kind::Column) {
@@ -3908,7 +3982,7 @@ private:
       w_.line(declared(type, x));
       // A jsonb or an array rides as its text and is read back: the same value.
       if (is_handle(type)) {
-        w_.line("if (!" + n + ") " + x + " = " + handle_of_text(type, "bc_sort_key_part_bytes(cx, " + held + ", " + at + ")") + ";");
+        w_.line("if (!" + n + ") " + x + " = " + handle_of_text(type, "bc_sort_key_part_bytes(cx, " + held + ", " + at + ")", true) + ";");
       } else {
         w_.line("if (!" + n + ") " + x + " = bc_sort_key_part_" + carry_suffix(type) + "(cx, " + held + ", " + at + ");");
       }
@@ -4364,6 +4438,8 @@ private:
         case PhysType::Num: throw std::logic_error{"procedure: a variable set to a NUMERIC"};
         case PhysType::Jsonb: throw std::logic_error{"procedure: a variable set to a jsonb"};
         case PhysType::TextArray: throw std::logic_error{"procedure: a variable set to an array"};
+        case PhysType::TsVector:
+        case PhysType::TsQuery: throw std::logic_error{"procedure: a variable set to a text search value"};
       }
       return {};
     }();
@@ -4475,7 +4551,9 @@ auto generate_plan(bound::Bound b, const Catalog& cat, std::string_view sql, con
                    std::uint64_t memory_bytes, std::string_view fn) -> GeneratedPlan {
   auto p = plan_for(rewritten(b), cat, counts, memory_bytes, b.param_types, never_null(b));
   attach_subqueries(p, b, cat, counts, memory_bytes);
-  return print_plan(p, b.param_types, sql, fn);
+  auto out = print_plan(p, b.param_types, sql, fn);
+  out.notices = std::move(b.notices);
+  return out;
 }
 
 auto generate_alternatives(bound::Bound b, const Catalog& cat, std::string_view sql, const RowCounts& counts,

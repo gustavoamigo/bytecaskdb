@@ -355,7 +355,9 @@ struct ClockDefault {
     case SqlKind::Bytea:
     case SqlKind::Jsonb:
     case SqlKind::Enum:
-    case SqlKind::TextArray: return false;
+    case SqlKind::TextArray:
+    case SqlKind::TsVector:
+    case SqlKind::TsQuery: return false;
   }
   return false;
 }
@@ -1511,6 +1513,8 @@ auto put_part_from_row(const Table& t, std::uint32_t col_id, KeyPart part, Bytes
     case PhysType::Jsonb: throw std::logic_error("a key part that is a jsonb");
     case PhysType::TextArray:
       return key_put_text_array(out, std::string_view{reinterpret_cast<const char*>(v.bytes.data()), v.bytes.size()}, part);
+    case PhysType::TsVector:
+    case PhysType::TsQuery: throw std::logic_error("a key part that is a text search value");
   }
   return false;
 }
@@ -1776,6 +1780,9 @@ auto sql_type_valid(SqlType t) -> bool {
     // Its type's id; whether that names an enum type is the catalog's check.
     case SqlKind::Enum: return t.length != 0 && t.precision == 0 && t.scale == 0;
     case SqlKind::TextArray: return t.precision == 0 && t.scale == 0;
+    // No column, domain or argument is one.
+    case SqlKind::TsVector:
+    case SqlKind::TsQuery: return false;
   }
   return false;  // a kind no build knows
 }
@@ -1807,6 +1814,8 @@ auto sql_type_name(SqlType t) -> std::string {
     case SqlKind::Enum: return t.enum_type != nullptr ? t.enum_type->name : "enum";
     case SqlKind::TextArray:
       return t.length == 0 ? "text[]" : t.length == kVarcharElements ? "varchar[]" : "varchar(" + std::to_string(t.length) + ")[]";
+    case SqlKind::TsVector: return "tsvector";
+    case SqlKind::TsQuery: return "tsquery";
   }
   return "?";
 }
@@ -1870,7 +1879,9 @@ auto compared_type(SqlType t) -> ComparedType {
     case SqlKind::TimeTz:
     case SqlKind::Numeric:
     case SqlKind::Jsonb:
-    case SqlKind::Enum: return same(t);
+    case SqlKind::Enum:
+    case SqlKind::TsVector:
+    case SqlKind::TsQuery: return same(t);
     case SqlKind::TextArray: return same(unmodified_array(t));
   }
   return same(t);
@@ -1914,7 +1925,9 @@ auto out_of_range(SqlType t, std::int64_t v) -> std::optional<std::string> {
     case SqlKind::Name:
     case SqlKind::Numeric:
     case SqlKind::Jsonb:
-    case SqlKind::TextArray: break;
+    case SqlKind::TextArray:
+    case SqlKind::TsVector:
+    case SqlKind::TsQuery: break;
     // A position its type does not have is a value no input made: the
     // runtime's internal error, never a stored row.
     case SqlKind::Enum:
@@ -2014,7 +2027,9 @@ auto datum_fits(const Datum& d, PhysType t) -> bool {
     case PhysType::Bytes:
     case PhysType::Num:
     case PhysType::Jsonb:
-    case PhysType::TextArray: return std::holds_alternative<std::monostate>(d) || std::holds_alternative<Bytes>(d);
+    case PhysType::TextArray:
+    case PhysType::TsVector:
+    case PhysType::TsQuery: return std::holds_alternative<std::monostate>(d) || std::holds_alternative<Bytes>(d);
   }
   return false;
 }
@@ -3543,7 +3558,9 @@ auto signature_type(SqlType t) -> std::string_view {
     case SqlKind::Timestamp: return "timestamp without time zone";
     case SqlKind::TimestampTz: return "timestamp with time zone";
     case SqlKind::Enum:
-    case SqlKind::TextArray: break;  // no procedure argument is one
+    case SqlKind::TextArray:
+    case SqlKind::TsVector:
+    case SqlKind::TsQuery: break;  // no procedure argument is one
   }
   return "unknown";
 }
@@ -4898,7 +4915,9 @@ auto put_key_from(const KeyLayout& kl, std::size_t n, const std::vector<std::uin
         }
         break;
       case PhysType::Num:
-      case PhysType::Jsonb: return KeyState::Malformed;  // never a key's
+      case PhysType::Jsonb:
+      case PhysType::TsVector:
+      case PhysType::TsQuery: return KeyState::Malformed;  // never a key's
     }
   }
   if (wide.empty()) return KeyState::Value;

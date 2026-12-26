@@ -96,7 +96,23 @@ namespace {
 // 3 and 4 are built; json_build_array and json_build_object wait for the
 // json type (stage 1c).
 void refuse_jsonb_operator(const std::string& op, std::int32_t pos) {
-  if (op == "@?" || op == "@@") reject("operator " + op + " is not supported yet", pos, kFeatureNotSupported);
+  if (op == "@?") reject("operator " + op + " is not supported yet", pos, kFeatureNotSupported);
+}
+
+// PostgreSQL's text search the layer does not have (docs/text_search_design.md,
+// *Types, functions and operators*): 0A000, as for JSON's above.
+constexpr std::array<std::string_view, 22> kAbsentSearchFunctions{
+    "ts_rank",           "ts_rank_cd",        "ts_headline",   "ts_rewrite",      "ts_delete",        "ts_filter",
+    "ts_lexize",         "ts_parse",          "ts_token_type", "ts_debug",        "ts_stat",          "tsquery_phrase",
+    "tsquery_and",       "tsquery_or",        "tsquery_not",   "setweight",       "strip",            "numnode",
+    "querytree",         "tsvector_to_array", "array_to_tsvector", "get_current_ts_config"};
+
+void refuse_search_operator(const std::string& op, std::int32_t pos) {
+  if (op == "!!" || op == "<->") reject("operator " + op + " is not supported yet", pos, kFeatureNotSupported);
+}
+
+void refuse_search_function(const std::string& name, std::int32_t pos) {
+  if (std::ranges::contains(kAbsentSearchFunctions, name)) reject("function " + name + " is not supported yet", pos, kFeatureNotSupported);
 }
 
 // jsonb's operators of stages 3 and 4, the binder's to resolve
@@ -291,6 +307,7 @@ auto value_compare(const std::string& op, std::int32_t pos) -> ValueCompare {
   if (op == "<=") return ValueCompare::Le;
   if (op == ">") return ValueCompare::Gt;
   if (op == ">=") return ValueCompare::Ge;
+  if (op == "@@") reject("operator @@ with ANY or ALL is not supported yet", pos, kFeatureNotSupported);
   reject("operator " + op + " is not supported", pos);
 }
 
@@ -369,6 +386,7 @@ auto expr(const PgQuery__Node* n) -> Expr {
     const auto* a = n->a_expr;
     auto op = a->kind == PG_QUERY__A__EXPR__KIND__AEXPR_OP && a->n_name == 1 ? str(a->name[0]) : "";
     refuse_jsonb_operator(op, a->location);
+    refuse_search_operator(op, a->location);
     // A comparison as a value; PostgreSQL's grammar spells != as <>.
     if (a->lexpr != nullptr && (op == "=" || op == "<>" || op == "<" || op == "<=" || op == ">" || op == ">=")) {
       Expr e{Expr::Kind::Compare, {}, 0, nullptr, nullptr, a->location};
@@ -383,9 +401,9 @@ auto expr(const PgQuery__Node* n) -> Expr {
       e.rhs = std::make_unique<Expr>(operand(a->rexpr));
       return e;
     }
-    // jsonb's accessors and the array operators, the binder's to resolve (docs/jsonb_design.md,
-    // *Operator resolution for jsonb, with unknown literals and parameters*).
-    if ((op == "||" || op == "%" || op == "&&" || is_jsonb_operator(op)) && a->lexpr != nullptr) {
+    // jsonb's accessors, the array operators and text search's @@, the binder's to resolve
+    // (docs/jsonb_design.md, *Operator resolution for jsonb, with unknown literals and parameters*).
+    if ((op == "||" || op == "%" || op == "&&" || op == "@@" || is_jsonb_operator(op)) && a->lexpr != nullptr) {
       Expr e{Expr::Kind::Func, {}, 0, nullptr, nullptr, a->location};
       e.func = op;
       e.args.push_back(operand(a->lexpr));
@@ -424,12 +442,15 @@ auto expr(const PgQuery__Node* n) -> Expr {
     const auto* f = n->func_call;
     auto name = str(f->funcname[f->n_funcname - 1]);
     refuse_json_function(name, f->location);
+    refuse_search_function(name, f->location);
     // PostgreSQL's grammar spells TRIM, POSITION, SUBSTRING, OVERLAY and
     // EXTRACT as calls of these, their operands in the function's order
     // (EXTRACT's unit a string constant first).
     static constexpr std::array kStringFunctions{"upper",        "lower",         "substring", "btrim",  "ltrim",  "rtrim",
                                                  "position",     "char_length",   "character_length", "octet_length", "overlay",
-                                                 "to_timestamp", "substr", "random", "abs", "extract", "unnest"};
+                                                 "to_timestamp", "substr", "random", "abs", "extract", "unnest", "translate",
+                                                 "to_tsvector", "to_tsquery", "plainto_tsquery", "phraseto_tsquery",
+                                                 "websearch_to_tsquery"};
     auto plain = std::ranges::find(kStringFunctions, name) != kStringFunctions.end() ||
                  std::ranges::find(kJsonbFunctions, name) != kJsonbFunctions.end() || std::ranges::contains(ast::kArrayFunctions, name);
     if (plain &&
@@ -1167,10 +1188,21 @@ auto pattern_opclass(const PgQuery__IndexElem* e) -> bool {
   return name == "text_pattern_ops" || name == "varchar_pattern_ops";
 }
 
+// Whether an index's element is a text search function's value, the search
+// index of docs/text_search_design.md.
+auto is_search_element(const PgQuery__IndexElem* e) -> bool {
+  if (e->expr == nullptr || e->expr->node_case != PG_QUERY__NODE__NODE_FUNC_CALL) return false;
+  const auto* f = e->expr->func_call;
+  return str(f->funcname[f->n_funcname - 1]) == "to_tsvector";
+}
+
 auto create_index(const PgQuery__IndexStmt* s, std::int32_t pos, const std::string& text) -> CreateIndex {
-  if (s->n_index_including_params != 0 || empty(s->idxname) || s->primary ||
-      s->isconstraint || s->concurrent || s->if_not_exists || s->nulls_not_distinct ||
-      (!empty(s->access_method) && std::string_view{s->access_method} != "btree")) {
+  const auto method = empty(s->access_method) ? std::string_view{"btree"} : std::string_view{s->access_method};
+  if (method == "gin" || method == "gist") {
+    reject("an index USING " + std::string{method} + " is not supported yet", s->relation->location, kFeatureNotSupported);
+  }
+  if (s->n_index_including_params != 0 || empty(s->idxname) || s->primary || s->isconstraint || s->concurrent ||
+      s->if_not_exists || s->nulls_not_distinct || method != "btree") {
     reject("only a named index on plain columns is supported (no INCLUDE, CONCURRENTLY, IF NOT EXISTS, "
            "NULLS NOT DISTINCT or access method)",
            s->relation->location);
@@ -1182,6 +1214,7 @@ auto create_index(const PgQuery__IndexStmt* s, std::int32_t pos, const std::stri
   }
   for (std::size_t i = 0; i < s->n_index_params; ++i) {
     const auto* e = s->index_params[i]->index_elem;
+    if (is_search_element(e)) reject("an index of a tsvector is not supported yet", s->relation->location, kFeatureNotSupported);
     auto lower_of = e->expr == nullptr ? std::string{} : index_lower_column(e->expr);
     if ((empty(e->name) && lower_of.empty()) || e->n_collation != 0 || !pattern_opclass(e)) {
       reject("index expressions but lower(column), collations and operator classes but text_pattern_ops are not supported",
@@ -1318,6 +1351,10 @@ auto create_sequence(const PgQuery__CreateSeqStmt* s, std::int32_t pos) -> Creat
 // definitions PostgreSQL's DefineStmt carries (aggregates, operators, …),
 // are refused.
 auto create_type(const PgQuery__DefineStmt* s, std::int32_t pos) -> CreateType {
+  if (s->kind == PG_QUERY__OBJECT_TYPE__OBJECT_TSCONFIGURATION || s->kind == PG_QUERY__OBJECT_TYPE__OBJECT_TSDICTIONARY ||
+      s->kind == PG_QUERY__OBJECT_TYPE__OBJECT_TSPARSER || s->kind == PG_QUERY__OBJECT_TYPE__OBJECT_TSTEMPLATE) {
+    reject("CREATE TEXT SEARCH is not supported yet", pos, kFeatureNotSupported);
+  }
   if (s->kind != PG_QUERY__OBJECT_TYPE__OBJECT_TYPE || s->n_definition != 0 || s->n_args != 0 || s->replace) {
     reject("only CREATE TYPE name, a shell type, is supported", pos);
   }

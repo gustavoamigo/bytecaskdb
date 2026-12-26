@@ -57,6 +57,7 @@ translation unit.
 | `bytecask.sql.runtime` | `algebra/runtime.cppm` | The C++ side of the plan API: the types `bc_plan.h` leaves opaque, and the symbol table a run-time loader links plans against |
 | `bytecask.sql.ast` | `sql/ast.cppm` | The AST the parser hands the binder |
 | `bytecask.sql.parser` | `sql/parser.cppm` | libpg_query behind `parse()`; no importer sees its headers |
+| `bytecask.sql.tsearch` | `sql/tsearch.cppm` | Text search values and functions; the one importer of `tsearch/pg_tsearch.h`, PostgreSQL's code as a C library |
 | `bytecask.sql.text` | `sql/text.cppm` | Each type's text, as PostgreSQL's input and output functions read and write it: a wire parameter's and a string literal's |
 | `bytecask.sql.binder` | `sql/binder.cppm` | Names to ids, parameter types from use, literals folded to the types they meet |
 | `bytecask.sql.codegen` | `plan/codegen.cppm` | Planner and code generator |
@@ -76,9 +77,10 @@ bindings (#494) and a header bridge for the plugin, the counterpart of
 
 Its third-party dependencies are fetched at build time, not vendored:
 libpg_query (PostgreSQL licence, with its bundled protobuf-c, MIT/BSD),
-TinyCC (LGPL-2.1) and, for `sql_layer_server`, libuv (MIT). The layer is part
-of the build only when configured with
-`xmake f --sql_layer=y`, so configuring the engine fetches neither. Its own
+PostgreSQL's text search files (PostgreSQL licence, the stemmers
+BSD-3-Clause), TinyCC (LGPL-2.1) and, for `sql_layer_server`, libuv (MIT).
+The layer is part of the build only when configured with
+`xmake f --sql_layer=y`, so configuring the engine fetches none of them. Its own
 workflow, `.github/workflows/sql-layer.yml`, configures it on and builds and
 runs `sql_layer_tests`, under the sanitizers too; the engine's workflows
 configure it off and do not run on a change to the layer alone. Its design documents are in `bytecaskdb-sql-layer/docs/`, and
@@ -131,6 +133,7 @@ bytecask/
 ├── bytecaskdb-sql-layer/ # MIT — SQL layer on the public API (#487)
 │   ├── algebra/          # bc_plan.h (the one header), plan_api.cpp, runtime.cppm
 │   ├── codec/ catalog/ sql/ plan/ api/   # bytecask.sql.* modules, one .cppm each
+│   ├── tsearch/          # pg_tsearch: PostgreSQL's text search files as a C library
 │   ├── plans/            # Hand-written plans, C
 │   ├── tests/            # Catch2 tests; shared fixtures as bytecask.sql.tests.* modules
 │   │   └── proof/        # Hypothesis state machine against PostgreSQL (docs/testing_design.md)
@@ -138,7 +141,7 @@ bytecask/
 │   ├── bench/            # sql_layer_bench: the plan API's fixed costs
 │   ├── docs/             # The layer's design documents
 │   ├── CONTRACT.md       # What the layer guarantees, with the tests that prove it
-│   └── xmake.lua         # sql_layer, sql_layer_testing, sql_layer_tests, sql_layer_bench, bytecask_sql; libpg_query and TinyCC package rules
+│   └── xmake.lua         # sql_layer, sql_layer_testing, sql_layer_tests, sql_layer_bench, bytecask_sql; libpg_query, PostgreSQL text search and TinyCC package rules
 │
 ├── tests/                # MIT — engine tests (no MariaDB)
 ├── benchmarks/           # MIT — engine benchmarks
