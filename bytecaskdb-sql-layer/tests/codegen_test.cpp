@@ -426,11 +426,11 @@ TEST_CASE("codegen: a join is of two point lookups, in FROM order", "[sql][codeg
   // A long outer value makes an inner key no row has: that outer row joins nothing.
   f.ddl(CreateTableDdl{{kPublicSchema, "s"}, {Fixture::col("sk", PhysType::Bytes, false)}, {"sk"}});
   auto by_bytes = generate(f.cat(), "SELECT id FROM t, s WHERE name >= $1 AND sk = name");
-  auto fits = by_bytes.source.find("if (!bc_key_fits(cx, k0)) continue;");
-  auto get = by_bytes.source.find("bc_view row1 = bc_get(cx, bc_key_end(cx, k0), &found1);");
-  REQUIRE(fits != std::string::npos);
+  auto get = by_bytes.source.find("if (bc_key_fits(cx, k0)) row1 = bc_get(cx, bc_key_end(cx, k0), &found1);");
+  auto miss = by_bytes.source.find("if (!found1) continue;");
   REQUIRE(get != std::string::npos);
-  CHECK(fits < get);
+  REQUIRE(miss != std::string::npos);
+  CHECK(get < miss);
   CHECK(loop.source.find("bc_key_fits") == std::string::npos);  // an integer key always fits
 }
 
