@@ -133,6 +133,12 @@ struct Shape {
 auto from_t(const std::string& expr) -> std::string { return "SELECT " + expr + " FROM t"; }
 auto where(const std::string& condition) -> std::string { return "SELECT id FROM t WHERE " + condition; }
 
+// coalesce(coalesce(inner + k + …, 1) + k + …, 1), of n terms: a comma after
+// each eight.
+auto sums(std::size_t n, std::string_view inner) -> std::string {
+  return nested(n / 8 + 1, "coalesce(", inner, times(8, " + k") + ", 1)");
+}
+
 auto shapes() -> std::vector<Shape> {
   return {
       {"a || a || …", [](auto n) { return from_t(chain(n, "s", " || ")); }},
@@ -142,6 +148,10 @@ auto shapes() -> std::vector<Shape> {
       {"t.or + t.or + …", [](auto n) { return from_t(chain(n, "t.or", " + ")); }},
       {"t.case + t.end + …", [](auto n) { return from_t(chain(n, "t.k + t.case + t.end", " + ")); }},
       {"join(a) + a + …", [](auto n) { return from_t(chain(n, "join(k) + k", " + ")); }},
+      // Labels that look like the start of a CASE, or hide its END or a UNION.
+      {"COALESCE of (SELECT 1 case) + a + …", [](auto n) { return from_t(sums(n, "(SELECT 1 case)")); }},
+      {"COALESCE of CASE … THEN t.as END + a + …", [](auto n) { return from_t(sums(n, "CASE WHEN b THEN t.as END")); }},
+      {"UNION of items AS as", [](auto n) { return chain(n, "SELECT 1, 2 AS as", " UNION "); }},
       {"(a + (a + …))", [](auto n) { return from_t(nested(n, "(k + ", "k", ")")); }},
       {"lower(lower(…))", [](auto n) { return from_t(nested(n, "lower(", "s", ")")); }},
       {"lower of a constant", [](auto n) { return "SELECT " + nested(n, "lower(", "'A'", ")"); }},
@@ -222,8 +232,9 @@ auto shapes() -> std::vector<Shape> {
 auto open_table(const sql_test::TempDir& dir) -> std::unique_ptr<Database> {
   auto db = Database::open(dir.path());
   (void)db->execute(
-      "CREATE TABLE t (id INT PRIMARY KEY, k INT, s TEXT, b BOOLEAN, j JSONB, a TEXT[], \"or\" INT, \"case\" INT, \"end\" INT)");
-  (void)db->execute("INSERT INTO t VALUES (1, 1, 'q', true, '{\"a\": 1}', '{x}', 0, 0, 0)");
+      "CREATE TABLE t (id INT PRIMARY KEY, k INT, s TEXT, b BOOLEAN, j JSONB, a TEXT[], \"or\" INT, \"case\" INT, \"end\" INT, "
+      "\"as\" INT)");
+  (void)db->execute("INSERT INTO t VALUES (1, 1, 'q', true, '{\"a\": 1}', '{x}', 0, 0, 0, 0)");
   return db;
 }
 
@@ -390,15 +401,18 @@ TEST_CASE("a plan of too much code is 54001, and a long UNION's is not", "[sql][
   auto sql = "SELECT " + chain(1600, "t.k + 1", ", ") + " FROM t";
   for (std::size_t i = 0; i < 12; ++i) sql += " LEFT JOIN t t" + std::to_string(i) + " ON t" + std::to_string(i) + ".k = t.k";
   std::string refused;
+  std::string hint;
   CHECK(outcome([&] {
           try {
             (void)db->execute(sql);
-          } catch (const std::exception& e) {
+          } catch (const ast::SqlError& e) {
             refused = e.what();
+            hint = e.hint();
             throw;
           }
         }) == "54001");
   CHECK(refused.find("MiB of code") != std::string::npos);
+  CHECK(hint.find("fewer rows") != std::string::npos);
   // One table for all of a UNION's arms, whichever are written together.
   const auto arms = chain(500, "SELECT k FROM t", " UNION ");
   CHECK(db->prepare(arms).plan_source().size() < std::size_t{1} << 20);
@@ -409,22 +423,27 @@ TEST_CASE("a plan of too much code is 54001, and a long UNION's is not", "[sql][
 TEST_CASE("a short text that repeats too many expressions is 54001", "[sql][stack]") {
   sql_test::TempDir dir{"stack_repeats"};
   auto db = open_table(dir);
-  const auto sum = chain(400, "k", " + ");
+  const auto sum = chain(100, "k", " + ");
   std::string values;
-  for (auto i = 0; i < 2000; ++i) values += (i == 0 ? "" : ", ") + std::to_string(i);
+  for (auto i = 0; i < 3000; ++i) values += (i == 0 ? "" : ", ") + std::to_string(i);
   std::string rows;
-  for (auto i = 0; i < 2000; ++i) rows += (i == 0 ? "(" : ", (") + std::to_string(i) + ", 0)";
+  for (auto i = 0; i < 3000; ++i) rows += (i == 0 ? "(" : ", (") + std::to_string(i) + ", 0)";
   // Each view names the item of the one below it twice.
   (void)db->execute("CREATE VIEW v0 AS SELECT k + 1 AS k FROM t");
   for (auto i = 1; i < 12; ++i) {
     (void)db->execute("CREATE VIEW v" + std::to_string(i) + " AS SELECT k + k AS k FROM v" + std::to_string(i - 1));
   }
-  const std::vector<std::string> refused{
-      "SELECT k FROM t WHERE " + sum + " IN (" + values + ")",
-      "SELECT k FROM t WHERE (" + sum + ", k) IN (" + rows + ")",
-      "SELECT " + chain(200, "k", " + ") + " FROM v11",
+  // The text has an enum's cast alone, its plan each of the labels.
+  std::string labels;
+  for (auto i = 0; i < 1000; ++i) labels += (i == 0 ? "'" : ", '") + std::to_string(i) + "'";
+  (void)db->execute("CREATE TYPE e AS ENUM (" + labels + ")");
+  (void)db->execute("CREATE TABLE te (a e PRIMARY KEY)");
+  const std::vector<std::pair<std::string, std::string>> refused{
+      {"SELECT k FROM t WHERE " + sum + " IN (" + values + ")", "524288"},
+      {"SELECT k FROM t WHERE (" + sum + ", k) IN (" + rows + ")", "524288"},
+      {"SELECT a FROM te WHERE a::text IN (" + labels + ")", "2097152"},
   };
-  for (const auto& sql : refused) {
+  for (const auto& [sql, most] : refused) {
     INFO(sql.substr(0, 80));
     std::string said;
     CHECK(outcome([&] {
@@ -435,11 +454,51 @@ TEST_CASE("a short text that repeats too many expressions is 54001", "[sql][stac
               throw;
             }
           }) == "54001");
-    CHECK(said.find("repeats more than 524288 expressions") != std::string::npos);
+    CHECK(said.find("repeats more than " + most + " expressions") != std::string::npos);
   }
   // One that repeats less runs, and a column alone is not counted.
   CHECK(db->execute("SELECT k FROM t WHERE k + k IN (" + values + ")").rows.size() == 1);
   CHECK(db->execute("SELECT k FROM v11").rows.size() == 1);
+  CHECK(db->execute("SELECT a FROM te WHERE a::text IN ('1', '2')").rows.empty());
+  // A view may hold more than one IN does: what a query leaves out of it is
+  // never planned.
+  std::string items;
+  for (auto i = 0; i < 70; ++i) items += ", k AS c" + std::to_string(i);
+  (void)db->execute("CREATE VIEW wide AS SELECT 1 AS one" + items + " FROM v11");
+  CHECK(db->execute("SELECT one FROM wide").rows.size() == 1);
+}
+
+// An item named or numbered in ORDER BY or GROUP BY is copied there, once.
+TEST_CASE("a key given many times is one key", "[sql][stack]") {
+  sql_test::TempDir dir{"stack_keys"};
+  auto db = open_table(dir);
+  const auto item = "coalesce(" + chain(1000, "k", ", ") + ")";
+  for (const auto& sql : {"SELECT " + item + " AS x FROM t ORDER BY " + chain(3000, "x", ", "),
+                          "SELECT " + item + " AS x FROM t ORDER BY " + chain(3000, "1", ", "),
+                          "SELECT " + item + " FROM t ORDER BY " + chain(3000, "coalesce", ", "),
+                          "SELECT " + item + " AS x, count(*) FROM t GROUP BY " + chain(3000, "x", ", "),
+                          "SELECT " + item + " AS x, count(*) FROM t GROUP BY " + chain(3000, "1", ", ")}) {
+    INFO(sql.substr(sql.size() - 20));
+    CHECK(db->prepare(sql).plan_source().size() < std::size_t{1} << 20);
+    CHECK(db->execute(sql).rows.size() == 1);
+  }
+}
+
+// ORDER BY a name of a column and of its cast asks for the column's type, so
+// a view of another asks for the other's columns, and that one for the
+// next's: each view's are found once.
+TEST_CASE("views that each order by a name of two items are bound in one pass", "[sql][stack]") {
+  sql_test::TempDir dir{"stack_types"};
+  auto db = open_table(dir);
+  std::string from = "t";
+  for (auto i = 0; i < 12; ++i) {
+    std::string names = "k";
+    for (auto c = 0; c < 20; ++c) names += ", c" + std::to_string(c);
+    const auto view = "v" + std::to_string(i);
+    (void)db->execute("CREATE VIEW " + view + " (" + names + ") AS SELECT k" + times(20, ", k::int") + " FROM " + from + " ORDER BY k");
+    from = view;
+  }
+  CHECK(db->execute("SELECT k, c19 FROM " + from).rows.size() == 1);
 }
 
 TEST_CASE("brackets in a statement's text are not its depth", "[sql][stack]") {
@@ -464,6 +523,8 @@ TEST_CASE("a long statement that nests nothing deep is not refused", "[sql][stac
   auto db = open_table(dir);
   std::string elements;
   for (auto i = 0; i < 400; ++i) elements += " CREATE TABLE t" + std::to_string(i) + " (a INT, b INT NOT NULL)";
+  std::string labelled;
+  for (auto i = 0; i < 400; ++i) labelled += " CREATE VIEW v" + std::to_string(i) + " AS SELECT 1 case";
   const std::vector<std::string> flat{
       "SELECT k FROM t WHERE k = 1 " + times(20000, "/* c */ ") + "-- end",
       "SELECT " + nested(1500, "(", "k", ")") + " FROM t",
@@ -471,6 +532,11 @@ TEST_CASE("a long statement that nests nothing deep is not refused", "[sql][stac
       "SELECT " + chain(1000, "k AS or", ", ") + " FROM t",
       "SELECT k FROM t WHERE k IN (" + chain(20000, "1", ", ") + ")",
       "SELECT k FROM t WHERE " + chain(1000, "k BETWEEN 1 AND 2", " AND "),
+      "SELECT " + chain(1000, "(SELECT 1 case)", ", ") + " FROM t",
+      "CREATE SCHEMA s2" + labelled,
+      // Each ELSIF stands beside the one before.
+      "CREATE PROCEDURE p(INOUT x INT) LANGUAGE plpgsql AS $$ BEGIN IF x = 0 THEN x := 1;" +
+          chain(1000, " ELSIF x > 9 THEN x := 2;", "") + " ELSE x := 3; END IF; END $$",
   };
   for (const auto& sql : flat) {
     std::string state;
@@ -478,6 +544,9 @@ TEST_CASE("a long statement that nests nothing deep is not refused", "[sql][stac
     INFO(sql.substr(0, 80));
     CHECK(state.empty());
   }
+  std::vector<std::vector<Value>> called;
+  on_stack(std::size_t{2} << 20, [&] { called = db->call("p", {Value{std::int64_t{7}}}).rows; });
+  CHECK(called == std::vector<std::vector<Value>>{{Value{std::int64_t{3}}}});
 }
 #endif
 
