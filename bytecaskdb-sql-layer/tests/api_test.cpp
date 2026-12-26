@@ -1525,6 +1525,7 @@ TEST_CASE("embedded API: an allocation failure once a runtime error is raised ke
   sql_test::TempDir dir{"api_error_lines_alloc"};
   auto db = Database::open(dir.path());
   (void)db->execute("CREATE TABLE el (k BIGINT PRIMARY KEY)");
+  (void)db->prepare("INSERT INTO el VALUES (1)");  // cached, so that every run allocates alike
   // The allocations counted before the runtime raised the error, in the
   // armed run; -1 while it has not.
   long raised_at = -1;
@@ -2889,6 +2890,42 @@ TEST_CASE("embedded API: CASE, COALESCE and NULLIF over columns, parameters and 
   CHECK(rows("SELECT zz FROM ccv ORDER BY id") == Grid{{i(0)}, {i(0)}, {i(4)}});
 }
 
+TEST_CASE("embedded API: NULLIF and CASE x WHEN evaluate the value they test once", "[sql][api]") {
+  sql_test::TempDir dir{"api_once"};
+  auto db = Database::open(dir.path());
+  (void)db->execute("CREATE TABLE t (id BIGINT PRIMARY KEY, s TEXT, n NUMERIC(6, 2))");
+  (void)db->execute("INSERT INTO t VALUES (1, 'A', 1.50), (2, NULL, NULL), (3, 'B', 2.25)");
+  auto calls = [&](std::string_view sql, std::string_view call) {
+    auto source = db->prepare(sql).plan_source();
+    std::size_t n = 0;
+    for (auto at = source.find(call); at != std::string::npos; at = source.find(call, at + 1)) ++n;
+    return n;
+  };
+  constexpr auto kWhens = "SELECT CASE lower(s) WHEN 'x' THEN 1 WHEN 'b' THEN 2 WHEN 'a' THEN 3 ELSE 4 END FROM t ORDER BY id";
+  CHECK(calls("SELECT NULLIF(lower(s), 'a') FROM t", "bc_text_case(") == 1);
+  CHECK(calls(kWhens, "bc_text_case(") == 1);
+  CHECK(db->execute("SELECT NULLIF(lower(s), 'a') FROM t ORDER BY id").rows == Grid{{kNull}, {kNull}, {bytes("b")}});
+  CHECK(db->execute(kWhens).rows == Grid{{i(3)}, {i(4)}, {i(2)}});
+  // One inside the other, each reading its own.
+  CHECK(db->execute("SELECT NULLIF(NULLIF(lower(s), 'a') || 'x', upper(s)), CASE NULLIF(id + 1, 3) WHEN 2 THEN NULLIF(id + 5, 0) ELSE id END "
+                    "FROM t ORDER BY t.id")
+            .rows == Grid{{kNull, i(6)}, {kNull, i(2)}, {bytes("bx"), i(3)}});
+  // The scale of the value tested is the result's.
+  CHECK(db->execute("SELECT NULLIF(n + 1, 3.25) FROM t ORDER BY id").rows == Grid{{i(250)}, {kNull}, {kNull}});
+  CHECK(db->execute("SELECT NULLIF(n + 1, $1) FROM t WHERE id = 1", {i(250)}).rows == Grid{{kNull}});
+  // The statement's time is one reading, whatever type a comparison takes it as.
+  constexpr std::int64_t kNoon = 43'200'000'000;
+  db->clock_for_testing([] { return 20'000 * 2 * kNoon + kNoon; });
+  (void)db->execute("CREATE TABLE z (id BIGINT PRIMARY KEY, tz TIMETZ)");
+  (void)db->execute("INSERT INTO z VALUES (1, '12:00+00'), (2, '13:00+01'), (3, NULL)");
+  CHECK(db->execute("SELECT NULLIF(LOCALTIME, tz), CASE LOCALTIME WHEN tz THEN 1 WHEN LOCALTIME THEN 2 END FROM z ORDER BY id").rows ==
+        Grid{{kNull, i(1)}, {i(kNoon), i(2)}, {i(kNoon), i(2)}});
+  // Nested past what evaluating each twice could reach.
+  std::string deep = "s";
+  for (auto n = 0; n < 40; ++n) deep = "NULLIF(" + deep + ", 'x')";
+  CHECK(db->execute("SELECT " + deep + " FROM t WHERE id = 1").rows == Grid{{bytes("A")}});
+}
+
 TEST_CASE("embedded API: CASE, COALESCE and NULLIF of constants fold as PostgreSQL's do", "[sql][api]") {
   sql_test::TempDir dir{"api_case"};
   auto db = Database::open(dir.path());
@@ -4120,6 +4157,122 @@ TEST_CASE("embedded API: ORDER BY an expression of the FROM columns sorts by its
   CHECK(run("SELECT id FROM ov2") == Grid{{i(1)}, {i(4)}, {i(2)}, {i(3)}});
 }
 
+TEST_CASE("embedded API: ORDER BY finds an item by the name PostgreSQL gives it", "[sql][api][orderby]") {
+  sql_test::TempDir dir{"api_order_name"};
+  auto db = Database::open(dir.path());
+  (void)db->execute("CREATE TABLE t (id BIGINT PRIMARY KEY, k BIGINT, s TEXT)");
+  (void)db->execute("INSERT INTO t VALUES (1, 1, 'b'), (2, 2, 'c'), (3, 3, 'a')");
+  (void)db->execute("CREATE TABLE one (k BIGINT PRIMARY KEY)");
+  (void)db->execute("INSERT INTO one VALUES (5)");
+  // PostgreSQL 17's FigureColname, an item alone and in each order.
+  auto name = [&](const std::string& item) { return db->execute("SELECT " + item + " FROM t").columns.at(0); };
+  CHECK(name("CASE WHEN k = 1 THEN 9 ELSE k END") == "k");
+  CHECK(name("CASE WHEN k = 1 THEN 'x' ELSE upper(s) END") == "upper");
+  CHECK(name("CASE WHEN k = 1 THEN 9 ELSE CASE WHEN k = 2 THEN 8 ELSE k END END") == "k");
+  CHECK(name("CASE WHEN k = 1 THEN 9 ELSE k + 1 END") == "case");
+  CHECK(name("CASE WHEN k = 1 THEN k END") == "case");
+  CHECK(name("CASE WHEN k = 1 THEN 'x' ELSE k::text END") == "k");
+  CHECK(name("(k + 1)::text") == "text");
+  CHECK(name("(SELECT k AS z FROM one)") == "z");
+  CHECK(name("(SELECT k FROM one)::text") == "k");
+  CHECK(name("CASE WHEN k = 1 THEN 9 ELSE (SELECT k FROM one) END") == "k");
+  CHECK(name("coalesce(NULLIF(k, 1), 0)") == "coalesce");
+  CHECK(name("s || 'x'") == "?column?");
+  auto rows = [&](std::string_view sql) { return db->execute(sql).rows; };
+  // The item, not the input column its name hides.
+  CHECK(rows("SELECT CASE WHEN k = 1 THEN 9 ELSE k END FROM t ORDER BY k") == Grid{{i(2)}, {i(3)}, {i(9)}});
+  CHECK(rows("SELECT CASE WHEN k = 1 THEN 9 ELSE k END FROM t ORDER BY k DESC LIMIT 1") == Grid{{i(9)}});
+  CHECK(rows("SELECT -k AS k FROM t ORDER BY k") == Grid{{i(-3)}, {i(-2)}, {i(-1)}});
+  CHECK(rows("SELECT -k AS id, id AS k FROM t ORDER BY k DESC") == Grid{{i(-3), i(3)}, {i(-2), i(2)}, {i(-1), i(1)}});
+  CHECK(rows("SELECT k % 2 AS m, count(*) AS k FROM t GROUP BY m ORDER BY k") == Grid{{i(0), i(1)}, {i(1), i(2)}});
+  // A qualified name is the input column.
+  CHECK(rows("SELECT -k AS k FROM t ORDER BY t.k") == Grid{{i(-1)}, {i(-2)}, {i(-3)}});
+  // In a subquery, its own item and no column of the query around it.
+  for (const auto* q : {"SELECT id FROM t WHERE EXISTS (SELECT *, k + 1 AS s FROM one ORDER BY s) ORDER BY id",
+                        "SELECT id FROM t WHERE EXISTS (SELECT *, k + 1 AS s FROM one WHERE one.k > t.id ORDER BY s) ORDER BY id",
+                        "SELECT id FROM t WHERE NOT EXISTS (SELECT k AS s, k AS s FROM one WHERE k = 1 ORDER BY s) ORDER BY id",
+                        "SELECT id FROM t WHERE EXISTS ((SELECT *, k + 1 AS s FROM one ORDER BY s) UNION SELECT 1, 2) ORDER BY id"}) {
+    CHECK(rows(q) == Grid{{i(1)}, {i(2)}, {i(3)}});
+  }
+  (void)db->execute("CREATE VIEW ones AS SELECT k FROM one");
+  CHECK(rows("SELECT id FROM t WHERE EXISTS (SELECT *, k + 1 AS s FROM ones ORDER BY s) ORDER BY id").size() == 3);
+  // A cast to the type its operand has leaves the column it is of.
+  CHECK(rows("SELECT *, s::text FROM t ORDER BY s").at(0).back() == Value{bytes("a")});
+  CHECK(rows("SELECT *, s::text::text AS s FROM t ORDER BY s").at(0).back() == Value{bytes("a")});
+  CHECK(rows("SELECT upper(s::text) AS s, upper(s) AS s FROM t ORDER BY s").at(0).back() == Value{bytes("A")});
+  (void)db->execute("CREATE TABLE ty (n NUMERIC(6, 2) PRIMARY KEY, u INTEGER, v VARCHAR(5), a TEXT[], d DATE, j JSONB)");
+  (void)db->execute("INSERT INTO ty VALUES (2, 1, 'b', '{b}', '2020-01-02', '2'), (1, 2, 'a', '{a}', '2020-01-01', '1')");
+  (void)db->execute("CREATE VIEW tv AS SELECT * FROM ty");
+  for (const auto* q : {"SELECT *, n::numeric(6, 2) FROM ty ORDER BY n", "SELECT *, a::text[] FROM ty ORDER BY a", "SELECT *, d::date FROM ty ORDER BY d",
+                        "SELECT *, j::jsonb FROM ty ORDER BY j", "SELECT *, n::numeric(6, 2) FROM tv ORDER BY n",
+                        "SELECT DISTINCT *, d::date FROM ty ORDER BY d"}) {
+    INFO(q);
+    CHECK(rows(q).at(0).at(2) == Value{bytes("a")});
+  }
+  auto state = [&](std::string_view sql) -> std::string {
+    try {
+      (void)db->execute(sql);
+    } catch (const ast::SqlError& e) {
+      return std::string{e.sqlstate()};
+    }
+    return "ran";
+  };
+  for (const auto* q : {"SELECT *, n::numeric(7, 2) FROM ty ORDER BY n", "SELECT *, v::text FROM ty ORDER BY v",
+                        "SELECT *, v::varchar FROM ty ORDER BY v", "SELECT *, d::timestamp FROM ty ORDER BY d",
+                        "SELECT *, v::text FROM tv ORDER BY v",
+                        "SELECT *, u::bigint FROM ty ORDER BY u"}) {
+    INFO(q);
+    CHECK(state(q) == "42702");
+  }
+  // No item's name: the input column.
+  CHECK(rows("SELECT CASE WHEN k = 1 THEN 9 ELSE k + 0 END FROM t ORDER BY k") == Grid{{i(9)}, {i(2)}, {i(3)}});
+  CHECK(rows("SELECT id FROM t GROUP BY id, s ORDER BY s") == Grid{{i(3)}, {i(1)}, {i(2)}});
+  CHECK(rows("SELECT k % 2, count(*) FROM t GROUP BY k % 2 ORDER BY count") == Grid{{i(0), i(1)}, {i(1), i(2)}});
+  // (SELECT * …) is named by its column, from the catalog.
+  CHECK(rows("SELECT id, (SELECT * FROM one) FROM t ORDER BY k, id DESC").at(0).at(0) == i(3));
+  CHECK(rows("SELECT id, (SELECT * FROM one) AS z FROM t ORDER BY k DESC").at(0).at(0) == i(3));
+  // In a procedure too, where the item's name comes before a variable's.
+  auto call = [&](const std::string& query) {
+    (void)db->execute("CREATE PROCEDURE p(INOUT o BIGINT, INOUT q BIGINT) LANGUAGE plpgsql AS $$ DECLARE k BIGINT; x BIGINT := 1; BEGIN " + query +
+                      " END $$");
+    auto out = db->call("p", {i(0), i(0)}).rows;
+    (void)db->execute("DROP PROCEDURE p");
+    return out;
+  };
+  CHECK(call("SELECT id, (SELECT * FROM one) INTO o, q FROM t ORDER BY id DESC LIMIT 1;") == Grid{{i(3), i(5)}});
+  CHECK(call("SELECT id, -id AS k INTO o, q FROM t ORDER BY k LIMIT 1;") == Grid{{i(3), i(-3)}});
+  CHECK(call("SELECT id, CASE WHEN t.id > 9 THEN 0 ELSE t.k END INTO o, q FROM t ORDER BY k DESC LIMIT 1;") == Grid{{i(3), i(3)}});
+  // A number does not change what it is by the way its column is written.
+  CHECK(rows("SELECT CASE WHEN k = 1 THEN 9 ELSE k END, CASE WHEN t.k = 1 THEN 9 ELSE t.k END FROM t ORDER BY k").at(2).at(0) == i(9));
+}
+
+TEST_CASE("embedded API: a comparison of rows of more than 1,664 entries is 54011", "[sql][api]") {
+  sql_test::TempDir dir{"api_row_width"};
+  auto db = Database::open(dir.path());
+  (void)db->execute("CREATE TABLE t (id BIGINT PRIMARY KEY, k BIGINT)");
+  (void)db->execute("INSERT INTO t VALUES (1, 1), (2, 2)");
+  auto row = [](std::size_t n, const std::string& last) {
+    std::string out = "(";
+    for (std::size_t j = 1; j < n; ++j) out += "k, ";
+    return out + last + ")";
+  };
+  auto ids = [&](std::size_t n, const std::string& op) {
+    try {
+      return db->execute("SELECT id FROM t WHERE " + row(n, "k") + op + row(n, "2 * id - 2")).rows.size();
+    } catch (const std::exception& e) {
+      CHECK(sqlstate(e) == "54011");
+      CHECK(std::string{e.what()} == "ROW expressions can have at most 1664 entries");
+      return std::size_t{99};
+    }
+  };
+  // k > 2 * id - 2 of row 1 alone, = of row 2; the entries before are alike.
+  CHECK(ids(1664, " = ") == 1);
+  CHECK(ids(300, " > ") == 1);
+  CHECK(ids(300, " >= ") == 2);
+  CHECK(ids(1665, " = ") == 99);
+  CHECK(ids(1665, " > ") == 99);
+}
+
 TEST_CASE("embedded API: ORDER BY of a set operation's rows is charged to the statement's budget, a LIMIT bounds it", "[sql][api][setop]") {
   sql_test::TempDir dir{"api_setop_order_mem"};
   auto db = Database::open(dir.path(), {.statement_memory_bytes = 64u << 10});
@@ -5085,6 +5238,41 @@ END $$)");
     t.rollback();
   }
   CHECK(run("SELECT qty FROM stock WHERE id = 2") == Grid{{i(18)}});
+}
+
+TEST_CASE("embedded API: a procedure's IF runs the first branch whose condition is true", "[sql][api][procedure]") {
+  sql_test::TempDir dir{"api_proc_if"};
+  auto db = Database::open(dir.path());
+  (void)db->execute(R"(CREATE PROCEDURE pick(INOUT x BIGINT, INOUT r BIGINT) LANGUAGE plpgsql AS $$
+BEGIN
+  IF x = 1 THEN r := 10; x := 2;
+  ELSIF x = 2 THEN r := 20;
+  ELSIF x > 5 THEN
+    IF x = 6 THEN r := 60; ELSIF x = 7 THEN r := 70; ELSIF x = 8 THEN RETURN; END IF;
+    r := r + 1;
+  ELSE r := 99;
+  END IF;
+  r := r * 10;
+END $$)");
+  auto pick = [&](Value x) { return db->call("pick", {std::move(x), i(5)}).rows; };
+  CHECK(pick(i(1)) == Grid{{i(2), i(100)}});
+  CHECK(pick(i(2)) == Grid{{i(2), i(200)}});
+  CHECK(pick(i(6)) == Grid{{i(6), i(610)}});
+  CHECK(pick(i(7)) == Grid{{i(7), i(710)}});
+  CHECK(pick(i(8)) == Grid{{i(8), i(5)}});
+  CHECK(pick(i(9)) == Grid{{i(9), i(60)}});
+  CHECK(pick(i(4)) == Grid{{i(4), i(990)}});
+  CHECK(pick(Value{}) == Grid{{Value{}, i(990)}});  // a NULL condition is not true
+  // EXIT and CONTINUE in a branch are the loop's around the IF.
+  (void)db->execute(R"(CREATE PROCEDURE turns(INOUT n BIGINT, INOUT r BIGINT) LANGUAGE plpgsql AS $$
+BEGIN
+  FOR k IN 1..9 LOOP
+    IF k = 2 THEN CONTINUE; ELSIF k = n THEN EXIT; ELSIF k > 100 THEN r := 0; END IF;
+    r := r + k;
+  END LOOP;
+END $$)");
+  CHECK(db->call("turns", {i(4), i(0)}).rows == Grid{{i(4), i(4)}});
+  CHECK(db->call("turns", {i(20), i(0)}).rows == Grid{{i(20), i(43)}});
 }
 
 TEST_CASE("embedded API: a procedure's variable is read in a statement's ORDER BY", "[sql][api][procedure]") {

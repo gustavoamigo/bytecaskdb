@@ -79,6 +79,62 @@
   teardown:
     - DROP TABLE oe
 
+- name: ORDER BY the name PostgreSQL gives an item without AS
+  features: [F850, F261-01, F261-02]
+  ordered: true
+  setup:
+    - CREATE TABLE ow (id INTEGER PRIMARY KEY, k INTEGER, s TEXT, count INTEGER)
+    - INSERT INTO ow VALUES (1, 1, 'b', 9)
+    - INSERT INTO ow VALUES (2, 2, 'B', 8)
+    - INSERT INTO ow VALUES (3, 3, 'a', 7)
+    - INSERT INTO ow VALUES (4, 3, 'C', 6)
+    - CREATE TABLE ow1 (k INTEGER PRIMARY KEY)
+    - INSERT INTO ow1 VALUES (5)
+    - CREATE VIEW owv AS SELECT CASE WHEN k = 1 THEN 100 ELSE k END, s FROM ow
+  steps:
+    - sql: SELECT CASE WHEN k = 1 THEN 100 ELSE k END, id FROM ow ORDER BY k, id
+      expected: [[2, 2], [3, 3], [3, 4], [100, 1]]
+    - sql: SELECT id, CASE k WHEN 1 THEN 'z' WHEN 2 THEN NULL ELSE s END FROM ow ORDER BY s
+      expected: [[4, C], [3, a], [1, z], [2, null]]
+    - sql: SELECT CASE WHEN k = 1 THEN 100 ELSE CASE WHEN k = 2 THEN 50 ELSE k END END, id FROM ow ORDER BY k DESC, id
+      expected: [[100, 1], [50, 2], [3, 3], [3, 4]]
+    - sql: SELECT CASE WHEN k = 1 THEN 100 ELSE -k END, id FROM ow ORDER BY k, id
+      expected: [[100, 1], [-2, 2], [-3, 3], [-3, 4]]
+    - sql: SELECT CASE WHEN k = 1 THEN 100 ELSE -k END, id FROM ow ORDER BY "case", id
+      expected: [[-3, 3], [-3, 4], [-2, 2], [100, 1]]
+    - sql: SELECT k, CASE WHEN k = 1 THEN 100 ELSE k END FROM ow ORDER BY k
+      error: "42702"
+    - sql: SELECT DISTINCT CASE WHEN k = 1 THEN 100 ELSE k END FROM ow ORDER BY k
+      expected: [[2], [3], [100]]
+    - sql: SELECT CASE WHEN k = 1 THEN 100 ELSE k END FROM ow UNION ALL SELECT k FROM ow1 ORDER BY k
+      expected: [[2], [3], [3], [5], [100]]
+    - sql: SELECT k FROM owv ORDER BY k
+      expected: [[2], [3], [3], [100]]
+    - sql: SELECT k, count(*) FROM ow GROUP BY k ORDER BY count DESC, k
+      expected: [[3, 2], [1, 1], [2, 1]]
+    - sql: SELECT s, max(k) FROM ow GROUP BY s ORDER BY max, s
+      expected: [[b, 1], [B, 2], [C, 3], [a, 3]]
+    - sql: SELECT upper(s), id FROM ow ORDER BY upper, id
+      expected: [[A, 3], [B, 1], [B, 2], [C, 4]]
+    - sql: SELECT coalesce(NULLIF(k, 3), 0), id FROM ow ORDER BY coalesce, id
+      expected: [[0, 3], [0, 4], [1, 1], [2, 2]]
+    - sql: SELECT nullif(k, 1), id FROM ow ORDER BY nullif, id
+      expected: [[2, 2], [3, 3], [3, 4], [null, 1]]
+    - sql: SELECT (k * 10)::text, id FROM ow ORDER BY text DESC, id
+      expected: [[30, 3], [30, 4], [20, 2], [10, 1]]
+    - sql: SELECT count::text, id FROM ow ORDER BY count
+      expected: [[6, 4], [7, 3], [8, 2], [9, 1]]
+    - sql: SELECT (SELECT k FROM ow1), id FROM ow ORDER BY k, id DESC
+      expected: [[5, 4], [5, 3], [5, 2], [5, 1]]
+    - sql: SELECT k + 1, id FROM ow ORDER BY "?column?" DESC, id
+      expected: [[4, 3], [4, 4], [3, 2], [2, 1]]
+    - sql: SELECT id FROM ow ORDER BY upper
+      error: "42703"
+  teardown:
+    - DROP VIEW owv
+    - DROP TABLE ow1
+    - DROP TABLE ow
+
 - name: ORDER BY an expression of the FROM columns
   features: [E121-03]
   ordered: true
@@ -111,3 +167,310 @@
   teardown:
     - DROP TABLE ox
     - DROP TABLE oy
+
+- name: ORDER BY the name of an item that holds EXISTS
+  features: [F850, F261-02]
+  ordered: true
+  setup:
+    - CREATE TABLE oe (id INTEGER PRIMARY KEY, k INTEGER)
+    - INSERT INTO oe VALUES (1, 3)
+    - INSERT INTO oe VALUES (2, 2)
+    - INSERT INTO oe VALUES (3, 1)
+    - CREATE TABLE oe0 (kk INTEGER PRIMARY KEY)
+    - CREATE TABLE oe1 (kk INTEGER PRIMARY KEY)
+    - INSERT INTO oe1 VALUES (5)
+  steps:
+    - sql: SELECT CASE WHEN EXISTS (SELECT 1 FROM oe0) THEN 100 ELSE k END, id FROM oe ORDER BY k
+      expected: [[1, 3], [2, 2], [3, 1]]
+    - sql: SELECT CASE WHEN k = 2 THEN EXISTS (SELECT 1 FROM oe0) WHEN k = 3 THEN EXISTS (SELECT 1 FROM oe1) END, id FROM oe ORDER BY "case", id
+      expected: [[f, 2], [t, 1], [null, 3]]
+    - sql: SELECT CASE WHEN k = 2 THEN EXISTS (SELECT 1 FROM oe0) WHEN k = 3 THEN EXISTS (SELECT 1 FROM oe1) END AS c, id FROM oe ORDER BY c, id
+      expected: [[f, 2], [t, 1], [null, 3]]
+    - sql: SELECT CASE WHEN k = 2 THEN EXISTS (SELECT 1 FROM oe0) WHEN k = 3 THEN EXISTS (SELECT 1 FROM oe1) END, id FROM oe ORDER BY 1, id
+      expected: [[f, 2], [t, 1], [null, 3]]
+    - sql: SELECT coalesce(k = 1 AND EXISTS (SELECT 1 FROM oe0), true), id FROM oe ORDER BY coalesce, id
+      expected: [[f, 1], [f, 2], [f, 3]]
+  teardown:
+    - DROP TABLE oe1
+    - DROP TABLE oe0
+    - DROP TABLE oe
+
+- name: ORDER BY a name that a * gives too
+  features: [F850]
+  ordered: true
+  setup:
+    - CREATE TABLE os (id INTEGER PRIMARY KEY, k INTEGER, s TEXT, lower TEXT)
+    - INSERT INTO os VALUES (1, 3, 'b', '1')
+    - INSERT INTO os VALUES (2, 2, 'a', '3')
+    - INSERT INTO os VALUES (3, 1, 'C', '2')
+    - CREATE TABLE os2 (id INTEGER PRIMARY KEY, k INTEGER)
+    - INSERT INTO os2 VALUES (1, 7)
+  steps:
+    - sql: SELECT *, CASE WHEN k = 1 THEN 100 ELSE k END FROM os ORDER BY k
+      error: "42702"
+    - sql: SELECT *, -k AS k FROM os ORDER BY k
+      error: "42702"
+    - sql: SELECT *, lower(s) FROM os ORDER BY lower
+      error: "42702"
+    - sql: SELECT os.*, os2.k FROM os JOIN os2 ON os.id = os2.id ORDER BY k
+      error: "42702"
+    - sql: SELECT os.*, os2.k + 1 AS k FROM os JOIN os2 ON os.id = os2.id ORDER BY k
+      error: "42702"
+    - sql: SELECT *, k FROM os ORDER BY k
+      expected: [[3, 1, C, 2, 1], [2, 2, a, 3, 2], [1, 3, b, 1, 3]]
+    - sql: SELECT *, os.k FROM os ORDER BY k DESC
+      expected: [[1, 3, b, 1, 3], [2, 2, a, 3, 2], [3, 1, C, 2, 1]]
+    - sql: SELECT *, upper(s) FROM os ORDER BY upper
+      expected: [[2, 2, a, 3, A], [1, 3, b, 1, B], [3, 1, C, 2, C]]
+    - sql: SELECT *, -k AS n FROM os ORDER BY n
+      expected: [[1, 3, b, 1, -3], [2, 2, a, 3, -2], [3, 1, C, 2, -1]]
+    - sql: SELECT * FROM os ORDER BY k
+      expected: [[3, 1, C, 2], [2, 2, a, 3], [1, 3, b, 1]]
+    - sql: SELECT os2.*, upper(s) FROM os JOIN os2 ON os.id = os2.id ORDER BY upper
+      expected: [[1, 7, B]]
+  teardown:
+    - DROP TABLE os2
+    - DROP TABLE os
+
+- name: ORDER BY a name beside a (SELECT * …) without AS
+  features: [F850]
+  ordered: true
+  setup:
+    - CREATE TABLE ox (id INTEGER PRIMARY KEY, k INTEGER, s TEXT)
+    - INSERT INTO ox VALUES (1, 3, 'b')
+    - INSERT INTO ox VALUES (2, 2, 'a')
+    - INSERT INTO ox VALUES (3, 1, 'c')
+    - CREATE TABLE ox1 (kk INTEGER PRIMARY KEY)
+    - INSERT INTO ox1 VALUES (5)
+    - CREATE TABLE ox2 (k INTEGER PRIMARY KEY)
+    - INSERT INTO ox2 VALUES (5)
+    - CREATE VIEW oxv AS SELECT s, (SELECT * FROM ox1) FROM ox ORDER BY id DESC
+    - CREATE VIEW oxw (a, b) AS SELECT s, CASE WHEN id = 2 THEN 9 ELSE (SELECT * FROM ox2) END FROM ox ORDER BY k, s
+    - CREATE VIEW oxz (z) AS SELECT k FROM ox2
+  steps:
+    - sql: SELECT s, (SELECT * FROM ox1) FROM ox ORDER BY id DESC
+      expected: [[c, 5], [a, 5], [b, 5]]
+    - sql: SELECT s, (SELECT * FROM ox1) FROM ox ORDER BY k
+      expected: [[c, 5], [a, 5], [b, 5]]
+    - sql: SELECT s, (SELECT * FROM ox2) FROM ox ORDER BY k, s
+      expected: [[a, 5], [b, 5], [c, 5]]
+    - sql: SELECT s, CASE WHEN id = 2 THEN 9 ELSE (SELECT * FROM ox2) END FROM ox ORDER BY k DESC, s DESC
+      expected: [[a, 9], [c, 5], [b, 5]]
+    - sql: SELECT s, (SELECT * FROM oxz) FROM ox ORDER BY z, s DESC
+      expected: [[c, 5], [b, 5], [a, 5]]
+    - sql: SELECT s, (SELECT * FROM ox1) FROM ox ORDER BY nosuch
+      error: "42703"
+    - sql: SELECT k, (SELECT * FROM ox2) FROM ox ORDER BY k
+      error: "42702"
+    - sql: SELECT (SELECT * FROM ox2), (SELECT * FROM ox2), s FROM ox ORDER BY k, s
+      expected: [[5, 5, a], [5, 5, b], [5, 5, c]]
+    - sql: SELECT (SELECT * FROM ox2), *  FROM ox ORDER BY k
+      error: "42702"
+    - sql: SELECT s, (SELECT x.* FROM ox2 AS x (y)) FROM ox ORDER BY y, s
+      expected: [[a, 5], [b, 5], [c, 5]]
+    - sql: SELECT * FROM oxv
+      expected: [[c, 5], [a, 5], [b, 5]]
+    - sql: SELECT * FROM oxw
+      expected: [[b, 5], [c, 5], [a, 9]]
+  teardown:
+    - DROP VIEW oxz
+    - DROP VIEW oxw
+    - DROP VIEW oxv
+    - DROP TABLE ox2
+    - DROP TABLE ox1
+    - DROP TABLE ox
+
+- name: ORDER BY and GROUP BY a name of two items that are one
+  features: [F850]
+  ordered: true
+  setup:
+    - CREATE TABLE oi (id INTEGER PRIMARY KEY, k INTEGER, s TEXT)
+    - INSERT INTO oi VALUES (1, 3, 'b')
+    - INSERT INTO oi VALUES (2, 2, 'a')
+    - INSERT INTO oi VALUES (3, 1, 'c')
+    - CREATE TABLE oi1 (id INTEGER PRIMARY KEY, kk INTEGER, k INTEGER)
+    - INSERT INTO oi1 VALUES (1, 5, 6)
+    - INSERT INTO oi1 VALUES (3, 4, 7)
+    - CREATE TABLE oi2 (id INTEGER PRIMARY KEY, w INTEGER)
+    - INSERT INTO oi2 VALUES (1, 8)
+    - INSERT INTO oi2 VALUES (2, 9)
+  steps:
+    - sql: SELECT id, (SELECT kk FROM oi1 WHERE id = 1), (SELECT kk FROM oi1 WHERE id = 1) FROM oi ORDER BY kk, id DESC
+      expected: [[3, 5, 5], [2, 5, 5], [1, 5, 5]]
+    - sql: SELECT id, (SELECT kk FROM oi1 WHERE id = 1), (SELECT kk FROM oi1 WHERE id = 3) FROM oi ORDER BY kk
+      error: "42702"
+    - sql: SELECT CASE WHEN k = 1 THEN 9 ELSE k END, CASE WHEN oi.k = 1 THEN 9 ELSE oi.k END FROM oi ORDER BY k
+      expected: [[2, 2], [3, 3], [9, 9]]
+    - sql: SELECT id AS q, oi.id AS q FROM oi NATURAL JOIN oi2 ORDER BY q DESC
+      expected: [[2, 2], [1, 1]]
+    - sql: SELECT id AS q, oi2.id AS q FROM oi NATURAL JOIN oi2 ORDER BY q
+      error: "42702"
+    - sql: SELECT id AS q, oi2.id AS q FROM oi NATURAL RIGHT JOIN oi2 ORDER BY q DESC
+      expected: [[2, 2], [1, 1]]
+    - sql: SELECT id AS q, oi.id AS q FROM oi NATURAL RIGHT JOIN oi2 ORDER BY q
+      error: "42702"
+    - sql: SELECT id + 1 AS q, oi2.id + 1 AS q, count(*) FROM oi NATURAL RIGHT JOIN oi2 GROUP BY q ORDER BY q DESC
+      expected: [[3, 3, 1], [2, 2, 1]]
+    - sql: SELECT id AS q, oi1.id AS q FROM oi JOIN oi1 USING (id) ORDER BY q DESC
+      error: "42702"
+    - sql: SELECT id AS q, oi.id AS q FROM oi JOIN oi1 USING (id) ORDER BY q DESC
+      expected: [[3, 3], [1, 1]]
+    - sql: SELECT id AS q, oi1.id AS q FROM oi RIGHT JOIN oi1 USING (id) ORDER BY q DESC
+      expected: [[3, 3], [1, 1]]
+    - sql: SELECT id AS q, oi.id AS q FROM oi RIGHT JOIN oi1 USING (id) ORDER BY q DESC
+      error: "42702"
+    - sql: SELECT id AS q, oi.id AS q FROM oi FULL JOIN oi1 USING (id) ORDER BY q DESC
+      error: "42702"
+    - sql: SELECT *, oi.id AS n FROM oi FULL JOIN oi1 USING (id) ORDER BY n DESC
+      expected: [[3, 1, c, 4, 7, 3], [2, 2, a, null, null, 2], [1, 3, b, 5, 6, 1]]
+    - sql: SELECT *, -oi.id AS kk FROM oi FULL JOIN oi1 USING (id) ORDER BY kk DESC
+      error: "42702"
+    - sql: SELECT *, oi.id FROM oi FULL JOIN oi1 USING (id) ORDER BY id DESC
+      error: "42702"
+    - sql: SELECT *, id FROM oi JOIN oi1 USING (id) ORDER BY id DESC
+      expected: [[3, 1, c, 4, 7, 3], [1, 3, b, 5, 6, 1]]
+    - sql: SELECT * FROM oi JOIN oi1 USING (id) ORDER BY k
+      error: "42702"
+    - sql: SELECT oi1.* FROM oi JOIN oi1 USING (id) ORDER BY k DESC
+      expected: [[3, 4, 7], [1, 5, 6]]
+    - sql: SELECT id + 0 AS q, oi.id + 0 AS q, count(*) FROM oi JOIN oi1 USING (id) GROUP BY q ORDER BY q
+      expected: [[1, 1, 1], [3, 3, 1]]
+    - sql: SELECT id + 0 AS q, oi1.id + 0 AS q, count(*) FROM oi JOIN oi1 USING (id) GROUP BY q
+      error: "42702"
+  teardown:
+    - DROP TABLE oi2
+    - DROP TABLE oi1
+    - DROP TABLE oi
+
+- name: ORDER BY and GROUP BY an output name of a subquery beside an outer column of the name
+  features: [E121-02, E061-08]
+  setup:
+    - CREATE TABLE eo (id INTEGER PRIMARY KEY, s INTEGER, z INTEGER)
+    - INSERT INTO eo VALUES (1, 10, 5), (2, 20, 6), (3, 30, 7)
+    - CREATE TABLE ei (w INTEGER PRIMARY KEY, id INTEGER)
+    - INSERT INTO ei VALUES (1, 1), (2, 2)
+  steps:
+    - sql: SELECT id FROM eo WHERE EXISTS (SELECT *, w + 1 AS s FROM ei WHERE ei.id = eo.id ORDER BY s)
+      expected: [[1], [2]]
+    - sql: SELECT id FROM eo WHERE NOT EXISTS (SELECT *, w + 1 AS s FROM ei WHERE ei.id = eo.id ORDER BY s)
+      expected: [[3]]
+    - sql: SELECT id FROM eo WHERE EXISTS (SELECT *, w + 1 AS s FROM ei ORDER BY s DESC LIMIT 1)
+      expected: [[1], [2], [3]]
+    - sql: SELECT id FROM eo WHERE EXISTS (SELECT w AS s, w AS s FROM ei ORDER BY s)
+      expected: [[1], [2], [3]]
+    - sql: SELECT id FROM eo WHERE EXISTS (SELECT w AS s, -w AS s FROM ei ORDER BY s)
+      error: "42702"
+    - sql: SELECT id, (SELECT w + 1 AS s FROM ei ORDER BY s DESC LIMIT 1) FROM eo
+      expected: [[1, 3], [2, 3], [3, 3]]
+    - sql: SELECT id FROM eo WHERE s IN (SELECT w * 10 AS s FROM ei ORDER BY s DESC LIMIT 1)
+      expected: [[2]]
+    - sql: SELECT id FROM eo WHERE s IN ((SELECT w * 10 AS s FROM ei ORDER BY s DESC LIMIT 1) UNION SELECT 30)
+      expected: [[2], [3]]
+    - sql: SELECT id FROM eo WHERE EXISTS (SELECT count(*), w % 2 AS s FROM ei GROUP BY s)
+      expected: [[1], [2], [3]]
+    - sql: UPDATE eo SET z = 0 WHERE EXISTS (SELECT *, w + 1 AS s FROM ei WHERE ei.id = eo.id ORDER BY s)
+      rowcount: 2
+    - sql: SELECT * FROM eo
+      expected: [[1, 10, 0], [2, 20, 0], [3, 30, 7]]
+    - sql: CREATE VIEW ev AS SELECT id, s FROM eo WHERE EXISTS (SELECT *, w + 1 AS s FROM ei ORDER BY s)
+    - sql: SELECT * FROM ev
+      expected: [[1, 10], [2, 20], [3, 30]]
+    - sql: SELECT id FROM ev WHERE EXISTS (SELECT *, w + 1 AS s FROM ei ORDER BY s)
+      expected: [[1], [2], [3]]
+    - sql: DELETE FROM eo WHERE EXISTS (SELECT *, w + 1 AS s FROM ei WHERE ei.id = eo.id ORDER BY s)
+      rowcount: 2
+    - sql: SELECT * FROM eo
+      expected: [[3, 30, 7]]
+  teardown:
+    - DROP VIEW ev
+    - DROP TABLE ei
+    - DROP TABLE eo
+
+- name: ORDER BY a name of a column and of a cast that changes nothing
+  features: [F850]
+  ordered: true
+  setup:
+    - CREATE TABLE oc (id INTEGER PRIMARY KEY, s TEXT, n NUMERIC(6, 2), u NUMERIC, v VARCHAR(5), a TEXT[], d DATE, j JSONB, b BIGINT)
+    - INSERT INTO oc VALUES (1, 'b', 2, 1, 'b', '{b}', '2020-01-02', '2', 2)
+    - INSERT INTO oc VALUES (2, 'a', 1, 2, 'a', '{a}', '2020-01-01', '1', 1)
+    - CREATE VIEW ov AS SELECT id, s, v FROM oc
+  steps:
+    - sql: SELECT *, s::text FROM oc ORDER BY s
+      expected:
+        - [2, a, "1.00", 2, a, "{a}", "2020-01-01", 1, 1, a]
+        - [1, b, "2.00", 1, b, "{b}", "2020-01-02", 2, 2, b]
+    - sql: SELECT s, s::text::text FROM oc ORDER BY s DESC
+      expected: [[b, b], [a, a]]
+    - sql: SELECT id, id::int FROM oc ORDER BY id DESC
+      expected: [[2, 2], [1, 1]]
+    - sql: SELECT id, id::bigint FROM oc ORDER BY id DESC
+      error: "42702"
+    - sql: SELECT b, b::bigint FROM oc ORDER BY b
+      expected: [[1, 1], [2, 2]]
+    - sql: SELECT n, n::numeric(6, 2) FROM oc ORDER BY n
+      expected: [["1.00", "1.00"], ["2.00", "2.00"]]
+    - sql: SELECT n, n::numeric(7, 2) FROM oc ORDER BY n
+      error: "42702"
+    - sql: SELECT u, u::numeric(6, 2) FROM oc ORDER BY u DESC
+      error: "42702"
+    - sql: SELECT v, v::varchar FROM oc ORDER BY v
+      error: "42702"
+    - sql: SELECT v, v::text FROM oc ORDER BY v
+      error: "42702"
+    - sql: SELECT a, a::text[] FROM oc ORDER BY a
+      expected: [["{a}", "{a}"], ["{b}", "{b}"]]
+    - sql: SELECT d, d::date FROM oc ORDER BY d
+      expected: [["2020-01-01", "2020-01-01"], ["2020-01-02", "2020-01-02"]]
+    - sql: SELECT d, d::timestamp FROM oc ORDER BY d
+      error: "42702"
+    - sql: SELECT j, j::jsonb FROM oc ORDER BY j
+      expected: [[1, 1], [2, 2]]
+    - sql: SELECT upper(s::text) AS x, upper(s) AS x FROM oc ORDER BY x
+      expected: [[A, A], [B, B]]
+    - sql: SELECT s, 'a'::text AS s FROM oc ORDER BY s
+      error: "42702"
+    - sql: SELECT DISTINCT s, s::text FROM oc ORDER BY s
+      expected: [[a, a], [b, b]]
+    - sql: SELECT s::text, s, count(*) FROM oc GROUP BY s ORDER BY s
+      expected: [[a, a, 1], [b, b, 1]]
+    - sql: SELECT *, s::text FROM ov ORDER BY s
+      expected: [[2, a, a, a], [1, b, b, b]]
+    - sql: SELECT *, v::text FROM ov ORDER BY v
+      error: "42702"
+  teardown:
+    - DROP VIEW ov
+    - DROP TABLE oc
+
+- name: a key given again orders and groups as it does once
+  features: [F850]
+  ordered: true
+  setup:
+    - CREATE TABLE ok (id INTEGER PRIMARY KEY, k INTEGER, s TEXT)
+    - INSERT INTO ok VALUES (1, 2, 'b'), (2, 1, 'b'), (3, 1, 'a'), (4, NULL, 'a')
+    - CREATE TABLE ok1 (k INTEGER PRIMARY KEY)
+    - INSERT INTO ok1 VALUES (5)
+  steps:
+    - sql: SELECT id, k AS x FROM ok ORDER BY x DESC, x, 2, 2 DESC NULLS LAST, id DESC, id
+      expected: [[4, null], [1, 2], [3, 1], [2, 1]]
+    - sql: SELECT id, k FROM ok ORDER BY 2, k, k DESC, 1 DESC, 1
+      expected: [[3, 1], [2, 1], [1, 2], [4, null]]
+    - sql: SELECT k + 1 AS x, count(*) FROM ok GROUP BY x, x, 1, 1 ORDER BY 1, x
+      expected: [[2, 2], [3, 1], [null, 1]]
+    - sql: SELECT s, count(*) FROM ok GROUP BY s, 1, s, 1 ORDER BY s, s
+      expected: [[a, 2], [b, 2]]
+    - sql: SELECT k FROM ok UNION SELECT k FROM ok1 ORDER BY 1, k, 1 DESC
+      expected: [[1], [2], [5], [null]]
+    - sql: SELECT id FROM ok ORDER BY 1, 1, 2
+      error: "42P10"
+    - sql: SELECT id, count(*) FROM ok GROUP BY 1, 1, 3
+      error: "42P10"
+    # A column qualified in one subquery and not in the other is one column.
+    - sql: SELECT id, (SELECT k FROM ok1), (SELECT ok1.k FROM ok1) FROM ok ORDER BY k, id
+      expected: [[1, 5, 5], [2, 5, 5], [3, 5, 5], [4, 5, 5]]
+    - sql: SELECT id, (SELECT k FROM ok1 WHERE k > 1), (SELECT ok1.k FROM ok1 WHERE ok1.k > 1) FROM ok ORDER BY k, id DESC
+      expected: [[4, 5, 5], [3, 5, 5], [2, 5, 5], [1, 5, 5]]
+    - sql: SELECT id, (SELECT k FROM ok1 WHERE k > 1), (SELECT ok1.k FROM ok1 WHERE ok1.k > 2) FROM ok ORDER BY k, id
+      error: "42702"
+  teardown:
+    - DROP TABLE ok
+    - DROP TABLE ok1

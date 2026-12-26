@@ -265,56 +265,41 @@ TEST_CASE("parser: ORDER BY a position names the select-list item; a set operati
   CHECK(sqlstate_of("SELECT * FROM t ORDER BY 1") == "42601");        // a position after *: not yet
 }
 
-TEST_CASE("parser: ORDER BY an output name orders by its item, never the input column it hides", "[sql][parser]") {
-  // The output name qty is the input column id, as PostgreSQL resolves it.
-  auto s = std::get<Select>(parse("SELECT qty + 1 AS id, id AS qty FROM t ORDER BY qty DESC"));
-  REQUIRE(s.order_by.size() == 1);
-  CHECK(s.order_by[0].expr.column == "id");
-  // An output name of an expression orders by the expression, never the input column of its name.
-  for (const auto* sql : {"SELECT qty + 1 AS qty FROM t ORDER BY qty", "SELECT -qty AS qty FROM t ORDER BY qty DESC",
-                          "SELECT count(*) AS id FROM t ORDER BY id"}) {
-    auto x = std::get<Select>(parse(sql));
-    CHECK(x.order_by[0].expr.kind != Expr::Kind::Column);
-  }
-  // A qualified name is the input column, as in PostgreSQL.
+TEST_CASE("parser: an unqualified ORDER BY name is left to the binder; a position names its item", "[sql][parser]") {
+  // Only the catalog tells whose a name is, a select item's or a column's.
+  auto left = [](const char* sql) {
+    auto o = std::move(std::get<Select>(parse(sql)).order_by.at(0));
+    CHECK((!o.unplaced || o.expr.kind == Expr::Kind::Column));
+    return o.unplaced;
+  };
+  CHECK(left("SELECT id FROM t ORDER BY qty"));
+  CHECK(left("SELECT qty + 1 AS id, id AS qty FROM t ORDER BY qty DESC"));
+  CHECK(left("SELECT * FROM t ORDER BY qty"));
+  // A qualified name is the input column, as in PostgreSQL; a name in an expression is one too.
   auto q = std::get<Select>(parse("SELECT qty + 1 AS qty FROM t ORDER BY t.qty"));
+  CHECK_FALSE(q.order_by[0].unplaced);
   CHECK(q.order_by[0].expr.kind == Expr::Kind::Column);
   CHECK(q.order_by[0].expr.column == "qty");
+  CHECK(!left("SELECT *, qty AS x FROM t ORDER BY x + 1"));
   // A position names its item, whatever another item's output name is.
   for (const auto* sql : {"SELECT qty, -id AS qty FROM t ORDER BY 1", "SELECT qty AS id, id AS qty FROM t ORDER BY 1"}) {
     auto p = std::get<Select>(parse(sql));
+    CHECK_FALSE(p.order_by[0].unplaced);
     CHECK(p.order_by[0].expr.column == "qty");
   }
   CHECK(std::get<Select>(parse("SELECT qty AS id, id AS qty FROM t ORDER BY 2")).order_by[0].expr.column == "id");
-  // An unaliased column's name is an output name too; two different items of
-  // one name are ambiguous (42702), one column or one expression twice is not.
-  auto sqlstate_of = [](const char* sql) {
-    try {
-      (void)parse(sql);
-    } catch (const SqlError& e) {
-      return std::string{e.sqlstate()};
-    }
-    return std::string{"parsed"};
-  };
-  CHECK(sqlstate_of("SELECT id AS qty, qty FROM t ORDER BY qty") == "42702");
-  CHECK(sqlstate_of("SELECT qty AS x, id AS x FROM t ORDER BY x") == "42702");
-  CHECK(sqlstate_of("SELECT id, count(*) AS id FROM t GROUP BY id ORDER BY id") == "42702");
-  CHECK(sqlstate_of("SELECT -qty AS x, qty + 1 AS x FROM t ORDER BY x") == "42702");
-  CHECK(sqlstate_of("SELECT -qty AS x, -qty AS x FROM t ORDER BY x") == "parsed");
-  auto twice = std::get<Select>(parse("SELECT qty AS x, t.qty AS x FROM t ORDER BY x"));
-  CHECK(twice.order_by[0].expr.column == "qty");
-  CHECK(twice.order_by[0].expr.table == "t");
 }
 
 TEST_CASE("parser: GROUP BY positions name select items, with PostgreSQL 17's errors (#904 G0)", "[sql][parser][group]") {
   // A position is its item's column, (1) included; the item keeps its own.
-  auto s = std::get<Select>(parse("SELECT qty, count(*) FROM t GROUP BY 1, (1), name"));
-  REQUIRE(s.group_by.size() == 3);
+  // One given again is no other key.
+  auto s = std::get<Select>(parse("SELECT qty, count(*) FROM t GROUP BY 1, (1), name, name"));
+  REQUIRE(s.group_by.size() == 2);
   CHECK(s.group_by[0].kind == Expr::Kind::Column);
   CHECK(s.group_by[0].column == "qty");
   CHECK(s.group_by[0].alias.empty());
-  CHECK(s.group_by[1].column == "qty");
-  CHECK(s.group_by[2].column == "name");
+  CHECK(s.group_by[1].column == "name");
+  CHECK(std::get<Select>(parse("SELECT qty, count(*) FROM t GROUP BY (1)")).group_by.at(0).column == "qty");
   CHECK(std::get<Select>(parse("SELECT name AS qty, qty AS name FROM t GROUP BY 2")).group_by[0].column == "qty");
   auto qualified = std::get<Select>(parse("SELECT x.qty FROM t AS x GROUP BY 1"));
   CHECK(qualified.group_by[0].table == qualified.targets[0].table);

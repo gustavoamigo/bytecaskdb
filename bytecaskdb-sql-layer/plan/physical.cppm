@@ -270,6 +270,8 @@ struct Filter {
     case Expr::Kind::ArrayAny:
     case Expr::Kind::ArrayFn:
     case Expr::Kind::GroupKey:
+    case Expr::Kind::Let:
+    case Expr::Kind::Local:
     case Expr::Kind::Mod:
     case Expr::Kind::Neg:
     case Expr::Kind::Abs:
@@ -283,6 +285,7 @@ struct Filter {
 // a text column LIKE parameters, a subquery's Truth or InSet of a column, a
 // folded constant, and AND, OR and NOT of these.
 [[nodiscard]] inline auto truth_prints(const Expr& e, bool top) -> bool {
+  ast::check_stack();
   auto column = [](const Expr& x) { return x.kind == Expr::Kind::Column; };
   switch (e.kind) {
     case Expr::Kind::And:
@@ -315,6 +318,8 @@ struct Filter {
     case Expr::Kind::ArrayAny:
     case Expr::Kind::ArrayFn:
     case Expr::Kind::GroupKey:
+    case Expr::Kind::Let:
+    case Expr::Kind::Local:
     case Expr::Kind::Mod:
     case Expr::Kind::Neg:
     case Expr::Kind::Abs:
@@ -604,6 +609,7 @@ template <typename T>
 // The GroupAggregate whose groups a node gives, under its HAVING and a sort
 // of its groups, or null.
 [[nodiscard]] inline auto group_below(const Node& n) -> const GroupAggregate* {
+  ast::check_stack();
   if (const auto* g = std::get_if<GroupAggregate>(&n.op)) return g;
   if (const auto* f = std::get_if<Filter>(&n.op)) return group_below(*f->input);
   if (const auto* o = std::get_if<Sort>(&n.op); o != nullptr && o->groups) return group_below(*o->input);
@@ -643,6 +649,8 @@ template <typename T>
     case Expr::Kind::Array:
     case Expr::Kind::ArrayAny:
     case Expr::Kind::ArrayFn:
+    case Expr::Kind::Let:
+    case Expr::Kind::Local:
     case Expr::Kind::Mod:
     case Expr::Kind::Neg:
     case Expr::Kind::Abs:
@@ -861,6 +869,7 @@ private:
   // Each leaf is a SELECT whose rows are the node's columns, as many as its
   // Emit has; the operation's two sides give as many as it does.
   void arms(const SetPlan& n) const {
+    ast::check_stack();
     if (n.types.empty()) broken("a set operation of no columns");
     if (!n.select) {
       if (!n.left || !n.right || n.left->types.size() != n.types.size() || n.right->types.size() != n.types.size()) {
@@ -880,6 +889,7 @@ private:
   }
 
   void params(const Expr& e) const {
+    ast::check_stack();
     if (e.kind == Expr::Kind::Param) param(e.param);
     for (const auto& a : e.args) params(a);
   }
@@ -924,6 +934,7 @@ private:
     }
   }
   void reads(const Expr& e) const {
+    ast::check_stack();
     if (e.kind == Expr::Kind::Column) read(e.col);
     for (const auto& a : e.args) reads(a);
   }
@@ -1036,6 +1047,7 @@ private:
   // A result column's expression: what codegen's eval prints, each operator
   // with its operands.
   void value(const Expr& e) const {
+    ast::check_stack();
     auto operands = [&](std::size_t at_least, std::size_t at_most) {
       if (e.args.size() < at_least || e.args.size() > at_most) broken("an operator of the wrong number of operands");
     };
@@ -1147,6 +1159,18 @@ private:
       case Expr::Kind::InSet: in_set(e); break;
       case Expr::Kind::Aggregate: broken("a result column of an expression codegen does not print");
       case Expr::Kind::GroupKey: broken("a group key outside the rows of its groups");
+      case Expr::Kind::Let:
+        operands(2, 2);
+        if (e.args[1].type != e.type) broken("a Let of another type than its body's");
+        value(e.args[0]);
+        lets_.push_back(e.args[0].type);
+        value(e.args[1]);
+        lets_.pop_back();
+        return;
+      case Expr::Kind::Local:
+        operands(0, 0);
+        if (lets_.empty() || lets_.back() != e.type) broken("a Local outside a Let's body, or of another type than its value");
+        return;
     }
     // A branch is of the expression's type; a numeric may be of a finer scale
     // below it, which eval brings up, never a coarser one, which would lose digits.
@@ -1283,6 +1307,7 @@ private:
   void evaluated_conjunct(const Expr& c, const std::vector<std::uint32_t>& here) const {
     if (c.phys() != PhysType::Bool) broken("a filter that is not a BOOLEAN");
     std::function<void(const Expr&)> pure = [&](const Expr& e) {
+      ast::check_stack();
       if (e.kind == Expr::Kind::Random) broken("a filter of random()");
       for (const auto& a : e.args) pure(a);
     };
@@ -1315,6 +1340,7 @@ private:
   }
 
   void predicate_of(const Expr& e) const {
+    ast::check_stack();
     switch (e.kind) {
       case Expr::Kind::And:
       case Expr::Kind::Or:
@@ -1377,6 +1403,8 @@ private:
       case Expr::Kind::ArrayAny:
       case Expr::Kind::ArrayFn:
       case Expr::Kind::GroupKey:
+      case Expr::Kind::Let:
+      case Expr::Kind::Local:
       case Expr::Kind::Mod:
       case Expr::Kind::Neg:
       case Expr::Kind::Abs:
@@ -1408,6 +1436,7 @@ private:
   // The scan an operator's rows come from, or null; a GroupAggregate's,
   // its input's.
   static auto scan_below(const Node& n) -> const Scan* {
+    ast::check_stack();
     if (const auto* s = std::get_if<Scan>(&n.op)) return s;
     if (const auto* s = std::get_if<NullSplitScan>(&n.op)) return &s->present;
     if (const auto* f = std::get_if<Filter>(&n.op)) return scan_below(*f->input);
@@ -1418,6 +1447,7 @@ private:
   }
 
   static auto split_below(const Node& n) -> bool {
+    ast::check_stack();
     if (std::holds_alternative<NullSplitScan>(n.op)) return true;
     if (const auto* f = std::get_if<Filter>(&n.op)) return split_below(*f->input);
     if (const auto* o = std::get_if<Sort>(&n.op)) return split_below(*o->input);
@@ -1428,6 +1458,7 @@ private:
   // sort of them, and the joins it is the outer side of; or null. A plan holds
   // one (node).
   static auto hash_below(const Node& n) -> const HashJoin* {
+    ast::check_stack();
     if (const auto* h = std::get_if<HashJoin>(&n.op)) return h;
     if (const auto* f = std::get_if<Filter>(&n.op)) return hash_below(*f->input);
     if (const auto* o = std::get_if<Sort>(&n.op)) return hash_below(*o->input);
@@ -1445,6 +1476,7 @@ private:
   // The tables of a side of at most one row, read once: a point lookup, then
   // lookups by key. nullopt for any other side.
   static auto one_row_tables(const Node& n) -> std::optional<std::vector<std::uint32_t>> {
+    ast::check_stack();
     if (const auto* g = std::get_if<PointGet>(&n.op)) return std::vector<std::uint32_t>{g->table};
     if (const auto* j = std::get_if<IndexJoin>(&n.op)) {
       auto out = one_row_tables(*j->outer);
@@ -1457,6 +1489,7 @@ private:
 
   // Each table whose rows a node gives.
   static void tables_of(const Node& n, std::vector<std::uint32_t>& out) {
+    ast::check_stack();
     if (const auto* g = std::get_if<PointGet>(&n.op)) out.push_back(g->table);
     if (const auto* s = std::get_if<Scan>(&n.op)) out.push_back(s->table);
     if (const auto* s = std::get_if<NullSplitScan>(&n.op)) out.push_back(s->present.table);
@@ -1494,6 +1527,7 @@ private:
   // rows come from bind, one loop inside another, outer first; a sort's loop
   // binds each of its sorters' rows.
   static auto loops(const Node& n) -> std::vector<std::uint32_t> {
+    ast::check_stack();
     if (const auto* s = scan_below(n); s != nullptr && !std::holds_alternative<Sort>(n.op)) return {s->table};
     if (const auto* o = std::get_if<Sort>(&n.op)) return o->payloads;
     if (const auto* f = std::get_if<Filter>(&n.op)) return loops(*f->input);
@@ -1574,6 +1608,7 @@ private:
   // The sort a node's rows come from, through the lookups by key repeated
   // above it, in the branches taken; or null.
   auto sort_below(const Node& n) const -> const Sort* {
+    ast::check_stack();
     if (const auto* o = std::get_if<Sort>(&n.op)) return o;
     if (const auto* f = std::get_if<Filter>(&n.op)) return sort_below(*f->input);
     if (const auto* l = std::get_if<Limit>(&n.op)) return sort_below(*l->input);
@@ -1595,6 +1630,7 @@ private:
   // a group's (docs/planner_design.md, *Joins*), inner nested loops of each
   // other, all NULL-extended where the innermost gives no row.
   static auto group_scans(const Node& inner) -> std::vector<const Node*> {
+    ast::check_stack();
     const auto* j = std::get_if<NestedLoop>(&inner.op);
     if (j == nullptr) return {&inner};
     if (j->left_outer) broken("a nested loop whose inner side holds an outer join");
@@ -1981,6 +2017,7 @@ private:
               if (x.kind == Expr::Kind::Column) broken("an expression key that is a column");
               if (!sortable(x.phys()) || x.type.kind == SqlKind::Char) broken("an expression key of a type no sort key groups");
               std::function<bool(const Expr&)> random = [&](const Expr& e) {
+                ast::check_stack();
                 return e.kind == Expr::Kind::Random || std::ranges::any_of(e.args, random);
               };
               if (random(x)) broken("an expression key of random()");
@@ -2126,6 +2163,7 @@ private:
   mutable std::vector<std::uint32_t> guarded_;
   // The tables of the loops outside the inner side being checked.
   mutable std::vector<std::uint32_t> outer_;
+  mutable std::vector<SqlType> lets_;  // the types of the Lets whose bodies the expression being checked is in
   mutable std::size_t hashes_{0};  // the hash joins of the combination being checked
 };
 

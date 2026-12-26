@@ -10,6 +10,7 @@
 
 module;
 
+#include <algorithm>
 #include <cstddef>
 #include <cstdint>
 #include <memory>
@@ -31,6 +32,7 @@ export module bytecask.sql.plpgsql;
 
 export import bytecask.sql.ast;
 import bytecask.sql.json;
+import bytecask.sql.stack;
 
 export namespace bytecask::sql::pl {
 
@@ -218,6 +220,7 @@ private:
   }
 
   auto body(std::span<const Value> stmts) -> Body {
+    ast::check_stack();
     Body out;
     for (const auto& s : stmts) {
       auto [kind, st] = node(s);
@@ -319,9 +322,29 @@ private:
   std::uint32_t found_{0};
 };
 
+// What libpg_query's PL/pgSQL functions take of the stack for one more level
+// of blocks, and the most levels its grammar takes (42601 past them).
+constexpr std::size_t kBlockStack = 160;
+constexpr std::size_t kMostBlocks = 3334;
+
+// How many blocks a procedure's text can hold, so also how deep they can
+// nest: each needs an END. One in a name, a literal or a comment counts too,
+// and so does every backslash, as a letter of an END may be written \x45, \105
+// or \0045 where the body is E'…' or U&'…'. With a UESCAPE, whose character
+// is any, so does every third byte.
+auto blocks_in(std::string_view text) -> std::size_t {
+  std::string lower{text};
+  std::ranges::transform(lower, lower.begin(), [](char c) { return c >= 'A' && c <= 'Z' ? static_cast<char>(c | 0x20) : c; });
+  if (lower.contains("uescape")) return std::min(text.size() / 3, kMostBlocks);
+  auto n = static_cast<std::size_t>(std::ranges::count(lower, '\\'));
+  for (std::size_t at = lower.find("end"); at != std::string::npos; at = lower.find("end", at + 3)) ++n;
+  return std::min(n, kMostBlocks);
+}
+
 }  // namespace
 
 auto read_body(std::string_view create_procedure, std::size_t nargs, std::int32_t pos) -> Function {
+  if (blocks_in(create_procedure) > stack_left() / kBlockStack) throw ast::too_complex();
   std::string text{create_procedure};
   std::optional<std::string> error;
   std::string tree;

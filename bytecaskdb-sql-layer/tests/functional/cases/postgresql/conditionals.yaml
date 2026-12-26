@@ -75,6 +75,24 @@
     - sql: SELECT NULLIF(1, 'a')
       error: "22P02"
 
+- name: NULLIF and a simple CASE evaluate the value they test once
+  features: [F261-01, F261-03]
+  setup:
+    - CREATE TABLE cd (d INTEGER PRIMARY KEY)
+    - INSERT INTO cd VALUES (0), (1), (2), (3), (4), (5), (6), (7), (8), (9)
+    - CREATE TABLE ce (n INTEGER PRIMARY KEY, other INTEGER, found INTEGER, half INTEGER)
+    - INSERT INTO ce SELECT a.d * 100 + b.d * 10 + c.d, nullif(random(1, 3), 2), CASE random(1, 3) WHEN 1 THEN 1 WHEN 2 THEN 2 WHEN 3 THEN 3 END, coalesce(nullif(random(1, 2), 1), 2) FROM cd a, cd b, cd c
+  steps:
+    - sql: SELECT count(*) FROM ce WHERE other = 2
+      expected: [[0]]
+    - sql: SELECT count(*) FROM ce WHERE found IS NULL
+      expected: [[0]]
+    - sql: SELECT count(*) FROM ce WHERE half = 1
+      expected: [[0]]
+  teardown:
+    - DROP TABLE ce
+    - DROP TABLE cd
+
 - name: CASE over columns, searched and simple
   features: [F261-01, F261-02]
   ordered: true
@@ -194,3 +212,121 @@
       error: "22012"
   teardown:
     - DROP TABLE cs
+
+- name: NULLIF and a simple CASE over a computed jsonb or text[]
+  features: [F261-01, F261-03]
+  setup:
+    - CREATE TABLE cj (id INTEGER PRIMARY KEY, k INTEGER, a TEXT[], j JSONB)
+    - INSERT INTO cj VALUES (1, 3, '{x,y}', '{"a":1}')
+    - INSERT INTO cj VALUES (2, 2, '{x}', '[1]')
+    - INSERT INTO cj VALUES (3, 0, NULL, NULL)
+    - CREATE VIEW cjv AS SELECT id, nullif(j -> 'a', '2') AS z FROM cj
+    - CREATE TABLE cjc (id INTEGER PRIMARY KEY, a TEXT[], CHECK (nullif(coalesce(a, '{}'), '{}') IS NOT NULL))
+  steps:
+    - sql: SELECT id, nullif(array_remove(a, 'x'), '{}') FROM cj ORDER BY id
+      expected: [[1, "{y}"], [2, null], [3, null]]
+    - sql: SELECT id, nullif(coalesce(j, '[1]'), '[1]') FROM cj ORDER BY id
+      expected: [[1, "{\"a\": 1}"], [2, null], [3, null]]
+    - sql: SELECT id, CASE j -> 'a' WHEN '1' THEN 'one' ELSE 'other' END FROM cj ORDER BY id
+      expected: [[1, one], [2, other], [3, other]]
+    - sql: SELECT id, CASE to_jsonb(k) WHEN '3' THEN 'three' WHEN '2' THEN 'two' END FROM cj ORDER BY id
+      expected: [[1, three], [2, two], [3, null]]
+    - sql: SELECT id FROM cj WHERE nullif(a || ARRAY['y'], '{x,y}') IS NOT NULL ORDER BY id
+      expected: [[1], [3]]
+    - sql: SELECT id, z FROM cjv ORDER BY id
+      expected: [[1, 1], [2, null], [3, null]]
+    - sql: INSERT INTO cjc VALUES (1, '{q}')
+      rowcount: 1
+    - sql: INSERT INTO cjc VALUES (2, '{}')
+      error: "23514"
+    - sql: UPDATE cj SET a = nullif(array_remove(a, 'x'), '{}')
+      rowcount: 3
+    - sql: SELECT id, a FROM cj ORDER BY id
+      expected: [[1, "{y}"], [2, null], [3, null]]
+  teardown:
+    - DROP TABLE cjc
+    - DROP VIEW cjv
+    - DROP TABLE cj
+
+- name: a simple CASE whose WHENs are all NULL does not evaluate its value
+  features: [F261-01]
+  setup:
+    - CREATE TABLE cn (id INTEGER PRIMARY KEY, k INTEGER)
+    - INSERT INTO cn VALUES (1, 3)
+    - INSERT INTO cn VALUES (2, 0)
+  steps:
+    - sql: SELECT id, CASE 10 / k WHEN NULL THEN 1 ELSE 2 END FROM cn ORDER BY id
+      expected: [[1, 2], [2, 2]]
+    - sql: SELECT id, CASE 10 / k WHEN NULL THEN 1 END FROM cn ORDER BY id
+      expected: [[1, null], [2, null]]
+    - sql: SELECT id, CASE 10 / k WHEN nullif(1, 1) THEN 1 ELSE k END FROM cn ORDER BY id
+      expected: [[1, 3], [2, 0]]
+    - sql: SELECT id, CASE 10 / k WHEN NULL THEN 1 WHEN 3 THEN 2 END FROM cn WHERE k <> 0 ORDER BY id
+      expected: [[1, 2]]
+    - sql: SELECT id, CASE 10 / k WHEN NULL THEN 1 WHEN 3 THEN 2 END FROM cn ORDER BY id
+      error: "22012"
+    - sql: SELECT id, nullif(CASE 10 / k WHEN NULL THEN 1 ELSE k END, 3) FROM cn ORDER BY id
+      expected: [[1, null], [2, 0]]
+  teardown:
+    - DROP TABLE cn
+
+- name: a CASE is named by its ELSE's (SELECT *)
+  features: [F261-02]
+  setup:
+    - CREATE TABLE cs (id INTEGER PRIMARY KEY, k INTEGER)
+    - INSERT INTO cs VALUES (1, 3)
+    - INSERT INTO cs VALUES (2, 2)
+    - CREATE TABLE cs1 (kk INTEGER PRIMARY KEY)
+    - INSERT INTO cs1 VALUES (5)
+    - CREATE TABLE cst AS SELECT id, CASE WHEN k = 3 THEN 1 ELSE (SELECT * FROM cs1) END FROM cs
+    - CREATE VIEW csv AS SELECT id, CASE WHEN k = 3 THEN 1 ELSE (SELECT * FROM cs1)::bigint END FROM cs
+  steps:
+    - sql: SELECT kk FROM cst ORDER BY kk
+      expected: [[1], [5]]
+    - sql: SELECT kk FROM csv ORDER BY kk
+      expected: [[1], [5]]
+  teardown:
+    - DROP VIEW csv
+    - DROP TABLE cst
+    - DROP TABLE cs1
+    - DROP TABLE cs
+
+- name: a cast of a CASE x WHEN to a type of the same bytes
+  features: [F261-01, F201]
+  setup:
+    - CREATE TABLE cr (id INTEGER PRIMARY KEY, t TEXT, v VARCHAR(5), a VARCHAR(5)[], n NAME)
+    - INSERT INTO cr VALUES (1, 'A', 'one', '{x,y}', 'p')
+    - INSERT INTO cr VALUES (2, 'b', 'two', '{z}', 'q')
+  steps:
+    - sql: SELECT id, (CASE lower(t) WHEN 'a' THEN v ELSE v END)::text FROM cr ORDER BY id
+      expected: [[1, one], [2, two]]
+    - sql: SELECT id, (CASE lower(t) WHEN 'a' THEN a ELSE a END)::text[] FROM cr ORDER BY id
+      expected: [[1, "{x,y}"], [2, "{z}"]]
+    - sql: SELECT id, nullif(lower(v), 'one')::text || '!' FROM cr ORDER BY id
+      expected: [[1, null], [2, two!]]
+    - sql: SELECT id, (CASE lower(t) WHEN 'a' THEN n ELSE n END)::text FROM cr ORDER BY id
+      expected: [[1, p], [2, q]]
+    - sql: SELECT id, array_append(ARRAY['k'], CASE lower(t) WHEN 'a' THEN n ELSE n END) FROM cr ORDER BY id
+      expected: [[1, "{k,p}"], [2, "{k,q}"]]
+    - sql: SELECT id FROM cr WHERE (CASE upper(t) WHEN 'A' THEN v ELSE v END)::text = 'two'
+      expected: [[2]]
+  teardown:
+    - DROP TABLE cr
+
+- name: the time of the statement compared with a time with time zone in NULLIF and CASE
+  features: [F261-01, F261-03, F411]
+  setup:
+    - CREATE TABLE ct (id INTEGER PRIMARY KEY, tz TIMETZ)
+    - INSERT INTO ct VALUES (1, NULL)
+    - INSERT INTO ct VALUES (2, '00:00:00.000001+00')
+  steps:
+    - sql: SELECT id, nullif(LOCALTIME, tz) = LOCALTIME FROM ct ORDER BY id
+      expected: [[1, t], [2, t]]
+    - sql: SELECT id, CASE LOCALTIME WHEN tz THEN 1 WHEN LOCALTIME THEN 2 ELSE 3 END FROM ct ORDER BY id
+      expected: [[1, 2], [2, 2]]
+    - sql: SELECT id, CASE LOCALTIME WHEN LOCALTIME THEN 1 WHEN tz THEN 2 ELSE 3 END FROM ct ORDER BY id
+      expected: [[1, 1], [2, 1]]
+    - sql: SELECT id FROM ct WHERE nullif(LOCALTIME, tz) = LOCALTIME ORDER BY id
+      expected: [[1], [2]]
+  teardown:
+    - DROP TABLE ct
