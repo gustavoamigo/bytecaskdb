@@ -682,18 +682,19 @@ again with its own types, a type that no longer fits is the binder's error,
 and other result columns are 0A000 "cached plan must not change result
 type". A rebind whose parameter types and result columns are unchanged
 swaps the new plan into the `Statement`; otherwise the new plan goes into a
-new `Statement` that replaces it in the cache, the old one valid for its
-holders until `close()`, and a run or a prepare of the text then uses the
-new one. A caller's record (`ResultCheck`, the server's from Parse) binds
-the same way against the record: the cache's plan when its parameter types
-are the record's, else a plan for that run alone.
+new `Statement` that replaces it in the cache, the old one valid until
+`close()` if `Database::prepare` returned it, and a run or a prepare of
+the text then uses the new one. A caller's record (`ResultCheck`, the
+server's from Parse) binds the same way against the record: the cache's
+plan when its parameter types are the record's, else a plan for that run
+alone.
 
 The cost is one compile per cached text after each DDL, of any object, and
 not again until the next. Two runs pay per call instead: a held `Statement`
 whose rebind keeps failing binds once per call until it is prepared again,
 and a record whose types differ from the cache's binds a one-shot plan per
-call. A replaced `Statement` stays in memory until `close()`; #549 bounds
-them with the cache.
+call. A replaced `Statement` that `Database::prepare` returned stays in
+memory until `close()`; any other is freed once no run holds it.
 
 A transaction binds only against the catalog it pinned
 (docs/transaction_design.md, *A transaction binds only against its own

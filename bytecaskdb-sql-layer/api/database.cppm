@@ -3,8 +3,9 @@
 //
 // database.cppm — the embedded SQL API: open a directory, prepare a statement,
 // execute it with parameters, read the rows. Every DML statement is compiled
-// once to a plan, by TinyCC, and cached by its text; after any DDL a cached
-// plan is bound again at its next run (docs/catalog_design.md,
+// to a plan, by TinyCC, and cached by its text, up to a bound on what the
+// plans hold (docs/server_design.md, *The plan cache*); after any DDL a
+// cached plan is bound again at its next run (docs/catalog_design.md,
 // *Compatibility*). A transaction binds only against the catalog it pinned
 // (docs/transaction_design.md, *A transaction binds only against its own
 // catalog*), compiling privately what the cache has not bound there.
@@ -35,6 +36,7 @@ module;
 #include <array>
 #include <functional>
 #include <limits>
+#include <list>
 #include <map>
 #include <memory>
 #include <mutex>
@@ -349,6 +351,7 @@ struct ResultCheck {
 
 class TxnPlan;
 class PlanRef;
+class StatementCache;
 struct CompiledProcedure;
 
 class Statement {
@@ -383,6 +386,7 @@ private:
   friend struct CursorState;
   friend class TxnPlan;
   friend class PlanRef;
+  friend class StatementCache;
   friend struct CompiledProcedure;
   // One compile of a DML statement, never changed once built. A run holds
   // it by shared_ptr, so a rebind, which swaps in a new one, never changes a
@@ -461,6 +465,58 @@ private:
   // result columns (a rebind at a later catalog), so it is also the
   // statement's record: what it fixed, and the version that fixed it.
   mutable std::shared_ptr<const Compiled> compiled_;
+};
+
+// The statements a Database keeps compiled, by text (docs/server_design.md,
+// *The plan cache*). What they hold is bounded: past it, ones not used
+// lately are dropped, and compile again when their text is next run. A
+// dropped statement lives on for what still holds it. Every call may be
+// made from any thread; none compiles or frees a plan under the lock.
+class StatementCache {
+public:
+  using Ptr = std::shared_ptr<const Statement>;
+  // The statement under `key`, null for none.
+  [[nodiscard]] auto find(std::string_view key) const -> Ptr;
+  [[nodiscard]] auto contains(std::string_view key) const -> bool;
+  [[nodiscard]] auto size() const -> std::size_t;
+  // Caches `s` under its key and returns it, unless a statement other than
+  // `replaced` is there, put by another thread first: that one stays and is
+  // returned. The newest statement is kept whatever its size.
+  auto put(Ptr s, const Statement* replaced = nullptr) -> Ptr { return put(std::move(s), replaced, false); }
+  // The same, and the statement returned is neither counted nor dropped,
+  // also once replaced: the reference is valid until clear().
+  auto hold(Ptr s) -> const Statement& { return *put(std::move(s), nullptr, true); }
+  // `s` was compiled again: its new plan is what counts.
+  void recount(const Statement& s);
+  void clear();
+#ifdef BYTECASK_SQL_TESTING
+  void set_capacity_for_testing(std::uint64_t bytes);
+#endif
+
+private:
+  // At most 3,276 statements, of the 40 KiB or more each counts for
+  // (bytes_of). A plan takes two of the process's memory mappings, of which
+  // Linux allows 65,530 by default.
+  static constexpr std::uint64_t kCapacity = 128u << 20;
+  struct Entry {
+    Ptr stmt;
+    std::uint64_t bytes;
+    bool held{false};
+    mutable std::atomic<bool> used{false};  // found since it was put, or last passed over
+  };
+  using Entries = std::list<Entry>;
+  auto put(Ptr s, const Statement* replaced, bool hold) -> Ptr;
+  // What a cached statement holds, estimated.
+  [[nodiscard]] static auto bytes_of(const Statement& s) -> std::uint64_t;
+  // Moves entries to `out` until `bytes` more fit, or none is left.
+  void make_room(std::uint64_t bytes, Entries& out) noexcept;
+
+  mutable std::shared_mutex mu_;  // shared to find a statement, exclusive to change anything below
+  std::map<std::string, Entries::iterator, std::less<>> by_key_;
+  Entries entries_;  // the ones that may be dropped, the next to be considered first
+  Entries held_;     // the held ones, those since replaced too
+  std::uint64_t bytes_{0};  // of entries_
+  std::uint64_t capacity_{kCapacity};
 };
 
 // A stored procedure compiled against one catalog: in the database's shared
@@ -1345,7 +1401,11 @@ public:
   // Parses; a query, INSERT, UPDATE or DELETE is also bound, planned and
   // compiled, so its binder errors are thrown here. A DDL is bound when it
   // runs, against the catalog it runs in, so prepare throws only its syntax
-  // error and execute throws its binder errors. Cached by the exact text.
+  // error and execute throws its binder errors. Cached by the exact text,
+  // and kept until close(), where execute by text keeps a bounded number of
+  // them: prepare the texts a program repeats, with parameters, and not one
+  // per value, since a new text fails to compile once the process has some
+  // 32,700 plans (Linux's vm.max_map_count).
   // Throws ast::SqlError, or FeatureNotSupported ("no plan: ...") for a
   // statement the planner can't plan. The reference is valid until close(),
   // also once a rebind has replaced the statement in the cache: a DDL that
@@ -1393,10 +1453,8 @@ public:
   // The record of the text's run in autocommit, under `check`: its
   // parameters, columns, command and the version of its plan. Runs nothing.
   auto refit(std::string_view sql, const ResultCheck& check) -> StatementRecord;
-  [[nodiscard]] auto cached_plans() const -> std::size_t {
-    std::shared_lock<std::shared_mutex> lock{cache_mu_};
-    return cache_.size();
-  }
+  // The statements cached now, the ones prepare() returned included.
+  [[nodiscard]] auto cached_plans() const -> std::size_t { return cache_.size(); }
   // How many times a DML statement was compiled, first compiles included.
   [[nodiscard]] auto compilations() const -> std::uint64_t { return compilations_.load(); }
   // The live catalog: the version DDL last published.
@@ -1470,6 +1528,9 @@ public:
   // microseconds since 1970-01-01 00:00:00 UTC; the system clock by default.
   // Set it while no statement runs.
   void clock_for_testing(std::function<std::int64_t()> clock) { clock_ = std::move(clock); }
+  // Test only: bounds what the cached statements hold, in place of the
+  // 128 MiB they may.
+  void plan_cache_bytes_for_testing(std::uint64_t bytes) { cache_.set_capacity_for_testing(bytes); }
   // Test only: the live catalog, for a test that holds a DDL mid-commit.
   [[nodiscard]] auto live_catalog_for_testing() -> LiveCatalog& {
     if (life_->closing.load()) throw DbClosed();
@@ -1494,7 +1555,7 @@ private:
   using Compiled = Statement::Compiled;
   // A statement of the cache and its plan at the live catalog.
   struct Current {
-    const Statement* stmt;
+    StatementCache::Ptr stmt;
     std::shared_ptr<const Compiled> plan;
   };
   Database() = default;
@@ -1507,13 +1568,10 @@ private:
   // Takes life_->mu shared for a call, or throws DbClosed.
   [[nodiscard]] auto enter() const -> std::shared_lock<std::shared_mutex>;
   // The same calls, under the lock enter() took.
-  auto prepare_locked(std::string_view sql, bool cursor_query = false) -> const Statement&;
+  auto prepare_locked(std::string_view sql, bool cursor_query = false) -> StatementCache::Ptr;
   auto execute_locked(const Statement& stmt, const std::vector<Value>& params, const ExecutionOptions& opts) -> Rows;
   // A DDL, CREATE TABLE AS or SELECT … INTO statement: run as today, autocommit.
   auto execute_ddl(const Statement& stmt, const std::vector<Value>& params, const ExecutionOptions& opts) -> Rows;
-  [[nodiscard]] auto cached(std::string_view sql) const -> bool;
-  // The cache's statement under `key`, or null.
-  [[nodiscard]] auto cached_statement(std::string_view key) const -> const Statement*;
   // A DML statement's plan for the live catalog; null for DDL. Throws what
   // binding, planning and compiling throw.
   [[nodiscard]] auto build(const Statement& s) -> std::shared_ptr<const Compiled>;
@@ -1529,7 +1587,7 @@ private:
   // bound again with inferred types, swapped into it when its parameter
   // types and result columns are unchanged, else put in a new Statement that
   // replaces it in the cache.
-  auto current(const Statement& s) -> Current;
+  auto current(StatementCache::Ptr s) -> Current;
   // A held statement's plan at the live catalog ("own"): bound again with
   // its own parameter types when behind; 0A000 when its columns changed.
   auto held_plan(const Statement& s) -> std::shared_ptr<const Compiled>;
@@ -1537,11 +1595,12 @@ private:
   // when its parameter types are the record's, else a one-shot plan at the
   // record's types; 0A000 when the columns differ from the record's.
   auto given_plan(std::string_view sql, const StatementRecord& r, bool cursor_query = false) -> Current;
-  // CREATE TABLE AS's query, bound again in place at the live catalog.
-  auto query_plan(const Statement& query) -> std::shared_ptr<const Compiled>;
+  // The plan of a CREATE TABLE AS's query, bound again in place at the live
+  // catalog.
+  auto query_plan(const Statement& ctas) -> std::shared_ptr<const Compiled>;
   // Replaces `old` in the cache with a statement of the same text and
-  // `plan`; `old` stays valid until close(). The cache's statement after.
-  auto replace_cached(const Statement& old, std::shared_ptr<const Compiled> plan) -> const Statement&;
+  // `plan`. The cache's statement after.
+  auto replace_cached(const Statement& old, std::shared_ptr<const Compiled> plan) -> StatementCache::Ptr;
   struct TxnCatalog;
   // The version of a catalog every session sees: the only kind a version
   // names, since two transactions may each hold a private catalog of the
@@ -1673,13 +1732,7 @@ private:
   bc_db bdb_{};
   bc_catalog bcat_{};
   std::shared_ptr<DatabaseLife> life_;
-  // The cache map: shared to look a statement up, exclusive to add one.
-  // Statements are never removed but by close().
-  mutable std::shared_mutex cache_mu_;
-  std::map<std::string, std::unique_ptr<Statement>, std::less<>> cache_;
-  // The statements a rebind replaced in the cache, kept for their holders
-  // until close() (#549 bounds them with the cache).
-  std::vector<std::unique_ptr<Statement>> retired_;
+  StatementCache cache_;
   std::mutex compile_mu_;  // TinyCC compiles one plan at a time; no I/O under it
   std::mutex procedures_mu_;  // guards procedures_
   std::map<std::string, std::shared_ptr<const CompiledProcedure>, std::less<>> procedures_;
@@ -2153,11 +2206,7 @@ void Database::close() {
     holds.swap(life_->holds);
   }
   for (const auto& c : holds) c->close();
-  {
-    std::unique_lock<std::shared_mutex> cache{cache_mu_};  // cached_plans() reads it without entering
-    cache_.clear();
-    retired_.clear();
-  }
+  cache_.clear();
   for (auto* cx : idle_) bc_ctx_free(cx);
   idle_.clear();
   live_.reset();
@@ -2411,14 +2460,115 @@ auto result_columns_of(const C& c) -> std::vector<ResultColumn> {
 
 }  // namespace
 
-auto Database::cached_statement(std::string_view key) const -> const Statement* {
-  std::shared_lock<std::shared_mutex> lock{cache_mu_};
-  auto it = cache_.find(key);
-  return it == cache_.end() ? nullptr : it->second.get();
+namespace {
+
+// What a statement holds besides its plan's text: the compiled plan's
+// symbols and pages, mostly. Measured: 40 to 44 KB.
+constexpr std::uint64_t kStatementBytes = 40u << 10;
+// What a byte of its plan's text stands for: the text, the parse and the
+// machine code. Measured: 7 to 16 bytes.
+constexpr std::uint64_t kBytesPerTextByte = 16;
+
+}  // namespace
+
+auto StatementCache::find(std::string_view key) const -> Ptr {
+  std::shared_lock<std::shared_mutex> lock{mu_};
+  const auto at = by_key_.find(key);
+  if (at == by_key_.end()) return nullptr;
+  const auto& e = *at->second;
+  // Read first: threads that run one statement don't write its line in turn.
+  if (!e.used.load(std::memory_order_relaxed)) e.used.store(true, std::memory_order_relaxed);
+  return e.stmt;
 }
 
-auto Database::replace_cached(const Statement& old, std::shared_ptr<const Compiled> plan) -> const Statement& {
-  // Built outside the lock: the parse allocates.
+auto StatementCache::contains(std::string_view key) const -> bool {
+  std::shared_lock<std::shared_mutex> lock{mu_};
+  return by_key_.contains(key);
+}
+
+auto StatementCache::size() const -> std::size_t {
+  std::shared_lock<std::shared_mutex> lock{mu_};
+  return by_key_.size();
+}
+
+auto StatementCache::bytes_of(const Statement& s) -> std::uint64_t {
+  // CREATE TABLE AS's plan is its query's; any other DDL has none, only its parse.
+  const auto plan = s.query_ ? s.query_->compiled() : s.compiled();
+  return kStatementBytes + kBytesPerTextByte * std::max(s.sql_.size(), plan ? plan->plan->source.size() : 0);
+}
+
+auto StatementCache::put(Ptr s, const Statement* replaced, bool hold) -> Ptr {
+  // What allocates comes before the cache changes; `out` is freed after the lock.
+  Entries fresh;
+  fresh.emplace_back(s, bytes_of(*s));
+  Entries out;
+  std::unique_lock<std::shared_mutex> lock{mu_};
+  const auto [at, added] = by_key_.try_emplace(s->key_);
+  if (added || at->second->stmt.get() == replaced) {
+    if (!added && !at->second->held) {
+      bytes_ -= at->second->bytes;
+      out.splice(out.end(), entries_, at->second);
+    }
+    make_room(fresh.front().bytes, out);
+    at->second = fresh.begin();
+    bytes_ += at->second->bytes;
+    entries_.splice(entries_.end(), fresh);
+  }
+  const auto e = at->second;
+  if (hold && !e->held) {
+    e->held = true;
+    bytes_ -= e->bytes;
+    held_.splice(held_.end(), entries_, e);
+  }
+  return e->stmt;
+}
+
+void StatementCache::recount(const Statement& s) {
+  const auto bytes = bytes_of(s);
+  Entries out;
+  std::unique_lock<std::shared_mutex> lock{mu_};
+  const auto at = by_key_.find(s.key_);
+  if (at == by_key_.end() || at->second->stmt.get() != &s || at->second->held) return;
+  bytes_ = bytes_ - at->second->bytes + bytes;
+  at->second->bytes = bytes;
+  make_room(0, out);
+}
+
+void StatementCache::make_room(std::uint64_t bytes, Entries& out) noexcept {
+  // Second chance: an entry looked up since it was last passed over goes to
+  // the back once, so a lookup writes one flag and moves nothing.
+  while (!entries_.empty() && bytes_ + bytes > capacity_) {
+    const auto e = entries_.begin();
+    if (e->used.exchange(false, std::memory_order_relaxed)) {
+      entries_.splice(entries_.end(), entries_, e);
+      continue;
+    }
+    by_key_.erase(by_key_.find(e->stmt->key_));
+    bytes_ -= e->bytes;
+    out.splice(out.end(), entries_, e);
+  }
+}
+
+#ifdef BYTECASK_SQL_TESTING
+void StatementCache::set_capacity_for_testing(std::uint64_t bytes) {
+  Entries out;
+  std::unique_lock<std::shared_mutex> lock{mu_};
+  capacity_ = bytes;
+  make_room(0, out);
+}
+#endif
+
+void StatementCache::clear() {
+  Entries out;
+  Entries held;
+  std::unique_lock<std::shared_mutex> lock{mu_};
+  by_key_.clear();
+  out.swap(entries_);
+  held.swap(held_);
+  bytes_ = 0;
+}
+
+auto Database::replace_cached(const Statement& old, std::shared_ptr<const Compiled> plan) -> StatementCache::Ptr {
   auto s = std::make_unique<Statement>();
   s->sql_ = old.sql_;
   s->key_ = old.key_;
@@ -2428,26 +2578,21 @@ auto Database::replace_cached(const Statement& old, std::shared_ptr<const Compil
   }
   s->compiled_ = std::move(plan);
   s->owner_ = this;
-  std::unique_lock<std::shared_mutex> lock{cache_mu_};
-  auto it = cache_.find(old.key_);
-  if (it == cache_.end()) return old;  // closing: nothing to replace
-  if (it->second.get() != &old) return *it->second;  // another run replaced it first
-  retired_.reserve(retired_.size() + 1);
-  retired_.push_back(std::move(it->second));
-  it->second = std::move(s);
-  return *it->second;
+  return cache_.put(std::move(s), &old);
 }
 
-auto Database::current(const Statement& s) -> Current {
+auto Database::current(StatementCache::Ptr cached) -> Current {
+  const auto& s = *cached;
   auto c = s.compiled();
   auto live = live_->current();
-  if (c->plan->catalog_version == live->version()) return {&s, c};
+  if (c->plan->catalog_version == live->version()) return {std::move(cached), c};
   std::shared_ptr<const Compiled> p = build_at(s.ast_, s.sql_, *live, {});
   if (types_of(p->params) == types_of(c->params) && result_columns_of(*p) == result_columns_of(*c)) {
     s.set_compiled(p);
-    return {&s, p};
+    cache_.recount(s);
+    return {std::move(cached), p};
   }
-  return {&replace_cached(s, p), p};
+  return {replace_cached(s, p), p};
 }
 
 auto Database::held_plan(const Statement& s) -> std::shared_ptr<const Compiled> {
@@ -2456,9 +2601,9 @@ auto Database::held_plan(const Statement& s) -> std::shared_ptr<const Compiled> 
   if (c->plan->catalog_version == live->version()) return c;
   // The cache's own statement binds as a run by text would; its plan is
   // this statement's when nothing it fixed changed.
-  if (cached_statement(s.key_) == &s) {
-    auto r = current(s);
-    if (r.stmt == &s) return r.plan;
+  if (auto cached = cache_.find(s.key_); cached.get() == &s) {
+    auto r = current(std::move(cached));
+    if (r.stmt.get() == &s) return r.plan;
     if (types_of(r.plan->params) == types_of(c->params)) throw_result_type_changed();
   }
   // Bound again with the types the statement fixed.
@@ -2469,9 +2614,9 @@ auto Database::held_plan(const Statement& s) -> std::shared_ptr<const Compiled> 
 }
 
 auto Database::given_plan(std::string_view sql, const StatementRecord& r, bool cursor_query) -> Current {
-  const auto& s = prepare_locked(sql, cursor_query);
-  if (s.is_ddl()) return {&s, nullptr};
-  auto cur = current(s);
+  auto s = prepare_locked(sql, cursor_query);
+  if (s->is_ddl()) return {std::move(s), nullptr};
+  auto cur = current(std::move(s));
   if (caller_types(*cur.plan) != types_of(r.params)) {
     // Not the cache's: a plan of this run alone, at the record's types.
     auto live = live_->current();
@@ -2481,11 +2626,13 @@ auto Database::given_plan(std::string_view sql, const StatementRecord& r, bool c
   return cur;
 }
 
-auto Database::query_plan(const Statement& query) -> std::shared_ptr<const Compiled> {
+auto Database::query_plan(const Statement& ctas) -> std::shared_ptr<const Compiled> {
+  const auto& query = *ctas.query_;
   auto c = query.compiled();
   if (c->plan->catalog_version == live_->current()->version()) return c;
   auto p = build(query);
   query.set_compiled(p);
+  cache_.recount(ctas);
   return p;
 }
 
@@ -2493,29 +2640,21 @@ auto Database::prepare(std::string_view sql) -> const Statement& {
   auto lock = enter();
   // A cached statement behind the live catalog binds again, so a prepare of
   // the text returns its columns at the live catalog.
-  const auto& s = prepare_locked(sql);
-  if (s.is_ddl()) return s;
-  return *current(s).stmt;
+  auto s = prepare_locked(sql);
+  if (!s->is_ddl()) s = current(std::move(s)).stmt;
+  return cache_.hold(std::move(s));
 }
 
-auto Database::cached(std::string_view sql) const -> bool {
-  std::shared_lock<std::shared_mutex> lock{cache_mu_};
-  return cache_.contains(sql);
-}
-
-auto Database::prepare_locked(std::string_view sql, bool cursor_query) -> const Statement& {
+auto Database::prepare_locked(std::string_view sql, bool cursor_query) -> StatementCache::Ptr {
   // A cursor's query is another statement from the same text: its plan reads
   // the key too. Its cache key starts with a byte no SQL text does.
   auto key = cursor_query ? "\x01" + std::string{sql} : std::string{sql};
-  {
-    std::shared_lock<std::shared_mutex> lock{cache_mu_};
-    if (auto it = cache_.find(key); it != cache_.end()) return *it->second;
-  }
+  if (auto cached = cache_.find(key)) return cached;
   // Parsed and compiled outside the cache's lock: a statement another
   // thread added meanwhile is kept, and this one dropped.
   auto s = std::make_unique<Statement>();
   s->sql_ = std::string{sql};
-  s->key_ = key;
+  s->key_ = std::move(key);
   s->ast_ = ast::parse(sql);
   if (cursor_query) {
     if (auto* select = std::get_if<ast::Select>(&s->ast_)) select->row_key = true;
@@ -2550,8 +2689,7 @@ auto Database::prepare_locked(std::string_view sql, bool cursor_query) -> const 
   // catalog it runs in, so its binder errors are thrown at execute.
   s->ddl_ = s->compiled_ == nullptr;
   s->owner_ = this;
-  std::unique_lock<std::shared_mutex> lock{cache_mu_};
-  return *cache_.try_emplace(std::move(key), std::move(s)).first->second;
+  return cache_.put(std::move(s));
 }
 
 auto Database::execute(std::string_view sql, const std::vector<Value>& params, const ExecutionOptions& opts) -> Rows {
@@ -2561,29 +2699,32 @@ auto Database::execute(std::string_view sql, const std::vector<Value>& params, c
 auto Database::execute(std::string_view sql, const ResultCheck& check, const std::vector<Value>& params,
                        const ExecutionOptions& opts) -> Rows {
   if (opts.isolation == Isolation::Serializable) {
-    const Statement* ctas = nullptr;
+    StatementCache::Ptr ctas;
     {
       auto lock = enter();
-      const auto& s = check.kind == ResultCheck::Kind::Given ? *given_plan(sql, check.record).stmt : prepare_locked(sql);
-      if (s.query_) ctas = &s;
+      auto s = check.kind == ResultCheck::Kind::Given ? given_plan(sql, check.record).stmt : prepare_locked(sql);
+      if (s->query_) ctas = std::move(s);
     }
-    if (ctas != nullptr) return serializable_ctas(*ctas, params, opts);  // valid until close()
+    if (ctas != nullptr) return serializable_ctas(*ctas, params, opts);
   }
   auto lock = enter();
-  const Statement* schema = nullptr;  // CREATE SCHEMA with elements, valid until close()
+  StatementCache::Ptr schema;  // CREATE SCHEMA with elements
   try {
     Rows out;
     // By text: the cache's statement for it, whichever that is when the plan is taken.
     const auto given = check.kind == ResultCheck::Kind::Given;
-    const auto& first = given ? *given_plan(sql, check.record).stmt : prepare_locked(sql);
-    if (has_schema_elements(first.ast_)) {
+    const auto first = given ? given_plan(sql, check.record).stmt : prepare_locked(sql);
+    if (has_schema_elements(first->ast_)) {
       if (!params.empty()) throw ParamError("DDL takes no parameters");
-      schema = &first;
-    } else if (first.is_ddl()) {
-      out = execute_ddl(first, params, opts);
+      schema = first;
+    } else if (first->is_ddl()) {
+      out = execute_ddl(*first, params, opts);
     } else {
-      if (!first.current_of().empty()) throw ParamError("WHERE CURRENT OF needs a cursor of a transaction");
-      auto plan = [&] { return given ? given_plan(sql, check.record).plan : current(prepare_locked(sql)).plan; };
+      if (!first->current_of().empty()) throw ParamError("WHERE CURRENT OF needs a cursor of a transaction");
+      auto plan = [&, found = first]() mutable {
+        if (given) return given_plan(sql, check.record).plan;
+        return current(found != nullptr ? std::exchange(found, nullptr) : prepare_locked(sql)).plan;
+      };
       auto* cx = acquire_context();
       try {
         out = run_auto(cx, plan, params, clock_now(), opts);
@@ -2908,7 +3049,6 @@ auto ctas_row(const std::vector<ColumnSpec>& columns, std::vector<Value> values)
 auto Database::create_table_as(const Statement& stmt, const std::vector<Value>& params, const ExecutionOptions& opts)
     -> Rows {
   const auto& ctas = std::get<ast::CreateTableAs>(stmt.ast_);
-  const auto& query = *stmt.query_;
   Rows out;
   CreateTableDdl ddl;
   ddl.name = bound::creation_name(ctas.table, true, *live_->current(), ctas.pos);
@@ -2934,11 +3074,11 @@ auto Database::create_table_as(const Statement& stmt, const std::vector<Value>& 
     // The table's columns are checked before the query runs, against the
     // plan that will run; then again against the rows' own, which a DDL
     // meanwhile may have recompiled.
-    auto c = query_plan(query);
+    auto c = query_plan(stmt);
     check_params(*c, params);
     ddl.columns = ctas_columns(ctas, c->columns, c->column_types);
     if (ctas.with_data) {
-      auto rows = run_auto(cx, [&] { return query_plan(query); }, params, clock_now(), opts);
+      auto rows = run_auto(cx, [&] { return query_plan(stmt); }, params, clock_now(), opts);
       ddl.columns = ctas_columns(ctas, rows.columns, rows.types);
       ddl.rows.reserve(rows.rows.size());
       for (auto& r : rows.rows) ddl.rows.push_back(ctas_row(ddl.columns, std::move(r)));
@@ -3264,7 +3404,7 @@ void Database::refit(const Statement& stmt) {
   auto lock = enter();
   if (stmt.owner_ != this) throw std::logic_error("the statement was prepared on another database");
   if (stmt.query_) {  // CREATE TABLE AS: its query's parameters
-    if (!stmt.query_error_) (void)query_plan(*stmt.query_);
+    if (!stmt.query_error_) (void)query_plan(stmt);
     return;
   }
   if (stmt.is_ddl()) return;
@@ -3304,12 +3444,12 @@ auto Database::refit(std::string_view sql, const ResultCheck& check) -> Statemen
     if (!cur.plan) return ddl_record(*cur.stmt);
     return record_of(*cur.stmt, *cur.plan);
   }
-  const auto& s = prepare_locked(sql);
-  if (s.is_ddl()) {
-    if (s.query_ && !s.query_error_) (void)query_plan(*s.query_);
-    return ddl_record(s);
+  auto s = prepare_locked(sql);
+  if (s->is_ddl()) {
+    if (s->query_ && !s->query_error_) (void)query_plan(*s);
+    return ddl_record(*s);
   }
-  auto cur = current(s);
+  auto cur = current(std::move(s));
   return record_of(*cur.stmt, *cur.plan);
 }
 
@@ -3324,8 +3464,15 @@ auto Database::procedure_plan(const Procedure& def) -> std::shared_ptr<const Com
   }
   auto p = std::make_shared<CompiledProcedure>();
   build_procedure(*p, def, *cat);
+  decltype(procedures_) behind;  // freed after the lock
   std::lock_guard<std::mutex> lock{procedures_mu_};
   procedures_.insert_or_assign(def.name, p);
+  // A plan runs only at the version it was compiled at, so those a DDL left
+  // behind go, a dropped procedure's among them.
+  for (auto it = procedures_.begin(); it != procedures_.end();) {
+    const auto at = it++;
+    if (at->second->catalog_version < p->catalog_version) behind.insert(procedures_.extract(at));
+  }
   return p;
 }
 
@@ -3595,12 +3742,12 @@ auto Database::shared_txn_plan(const Transaction::Target& t, const std::string& 
     if (c->plan->catalog_version == at.version()) return PlanRef{c};
     return std::nullopt;
   }
-  const auto* s = cached_statement(key);
+  auto s = cache_.find(key);
   // A text no one has prepared, at a pin that is the live catalog: prepared
   // in the shared cache there, as Database::prepare would, since a plan
   // bound at the live catalog is no transaction's own.
   if (s == nullptr && t.share && live_->current()->version() == at.version()) {
-    s = &prepare_locked(t.sql, t.cursor_query);
+    s = prepare_locked(t.sql, t.cursor_query);
   }
   if (s != nullptr && !s->is_ddl()) {
     auto c = s->compiled();
@@ -3709,9 +3856,10 @@ void Transaction::check_doomed() const {
 
 auto Transaction::parse_of(const Target& t) -> std::shared_ptr<const ast::Statement> {
   const auto key = t.cursor_query ? "\x01" + std::string{t.sql} : std::string{t.sql};
-  const Statement* source = t.held != nullptr && !t.cursor_query ? t.held : db_->cached_statement(key);
-  // Aliases the statement, which lives until close(), as the transaction may not.
-  if (source != nullptr) return std::shared_ptr<const ast::Statement>{std::shared_ptr<const void>{}, &source->ast_};
+  // Aliases the statement: a held one lives until close(), as the transaction
+  // may not, and a cached one as long as its parse is used.
+  if (t.held != nullptr && !t.cursor_query) return {StatementCache::Ptr{}, &t.held->ast_};
+  if (auto s = db_->cache_.find(key)) return {s, &s->ast_};
   if (auto it = h_->plans.find(key); it != h_->plans.end()) return it->second->parse_;
   // A syntax error is the statement's, whatever the catalog.
   auto st = std::make_shared<ast::Statement>(ast::parse(t.sql));
@@ -3907,9 +4055,9 @@ auto Transaction::ctas_target(const Target& t) -> Target {
 
 auto Transaction::ctas_query_parse(const Target& t, const ast::CreateTableAs& ctas)
     -> std::shared_ptr<const ast::Statement> {
-  // The statement's own query, which lives until close(), as the transaction may not.
-  const auto* s = t.held != nullptr ? t.held : db_->cached_statement(t.sql);
-  if (s != nullptr && s->query_) return std::shared_ptr<const ast::Statement>{std::shared_ptr<const void>{}, &s->query_->ast_};
+  // The statement's own query, aliased as parse_of aliases a parse.
+  if (t.held != nullptr) return {StatementCache::Ptr{}, &t.held->query_->ast_};
+  if (auto s = db_->cache_.find(t.sql); s != nullptr && s->query_) return {s, &s->query_->ast_};
   if (auto it = h_->plans.find("\x02" + std::string{t.sql}); it != h_->plans.end()) return it->second->parse_;
   return std::make_shared<ast::Statement>(ast::clone(ctas.query));
 }
@@ -4067,14 +4215,14 @@ auto Transaction::create_table_as(const Target& t, const ast::CreateTableAs& cta
 
 auto Transaction::refit_locked(const Target& t, std::shared_ptr<const PortalReads>* reads) -> StatementRecord {
   return as_statement([&] {
-    auto plan = plan_for(t, true);
+    // Held to the end: the cache may drop the statement meanwhile.
+    const auto parse = parse_of(t);
+    const auto& st = *parse;
+    auto plan = is_dml(st) ? plan_for(t, parse) : PlanRef{};
     if (!plan) {
       // A DDL text: described, not bound, and not refused until it runs.
-      const auto* s = t.held != nullptr ? t.held : db_->cached_statement(t.sql);
       StatementRecord out;
       out.ddl = true;
-      auto parse = s != nullptr ? nullptr : std::make_shared<ast::Statement>(ast::parse(t.sql));
-      const auto& st = s != nullptr ? s->ast_ : *parse;
       out.command = Statement::command_of(st);
       if (const auto* ctas = std::get_if<ast::CreateTableAs>(&st)) {
         // Its query is bound now, against the transaction's catalog, as
@@ -4116,12 +4264,11 @@ auto Transaction::refit_locked(const Target& t, std::shared_ptr<const PortalRead
     // compiled after the transaction's own DDL is marked so.
     out.version = plan.private_ ? plan.private_->version_ : c.plan->catalog_version;
     out.private_catalog = plan.private_ && plan.private_->private_;
-    const auto* s = t.held != nullptr ? t.held : db_->cached_statement(t.sql);
-    out.command = s != nullptr ? s->command() : Statement::command_of(*plan.private_->parse_);
-    if (const auto* u = std::get_if<ast::Update>(s != nullptr ? &s->ast_ : plan.private_->parse_.get())) {
+    out.command = Statement::command_of(st);
+    if (const auto* u = std::get_if<ast::Update>(&st)) {
       out.current_of = u->current_of;
       if (!u->current_of.empty()) out.current_of_table = u->table.name;
-    } else if (const auto* d = std::get_if<ast::Delete>(s != nullptr ? &s->ast_ : plan.private_->parse_.get())) {
+    } else if (const auto* d = std::get_if<ast::Delete>(&st)) {
       out.current_of = d->current_of;
       if (!d->current_of.empty()) out.current_of_table = d->table.name;
     }
@@ -4151,7 +4298,7 @@ auto Transaction::execute(std::string_view sql, const ResultCheck& check, const 
                           const ExecutionOptions& opts) -> Rows {
   if (!h_) throw std::logic_error("the transaction has ended");
   std::shared_lock<std::shared_mutex> lock{life_->mu};
-  if (h_->state.load() == TxnState::Aborted && !life_->closed && !db_->cached(sql)) {
+  if (h_->state.load() == TxnState::Aborted && !life_->closed && !db_->cache_.contains(sql)) {
     // As in PostgreSQL, a syntax error reports that, not 25P02: the raw
     // parse comes before the transaction's state is checked, its analysis after.
     ast::check_syntax(sql);
@@ -4263,7 +4410,7 @@ auto Transaction::open_cursor(std::string_view sql, const ResultCheck& check, co
   // A misuse, not a failed statement: the transaction stays as it was. Told
   // from the parse, which binds nothing.
   // A text that does not parse fails as a statement does.
-  const auto* cached = db_->cached_statement(sql);
+  const auto cached = db_->cache_.find(sql);
   const auto command = as_statement(
       [&] { return cached != nullptr ? cached->command() : Statement::command_of(ast::parse(sql)); });
   if ((cached != nullptr && cached->is_ddl()) || command != Command::Select) {
