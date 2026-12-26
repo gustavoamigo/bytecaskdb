@@ -10,7 +10,7 @@
 // catalog*), compiling privately what the cache has not bound there.
 //
 // Database::execute is autocommit: each statement is one plan through
-// bc_execute, retried on a conflict. Database::begin opens a transaction
+// bc_execute_bound, retried on a conflict. Database::begin opens a transaction
 // (docs/transaction_design.md), whose statements run on its own context.
 // Every call runs concurrently with every other but close(): no lock is
 // held across engine I/O but the shared one close() waits on (DatabaseLife),
@@ -437,8 +437,11 @@ private:
     std::lock_guard<std::mutex> lock{mu_};
     return compiled_;
   }
+  // Never an older catalog's plan over a newer one's: a statement running at
+  // the catalog it pinned may bind after another has bound at a later one.
   void set_compiled(std::shared_ptr<const Compiled> c) const {
     std::lock_guard<std::mutex> lock{mu_};
+    if (compiled_ && compiled_->ref.catalog_version > c->ref.catalog_version) return;
     compiled_ = std::move(c);
   }
 
@@ -616,7 +619,8 @@ private:
 
 // What may end one statement early, per call. Either fails it with ExecError
 // BC_E_BUDGET (SQLSTATE 57014, query_canceled), checked where the runtime
-// charges its work: every 64 record reads or cursor steps. In a transaction,
+// charges its work, every 64 record reads or cursor steps, and before an
+// autocommit statement is run again after a conflict. In a transaction,
 // the statement so failed aborts the transaction, as any failed statement.
 struct ExecutionOptions {
   std::chrono::steady_clock::time_point deadline{};  // the clock's epoch: none
@@ -1463,6 +1467,11 @@ public:
   // transaction's catalog is pinned, before the statement is bound at it.
   // Set it while no transaction runs.
   void after_txn_pin_for_testing(std::function<void()> hook) { after_txn_pin_ = std::move(hook); }
+  // Test only: called as each autocommit statement runs, with its plan taken
+  // before its first attempt pins a catalog (`pinned` false), and once each
+  // attempt has, before the plan is checked against it. Set it while no
+  // statement runs.
+  void around_auto_pin_for_testing(std::function<void(bool pinned)> hook) { around_auto_pin_ = std::move(hook); }
   // Test only: called in vacuum with the options it gives the engine, before
   // it does. Set it while no vacuum runs.
   void before_vacuum_for_testing(std::function<void(const VacuumOptions&)> hook) { before_vacuum_ = std::move(hook); }
@@ -1492,7 +1501,7 @@ private:
   friend class Transaction;
   friend class Cursor;
   using Compiled = Statement::Compiled;
-  // A statement of the cache and its plan at the live catalog.
+  // A statement of the cache and its plan at the catalog asked for.
   struct Current {
     const Statement* stmt;
     std::shared_ptr<const Compiled> plan;
@@ -1524,21 +1533,24 @@ private:
   // The same into `c`, a TxnPlan's; refuses DDL.
   void build_into(Compiled& c, const ast::Statement& ast, std::string_view sql, const Catalog& cat,
                   std::span<const SqlType> fixed);
-  // The cache's statement `s` at the live catalog (docs/transaction_design.md,
-  // *Stages of transactional DDL*, stage 0): its plan when bound there, else
-  // bound again with inferred types, swapped into it when its parameter
-  // types and result columns are unchanged, else put in a new Statement that
-  // replaces it in the cache.
-  auto current(const Statement& s) -> Current;
-  // A held statement's plan at the live catalog ("own"): bound again with
-  // its own parameter types when behind; 0A000 when its columns changed.
-  auto held_plan(const Statement& s) -> std::shared_ptr<const Compiled>;
-  // The text's plan at the live catalog under a given record: the cache's
-  // when its parameter types are the record's, else a one-shot plan at the
-  // record's types; 0A000 when the columns differ from the record's.
-  auto given_plan(std::string_view sql, const StatementRecord& r, bool cursor_query = false) -> Current;
-  // CREATE TABLE AS's query, bound again in place at the live catalog.
-  auto query_plan(const Statement& query) -> std::shared_ptr<const Compiled>;
+  // A published catalog a statement's plan is wanted at: the live one, or the
+  // one an autocommit run pinned, which a DDL may since have followed.
+  using At = std::shared_ptr<const Catalog>;
+  // The cache's statement `s` at `at` (docs/transaction_design.md, *Stages
+  // of transactional DDL*, stage 0): its plan when bound there, else bound
+  // again with inferred types, swapped into it when its parameter types and
+  // result columns are unchanged, else put in a new Statement that replaces
+  // it in the cache. A plan older than the cache's is this call's alone.
+  auto current(const Statement& s, const At& at) -> Current;
+  // A held statement's plan at `at` ("own"): bound again with its own
+  // parameter types when behind; 0A000 when its columns changed.
+  auto held_plan(const Statement& s, const At& at) -> std::shared_ptr<const Compiled>;
+  // The text's plan at `at` under a given record: the cache's when its
+  // parameter types are the record's, else a one-shot plan at the record's
+  // types; 0A000 when the columns differ from the record's.
+  auto given_plan(std::string_view sql, const StatementRecord& r, const At& at) -> Current;
+  // CREATE TABLE AS's query, bound again in place at `at`.
+  auto query_plan(const Statement& query, const At& at) -> std::shared_ptr<const Compiled>;
   // Replaces `old` in the cache with a statement of the same text and
   // `plan`; `old` stays valid until close(). The cache's statement after.
   auto replace_cached(const Statement& old, std::shared_ptr<const Compiled> plan) -> const Statement&;
@@ -1597,11 +1609,12 @@ private:
   // Runs it in the transaction `h`. Throws as Transaction::call does.
   auto run_procedure(const CompiledProcedure& p, const Procedure& def, const std::vector<Value>& args, TxnHandle& h,
                      const ExecutionOptions& opts) -> Rows;
-  // Runs a DML plan autocommit on `cx`, retried on a conflict. `plan` gives
-  // the plan to run, again after a DDL that raced the run (the runtime's
-  // check of the plan against the catalog it pinned).
+  // Runs a DML statement autocommit on `cx`, retried on a conflict
+  // (docs/transaction_design.md, *Autocommit statements*). `plan` gives its
+  // plan at the catalog an attempt pinned: a plan never runs at another,
+  // whatever DDL commits beside it.
   // `opts` is the call's deadline and cancel flag (budget_for).
-  auto run_auto(bc_ctx* cx, const std::function<std::shared_ptr<const Compiled>()>& plan,
+  auto run_auto(bc_ctx* cx, const std::function<std::shared_ptr<const Compiled>(const At&)>& plan,
                 const std::vector<Value>& params, std::int64_t now_us, const ExecutionOptions& opts) -> Rows;
   // Runs `c`, bound at the transaction's pin, as a statement of `txn` on
   // `cx`, its writes added to it. `r` is the transaction's reading.
@@ -1696,6 +1709,7 @@ private:
   std::atomic<bool> conflict_every_commit_{false};
   std::shared_ptr<const std::function<void(bc_ctx*)>> before_commit_;  // guarded by contexts_mu_
   std::function<void()> after_txn_pin_;
+  std::function<void(bool)> around_auto_pin_;
   std::function<void(const VacuumOptions&)> before_vacuum_;
 #endif
 };
@@ -2438,11 +2452,11 @@ auto Database::replace_cached(const Statement& old, std::shared_ptr<const Compil
   return *it->second;
 }
 
-auto Database::current(const Statement& s) -> Current {
+auto Database::current(const Statement& s, const At& at) -> Current {
   auto c = s.compiled();
-  auto live = live_->current();
-  if (c->plan->catalog_version == live->version()) return {&s, c};
-  std::shared_ptr<const Compiled> p = build_at(s.ast_, s.sql_, *live, {});
+  if (c->plan->catalog_version == at->version()) return {&s, c};
+  std::shared_ptr<const Compiled> p = build_at(s.ast_, s.sql_, *at, {});
+  if (c->plan->catalog_version > at->version()) return {&s, p};
   if (types_of(p->params) == types_of(c->params) && result_columns_of(*p) == result_columns_of(*c)) {
     s.set_compiled(p);
     return {&s, p};
@@ -2450,41 +2464,41 @@ auto Database::current(const Statement& s) -> Current {
   return {&replace_cached(s, p), p};
 }
 
-auto Database::held_plan(const Statement& s) -> std::shared_ptr<const Compiled> {
+auto Database::held_plan(const Statement& s, const At& at) -> std::shared_ptr<const Compiled> {
   auto c = s.compiled();
-  auto live = live_->current();
-  if (c->plan->catalog_version == live->version()) return c;
+  if (c->plan->catalog_version == at->version()) return c;
   // The cache's own statement binds as a run by text would; its plan is
   // this statement's when nothing it fixed changed.
   if (cached_statement(s.key_) == &s) {
-    auto r = current(s);
-    if (r.stmt == &s) return r.plan;
-    if (types_of(r.plan->params) == types_of(c->params)) throw_result_type_changed();
+    auto r = current(s, at);
+    if (types_of(r.plan->params) == types_of(c->params)) {
+      if (result_columns_of(*r.plan) != result_columns_of(*c)) throw_result_type_changed();
+      return r.plan;
+    }
   }
   // Bound again with the types the statement fixed.
-  std::shared_ptr<const Compiled> q = build_at(s.ast_, s.sql_, *live, caller_types(*c));
+  std::shared_ptr<const Compiled> q = build_at(s.ast_, s.sql_, *at, caller_types(*c));
   if (result_columns_of(*q) != result_columns_of(*c)) throw_result_type_changed();
   s.set_compiled(q);
   return q;
 }
 
-auto Database::given_plan(std::string_view sql, const StatementRecord& r, bool cursor_query) -> Current {
-  const auto& s = prepare_locked(sql, cursor_query);
+auto Database::given_plan(std::string_view sql, const StatementRecord& r, const At& at) -> Current {
+  const auto& s = prepare_locked(sql);
   if (s.is_ddl()) return {&s, nullptr};
-  auto cur = current(s);
+  auto cur = current(s, at);
   if (caller_types(*cur.plan) != types_of(r.params)) {
     // Not the cache's: a plan of this run alone, at the record's types.
-    auto live = live_->current();
-    cur.plan = build_at(cur.stmt->ast_, sql, *live, types_of(r.params));
+    cur.plan = build_at(cur.stmt->ast_, sql, *at, types_of(r.params));
   }
   if (result_columns_of(*cur.plan) != r.columns) throw_result_type_changed();
   return cur;
 }
 
-auto Database::query_plan(const Statement& query) -> std::shared_ptr<const Compiled> {
+auto Database::query_plan(const Statement& query, const At& at) -> std::shared_ptr<const Compiled> {
   auto c = query.compiled();
-  if (c->plan->catalog_version == live_->current()->version()) return c;
-  auto p = build(query);
+  if (c->plan->catalog_version == at->version()) return c;
+  std::shared_ptr<const Compiled> p = build_at(query.ast_, query.sql_, *at, {});
   query.set_compiled(p);
   return p;
 }
@@ -2495,7 +2509,7 @@ auto Database::prepare(std::string_view sql) -> const Statement& {
   // the text returns its columns at the live catalog.
   const auto& s = prepare_locked(sql);
   if (s.is_ddl()) return s;
-  return *current(s).stmt;
+  return *current(s, live_->current()).stmt;
 }
 
 auto Database::cached(std::string_view sql) const -> bool {
@@ -2564,7 +2578,7 @@ auto Database::execute(std::string_view sql, const ResultCheck& check, const std
     const Statement* ctas = nullptr;
     {
       auto lock = enter();
-      const auto& s = check.kind == ResultCheck::Kind::Given ? *given_plan(sql, check.record).stmt : prepare_locked(sql);
+      const auto& s = check.kind == ResultCheck::Kind::Given ? *given_plan(sql, check.record, live_->current()).stmt : prepare_locked(sql);
       if (s.query_) ctas = &s;
     }
     if (ctas != nullptr) return serializable_ctas(*ctas, params, opts);  // valid until close()
@@ -2575,7 +2589,7 @@ auto Database::execute(std::string_view sql, const ResultCheck& check, const std
     Rows out;
     // By text: the cache's statement for it, whichever that is when the plan is taken.
     const auto given = check.kind == ResultCheck::Kind::Given;
-    const auto& first = given ? *given_plan(sql, check.record).stmt : prepare_locked(sql);
+    const auto& first = given ? *given_plan(sql, check.record, live_->current()).stmt : prepare_locked(sql);
     if (has_schema_elements(first.ast_)) {
       if (!params.empty()) throw ParamError("DDL takes no parameters");
       schema = &first;
@@ -2583,7 +2597,9 @@ auto Database::execute(std::string_view sql, const ResultCheck& check, const std
       out = execute_ddl(first, params, opts);
     } else {
       if (!first.current_of().empty()) throw ParamError("WHERE CURRENT OF needs a cursor of a transaction");
-      auto plan = [&] { return given ? given_plan(sql, check.record).plan : current(prepare_locked(sql)).plan; };
+      auto plan = [&](const At& at) {
+        return given ? given_plan(sql, check.record, at).plan : current(prepare_locked(sql), at).plan;
+      };
       auto* cx = acquire_context();
       try {
         out = run_auto(cx, plan, params, clock_now(), opts);
@@ -2745,7 +2761,7 @@ auto Database::execute_locked(const Statement& stmt, const std::vector<Value>& p
   if (stmt.is_ddl()) return execute_ddl(stmt, params, opts);
   auto* cx = acquire_context();
   try {
-    auto out = run_auto(cx, [&] { return held_plan(stmt); }, params, clock_now(), opts);
+    auto out = run_auto(cx, [&](const At& at) { return held_plan(stmt, at); }, params, clock_now(), opts);
     release_context(cx);
     return out;
   } catch (...) {
@@ -2934,11 +2950,11 @@ auto Database::create_table_as(const Statement& stmt, const std::vector<Value>& 
     // The table's columns are checked before the query runs, against the
     // plan that will run; then again against the rows' own, which a DDL
     // meanwhile may have recompiled.
-    auto c = query_plan(query);
+    auto c = query_plan(query, live_->current());
     check_params(*c, params);
     ddl.columns = ctas_columns(ctas, c->columns, c->column_types);
     if (ctas.with_data) {
-      auto rows = run_auto(cx, [&] { return query_plan(query); }, params, clock_now(), opts);
+      auto rows = run_auto(cx, [&](const At& at) { return query_plan(query, at); }, params, clock_now(), opts);
       ddl.columns = ctas_columns(ctas, rows.columns, rows.types);
       ddl.rows.reserve(rows.rows.size());
       for (auto& r : rows.rows) ddl.rows.push_back(ctas_row(ddl.columns, std::move(r)));
@@ -3124,30 +3140,34 @@ auto Database::budget_for(const ExecutionOptions& opts) const noexcept -> bc_bud
   return b;
 }
 
-auto Database::run_auto(bc_ctx* cx, const std::function<std::shared_ptr<const Compiled>()>& plan,
+auto Database::run_auto(bc_ctx* cx, const std::function<std::shared_ptr<const Compiled>(const At&)>& plan,
                         const std::vector<Value>& params, std::int64_t now_us, const ExecutionOptions& opts) -> Rows {
-  // The context reads the parameters through bp, filled once the plan that
-  // runs is known: the caller's, then its constants (plan_params).
-  bc_params bp;
-  auto budget = budget_for(opts);
   refuse_serializable_on_follower(opts.isolation, *db_);
-  auto c = plan();
-  check_params(*c, params);
-  bp = plan_params(*c, params, reading(now_us, opts.user));
   bc_ctx_set_isolation(cx, runtime_isolation(opts.isolation));
   bc_ctx_set_foreign_keys(cx, opts.check_foreign_keys);
-  auto r = bc_execute(cx, c->code->fn(), &c->ref, &bp, budget, sync_commits_, kMaxRetries);
-  // bc_ctx_run checks the plan against the catalog it pinned. A DDL that
-  // raced the run since the plan was taken makes a plan it changed
-  // incompatible (BC_E_LAYOUT with BC_L_INCOMPATIBLE): the plan is taken
-  // again, bound at the new catalog, and run once more.
-  if (r == BC_FAILED && bc_error(cx) == BC_E_LAYOUT && bc_error_detail(cx) == BC_L_INCOMPATIBLE) {
-    bc_ctx_reset(cx);
-    c = plan();
+  // What the last attempt ran: its plan, and the parameters the context
+  // reads, the caller's and then the plan's constants (plan_params).
+  std::shared_ptr<const Compiled> c;
+  bc_params bp;
+  auto take = [&](const At& at) {
+    c = plan(at);
     check_params(*c, params);
     bp = plan_params(*c, params, reading(now_us, opts.user));
-    r = bc_execute(cx, c->code->fn(), &c->ref, &bp, budget, sync_commits_, kMaxRetries);
-  }
+  };
+  // Taken before the first pin, so that no snapshot is held through an
+  // ordinary compile; again only by an attempt whose pin is another catalog.
+  take(live_->current());
+#ifdef BYTECASK_SQL_TESTING
+  if (around_auto_pin_) around_auto_pin_(false);
+#endif
+  auto bind = [&](const At& at) -> bc_bound {
+#ifdef BYTECASK_SQL_TESTING
+    if (around_auto_pin_) around_auto_pin_(true);
+#endif
+    if (c->plan->catalog_version != at->version()) take(at);
+    return {c->code->fn(), &c->ref, &bp};
+  };
+  const auto r = bc_execute_bound(cx, bind, budget_for(opts), sync_commits_, kMaxRetries);
   if (r == BC_CONFLICT) {
     // At Serializable, PostgreSQL's words for the last attempt's conflict.
     const std::string_view what = opts.isolation == Isolation::Serializable
@@ -3264,11 +3284,11 @@ void Database::refit(const Statement& stmt) {
   auto lock = enter();
   if (stmt.owner_ != this) throw std::logic_error("the statement was prepared on another database");
   if (stmt.query_) {  // CREATE TABLE AS: its query's parameters
-    if (!stmt.query_error_) (void)query_plan(*stmt.query_);
+    if (!stmt.query_error_) (void)query_plan(*stmt.query_, live_->current());
     return;
   }
   if (stmt.is_ddl()) return;
-  (void)held_plan(stmt);
+  (void)held_plan(stmt, live_->current());
 }
 
 namespace {
@@ -3300,16 +3320,16 @@ auto ddl_record(const Statement& s) -> StatementRecord {
 auto Database::refit(std::string_view sql, const ResultCheck& check) -> StatementRecord {
   auto lock = enter();
   if (check.kind == ResultCheck::Kind::Given) {
-    auto cur = given_plan(sql, check.record);
+    auto cur = given_plan(sql, check.record, live_->current());
     if (!cur.plan) return ddl_record(*cur.stmt);
     return record_of(*cur.stmt, *cur.plan);
   }
   const auto& s = prepare_locked(sql);
   if (s.is_ddl()) {
-    if (s.query_ && !s.query_error_) (void)query_plan(*s.query_);
+    if (s.query_ && !s.query_error_) (void)query_plan(*s.query_, live_->current());
     return ddl_record(s);
   }
-  auto cur = current(s);
+  auto cur = current(s, live_->current());
   return record_of(*cur.stmt, *cur.plan);
 }
 

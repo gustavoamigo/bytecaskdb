@@ -1444,19 +1444,23 @@ struct bc_ctx {
       return false;
     }
     // Every 64 units, whatever the step: a charge of several units must not
-    // jump over the check. The messages are PostgreSQL's for 57014.
-    if ((budget.deadline_ns != 0 || budget.cancel != nullptr) && before / 64 != reads / 64) {
-      if (budget.cancel != nullptr && __atomic_load_n(budget.cancel, __ATOMIC_RELAXED) != 0) {
-        fail(BC_E_BUDGET, "canceling statement due to user request");
+    // jump over the check.
+    return before / 64 == reads / 64 || in_time();
+  }
+
+  // Reads the budget's cancel flag and deadline: false, with the error set,
+  // once the statement is to stop. The messages are PostgreSQL's for 57014.
+  [[nodiscard]] auto in_time() -> bool {
+    if (budget.cancel != nullptr && __atomic_load_n(budget.cancel, __ATOMIC_RELAXED) != 0) {
+      fail(BC_E_BUDGET, "canceling statement due to user request");
+      return false;
+    }
+    if (budget.deadline_ns != 0) {
+      auto now = std::chrono::steady_clock::now().time_since_epoch();
+      if (static_cast<std::uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(now).count()) >
+          budget.deadline_ns) {
+        fail(BC_E_BUDGET, "canceling statement due to statement timeout");
         return false;
-      }
-      if (budget.deadline_ns != 0) {
-        auto now = std::chrono::steady_clock::now().time_since_epoch();
-        if (static_cast<std::uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(now).count()) >
-            budget.deadline_ns) {
-          fail(BC_E_BUDGET, "canceling statement due to statement timeout");
-          return false;
-        }
       }
     }
     return true;
@@ -4953,19 +4957,56 @@ const char* bc_txn_error_message(const bc_txn* txn) { return txn->message.c_str(
 
 uint32_t bc_txn_error_detail(const bc_txn* txn) { return txn->detail; }
 
-int bc_execute(bc_ctx* cx, bc_plan_fn plan, const bc_schema_ref* ref, const bc_params* params, bc_budget budget,
-               bool sync, uint32_t max_retries) {
-  // Only a conflict is retried: an error, a raised BC_E_CONSTRAINT included,
-  // is BC_FAILED and final.
-  for (std::uint32_t attempt = 0;; ++attempt) {
-    bc_ctx_begin(cx, params, budget);
-    bc_ctx_run(cx, plan, ref);
+extern "C++" {
+namespace {
+
+// The retry loop of an autocommit execution: `bind` gives each attempt its
+// plan and parameters, from the catalog the attempt pinned. Only a conflict
+// is retried: an error, a raised BC_E_CONSTRAINT included, is BC_FAILED and
+// final.
+template <typename Bind>
+auto execute_attempts(bc_ctx* cx, const Bind& bind, bc_budget budget, bool sync, std::uint32_t max_retries) -> int {
+  for (std::uint32_t retries = 0;;) {
+    bc_ctx_begin(cx, nullptr, budget);
+    if (!cx->ok()) return BC_FAILED;
+    const bc_bound b = bind(cx->pinned);
+    BC_GUARD_BEGIN
+    cx->params = b.params;
+    set_snapshot_params(cx, *cx->snap);
+    BC_GUARD_END(cx)
+    bc_ctx_run(cx, b.plan, b.ref);
     auto r = bc_ctx_commit(cx, sync);
     if (r != BC_CONFLICT) return r;
+    BC_GUARD_BEGIN
+    // An attempt that a DDL has followed does not count: it may be what the
+    // attempt conflicted with, and the next one is bound at its catalog. So
+    // there is no fixed number of attempts beside DDL, each owed to one that
+    // committed. The pin waits for a DDL being published.
+    const auto counts = cx->live->pin().cat->version() == cx->pinned->version();
     // A retry's own checks see what the conflict was; the last is told the
     // way a transaction's commit is.
-    if (attempt >= max_retries) return conflict_or_duplicate(cx->sink(), *cx->db, cx->claims, {}, nullptr);
+    if (counts && retries++ == max_retries) return conflict_or_duplicate(cx->sink(), *cx->db, cx->claims, {}, nullptr);
+    if (!cx->in_time()) return BC_FAILED;
+    BC_GUARD_END(cx)
+    if (!cx->ok()) return BC_FAILED;
   }
+}
+
+}  // namespace
+
+int bc_execute_bound(bc_ctx* cx, const bc_bind_fn& bind, bc_budget budget, bool sync, std::uint32_t max_retries) {
+  try {
+    return execute_attempts(cx, bind, budget, sync, max_retries);
+  } catch (...) {  // what `bind` threw: the runtime's own are the context's error
+    bc_ctx_reset(cx);
+    throw;
+  }
+}
+}  // extern "C++"
+
+int bc_execute(bc_ctx* cx, bc_plan_fn plan, const bc_schema_ref* ref, const bc_params* params, bc_budget budget,
+               bool sync, uint32_t max_retries) {
+  return execute_attempts(cx, [&](const auto&) { return bc_bound{plan, ref, params}; }, budget, sync, max_retries);
 }
 
 // ------------------------------------------------- parameters and results

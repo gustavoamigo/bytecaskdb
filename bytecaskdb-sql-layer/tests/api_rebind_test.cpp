@@ -10,7 +10,10 @@
 // pinned at v1; B is another session's DDL, published as v2.
 
 #include <catch2/catch_test_macros.hpp>
+#include <catch2/generators/catch_generators.hpp>
 
+#include <chrono>
+#include <cstddef>
 #include <cstdint>
 #include <exception>
 #include <functional>
@@ -469,6 +472,263 @@ TEST_CASE("rebind: T starts after B; a DDL racing T's first statement re-pins it
     CHECK(t.commit() == CommitOutcome::Committed);
   }
   db->after_txn_pin_for_testing({});
+}
+
+TEST_CASE("rebind: an autocommit statement runs at the catalog it was bound at, whatever DDL commits beside it", "[sql][api][rebind]") {
+  sql_test::TempDir dir{"rebind_auto_race"};
+  auto db = Database::open(dir.path());
+  // Runs `f` once, between the next statement's plan and its first pin, or
+  // just after that pin.
+  auto race = [&](bool pinned, std::function<void()> f) {
+    db->around_auto_pin_for_testing([f = std::move(f), pinned, done = false](bool now) mutable {
+      if (now == pinned && !std::exchange(done, true)) f();
+    });
+  };
+  const auto quiet = [&] { db->around_auto_pin_for_testing({}); };
+  (void)db->execute("CREATE TABLE f (id INTEGER PRIMARY KEY, flag INTEGER, hits INTEGER)");
+  (void)db->execute("INSERT INTO f VALUES (1, 0, 0), (2, 1, 0)");
+  (void)db->execute("CREATE VIEW v AS SELECT id FROM f WHERE flag = 0");
+  // The view is row 1 in every committed state: the transaction changes how `flag` codes it.
+  auto recode = [&](int flag) {
+    auto b = db->begin();
+    (void)b.execute("DROP VIEW v");
+    (void)b.execute("UPDATE f SET flag = 1 - flag");
+    (void)b.execute("CREATE VIEW v AS SELECT id FROM f WHERE flag = " + std::to_string(flag));
+    CHECK(b.commit() == CommitOutcome::Committed);
+  };
+  const auto* hit = "UPDATE f SET hits = hits + 1 WHERE id IN (SELECT id FROM v)";
+  const auto hits = [&] { return db->execute("SELECT id, hits FROM f ORDER BY id").rows; };
+  const auto pinned = GENERATE(false, true);
+  SECTION("a view replaced: a read by text, held, and with a given record") {
+    const auto* sql = "SELECT id FROM v";
+    const auto& held = db->prepare(sql);
+    auto given = db->refit(sql, ResultCheck::none());
+    race(pinned, [&] { recode(1); });
+    CHECK(db->execute(sql).rows == Grid{{i(1)}});
+    race(pinned, [&] { recode(0); });
+    CHECK(db->execute(held, {}).rows == Grid{{i(1)}});
+    race(pinned, [&] { recode(1); });
+    CHECK(db->execute(sql, ResultCheck::given(given), {}).rows == Grid{{i(1)}});
+    race(pinned, [&] { recode(0); });
+    (void)db->execute("CREATE TABLE copied AS SELECT id FROM v");
+    CHECK(db->execute("SELECT id FROM copied").rows == Grid{{i(1)}});
+  }
+  SECTION("a view replaced: a write") {
+    race(pinned, [&] { recode(1); });
+    CHECK(db->execute(hit).affected == 1);
+    quiet();
+    CHECK(hits() == Grid{{i(1), i(1)}, {i(2), i(0)}});
+  }
+  SECTION("a view replaced as a write commits: its retry") {
+    auto done = false;
+    db->before_commit_for_testing([&](bc_ctx*) {
+      if (!std::exchange(done, true)) recode(1);
+    });
+    CHECK(db->execute(hit).affected == 1);
+    db->before_commit_for_testing({});
+    CHECK(hits() == Grid{{i(1), i(1)}, {i(2), i(0)}});
+  }
+  SECTION("a column added and filled: SELECT * has it, or is wholly from before") {
+    (void)db->execute("SELECT * FROM f");
+    race(pinned, [&] {
+      auto b = db->begin();
+      (void)b.execute("ALTER TABLE f ADD COLUMN c INTEGER");
+      (void)b.execute("UPDATE f SET c = flag, flag = NULL");
+      CHECK(b.commit() == CommitOutcome::Committed);
+    });
+    auto got = db->execute("SELECT * FROM f WHERE id = 2");
+    CHECK(names(got) == (pinned ? Names{"id", "flag", "hits"} : Names{"id", "flag", "hits", "c"}));
+    CHECK(got.rows == (pinned ? Grid{{i(2), i(1), i(0)}} : Grid{{i(2), Value{}, i(0), i(1)}}));
+    CHECK(names(db->execute("SELECT * FROM f")) == Names{"id", "flag", "hits", "c"});
+  }
+  SECTION("two indexes dropped, one on each side of the pin") {
+    std::string rows;
+    for (auto k = 3; k <= 200; ++k) {
+      rows += (k == 3 ? "(" : ", (") + std::to_string(k) + ", " + std::to_string(k % 50) + ", " + std::to_string(k % 5) + ")";
+    }
+    (void)db->execute("INSERT INTO f VALUES " + rows);
+    (void)db->execute("CREATE INDEX fa ON f (flag)");
+    (void)db->execute("CREATE INDEX fb ON f (hits)");
+    const auto* sql = "SELECT count(*) FROM f WHERE flag = 3 AND hits = 3";
+    CHECK(db->execute(sql).rows == Grid{{i(4)}});
+    db->around_auto_pin_for_testing([&](bool now) {
+      (void)db->execute(now == pinned ? "DROP INDEX IF EXISTS fa" : "DROP INDEX IF EXISTS fb");
+    });
+    CHECK(db->execute(sql).rows == Grid{{i(4)}});
+  }
+  SECTION("a table dropped before the pin is the binder's error; after it, the statement reads the table") {
+    race(pinned, [&] {
+      (void)db->execute("DROP VIEW v");
+      (void)db->execute("DROP TABLE f");
+    });
+    Grid got;
+    const auto read = [&] { got = db->execute("SELECT hits FROM f WHERE id = 1").rows; };
+    CHECK(state(read) == (pinned ? "ok" : "42P01"));
+    CHECK(got == (pinned ? Grid{{i(0)}} : Grid{}));
+    CHECK(state(read) == "42P01");
+  }
+  SECTION("a DDL at every pin: a read is bound once at its pin, and the cache keeps the newest plan") {
+    const auto* sql = "SELECT count(*) FROM f";
+    (void)db->execute(sql);
+    auto n = 0;
+    db->around_auto_pin_for_testing([&](bool) { (void)db->execute("CREATE TABLE other" + std::to_string(n++) + " (k INTEGER)"); });
+    auto compiled = db->compilations();
+    CHECK(db->execute(sql).rows == Grid{{i(2)}});
+    CHECK(n == 2);
+    CHECK(db->compilations() == compiled + 1);
+    // Another run binds at a catalog later than this one's pin before it does.
+    compiled = db->compilations();
+    db->around_auto_pin_for_testing([&, outer = true](bool now) mutable {
+      if (!outer) return;
+      (void)db->execute("CREATE TABLE other" + std::to_string(n++) + " (k INTEGER)");
+      if (!now) return;
+      outer = false;
+      CHECK(db->execute(sql).rows == Grid{{i(2)}});
+    });
+    (void)db->execute(sql);
+    CHECK(db->compilations() == compiled + 3);
+    quiet();
+    CHECK(db->execute(sql).rows == Grid{{i(2)}});
+    CHECK(db->compilations() == compiled + 3);
+  }
+  quiet();
+}
+
+TEST_CASE("rebind: a view replaced on both sides of an autocommit statement's pin", "[sql][api][rebind]") {
+  sql_test::TempDir dir{"rebind_auto_both"};
+  auto db = Database::open(dir.path());
+  (void)db->execute("CREATE TABLE f (id INTEGER PRIMARY KEY, flag INTEGER, hits INTEGER)");
+  (void)db->execute("INSERT INTO f VALUES (1, 0, 0), (2, 1, 0)");
+  (void)db->execute("CREATE VIEW v AS SELECT id FROM f WHERE flag = 0");
+  // The view is row 1 in every committed state, and the plan taken before the
+  // pin, and one bound at the catalog after it, each give row 2 at the pin.
+  auto flag = 0;
+  auto recode = [&] {
+    flag = 1 - flag;
+    auto b = db->begin();
+    (void)b.execute("DROP VIEW v");
+    (void)b.execute("UPDATE f SET flag = 1 - flag");
+    (void)b.execute("CREATE VIEW v AS SELECT id FROM f WHERE flag = " + std::to_string(flag));
+    CHECK(b.commit() == CommitOutcome::Committed);
+  };
+  auto race = [&](int times) {
+    db->around_auto_pin_for_testing([&recode, left = times](bool) mutable {
+      if (left-- > 0) recode();
+    });
+  };
+  const auto* sql = "SELECT id FROM v";
+  const auto* typed = "SELECT id FROM v WHERE id < $1";
+  const auto& held = db->prepare(sql);
+  auto given = db->refit(typed, ResultCheck::none());
+  given.params.at(0).type = SqlType{SqlKind::BigInt};  // the client's type: a plan of this record's own
+  race(2);
+  CHECK(db->execute(sql).rows == Grid{{i(1)}});
+  race(2);
+  CHECK(db->execute(held, {}).rows == Grid{{i(1)}});
+  race(2);
+  CHECK(db->execute(typed, ResultCheck::given(given), {i(9)}).rows == Grid{{i(1)}});
+  race(2);
+  (void)db->execute("CREATE TABLE copied AS SELECT id FROM v");
+  CHECK(db->execute("SELECT id FROM copied").rows == Grid{{i(1)}});
+  // Four attempts of a write, each with the view replaced around its pin.
+  race(8);
+  CHECK(db->execute("UPDATE f SET hits = hits + 1 WHERE id IN (SELECT id FROM v)").affected == 1);
+  db->around_auto_pin_for_testing({});
+  CHECK(db->execute("SELECT id, hits FROM f ORDER BY id").rows == Grid{{i(1), i(1)}, {i(2), i(0)}});
+}
+
+TEST_CASE("rebind: a held SELECT * whose own run is the first after ADD COLUMN is refused", "[sql][api][rebind]") {
+  sql_test::TempDir dir{"rebind_auto_held"};
+  auto db = Database::open(dir.path());
+  (void)db->execute("CREATE TABLE t (k BIGINT PRIMARY KEY, a BIGINT)");
+  (void)db->execute("INSERT INTO t VALUES (1, 10)");
+  const auto& star = db->prepare("SELECT * FROM t");
+  CHECK(names(db->execute(star, {})) == Names{"k", "a"});
+  (void)db->execute("ALTER TABLE t ADD COLUMN b BIGINT");
+  CHECK(state([&] { (void)db->execute(star, {}); }) == "0A000");
+  CHECK(state([&] { (void)db->execute(star, {}); }) == "0A000");
+  CHECK(names(db->execute("SELECT * FROM t")) == Names{"k", "a", "b"});
+}
+
+TEST_CASE("rebind: an autocommit write's attempts beside DDL are not counted, and its deadline or cancel ends them", "[sql][api][rebind]") {
+  sql_test::TempDir dir{"rebind_auto_write"};
+  auto db = Database::open(dir.path());
+  (void)db->execute("CREATE TABLE t (id INTEGER PRIMARY KEY, a INTEGER)");
+  (void)db->execute("INSERT INTO t VALUES (1, 0)");
+  auto runs = 0;
+  auto indexed = false;
+  auto busy = false;
+  // Each of the next `ddl` commits of a write meets an index made or dropped
+  // since its pin, and each of the `writes` after them the row written since.
+  auto meet = [&](int ddl, int writes, std::function<void()> also = {}) {
+    runs = 0;
+    db->before_commit_for_testing([&, ddl, writes, also = std::move(also)](bc_ctx*) {
+      if (std::exchange(busy, true)) return;  // a write of the hook's own
+      const auto run = runs++;
+      if (run < ddl) {
+        (void)db->execute(std::exchange(indexed, !indexed) ? "DROP INDEX ta" : "CREATE INDEX ta ON t (a)");
+      } else if (run < ddl + writes) {
+        (void)db->execute("UPDATE t SET a = a + 10");
+      }
+      if (also) also();
+      busy = false;
+    });
+  };
+  const auto add = [&](const ExecutionOptions& opts = {}) {
+    return state([&] { (void)db->execute("UPDATE t SET a = a + 1", {}, opts); });
+  };
+  const auto a = [&] { return db->execute("SELECT a FROM t").rows; };
+  meet(6, 0);
+  CHECK(add() == "ok");
+  CHECK(runs == 7);
+  // The conflicts with other writes alone are the bounded ones: three retries.
+  meet(6, 3);
+  CHECK(add() == "ok");
+  CHECK(runs == 10);
+  meet(6, 4);
+  CHECK(add() == "40001");
+  CHECK(runs == 10);
+  meet(0, 4);
+  CHECK(add({.isolation = Isolation::Serializable}) == "40001");
+  CHECK(runs == 4);
+  meet(0, 0);
+  CHECK(a() == Grid{{i(1 + 1 + 30 + 40 + 40)}});
+  CancelFlag flag;
+  meet(1000, 0, [&] {
+    if (runs == 5) flag.cancel();
+  });
+  CHECK(add({.cancel = &flag}) == "57014");
+  CHECK(runs == 5);
+  meet(1000, 0);
+  CHECK(add({.deadline = std::chrono::steady_clock::now() - std::chrono::seconds{1}}) == "57014");
+  CHECK(runs == 1);
+  meet(0, 0);
+  CHECK(a() == Grid{{i(112)}});
+  // Neither is read once the commit has its outcome.
+  CHECK(add({.cancel = &flag}) == "ok");
+  CHECK(add({.deadline = std::chrono::steady_clock::now() - std::chrono::seconds{1}}) == "ok");
+  CHECK(a() == Grid{{i(114)}});
+  db->before_commit_for_testing({});
+}
+
+TEST_CASE("rebind: a plan the runtime refuses at the catalog it was bound at is reported, not run again", "[sql][api][rebind]") {
+  sql_test::TempDir dir{"rebind_auto_refused"};
+  auto db = Database::open(dir.path());
+  (void)db->execute("CREATE TABLE t (id INTEGER PRIMARY KEY, a INTEGER)");
+  (void)db->execute("INSERT INTO t VALUES (1, 3)");
+  auto runs = 0;
+  db->before_commit_for_testing([&](bc_ctx* cx) {
+    ++runs;
+    const std::uint32_t gone = 1U << 23;
+    bc_schema_ref bad{};
+    bad.objects_read = &gone;
+    bad.n_read = 1;
+    (void)bc_ctx_check(cx, &bad);
+  });
+  CHECK(state([&] { (void)db->execute("UPDATE t SET a = 4 WHERE id = 1"); }) == "XX000");
+  CHECK(runs == 1);
+  db->before_commit_for_testing({});
+  CHECK(db->execute("SELECT a FROM t").rows == Grid{{i(3)}});
 }
 
 TEST_CASE("rebind: CALL in T runs the procedure as T's catalog has it", "[sql][api][rebind][txn][procedure]") {

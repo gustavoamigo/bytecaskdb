@@ -160,6 +160,18 @@ void bc_txn_release_plans(bc_txn* txn, std::uint64_t bytes) noexcept;
 // bc_txn_overlay_pin, the pin also reserving `extra` bytes against max_bytes
 // until released: a cursor's private plan (docs/cursor_design.md).
 bc_overlay* bc_txn_overlay_pin_reserving(bc_txn* txn, std::uint64_t extra);
+// bc_execute for a plan bound at the catalog it runs at: each attempt pins a
+// catalog version and a snapshot that agrees with it, and runs what `bind`
+// gives it for that catalog. `bind` is called once an attempt, and what it
+// returns lives until the execution's results are read; an exception it
+// throws is the call's, with the context reset.
+struct bc_bound {
+  bc_plan_fn plan;
+  const bc_schema_ref* ref;
+  const bc_params* params;
+};
+using bc_bind_fn = std::function<bc_bound(const std::shared_ptr<const bytecask::sql::Catalog>&)>;
+int bc_execute_bound(bc_ctx* cx, const bc_bind_fn& bind, bc_budget budget, bool sync, std::uint32_t max_retries);
 // Whether the last commit's BC_CONFLICT, the transaction's or the context's
 // autocommit execution's at SERIALIZABLE, found no key it wrote changed
 // since its snapshot: a read/write dependency, reported with its own
@@ -233,6 +245,9 @@ export using ::bc_ctx_begin_frame;
 export using ::bc_ctx_set_database;
 export using ::bc_ctx_set_foreign_keys;
 export using ::bc_ctx_affected;
+export using ::bc_bound;
+export using ::bc_bind_fn;
+export using ::bc_execute_bound;
 export using ::bc_txn_pinned_catalog;
 export using ::bc_txn_first_statement;
 export using ::bc_txn_catalog;

@@ -170,7 +170,8 @@ cancels nothing, and no `BackendKeyData` is sent. With sessions:
 - a `CancelRequest` naming both, on a new connection as the protocol sends
   it, marks the session's running statement cancelled;
 - a running statement sees the mark where the runtime already checks its
-  budget's deadline (`bc_budget::cancel` beside `deadline_ns`), and fails
+  budget's deadline (`bc_budget::cancel` beside `deadline_ns`), as it reads
+  and before it is run again after a conflict, and fails
   with SQLSTATE 57014 (`query_canceled`), as in PostgreSQL;
 - a `CancelRequest` for a session that is not running a statement does
   nothing, as in PostgreSQL. The session is idle from `ReadyForQuery` until
@@ -449,7 +450,8 @@ then goes.
    57014, and the four timeouts. A statement runs with `ExecutionOptions`
    (`Database::execute`, `Transaction::execute`): its session's
    `CancelFlag` and the earlier of its statement and transaction deadlines,
-   both read where the runtime charges its reads. Each connection has one
+   both read where the runtime charges its reads
+   and between the attempts of an autocommit statement. Each connection has one
    libuv timer, armed while its session is idle; it schedules the session to
    end with the `FATAL`.
 3. **Bounds (built).** The input and output bounds, and the global memory
