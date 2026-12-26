@@ -715,8 +715,8 @@ the server adds:
     `Database::refit(text, none)` outside one. Its record (parameter types,
     columns, command, version) is the named statement's. In a block it is
     bound against the block's catalog: with the pin behind the live catalog
-    any binder error at Parse is 40001, and with the pin live a typo is
-    42P01, as before. A DDL is only parsed: its binder errors are its
+    a binder error at Parse is 40001 (but for a cancel, a deadline or a
+    limit), and with the pin live a typo is 42P01, as before. A DDL is only parsed: its binder errors are its
     Execute's, as PostgreSQL's are (`frontend_design.md`, *Binding*).
   - The OIDs the client gives are not used: each parameter's text is read
     as the type the layer inferred, so text that type does not accept is

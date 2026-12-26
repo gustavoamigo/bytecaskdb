@@ -580,9 +580,10 @@ Values and queries:
   ones are given, and a failed statement gives none.
 - A call whose arguments are all constants, its configuration too, is
   computed as the statement is compiled, here as there. PostgreSQL leaves out
-  what constants decide beside a column, as in
-  `true OR body @@ to_tsquery('english', 'fox &')`; the layer does only where
-  the whole expression is constant.
+  what constants decide wherever it stands, as in
+  `true OR body @@ to_tsquery('english', 'fox &')`; the layer does only in a
+  select list's constant `AND` or `OR`, and in a constant `CASE` or `COALESCE`
+  of `@@` or of the two types.
 - A prepared statement gives such a NOTICE at each execution, and a procedure
   gives those of its body's own expressions at each `CALL`, reached or not.
   PostgreSQL's cached plan gives them once.

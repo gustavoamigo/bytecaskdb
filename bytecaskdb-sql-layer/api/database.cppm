@@ -4854,7 +4854,8 @@ auto Transaction::call_locked(const QualifiedName& procedure, const std::vector<
       } else {
         try {
           plan = db_->txn_procedure(*h_, *def, tc, share);
-        } catch (const ast::SqlError&) {
+        } catch (const ast::SqlError& e) {
+          if (ended_early(e.sqlstate())) throw;
           bind_error = std::current_exception();
         }
       }

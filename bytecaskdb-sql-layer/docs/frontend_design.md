@@ -1344,11 +1344,12 @@ and `ts_rank_cd`, `ts_headline`, `setweight`, `strip`, `length`, `numnode`,
 `<->` of queries. Of columns, `$n` and constants,
 wherever an expression goes; `@@` is a boolean, taken in a `WHERE` or `ON`
 under `NOT`, `AND` and `OR` too. Constants are folded as the statement is
-compiled, their notices given at each run. Where a whole expression is
-constant, an operand of `AND` or `OR` the others decide, and a branch of
-`CASE` or `COALESCE` not taken, raises neither its error nor its notice.
-Beside a column it raises both, as any constant there raises its error
-(`true OR 1/0 = id`).
+compiled, their notices given at each run. An operand of `AND` or `OR` the
+others decide, and a branch of `CASE` or `COALESCE` not taken, raises neither
+its error nor its notice in a select list's constant `AND` or `OR`, and in a
+constant `CASE` or `COALESCE` of `@@` or of the two types. Elsewhere (in a
+`WHERE`, beside a column, in a `CASE` of texts) it raises one, as any constant
+there does (`true OR 1/0 = id`).
 
 - **`@@` resolves as PostgreSQL's operators do.** `tsvector @@ tsquery`
   either way round; a `text` on the left is a document, read as
