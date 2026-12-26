@@ -252,8 +252,8 @@ struct Compare {
   return out;
 }
 
-// The expressions a statement repeats: IN its left side for each value, a
-// query over a view the view's item in each reference to it. A short text can
+// The expressions a statement repeats: the parser an IN's left side for each
+// value, the binder a view's item for each reference to it. A short text can
 // ask for any number of them, k + k + … IN (1, 2, …) or a few views each
 // naming an item of the one below it twice, and all of them exist before the
 // plan's text is there to be measured (Writer::kMostText). So a parse and a
@@ -261,10 +261,13 @@ struct Compare {
 // from there on.
 class Repeats {
 public:
-  // About what makes a plan's text too long: with it, a gigabyte in all.
-  static constexpr std::size_t kMost = std::size_t{1} << 19;
+  // Each about a gigabyte in all. What a parse repeats is bound and planned
+  // too, up to a text that is too long; much of what a bind does is an item
+  // of a view the statement does not name, an expression and no more.
+  static constexpr std::size_t kMostParsed = std::size_t{1} << 19;
+  static constexpr std::size_t kMostBound = std::size_t{1} << 21;
 
-  Repeats() noexcept;
+  explicit Repeats(std::size_t most) noexcept;
   ~Repeats();
   Repeats(const Repeats&) = delete;
   Repeats& operator=(const Repeats&) = delete;
@@ -272,14 +275,18 @@ public:
   Repeats& operator=(Repeats&&) = delete;
 
 private:
-  friend void count_repeated(const Expr& e);
+  friend void count_repeated(std::size_t nodes, std::int32_t pos);
   Repeats* outer_;
+  std::size_t most_;
   std::size_t nodes_{0};
 };
 
-// Counts e as repeated once more, and throws SqlError 54001 past
-// Repeats::kMost. A column or a constant alone counts nothing: it is no more
-// than what the text has beside it.
+// Counts `nodes` expressions as repeated, and throws SqlError 54001 past what
+// the Repeats counting them allows.
+void count_repeated(std::size_t nodes, std::int32_t pos);
+
+// Counts e as repeated once more. A column or a constant alone counts
+// nothing: it is no more than what the text has beside it.
 void count_repeated(const Expr& e);
 
 // A copy of e where the statement repeats it.
@@ -1093,18 +1100,20 @@ auto nodes_in(const Expr& e) -> std::size_t {
 
 }  // namespace
 
-Repeats::Repeats() noexcept : outer_{std::exchange(repeats, this)} {}
+Repeats::Repeats(std::size_t most) noexcept : outer_{std::exchange(repeats, this)}, most_{most} {}
 
 Repeats::~Repeats() { repeats = outer_; }
 
-void count_repeated(const Expr& e) {
+void count_repeated(std::size_t nodes, std::int32_t pos) {
   if (repeats == nullptr) return;
-  repeats->nodes_ += nodes_in(e) - 1;
-  if (repeats->nodes_ <= Repeats::kMost) return;
-  throw SqlError{"the statement repeats more than " + std::to_string(Repeats::kMost) + " expressions", e.pos, kStatementTooComplex}
+  repeats->nodes_ += nodes;
+  if (repeats->nodes_ <= repeats->most_) return;
+  throw SqlError{"the statement repeats more than " + std::to_string(repeats->most_) + " expressions", pos, kStatementTooComplex}
       .with_notes("", "Simplify or split the statement: IN repeats its left side for each value, and a view its expression for "
                       "each reference to the column.");
 }
+
+void count_repeated(const Expr& e) { count_repeated(nodes_in(e) - 1, e.pos); }
 
 FeatureNotSupported::~FeatureNotSupported() = default;
 QualifiedTypeName::~QualifiedTypeName() = default;

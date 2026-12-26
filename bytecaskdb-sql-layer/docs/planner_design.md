@@ -2410,7 +2410,10 @@ refuses the text first, with PostgreSQL's 42601 `memory exhausted`.
 a reserve for the calls below a check: 512 KiB, as PostgreSQL keeps, or an
 eighth of a stack smaller than 4 MiB, but never less than 64 KiB. The
 longest chain of calls below a check takes some 42 KB in a debug build, so a
-thread with a stack of 64 KiB or less is refused every statement. A thread's
+thread with a stack of 64 KiB or less is refused every statement. One of 128
+KiB runs a point lookup and little more, in a release build too; from 160 KiB
+on, only joins of over 30 tables are refused of what the functional suite
+runs. A thread's
 bounds are asked for once. For the main thread glibc reads them from
 `/proc`, which fails while the process is out of file descriptors: until it
 answers, `stack_left()` takes the thread to have 1 MiB below the first call,
@@ -2444,15 +2447,21 @@ Four kinds of code use the stack, and each has its check:
   fit can be refused. What nests in nothing is not counted: comments, the
   operands of one list, parentheses straight inside others, and each element
   of `CREATE SCHEMA`, a statement of its own. A chain of `AND`, or of `OR`,
-  is one node around its operands, however long.
+  is one node around its operands, however long. A keyword may be a name:
+  after a dot or `AS`, or as a label without `AS` (`SELECT 1 case`). So a
+  `CASE` with no `END` where its brackets end was one, and what followed it
+  is counted in what is around it.
 - **TinyCC's parser**, which recurses per bracket of the plan's text.
   `TccPlan::build` counts the brackets, and codegen refuses a block deeper
-  than that before it prints the rest (`Writer::open`).
+  than that before it prints the rest (`Writer::open`). A procedure's
+  `ELSIF` is a block beside the one before it, not in its `else`, so any
+  number of them is one level.
 - **The plan's frame**, which grows with the statement's length, not its
   depth. Each row of `VALUES` takes 48 bytes in a plain `INSERT`, and 128 to
   640 in one with `ON CONFLICT DO UPDATE` or `RETURNING`, by its columns: on
   an 8 MiB stack, about 160,000 plain rows, or 12,000 to 60,000 of the
-  others. TinyCC does not say what a function takes, so
+  others. A `CHECK` that compares a `TEXT` column adds some 90 bytes a row.
+  TinyCC does not say what a function takes, so
   its package is built with one function more, `tcc_frame_bytes()`
   (`xmake.lua` has the patch, and the package's build fails if the patch no
   longer applies). `TccPlan::fn()` compares that with the stack of the
@@ -2463,17 +2472,32 @@ Four kinds of code use the stack, and each has its check:
 it takes up to eight times its size in memory until it is compiled. A short
 statement can ask for any amount, since a `LEFT JOIN` prints what reads its
 rows twice, once for a match and once for the row without one: 20 of them
-would be a gigabyte. Only one that looks the joined table up by its whole
-primary key prints it once; a `UNIQUE` column's does not.
+would be a gigabyte, and 13 to 16 are refused, the fewer the more columns are
+selected. Only one that looks the joined table up by its whole primary key
+prints it once; a `UNIQUE` column's does not. An `INSERT` prints each row, and
+a `CHECK` is code of its own there: a range of an `INTEGER` column takes some
+700 bytes a row, so a table with 24 of those takes 7,600 rows in a statement,
+or 3,700 with `ON CONFLICT DO UPDATE`, and one with 9 takes 20,000 or 9,700.
 
-**A statement repeats at most 524,288 expressions** (`ast::Repeats`), 54001
-past it. The text's limit is checked while the plan is printed, after the
-trees it is printed from exist, and a short statement can ask for any amount
-of those too: `IN` copies its left side into the comparison with each value,
-and a query over a view copies the view's item for each reference to it, so
-ten views that each name an item of the one below twice copy the first
-1,024 times. The parser and the binder count those copies before they make
-them. A column or a constant alone counts nothing.
+**A statement repeats a bounded number of expressions** (`ast::Repeats`),
+54001 past it. The text's limit is checked while the plan is printed, after
+the trees it is printed from exist, and a short statement can ask for any
+amount of those too. The parser and the binder each count what they copy
+before they copy it, a column or a constant alone as nothing:
+
+- **The parser, 524,288:** `IN` copies its left side into the comparison with
+  each value. All of it is bound and planned as well, and a gigabyte in all.
+- **The binder, 2,097,152:** a query over a view copies the view's item for
+  each reference to it, so ten views that each name an item of the one below
+  twice copy the first 1,024 times. A view is expanded whole, whatever the
+  query names of it, and what it does not name is never planned: a report of
+  six views over each other, of 72 columns, copies 530,000 for a query of one
+  column and takes 0.4 s. An enum cast to text counts ten for each of its
+  labels, a `WHEN` each, since an `IN` repeats those too.
+
+A name or a position in `ORDER BY` or `GROUP BY` stands for a copy of its
+item. A key given again is dropped, as PostgreSQL drops it (`KeysSeen`,
+`sql/parser.cppm`), so each item is copied at most twice.
 
 The tests (`tests/stack_depth_test.cpp`) run each recursive shape of
 statement on small stacks at depths around the one where it stops running.

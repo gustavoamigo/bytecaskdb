@@ -1298,6 +1298,11 @@ TEST_CASE("embedded API: a view keeps the columns it was created with where a bu
     (void)db->execute("CREATE TABLE w (m BIGINT PRIMARY KEY)");
     (void)db->execute("INSERT INTO w VALUES (1), (2)");
     (void)db->execute("CREATE VIEW stars AS SELECT id FROM u JOIN w ON m = id WHERE EXISTS (SELECT 1 FROM one)");
+    (void)db->execute("CREATE VIEW base (id, qty) AS SELECT id, k FROM u");
+    for (const auto* v : {"over", "over_star", "over_two", "over_table", "over_listed", "over_checked"}) {
+      (void)db->execute("CREATE VIEW " + std::string{v} + " AS SELECT id FROM base");
+    }
+    (void)db->execute("CREATE VIEW over_join AS SELECT id, m FROM base JOIN w ON m = id");
     db->close();
   }
   // As a build that named every CASE "case" stored them, in its record format.
@@ -1332,6 +1337,16 @@ TEST_CASE("embedded API: a view keeps the columns it was created with where a bu
     store("grouped", "", "SELECT CASE WHEN k = 2 THEN 0 ELSE abs(k) END, count(*) FROM u GROUP BY abs", {"case", "count"});
     store("stars", "", "SELECT u.*, CASE WHEN m = 1 THEN 0 ELSE m END, EXISTS (SELECT k AS e FROM one), w.* FROM u JOIN w ON m = id",
           {"id", "k", "case", "e", "m"});
+    // That build named an item over another view by what it is over the
+    // table: here the CASE's ELSE, qty in the text, is k.
+    const std::string cast = "(CASE WHEN qty = 2 THEN 0 ELSE qty END)::BIGINT";
+    store("over", "", "SELECT id, " + cast + " FROM base", {"id", "k"});
+    store("over_star", "", "SELECT *, " + cast + " FROM base", {"id", "qty", "k"});
+    store("over_two", " (a, b)", "SELECT *, " + cast + ", *, id + 1 FROM base ORDER BY id", {"a", "b", "k", "id", "qty", "?column?"});
+    store("over_table", " (a)", "SELECT base.id, " + cast + ", base.* FROM base", {"a", "k", "id", "qty"});
+    store("over_listed", " (a, b)", "SELECT id, " + cast + " FROM base", {"a", "b"});
+    store("over_checked", "", "SELECT id, qty, " + cast + " FROM base WHERE qty < 9", {"id", "qty", "k"});
+    store("over_join", "", "SELECT w.*, " + cast + ", base.* FROM base JOIN w ON m = id", {"m", "k", "id", "qty"});
     engine.close();
   }
   auto db = Database::open(dir.path());
@@ -1354,9 +1369,22 @@ TEST_CASE("embedded API: a view keeps the columns it was created with where a bu
   CHECK(db->execute("SELECT id, k, \"case\", m FROM stars ORDER BY id").rows ==
         Grid{{i(1), i(3), i(0), i(1)}, {i(2), i(2), i(2), i(2)}});
   CHECK(db->execute("SELECT id FROM stars WHERE e").rows.size() == 2);
+  CHECK(db->execute("SELECT k, id FROM over ORDER BY id").rows == Grid{{i(3), i(1)}, {i(0), i(2)}});
+  CHECK(db->execute("SELECT id, qty, k FROM over_star ORDER BY id").rows == Grid{{i(1), i(3), i(3)}, {i(2), i(2), i(0)}});
+  CHECK(db->execute("SELECT a, b, k, id, qty, \"?column?\" FROM over_two").rows ==
+        Grid{{i(1), i(3), i(3), i(1), i(3), i(2)}, {i(2), i(2), i(0), i(2), i(2), i(3)}});
+  CHECK(db->execute("SELECT a, k, id, qty FROM over_table ORDER BY a").rows == Grid{{i(1), i(3), i(1), i(3)}, {i(2), i(0), i(2), i(2)}});
+  CHECK(db->execute("SELECT a, b FROM over_listed ORDER BY a").rows == Grid{{i(1), i(3)}, {i(2), i(0)}});
+  CHECK(db->execute("SELECT m, k, id, qty FROM over_join ORDER BY m").rows == Grid{{i(1), i(3), i(1), i(3)}, {i(2), i(0), i(2), i(2)}});
+  CHECK(db->execute("SELECT * FROM over_checked ORDER BY id").rows == Grid{{i(1), i(3), i(3)}, {i(2), i(2), i(0)}});
+  (void)db->execute("INSERT INTO over_checked (id, qty) VALUES (3, 5)");
+  CHECK(one("SELECT k FROM over_checked WHERE id = 3") == 5);
   // The same text read as this build creates it.
   (void)db->execute("CREATE VIEW fresh (a, b) AS SELECT id, CASE WHEN k = 2 THEN 9 ELSE k END FROM u ORDER BY k");
-  CHECK(db->execute("SELECT * FROM fresh").rows == Grid{{i(1), i(3)}, {i(2), i(9)}});
+  CHECK(db->execute("SELECT * FROM fresh").rows == Grid{{i(1), i(3)}, {i(3), i(5)}, {i(2), i(9)}});
+  // A view whose star gives another column than it did is still refused.
+  (void)db->execute("ALTER TABLE w ADD COLUMN extra BIGINT");
+  CHECK_THROWS_AS(db->execute("SELECT id FROM stars"), ast::SqlError);
 }
 
 TEST_CASE("schemas: an allocation failure in a transaction of CREATE SCHEMA and CREATE TABLE s.t commits all or nothing",

@@ -891,8 +891,11 @@ EXISTS] name`:
   rules it was written under, and a view of an earlier one is read by those
   (`View::earlier_items`; `earlier_items`, `sql/binder.cppm`, which writes
   what they gave into the parsed query: each such name's item, and `AS` for
-  each item named otherwise now). A change to these rules takes a new
-  format.
+  each item named otherwise now). The names are the record's own columns, not
+  worked out again: that build named an item over another view by what the
+  view's column was in its table, so `CASE … ELSE qty END::text` over a view
+  whose `qty` is the table's `k` is a column `k`. A change to these rules
+  takes a new format.
 - **Where it is read:** alone, as the table of a `FROM`; inner, `LEFT` and
   `RIGHT` joined with a table or another view; in a subquery (in the
   select list, `WHERE` or `ORDER BY`), and in the subquery of an

@@ -20,6 +20,7 @@ module;
 #include <limits>
 #include <memory>
 #include <optional>
+#include <set>
 #include <string>
 #include <span>
 #include <string_view>
@@ -1941,6 +1942,23 @@ void resolve_aliases(Select& sel, bool nested) {
   for (auto& item : sel.from) item.alias.clear();
 }
 
+// The select-list positions and the bare names among the keys of one ORDER BY
+// or GROUP BY. PostgreSQL drops a key it has already, and so is one of these
+// dropped where it is written again: what it stands for, any item of the
+// select list, is otherwise copied once for each time.
+class KeysSeen {
+public:
+  // Each says whether the key was seen, and notes it.
+  auto position(std::int64_t at) -> bool { return !positions_.insert(at).second; }
+  auto name(const Expr& key) -> bool {
+    return key.kind == Expr::Kind::Column && key.table.empty() && !names_.insert(key.column).second;
+  }
+
+private:
+  std::set<std::int64_t> positions_;
+  std::set<std::string> names_;
+};
+
 // GROUP BY's keys, as PostgreSQL 17's findTargetlistEntrySQL92 reads them:
 // a column or an expression, or an integer constant, the select-list item
 // at that position (group_key). Any other constant is 42601, as
@@ -1949,6 +1967,7 @@ void resolve_aliases(Select& sel, bool nested) {
 // (group_output_names). Runs before resolve_aliases, so a position's item is
 // requalified as the item is.
 void group_items(const PgQuery__SelectStmt* s, Select& sel, std::int32_t pos) {
+  KeysSeen seen;
   for (std::size_t i = 0; i < s->n_group_clause; ++i) {
     const auto* g = s->group_clause[i];
     if (g->node_case == PG_QUERY__NODE__NODE_A_CONST) {
@@ -1961,16 +1980,19 @@ void group_items(const PgQuery__SelectStmt* s, Select& sel, std::int32_t pos) {
       if (std::ranges::any_of(sel.targets, [](const Expr& e) { return e.kind == Expr::Kind::Star; })) {
         reject("GROUP BY position with * in the select list is not supported yet", c->location);
       }
+      if (seen.position(position)) continue;
       sel.group_by.push_back(group_key(sel.targets[static_cast<std::size_t>(position - 1)]));
       continue;
     }
     if (g->node_case == PG_QUERY__NODE__NODE_GROUPING_SET) reject("GROUP BY takes columns", pos);
-    sel.group_by.push_back(group_key(expr(g)));
+    auto key = group_key(expr(g));
+    if (!seen.name(key)) sel.group_by.push_back(std::move(key));
   }
 }
 
 // ORDER BY's keys, in order: expressions, or select-list positions.
 auto order_items(const PgQuery__SelectStmt* s, std::int32_t pos) -> std::vector<OrderItem> {
+  KeysSeen seen;
   std::vector<OrderItem> out;
   for (std::size_t i = 0; i < s->n_sort_clause; ++i) {
     const auto* sb = s->sort_clause[i]->sort_by;
@@ -1994,6 +2016,7 @@ auto order_items(const PgQuery__SelectStmt* s, std::int32_t pos) -> std::vector<
     }
     auto at = key.pos;
     const auto order = sort_order(sb, at);
+    if (position > 0 ? seen.position(position) : seen.name(key)) continue;
     out.push_back({std::move(key), position, order.desc, at, order.nulls_first});
   }
   return out;
@@ -2432,7 +2455,10 @@ constexpr std::size_t kMessageStack = 1200;
 // OR, flat, so each is one node more around all of what its brackets hold
 // (BETWEEN's AND is no such node). What is in brackets nests in what is
 // around them. A keyword after a dot or AS is a name (t.or), as JOIN may be
-// anywhere (a function's), which so counts as a join and as any other token.
+// anywhere (a function's), which so counts as a join and as any other token,
+// and CASE after an item (SELECT 1 case): one without its END where its
+// brackets or its statement end was a name, and what it held nests in what is
+// around it all the same.
 auto nodes_nested(const std::string& text) -> std::size_t {
   // One pair of brackets, or one CASE: the tokens since an operand ended, the
   // most any brackets among them nest, and the most any operand did.
@@ -2461,40 +2487,47 @@ auto nodes_nested(const std::string& text) -> std::size_t {
   std::vector<Level> open(1);
   std::size_t elements = 0;  // the most any statement nests, or element of CREATE SCHEMA, that has ended
   int previous = PG_QUERY__TOKEN__NUL;
-  auto close = [&](bool is_case) {
-    if (open.size() == 1 || open.back().is_case != is_case) return;
+  auto close = [&] {
     auto inner = open.back().nested();
     open.pop_back();
     open.back().inner = std::max(open.back().inner, inner);
+  };
+  auto close_cases = [&] {
+    while (open.back().is_case) close();
   };
   for (const auto* t : std::span{scan.tree->tokens, scan.tree->n_tokens}) {
     if (t->token == PG_QUERY__TOKEN__SQL_COMMENT || t->token == PG_QUERY__TOKEN__C_COMMENT) continue;
     const int token = t->token;
     const auto before = std::exchange(previous, token);
-    auto& level = open.back();
     switch (token) {
       case PG_QUERY__TOKEN__ASCII_91:  // [, a subscript's node around its array
-        ++level.tokens;
+        ++open.back().tokens;
         [[fallthrough]];
       case PG_QUERY__TOKEN__ASCII_40:  // (
         open.emplace_back().grouping = before == PG_QUERY__TOKEN__ASCII_40 && token == before;
         continue;
       case PG_QUERY__TOKEN__ASCII_41:  // )
       case PG_QUERY__TOKEN__ASCII_93:  // ]
-        close(false);
+        close_cases();
+        if (open.size() > 1) close();
         continue;
       case PG_QUERY__TOKEN__SELECT:
       case PG_QUERY__TOKEN__VALUES:
-      case PG_QUERY__TOKEN__TABLE: level.query = true; break;
+      case PG_QUERY__TOKEN__TABLE: open.back().query = true; break;
       default: break;
     }
     if (before == PG_QUERY__TOKEN__ASCII_46 || before == PG_QUERY__TOKEN__AS) {
-      ++level.tokens;
+      ++open.back().tokens;
+      previous = PG_QUERY__TOKEN__IDENT;  // an AS that is a name names nothing after it
       continue;
     }
+    if (token == PG_QUERY__TOKEN__CREATE || token == PG_QUERY__TOKEN__GRANT || token == PG_QUERY__TOKEN__ASCII_59) close_cases();
+    auto& level = open.back();
     switch (token) {
       case PG_QUERY__TOKEN__CASE: open.emplace_back().is_case = true; break;
-      case PG_QUERY__TOKEN__END_P: close(true); break;
+      case PG_QUERY__TOKEN__END_P:
+        if (level.is_case) close();
+        break;
       case PG_QUERY__TOKEN__ASCII_44:  // ,
         level.grouping = false;
         level.end_operand();
@@ -2535,7 +2568,7 @@ auto nodes_nested(const std::string& text) -> std::size_t {
       default: ++level.tokens; break;
     }
   }
-  while (open.size() > 1) close(open.back().is_case);
+  while (open.size() > 1) close();
   return std::max(elements, open.front().nested()) + 2;
 }
 
@@ -2961,6 +2994,7 @@ auto parse_cursor(std::string_view sql) -> std::optional<CursorStatement> {
 }
 
 auto parse_call(std::string_view sql) -> std::optional<Call> {
+  const Repeats counted{Repeats::kMostParsed};
   std::string text{sql};
   ParseResources res{text};
   res.check();
@@ -3056,7 +3090,7 @@ auto group_key(const Expr& key) -> Expr {
 }
 
 auto parse(std::string_view sql) -> Statement {
-  const Repeats counted;
+  const Repeats counted{Repeats::kMostParsed};
   std::string text{sql};  // libpg_query takes a NUL-terminated string
   ParseResources res{text};
   res.check();
