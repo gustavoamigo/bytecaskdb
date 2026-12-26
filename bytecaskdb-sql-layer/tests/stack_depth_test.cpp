@@ -276,10 +276,10 @@ TEST_CASE("a statement nested too deeply is 54001 on any stack, never a crash", 
         INFO(g);
         const auto state = std::string_view{g}.substr(g.find(' ') + 1);
         // Else a limit of the grammar's or the layer's own, which a
-        // statement this deep or long may meet first, or a function that is
-        // none (42883).
+        // statement this deep or long may meet first, a function that is
+        // none (42883) or a subscript of no array (42804).
         CHECK((state.empty() || state == "54001" || state == "42601" || state == "0A000" || state == "54000" || state == "54011" ||
-               state == "42883"));
+               state == "42883" || state == "42804"));
       }
     }
   }
@@ -403,6 +403,43 @@ TEST_CASE("a plan of too much code is 54001, and a long UNION's is not", "[sql][
   const auto arms = chain(500, "SELECT k FROM t", " UNION ");
   CHECK(db->prepare(arms).plan_source().size() < std::size_t{1} << 20);
   CHECK(db->execute(arms).rows.size() == 1);
+}
+
+// The trees a plan's text is printed from exist before the text is measured.
+TEST_CASE("a short text that repeats too many expressions is 54001", "[sql][stack]") {
+  sql_test::TempDir dir{"stack_repeats"};
+  auto db = open_table(dir);
+  const auto sum = chain(400, "k", " + ");
+  std::string values;
+  for (auto i = 0; i < 2000; ++i) values += (i == 0 ? "" : ", ") + std::to_string(i);
+  std::string rows;
+  for (auto i = 0; i < 2000; ++i) rows += (i == 0 ? "(" : ", (") + std::to_string(i) + ", 0)";
+  // Each view names the item of the one below it twice.
+  (void)db->execute("CREATE VIEW v0 AS SELECT k + 1 AS k FROM t");
+  for (auto i = 1; i < 12; ++i) {
+    (void)db->execute("CREATE VIEW v" + std::to_string(i) + " AS SELECT k + k AS k FROM v" + std::to_string(i - 1));
+  }
+  const std::vector<std::string> refused{
+      "SELECT k FROM t WHERE " + sum + " IN (" + values + ")",
+      "SELECT k FROM t WHERE (" + sum + ", k) IN (" + rows + ")",
+      "SELECT " + chain(200, "k", " + ") + " FROM v11",
+  };
+  for (const auto& sql : refused) {
+    INFO(sql.substr(0, 80));
+    std::string said;
+    CHECK(outcome([&] {
+            try {
+              (void)db->execute(sql);
+            } catch (const std::exception& e) {
+              said = e.what();
+              throw;
+            }
+          }) == "54001");
+    CHECK(said.find("repeats more than 524288 expressions") != std::string::npos);
+  }
+  // One that repeats less runs, and a column alone is not counted.
+  CHECK(db->execute("SELECT k FROM t WHERE k + k IN (" + values + ")").rows.size() == 1);
+  CHECK(db->execute("SELECT k FROM v11").rows.size() == 1);
 }
 
 TEST_CASE("brackets in a statement's text are not its depth", "[sql][stack]") {

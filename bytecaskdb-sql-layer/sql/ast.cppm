@@ -226,7 +226,7 @@ struct Compare {
   std::string arg_of;
 };
 
-// A copy of e, which owns its operands: what BETWEEN and IN repeat.
+// A copy of e, which owns its operands.
 [[nodiscard]] auto clone(const Expr& e) -> Expr {
   check_stack();
   Expr out{e.kind, e.column, e.param, nullptr, nullptr, e.pos};
@@ -250,6 +250,42 @@ struct Compare {
   for (const auto& a : e.args) out.args.push_back(clone(a));
   out.func = e.func;
   return out;
+}
+
+// The expressions a statement repeats: IN its left side for each value, a
+// query over a view the view's item in each reference to it. A short text can
+// ask for any number of them, k + k + … IN (1, 2, …) or a few views each
+// naming an item of the one below it twice, and all of them exist before the
+// plan's text is there to be measured (Writer::kMostText). So a parse and a
+// bind each have a Repeats on their stack, which counts them for its thread
+// from there on.
+class Repeats {
+public:
+  // About what makes a plan's text too long: with it, a gigabyte in all.
+  static constexpr std::size_t kMost = std::size_t{1} << 19;
+
+  Repeats() noexcept;
+  ~Repeats();
+  Repeats(const Repeats&) = delete;
+  Repeats& operator=(const Repeats&) = delete;
+  Repeats(Repeats&&) = delete;
+  Repeats& operator=(Repeats&&) = delete;
+
+private:
+  friend void count_repeated(const Expr& e);
+  Repeats* outer_;
+  std::size_t nodes_{0};
+};
+
+// Counts e as repeated once more, and throws SqlError 54001 past
+// Repeats::kMost. A column or a constant alone counts nothing: it is no more
+// than what the text has beside it.
+void count_repeated(const Expr& e);
+
+// A copy of e where the statement repeats it.
+[[nodiscard]] auto repeated(const Expr& e) -> Expr {
+  count_repeated(e);
+  return clone(e);
 }
 
 // An ORDER BY key: an expression of the FROM columns, a column reference
@@ -1038,6 +1074,36 @@ auto too_complex() -> SqlError {
 
 void check_stack() {
   if (stack_left() == 0) throw too_complex();
+}
+
+namespace {
+
+// TLS: scratch — the count of the parse or the bind running on this thread,
+// which takes it back when it ends.
+thread_local Repeats* repeats = nullptr;
+
+auto nodes_in(const Expr& e) -> std::size_t {
+  check_stack();
+  std::size_t nodes = 1;
+  if (e.lhs) nodes += nodes_in(*e.lhs);
+  if (e.rhs) nodes += nodes_in(*e.rhs);
+  for (const auto& a : e.args) nodes += nodes_in(a);
+  return nodes;
+}
+
+}  // namespace
+
+Repeats::Repeats() noexcept : outer_{std::exchange(repeats, this)} {}
+
+Repeats::~Repeats() { repeats = outer_; }
+
+void count_repeated(const Expr& e) {
+  if (repeats == nullptr) return;
+  repeats->nodes_ += nodes_in(e) - 1;
+  if (repeats->nodes_ <= Repeats::kMost) return;
+  throw SqlError{"the statement repeats more than " + std::to_string(Repeats::kMost) + " expressions", e.pos, kStatementTooComplex}
+      .with_notes("", "Simplify or split the statement: IN repeats its left side for each value, and a view its expression for "
+                      "each reference to the column.");
 }
 
 FeatureNotSupported::~FeatureNotSupported() = default;

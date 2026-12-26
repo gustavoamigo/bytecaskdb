@@ -2461,9 +2461,19 @@ Four kinds of code use the stack, and each has its check:
 
 **A plan's text is at most 128 MiB** (`Writer::kMostText`), 54001 past it:
 it takes up to eight times its size in memory until it is compiled. A short
-statement can ask for any amount, since a `LEFT JOIN` on a column with no key
-prints what reads its rows twice, once for a match and once for the row
-without one: 20 of them would be a gigabyte.
+statement can ask for any amount, since a `LEFT JOIN` prints what reads its
+rows twice, once for a match and once for the row without one: 20 of them
+would be a gigabyte. Only one that looks the joined table up by its whole
+primary key prints it once; a `UNIQUE` column's does not.
+
+**A statement repeats at most 524,288 expressions** (`ast::Repeats`), 54001
+past it. The text's limit is checked while the plan is printed, after the
+trees it is printed from exist, and a short statement can ask for any amount
+of those too: `IN` copies its left side into the comparison with each value,
+and a query over a view copies the view's item for each reference to it, so
+ten views that each name an item of the one below twice copy the first
+1,024 times. The parser and the binder count those copies before they make
+them. A column or a constant alone counts nothing.
 
 The tests (`tests/stack_depth_test.cpp`) run each recursive shape of
 statement on small stacks at depths around the one where it stops running.

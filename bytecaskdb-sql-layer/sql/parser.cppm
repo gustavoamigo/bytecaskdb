@@ -884,11 +884,14 @@ auto predicate(const PgQuery__Node* n, const std::string& clause, std::int32_t p
         // (a, b) IN ((1, 2), (3, 4)): the OR of the row equalities.
         for (std::size_t i = 0; i < items->n_items; ++i) {
           any.push_back(row_compare("=", a->lexpr, items->items[i], a->location, on));
+          const auto& equal = any.back();  // of a row of one, a comparison; of more, their AND
+          if (equal.kind == Compare::Kind::Compare) count_repeated(equal.lhs);
+          for (const auto& field : equal.args) count_repeated(field.lhs);
         }
       } else {
         auto x = expr(a->lexpr);
         for (std::size_t i = 0; i < items->n_items; ++i) {
-          any.push_back(compare_of(Compare::Op::Eq, clone(x), expr(items->items[i]), a->location, on));
+          any.push_back(compare_of(Compare::Op::Eq, repeated(x), expr(items->items[i]), a->location, on));
         }
       }
       // IN of one is its equality alone.
@@ -3053,6 +3056,7 @@ auto group_key(const Expr& key) -> Expr {
 }
 
 auto parse(std::string_view sql) -> Statement {
+  const Repeats counted;
   std::string text{sql};  // libpg_query takes a NUL-terminated string
   ParseResources res{text};
   res.check();

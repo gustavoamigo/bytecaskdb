@@ -360,7 +360,8 @@ public:
 
 private:
   // Refuses text past kMostText. A short statement can ask for any amount:
-  // each LEFT JOIN on a column with no key prints what reads its rows twice.
+  // each LEFT JOIN prints what reads its rows twice, but for one that looks
+  // the joined table up by its whole primary key.
   void room_for(std::size_t more) const {
     if (body_.size() + more <= kMostText) return;
     throw ast::SqlError{"the statement's plan would be more than " + std::to_string(kMostText >> 20) + " MiB of code", -1, kStatementTooComplex}
@@ -631,20 +632,23 @@ public:
   // reads, or whose set its InSet does.
   auto correlated_in(const Expr& c) const -> std::vector<std::size_t> {
     const auto& subs = w_.p().subs;
-    std::vector<std::size_t> out;
+    std::vector<bool> found(subs.size());
     std::function<void(const Expr&)> walk = [&](const Expr& e) {
       ast::check_stack();
       for (std::size_t i = 0; i < subs.size(); ++i) {
-        if (subs[i].args.empty() || std::ranges::contains(out, i)) continue;
+        if (subs[i].args.empty() || found[i]) continue;
         auto set = e.kind == Expr::Kind::InSet && std::cmp_equal(e.constant, i);
         auto first = subs[i].param;
         auto read = e.kind == Expr::Kind::Param && e.param >= first && e.param < first + logical::Subquery::params(subs[i].kind);
-        if (set || read) out.push_back(i);
+        found[i] = set || read;
       }
       for (const auto& a : e.args) walk(a);
     };
     walk(c);
-    std::ranges::sort(out);
+    std::vector<std::size_t> out;
+    for (std::size_t i = 0; i < found.size(); ++i) {
+      if (found[i]) out.push_back(i);
+    }
     return out;
   }
 
@@ -4028,10 +4032,15 @@ private:
     w.line("bc_emit_end(cx);");
   }
 
+  // A sink inside another, which it names and does not copy: a chain of
+  // set operations nests one in the next, and the outer one's frame is on the
+  // stack until the arms inside it are printed.
+  using Outer = std::reference_wrapper<const Sink>;
+
   // The arm's values in locals, a NULL one's value the type's zero: what
   // the rest reads more than once, and where it is not NULL.
-  Sink held(Sink next) {
-    return [this, into = std::move(next)](Writer& w, const Row& row) {
+  Sink held(Outer into) {
+    return [this, into](Writer& w, const Row& row) {
       Row out;
       for (const auto& v : row) {
         auto n = fresh("n");
@@ -4047,11 +4056,11 @@ private:
 
   // The arm's rows as the operation's columns: an integer type meeting a
   // floating one is converted to it.
-  Sink converted(const std::vector<SqlType>& from_types, const std::vector<SqlType>& to_types, Sink next) {
+  Sink converted(const std::vector<SqlType>& from_types, const std::vector<SqlType>& to_types, Outer into) {
     auto same = true;
     for (std::size_t i = 0; i < to_types.size(); ++i) same = same && phys_type(from_types[i]) == phys_type(to_types[i]);
-    if (same) return next;
-    return [this, from = from_types, to = to_types, into = std::move(next)](Writer& w, const Row& row) {
+    if (same) return into;
+    return [this, from = from_types, to = to_types, into](Writer& w, const Row& row) {
       Row out = row;
       for (std::size_t i = 0; i < to.size(); ++i) {
         if (phys_type(from[i]) == phys_type(to[i])) continue;
@@ -4114,7 +4123,7 @@ private:
     auto agg = fresh("u");
     w_.line("bc_agg " + agg + " = bc_agg_open(cx, 2);");
     if (n.kind == Kind::Union) {
-      Sink once = [this, agg, sink](Writer& w, const Row& row) {
+      Sink once = [this, agg, &sink](Writer& w, const Row& row) {
         auto g = group(w, agg, row);
         w.open("if (bc_agg_null(cx, " + g + ", 0))");
         w.line(add_one(g, 0));
@@ -4127,7 +4136,7 @@ private:
     // EXCEPT returns the left arm's rows the right's did not use up;
     // INTERSECT the right arm's that the left's did not.
     auto except = n.kind == Kind::Except;
-    Sink match = [this, agg, sink, except, all = n.all](Writer& w, const Row& row) {
+    Sink match = [this, agg, &sink, except, all = n.all](Writer& w, const Row& row) {
       auto g = group(w, agg, row);
       if (all) {
         w.open("if (" + slot_i64(g, 1) + " < " + slot_i64(g, 0) + ")");

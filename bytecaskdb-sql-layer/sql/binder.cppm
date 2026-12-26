@@ -9308,7 +9308,7 @@ private:
       if (std::ranges::find(v.columns, ref.column) == v.columns.end()) {
         throw SqlError{"column \"" + ref.column + "\" does not exist", ref.pos, kUndefinedColumn};
       }
-      auto out = ast::clone(item_of(ref.column));
+      auto out = ast::repeated(item_of(ref.column));
       swap_columns(out, to_base);
       return out;
     };
@@ -9388,7 +9388,7 @@ private:
       if (k + 1 == chain.size()) return column_named(ref, "", column);
       const auto& below = chain[k + 1];
       auto i = static_cast<std::size_t>(std::ranges::find(below.view->columns, column) - below.view->columns.begin());
-      auto e = ast::clone(below.items.at(i));
+      auto e = ast::repeated(below.items.at(i));
       swap_columns(e, [&](ast::Expr& r) -> std::optional<ast::Expr> { return down(k + 1, r); });
       return e;
     };
@@ -9717,7 +9717,7 @@ private:
       }
       auto at = std::ranges::find(v.names, ref.column);
       if (at == v.names.end()) throw SqlError{"column \"" + ref.column + "\" does not exist", ref.pos, kUndefinedColumn};
-      return ast::clone(view.targets[static_cast<std::size_t>(at - v.names.begin())]);
+      return ast::repeated(view.targets[static_cast<std::size_t>(at - v.names.begin())]);
     };
     if (grouped && again && groups_by_expression(merged, v)) {
       derive(s, v);
@@ -9930,7 +9930,7 @@ private:
       if (at == side.view->names.end()) {
         throw SqlError{"column \"" + ref.column + "\" does not exist", ref.pos, kUndefinedColumn};
       }
-      auto item = ast::clone(side.view->select.targets[static_cast<std::size_t>(at - side.view->names.begin())]);
+      auto item = ast::repeated(side.view->select.targets[static_cast<std::size_t>(at - side.view->names.begin())]);
       qualify(item, side.view->select.from[0].table.name);
       return item;
     };
@@ -10597,6 +10597,7 @@ auto bind_statement(const ast::Statement& stmt, const Catalog& cat, std::span<co
 
 auto bind(const ast::Statement& stmt, const Catalog& cat, std::span<const SqlType> fixed_params) -> Bound {
   TypeScope types{cat};
+  const ast::Repeats counted;
   try {
     return bind_statement(stmt, cat, fixed_params);
   } catch (const ast::QualifiedTypeName& e) {
