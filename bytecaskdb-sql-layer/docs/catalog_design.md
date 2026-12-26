@@ -323,7 +323,13 @@ which is the whole primary key.
   A table enters at its first insert, seeded from the engine's latest
   state: one past the greatest id its row range holds (one reverse step,
   `rkeys_from`), or 1 for none. No id of this catalog's is out before the
-  seed, so every id in use is then committed and below it. Nothing is
+  seed, so every id in use is then committed and below it.
+  The insert checks its key in its own snapshot, which may be older than the
+  seed and hold rows deleted since, so the counter also moves past the
+  greatest id of a snapshot older than any read so far, by the same reverse
+  step. A counter keeps the lowest sequence it has read at: ids were only
+  deleted before the first draw, so a snapshot from there on holds none
+  above, and a transaction pays for at most one read. Nothing is
   persisted: the data file is the only record, and the row keys are the
   count's record. So:
   - concurrent inserts never draw the same id, and so never conflict with
