@@ -594,6 +594,62 @@ TEST_CASE("rebind: an autocommit statement runs at the catalog it was bound at, 
   quiet();
 }
 
+TEST_CASE("rebind: a view replaced on both sides of an autocommit statement's pin", "[sql][api][rebind]") {
+  sql_test::TempDir dir{"rebind_auto_both"};
+  auto db = Database::open(dir.path());
+  (void)db->execute("CREATE TABLE f (id INTEGER PRIMARY KEY, flag INTEGER, hits INTEGER)");
+  (void)db->execute("INSERT INTO f VALUES (1, 0, 0), (2, 1, 0)");
+  (void)db->execute("CREATE VIEW v AS SELECT id FROM f WHERE flag = 0");
+  // The view is row 1 in every committed state, and the plan taken before the
+  // pin, and one bound at the catalog after it, each give row 2 at the pin.
+  auto flag = 0;
+  auto recode = [&] {
+    flag = 1 - flag;
+    auto b = db->begin();
+    (void)b.execute("DROP VIEW v");
+    (void)b.execute("UPDATE f SET flag = 1 - flag");
+    (void)b.execute("CREATE VIEW v AS SELECT id FROM f WHERE flag = " + std::to_string(flag));
+    CHECK(b.commit() == CommitOutcome::Committed);
+  };
+  auto race = [&](int times) {
+    db->around_auto_pin_for_testing([&recode, left = times](bool) mutable {
+      if (left-- > 0) recode();
+    });
+  };
+  const auto* sql = "SELECT id FROM v";
+  const auto* typed = "SELECT id FROM v WHERE id < $1";
+  const auto& held = db->prepare(sql);
+  auto given = db->refit(typed, ResultCheck::none());
+  given.params.at(0).type = SqlType{SqlKind::BigInt};  // the client's type: a plan of this record's own
+  race(2);
+  CHECK(db->execute(sql).rows == Grid{{i(1)}});
+  race(2);
+  CHECK(db->execute(held, {}).rows == Grid{{i(1)}});
+  race(2);
+  CHECK(db->execute(typed, ResultCheck::given(given), {i(9)}).rows == Grid{{i(1)}});
+  race(2);
+  (void)db->execute("CREATE TABLE copied AS SELECT id FROM v");
+  CHECK(db->execute("SELECT id FROM copied").rows == Grid{{i(1)}});
+  // Four attempts of a write, each with the view replaced around its pin.
+  race(8);
+  CHECK(db->execute("UPDATE f SET hits = hits + 1 WHERE id IN (SELECT id FROM v)").affected == 1);
+  db->around_auto_pin_for_testing({});
+  CHECK(db->execute("SELECT id, hits FROM f ORDER BY id").rows == Grid{{i(1), i(1)}, {i(2), i(0)}});
+}
+
+TEST_CASE("rebind: a held SELECT * whose own run is the first after ADD COLUMN is refused", "[sql][api][rebind]") {
+  sql_test::TempDir dir{"rebind_auto_held"};
+  auto db = Database::open(dir.path());
+  (void)db->execute("CREATE TABLE t (k BIGINT PRIMARY KEY, a BIGINT)");
+  (void)db->execute("INSERT INTO t VALUES (1, 10)");
+  const auto& star = db->prepare("SELECT * FROM t");
+  CHECK(names(db->execute(star, {})) == Names{"k", "a"});
+  (void)db->execute("ALTER TABLE t ADD COLUMN b BIGINT");
+  CHECK(state([&] { (void)db->execute(star, {}); }) == "0A000");
+  CHECK(state([&] { (void)db->execute(star, {}); }) == "0A000");
+  CHECK(names(db->execute("SELECT * FROM t")) == Names{"k", "a", "b"});
+}
+
 TEST_CASE("rebind: an autocommit write's attempts beside DDL are not counted, and its deadline or cancel ends them", "[sql][api][rebind]") {
   sql_test::TempDir dir{"rebind_auto_write"};
   auto db = Database::open(dir.path());

@@ -48,8 +48,13 @@ On `BC_CONFLICT` it retries, from a new pin (`docs/plan_api_design.md`,
   `ALTER TABLE` or `CREATE INDEX` in a row makes the attempt beside it a
   conflict. PostgreSQL's write waits for each and then succeeds; here it is
   bound again and run again, each such attempt owed to a DDL that committed.
-  The statement's deadline and cancel flag are read between attempts too, so
-  they end it however short each is.
+  An attempt needs the time to bind and run with no DDL on its table, as it
+  binds on the snapshot it commits from: beside DDL that leave less than that
+  between them, a loop of `CREATE INDEX` and `DROP INDEX`, the write gets
+  through when they stop. At `Serializable` it is so for DDL on any table,
+  since the commit guards the catalog's version. The statement's deadline and
+  cancel flag are read between attempts too, so they end it however short
+  each is.
 
 Within an execution:
 
@@ -830,7 +835,7 @@ PostgreSQL orders DDL against everything else with locks. Most DDL takes AccessE
 | Interleaving | PG 17 | This layer |
 |---|---|---|
 | T1 (in a block) runs DDL on table t; T2 writes t and commits first | CREATE INDEX, ADD COLUMN and DROP make T2 wait for T1's lock. CREATE VIEW does not: T2's INSERT returns at once. | T1's commit is 40001 if its DDL depends on t's rows. CREATE INDEX and ADD COLUMN … DEFAULT guard the rows they backfilled. DROP TABLE and DROP INDEX range-delete t's rows or the index's entries; the engine checks a range delete in a plan with a snapshot against every write to that range since the snapshot, as it checks a range guard. ADD COLUMN with no default and CREATE VIEW do not depend on the rows, so T1 commits; for CREATE VIEW this is PG 17's outcome. |
-| T1 commits DDL on t; T2 (in a transaction) wrote t from an older pin | T2 waited earlier, then saw the new catalog | T2's commit is 40001 through the catalog-record guard (unchanged, CONTRACT.md:188). An autocommit T2 is retried, recompiles against the new catalog and succeeds, however many DDL follow one another (*Autocommit statements*). |
+| T1 commits DDL on t; T2 (in a transaction) wrote t from an older pin | T2 waited earlier, then saw the new catalog | T2's commit is 40001 through the catalog-record guard (unchanged, CONTRACT.md:188). An autocommit T2 is retried, recompiles against the new catalog and succeeds, however many DDL follow one another, once they leave it the time to bind and run (*Autocommit statements*). |
 | T1 commits DDL on t; T2 only read t | T1 waited for T2's AccessShareLock | T2 commits. Its snapshot and pinned catalog stay consistent. Its FOR UPDATE rows that T1 rewrote make T2 40001 (unchanged). |
 | T1 and T2 both create table `x` in blocks | T2 waits; on T1's commit T2 gets 23505 (`pg_type_typname_nsp_index`); on T1's rollback T2 succeeds | The first to commit wins. The other gets 40001, at its next statement once T1 has committed, or at commit. Its retry's CREATE TABLE then gets 42P07. |
 | T1 (block) creates `x`; T2 runs autocommit `CREATE TABLE x` | T2 waits, then 23505 or succeeds | T2 commits at once, since it cannot see T1's table. T1 then gets 40001, and its retry 42P07. |
@@ -1389,7 +1394,7 @@ The claim that read-only transactions need no guard is not covered by any check 
 - **A transaction with DDL commits through `commit_ddl`,** which guards `catalog_version_key` (plan_api.cpp:3853-3861). Its read set is added the same way. A backfill's `GuardRange` (plan_api.cpp:3745-3758) is kept as it is: it is a read of the rows the backfill copied. Both DDL row scans emit it (catalog.cppm:1162-1164).
 - **The doom rule** (*Catalog snapshots and isolation levels with DDL*) is unchanged.
 - **CREATE TABLE AS in a transaction** reads through the same calls, so its source query's reads are recorded. PG 17 commits case 10 (read a count, concurrent insert, CREATE TABLE, INSERT…SELECT, COMMIT). Here, if the concurrent insert lands inside a range the transaction read, its commit is 40001: the single-edge false positive below.
-- **Autocommit CREATE TABLE AS at SERIALIZABLE** runs as a one-statement SERIALIZABLE transaction through the transactional CTAS path, so its query's reads are guarded by `commit_ddl`, and it is retried on 40001 as autocommit statements are. Today's autocommit CTAS (database.cppm:2525-2575) reads on one snapshot (`run_auto`) and commits on a later pin (`run_ddl`), with nothing tying the two. At `Snapshot` that path stays.
+- **Autocommit CREATE TABLE AS at SERIALIZABLE** runs as a one-statement SERIALIZABLE transaction through the transactional CTAS path, so its query's reads are guarded by `commit_ddl`, and it is retried on 40001, three times in all, an attempt beside DDL counted too. Today's autocommit CTAS (database.cppm:2525-2575) reads on one snapshot (`run_auto`) and commits on a later pin (`run_ddl`), with nothing tying the two. At `Snapshot` that path stays.
 - **Other autocommit DDL** is not affected by a session's level: it reads no data except through a backfill, whose guard it already has.
 
 ### Read-set memory and the 54000 bound
