@@ -923,11 +923,22 @@ EXISTS] name`:
   so but the `ON`, which reads the view's rows before any is NULL-extended.
 - **That `CASE` is the item, not a `CASE`, where types are decided**
   (`ast::Expr::null_extended`): it has the item's type, its modifier
-  included. Where the item is a constant, a strict operator, function or
-  `NULLIF` over it and operands that raise no error (columns, parameters,
-  other constants) moves inside the `CASE` (`over_constants`,
-  `over_constant`): `v.one = t.f` of a `DOUBLE PRECISION` `f` is bound as
-  `1 = t.f` is, where a value of `INTEGER` beside it is refused.
+  included. An untyped literal is a text there, as a view's column is, and
+  is read as a `CHAR(n)` or a `NAME` only where a branch of a `CASE` or
+  `COALESCE` that PostgreSQL types first is one (`branches`).
+- **Where the item is a constant, what is over it is worked out for each of
+  the two rows**, the one with the view's row and the one without: an
+  operator, a cast or a function over such constants and others becomes
+  `CASE WHEN key IS NOT NULL THEN <it, of the constants> ELSE <it, of NULLs
+  of their types> END` (`by_row`; a comparison of a `WHERE`,
+  `compare_by_row`), the `ELSE` left out where it is NULL. So each side is
+  bound as constants are: `v.one + 1 < t.f` of a `DOUBLE PRECISION` `f` is
+  `1 + 1 < t.f`, where a value of `INTEGER` beside it is refused, and `10 /
+  COALESCE(v.rate, 1)` has the scale of a quotient of constants. A column or
+  a `$n` may be the other operand: neither raises an error, so computing it
+  on one side only is not seen. Where the constants of a side raise an error
+  (`100 / v.zero`), nothing is folded and the row computes it, if it comes to
+  it.
 - **Over a grouped view** (`GROUP BY`, `HAVING` or an aggregate) a query
   selects its columns, orders by its group columns, and its `WHERE` keeps
   groups: it becomes the view's `HAVING`. It may group again by exactly the

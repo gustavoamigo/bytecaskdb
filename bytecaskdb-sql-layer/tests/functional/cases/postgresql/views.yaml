@@ -235,6 +235,142 @@
     - DROP TABLE vc_t
     - DROP TABLE vc_o
 
+- name: an expression over a view's constants under an outer join is of constants in either row
+  features: [F031-02, F041-03, F261-02]
+  ordered: true
+  setup:
+    - CREATE TABLE vk_a (id INTEGER PRIMARY KEY)
+    - CREATE TABLE vk_b (id INTEGER PRIMARY KEY)
+    - CREATE TABLE vk_e (id INTEGER PRIMARY KEY, d NUMERIC(17,2))
+    - CREATE TABLE vk_o (id INTEGER PRIMARY KEY, ref INTEGER, c CHAR(5), nm NAME, b BOOLEAN, x INTEGER, f DOUBLE PRECISION, at TIMESTAMP, n NUMERIC(17,1))
+    - INSERT INTO vk_a VALUES (1), (2)
+    - INSERT INTO vk_b VALUES (10), (11)
+    - INSERT INTO vk_e VALUES (10, 1.5), (11, NULL)
+    - INSERT INTO vk_o VALUES (10, 1, 'bc', 'x', false, 1, 1, '2020-01-02', 1.5), (11, 2, 'aaaaa', 'y', true, 7, 2.5, '2021-05-05', 0), (12, 9, 'q', 'zzzzz', true, 0, 2, '2020-01-02', 1234567890123456.5), (13, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL), (14, 1, 'zzzzz', NULL, true, NULL, 1, NULL, 0.5)
+    - CREATE VIEW vk_v AS SELECT id AS vid, 'zzzzz' AS lit, 1 AS one, 0 AS zero, 1.5 AS rate, 0.5 AS tax, DATE '2020-01-02' AS day, '7' AS k, 2147483647 AS im, 'true' AS tt FROM vk_a
+    - CREATE VIEW vk_w AS SELECT id AS wid, 2 AS two, 1.25 AS wr FROM vk_b
+    - CREATE VIEW vk_d AS SELECT id AS did, COALESCE(d, 0) AS cd FROM vk_e
+  steps:
+    # Beside a CHAR(n) or a NAME that PostgreSQL types first, a view's literal is one; else both are text.
+    - sql: SELECT vk_o.id FROM vk_o LEFT JOIN vk_v ON vid = ref WHERE CASE WHEN b THEN lit ELSE c END = 'bc  ' ORDER BY vk_o.id
+      expected: [[10]]
+    - sql: SELECT vk_o.id, CASE WHEN b THEN lit ELSE c END, CASE WHEN b THEN c ELSE lit END FROM vk_o LEFT JOIN vk_v ON vid = ref ORDER BY vk_o.id
+      expected:
+        - [10, "bc   ", zzzzz]
+        - [11, zzzzz, aaaaa]
+        - [12, null, q]
+        - [13, null, null]
+        - [14, zzzzz, zzzzz]
+    - sql: SELECT vk_o.id, COALESCE(c, lit), COALESCE(lit, c), COALESCE(nm, lit), COALESCE(lit, nm) FROM vk_o LEFT JOIN vk_v ON vid = ref ORDER BY vk_o.id
+      expected:
+        - [10, "bc   ", zzzzz, x, zzzzz]
+        - [11, aaaaa, zzzzz, y, zzzzz]
+        - [12, "q    ", q, zzzzz, zzzzz]
+        - [13, null, null, null, null]
+        - [14, zzzzz, zzzzz, zzzzz, zzzzz]
+    - sql: SELECT vk_o.id, CASE WHEN b THEN lit ELSE nm END, CASE WHEN b THEN nm ELSE lit END FROM vk_o LEFT JOIN vk_v ON vid = ref ORDER BY vk_o.id
+      expected:
+        - [10, x, zzzzz]
+        - [11, zzzzz, y]
+        - [12, null, zzzzz]
+        - [13, null, null]
+        - [14, zzzzz, null]
+    - sql: SELECT vk_o.id FROM vk_o LEFT JOIN vk_v ON vid = ref WHERE lit = c ORDER BY vk_o.id
+      expected: [[14]]
+    # An expression over the constants is one constant where the view has a row, and another where it has none.
+    - sql: SELECT vk_o.id FROM vk_o LEFT JOIN vk_v ON vid = ref WHERE f > one + 1 ORDER BY vk_o.id
+      expected: [[11]]
+    - sql: SELECT vk_o.id FROM vk_o LEFT JOIN vk_v ON vid = ref WHERE f = -(-one) ORDER BY vk_o.id
+      expected: [[10], [14]]
+    - sql: SELECT vk_o.id FROM vk_o LEFT JOIN vk_v ON vid = ref WHERE f = abs(one) ORDER BY vk_o.id
+      expected: [[10], [14]]
+    - sql: SELECT vk_o.id FROM vk_o LEFT JOIN vk_v ON vid = ref WHERE f = COALESCE(one, 2) ORDER BY vk_o.id
+      expected: [[10], [12], [14]]
+    - sql: SELECT vk_o.id FROM vk_o LEFT JOIN vk_v ON vid = ref WHERE NOT (COALESCE(one, 2) <> f) ORDER BY vk_o.id
+      expected: [[10], [12], [14]]
+    - sql: SELECT vk_o.id FROM vk_o LEFT JOIN vk_v ON vid = ref WHERE f BETWEEN one AND one + 1 ORDER BY vk_o.id
+      expected: [[10], [14]]
+    - sql: SELECT vk_o.id FROM vk_o LEFT JOIN vk_v ON vid = ref WHERE one::DOUBLE PRECISION = f ORDER BY vk_o.id
+      expected: [[10], [14]]
+    - sql: SELECT vk_o.id FROM vk_o LEFT JOIN vk_v ON vid = ref WHERE f = CASE WHEN one IS NULL THEN 2 ELSE 1 END ORDER BY vk_o.id
+      expected: [[10], [12], [14]]
+    - sql: SELECT vk_o.id FROM vk_o LEFT JOIN vk_v ON vid = ref WHERE at >= COALESCE(day, '2021-01-01') ORDER BY vk_o.id
+      expected: [[10], [11]]
+    - sql: SELECT vk_o.id FROM vk_o LEFT JOIN vk_v ON vid = ref WHERE n > COALESCE(tax, 0.5) ORDER BY vk_o.id
+      expected: [[10], [12]]
+    - sql: SELECT vk_o.id, n > COALESCE(tax, 0.5), n + COALESCE(tax, 0.5) FROM vk_o LEFT JOIN vk_v ON vid = ref ORDER BY vk_o.id
+      expected:
+        - [10, t, "2.0"]
+        - [11, f, "0.5"]
+        - [12, t, "1234567890123457.0"]
+        - [13, null, null]
+        - [14, f, "1.0"]
+    - sql: SELECT vk_o.id, 10 / rate, 10 / COALESCE(rate, 4) FROM vk_o LEFT JOIN vk_v ON vid = ref ORDER BY vk_o.id
+      expected:
+        - [10, "6.6666666666666667", "6.6666666666666667"]
+        - [11, "6.6666666666666667", "6.6666666666666667"]
+        - [12, null, "2.5000000000000000"]
+        - [13, null, "2.5000000000000000"]
+        - [14, "6.6666666666666667", "6.6666666666666667"]
+    - sql: SELECT vk_o.id, CASE rate WHEN 1.25 THEN 'a' WHEN 1.5 THEN 'b' ELSE 'c' END, CASE COALESCE(rate, 2) WHEN 1.5 THEN 'b' WHEN 2 THEN 'd' END FROM vk_o LEFT JOIN vk_v ON vid = ref ORDER BY vk_o.id
+      expected: [[10, b, b], [11, b, b], [12, c, d], [13, c, d], [14, b, b]]
+    - sql: SELECT vk_o.id, jsonb_build_array(one, 2), jsonb_build_object('k', lit) FROM vk_o LEFT JOIN vk_v ON vid = ref ORDER BY vk_o.id
+      expected:
+        - [10, "[1, 2]", "{\"k\": \"zzzzz\"}"]
+        - [11, "[1, 2]", "{\"k\": \"zzzzz\"}"]
+        - [12, "[null, 2]", "{\"k\": null}"]
+        - [13, "[null, 2]", "{\"k\": null}"]
+        - [14, "[1, 2]", "{\"k\": \"zzzzz\"}"]
+    - sql: SELECT vk_o.id, NULLIF(1, one), NULLIF(one, 1), NULLIF(x, one), NULLIF(one, x) FROM vk_o LEFT JOIN vk_v ON vid = ref ORDER BY vk_o.id
+      expected:
+        - [10, null, null, null, null]
+        - [11, null, null, 7, 1]
+        - [12, 1, null, 0, null]
+        - [13, 1, null, null, null]
+        - [14, null, null, null, 1]
+    - sql: SELECT one, count(*), sum(one + 1) FROM vk_o LEFT JOIN vk_v ON vid = ref GROUP BY one ORDER BY one
+      expected: [[1, 3, 6], [null, 2, null]]
+    # One that raises an error is the row's that comes to it.
+    - sql: SELECT vk_o.id, CASE WHEN zero > 0 THEN 100 / zero ELSE 0 END, CASE WHEN k = '8' THEN k::INTEGER ELSE 0 END, CASE WHEN im < 5 THEN im + 1 ELSE 0 END FROM vk_o LEFT JOIN vk_v ON vid = ref ORDER BY vk_o.id
+      expected:
+        - [10, 0, 0, 0]
+        - [11, 0, 0, 0]
+        - [12, 0, 0, 0]
+        - [13, 0, 0, 0]
+        - [14, 0, 0, 0]
+    - sql: SELECT vk_o.id FROM vk_o LEFT JOIN vk_v ON vid = ref AND false WHERE 100 / zero = 5
+      expected: []
+    - sql: SELECT 100 / zero FROM vk_o LEFT JOIN vk_v ON vid = ref ORDER BY vk_o.id
+      error: "22012"
+    # A text that says true is no BOOLEAN.
+    - sql: SELECT CASE WHEN tt THEN 1 ELSE 0 END FROM vk_o LEFT JOIN vk_v ON vid = ref ORDER BY vk_o.id
+      error: "42804"
+    - sql: SELECT vk_o.id FROM vk_o LEFT JOIN vk_v ON vid = ref WHERE tt ORDER BY vk_o.id
+      error: "42804"
+    # The constants of two views.
+    - sql: SELECT vid, wid FROM vk_v FULL JOIN vk_w ON vid + 10 = wid WHERE one < two ORDER BY vid
+      expected: [[1, 11]]
+    - sql: SELECT vid, wid, one + two, COALESCE(one, 0) + COALESCE(two, 0), 10 / COALESCE(rate, wr), CASE one WHEN two - 1 THEN 'next' ELSE lit END FROM vk_v FULL JOIN vk_w ON vid + 10 = wid ORDER BY vid, wid
+      expected:
+        - [1, 11, 3, 3, "6.6666666666666667", next]
+        - [2, null, null, 1, "6.6666666666666667", zzzzz]
+        - [null, 10, null, 2, "8.0000000000000000", null]
+    - sql: SELECT vid, wid FROM vk_v FULL JOIN vk_w ON vid + 10 = wid WHERE COALESCE(one, 3) < COALESCE(two, 2) ORDER BY vid, wid
+      expected: [[1, 11], [2, null]]
+    - sql: SELECT vid, wid, CASE WHEN two > 5 THEN 100 / (zero * two) ELSE two END FROM vk_v FULL JOIN vk_w ON vid + 10 = wid ORDER BY vid, wid
+      expected: [[1, 11, 2], [2, null, null], [null, 10, 2]]
+    # A conditional DECIMAL, not a constant, compared with one of 17 digits.
+    - sql: SELECT vk_o.id, cd = n FROM vk_o LEFT JOIN vk_d ON did = vk_o.id ORDER BY vk_o.id
+      expected: [[10, t], [11, t], [12, null], [13, null], [14, null]]
+  teardown:
+    - DROP VIEW vk_v
+    - DROP VIEW vk_w
+    - DROP VIEW vk_d
+    - DROP TABLE vk_a
+    - DROP TABLE vk_b
+    - DROP TABLE vk_e
+    - DROP TABLE vk_o
+
 - name: a view's column that would raise an error over a row of NULLs is not computed where the join has no row of the view
   features: [F031-02, F041-03, F041-04]
   ordered: true
@@ -284,6 +420,11 @@
       expected: [[1, 1, 1, t, t], [2, 1, 2, t, f], [3, null, null, null, null]]
     - sql: SELECT id, COALESCE(j, '{}') - 'a', (CASE WHEN x = 1 THEN j END) - 'a' FROM vj_a ORDER BY id
       expected: [[1, "{\"b\": 2}", "{\"b\": 2}"], [2, "{}", null]]
+    # An untyped literal beside a jsonb is one, in a NULLIF and in a CASE's ELSE or THEN.
+    - sql: SELECT id, NULLIF(j, '{}') || '{"b":1}', CASE WHEN id > 1 THEN '{}' ELSE j END || '{"b":1}', CASE WHEN id > 1 THEN j ELSE '{}' END || '{"b":1}' FROM vj_a ORDER BY id
+      expected:
+        - [1, "{\"a\": 1, \"b\": 1}", "{\"a\": 1, \"b\": 1}", "{\"b\": 1}"]
+        - [2, "{\"a\": 3, \"b\": 1}", "{\"b\": 1}", "{\"a\": 3, \"b\": 1}"]
   teardown:
     - DROP VIEW vj_v
     - DROP TABLE vj_a
