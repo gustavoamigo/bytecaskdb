@@ -365,7 +365,7 @@ private:
   void room_for(std::size_t more) const {
     if (body_.size() + more <= kMostText) return;
     throw ast::SqlError{"the statement's plan would be more than " + std::to_string(kMostText >> 20) + " MiB of code", -1, kStatementTooComplex}
-        .with_notes("", "Simplify or split the statement.");
+        .with_notes("", "Simplify or split the statement: an INSERT, into several of fewer rows each.");
   }
 
   // The table whose rows a table of the plan reads: its own, or, for an
@@ -4473,20 +4473,38 @@ private:
     set(a.var, a.value, a.rescale);
     w_.close();
   }
-  void stmt(const proc::If& i) { branch(i, 0); }
-  void branch(const proc::If& i, std::size_t k) {
-    if (k == i.branches.size()) {
-      stmts(i.otherwise);
+  // A condition may take lines of its own, so an ELSIF is no `else if`. It
+  // stands beside the branches before it, not in the last one's else: any
+  // number of them nest no deeper than one.
+  void stmt(const proc::If& i) {
+    w_.open("");
+    const auto& [condition, body] = i.branches.front();
+    if (i.branches.size() == 1) {
+      w_.open("if " + truth(condition));
+      stmts(body);
+      if (!i.otherwise.empty()) {
+        w_.otherwise();
+        stmts(i.otherwise);
+      }
+      w_.close();
+      w_.close();
       return;
     }
-    w_.open("");
-    w_.open("if " + truth(i.branches[k].first));
-    stmts(i.branches[k].second);
-    if (k + 1 < i.branches.size() || !i.otherwise.empty()) {
-      w_.otherwise();
-      branch(i, k + 1);
+    const auto taken = "taken" + std::to_string(ifs_++);
+    w_.line("bool " + taken + " = false;");
+    for (const auto& [tested, then] : i.branches) {
+      w_.open("if (!" + taken + ")");
+      w_.open("if " + truth(tested));
+      w_.line(taken + " = true;");
+      stmts(then);
+      w_.close();
+      w_.close();
     }
-    w_.close();
+    if (!i.otherwise.empty()) {
+      w_.open("if (!" + taken + ")");
+      stmts(i.otherwise);
+      w_.close();
+    }
     w_.close();
   }
   void stmt(const proc::ForRange& f) {
@@ -4551,6 +4569,7 @@ private:
   Writer w_;
   Gen gen_;
   int loops_{0};
+  int ifs_{0};  // the IFs with an ELSIF printed so far
 };
 
 }  // namespace

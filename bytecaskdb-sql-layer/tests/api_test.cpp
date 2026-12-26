@@ -5299,6 +5299,41 @@ END $$)");
   CHECK(run("SELECT qty FROM stock WHERE id = 2") == Grid{{i(18)}});
 }
 
+TEST_CASE("embedded API: a procedure's IF runs the first branch whose condition is true", "[sql][api][procedure]") {
+  sql_test::TempDir dir{"api_proc_if"};
+  auto db = Database::open(dir.path());
+  (void)db->execute(R"(CREATE PROCEDURE pick(INOUT x BIGINT, INOUT r BIGINT) LANGUAGE plpgsql AS $$
+BEGIN
+  IF x = 1 THEN r := 10; x := 2;
+  ELSIF x = 2 THEN r := 20;
+  ELSIF x > 5 THEN
+    IF x = 6 THEN r := 60; ELSIF x = 7 THEN r := 70; ELSIF x = 8 THEN RETURN; END IF;
+    r := r + 1;
+  ELSE r := 99;
+  END IF;
+  r := r * 10;
+END $$)");
+  auto pick = [&](Value x) { return db->call("pick", {std::move(x), i(5)}).rows; };
+  CHECK(pick(i(1)) == Grid{{i(2), i(100)}});
+  CHECK(pick(i(2)) == Grid{{i(2), i(200)}});
+  CHECK(pick(i(6)) == Grid{{i(6), i(610)}});
+  CHECK(pick(i(7)) == Grid{{i(7), i(710)}});
+  CHECK(pick(i(8)) == Grid{{i(8), i(5)}});
+  CHECK(pick(i(9)) == Grid{{i(9), i(60)}});
+  CHECK(pick(i(4)) == Grid{{i(4), i(990)}});
+  CHECK(pick(Value{}) == Grid{{Value{}, i(990)}});  // a NULL condition is not true
+  // EXIT and CONTINUE in a branch are the loop's around the IF.
+  (void)db->execute(R"(CREATE PROCEDURE turns(INOUT n BIGINT, INOUT r BIGINT) LANGUAGE plpgsql AS $$
+BEGIN
+  FOR k IN 1..9 LOOP
+    IF k = 2 THEN CONTINUE; ELSIF k = n THEN EXIT; ELSIF k > 100 THEN r := 0; END IF;
+    r := r + k;
+  END LOOP;
+END $$)");
+  CHECK(db->call("turns", {i(4), i(0)}).rows == Grid{{i(4), i(4)}});
+  CHECK(db->call("turns", {i(20), i(0)}).rows == Grid{{i(20), i(43)}});
+}
+
 TEST_CASE("embedded API: a procedure's variable is read in a statement's ORDER BY", "[sql][api][procedure]") {
   sql_test::TempDir dir{"api_procedure_order"};
   auto db = Database::open(dir.path());

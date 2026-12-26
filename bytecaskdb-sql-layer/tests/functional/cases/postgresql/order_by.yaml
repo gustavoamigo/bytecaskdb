@@ -440,3 +440,37 @@
   teardown:
     - DROP VIEW ov
     - DROP TABLE oc
+
+- name: a key given again orders and groups as it does once
+  features: [F850]
+  ordered: true
+  setup:
+    - CREATE TABLE ok (id INTEGER PRIMARY KEY, k INTEGER, s TEXT)
+    - INSERT INTO ok VALUES (1, 2, 'b'), (2, 1, 'b'), (3, 1, 'a'), (4, NULL, 'a')
+    - CREATE TABLE ok1 (k INTEGER PRIMARY KEY)
+    - INSERT INTO ok1 VALUES (5)
+  steps:
+    - sql: SELECT id, k AS x FROM ok ORDER BY x DESC, x, 2, 2 DESC NULLS LAST, id DESC, id
+      expected: [[4, null], [1, 2], [3, 1], [2, 1]]
+    - sql: SELECT id, k FROM ok ORDER BY 2, k, k DESC, 1 DESC, 1
+      expected: [[3, 1], [2, 1], [1, 2], [4, null]]
+    - sql: SELECT k + 1 AS x, count(*) FROM ok GROUP BY x, x, 1, 1 ORDER BY 1, x
+      expected: [[2, 2], [3, 1], [null, 1]]
+    - sql: SELECT s, count(*) FROM ok GROUP BY s, 1, s, 1 ORDER BY s, s
+      expected: [[a, 2], [b, 2]]
+    - sql: SELECT k FROM ok UNION SELECT k FROM ok1 ORDER BY 1, k, 1 DESC
+      expected: [[1], [2], [5], [null]]
+    - sql: SELECT id FROM ok ORDER BY 1, 1, 2
+      error: "42P10"
+    - sql: SELECT id, count(*) FROM ok GROUP BY 1, 1, 3
+      error: "42P10"
+    # A column qualified in one subquery and not in the other is one column.
+    - sql: SELECT id, (SELECT k FROM ok1), (SELECT ok1.k FROM ok1) FROM ok ORDER BY k, id
+      expected: [[1, 5, 5], [2, 5, 5], [3, 5, 5], [4, 5, 5]]
+    - sql: SELECT id, (SELECT k FROM ok1 WHERE k > 1), (SELECT ok1.k FROM ok1 WHERE ok1.k > 1) FROM ok ORDER BY k, id DESC
+      expected: [[4, 5, 5], [3, 5, 5], [2, 5, 5], [1, 5, 5]]
+    - sql: SELECT id, (SELECT k FROM ok1 WHERE k > 1), (SELECT ok1.k FROM ok1 WHERE ok1.k > 2) FROM ok ORDER BY k, id
+      error: "42702"
+  teardown:
+    - DROP TABLE ok
+    - DROP TABLE ok1

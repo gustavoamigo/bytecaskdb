@@ -258,36 +258,43 @@ auto type_name(PhysType t) -> std::string {
   return "?";
 }
 
-// The catalog of the bind in progress, which a type name that is no
-// built-in type's is looked up in (an enum's). Set by TypeScope for the
-// span of one bind entry point, on its stack, and restored when it returns:
-// a constant folded anywhere in the statement resolves its cast's type
-// without the catalog passed down to every folding function.
+class TypeScope;
+
+// The types the bind in progress has at hand (TypeScope).
 #pragma clang diagnostic push
 #pragma clang diagnostic ignored "-Wexit-time-destructors"
-// TLS: scratch — a pointer to the catalog of the bind running on this
-// thread, never read once that bind returns (TypeScope restores it).
-thread_local const Catalog* bind_types = nullptr;
+// TLS: scratch — a pointer to the scope of the bind running on this thread,
+// never read once that bind returns (TypeScope restores it).
+thread_local TypeScope* bind_types = nullptr;
 #pragma clang diagnostic pop
 
+// Set for the span of one bind entry point, on its stack, and restored when it
+// returns. Its catalog is what a type name that is no built-in type's is looked
+// up in (an enum's): a constant folded anywhere in the statement resolves its
+// cast's type without the catalog passed down to every folding function.
 class TypeScope {
 public:
-  explicit TypeScope(const Catalog& cat) noexcept : prev_{bind_types} { bind_types = &cat; }
+  explicit TypeScope(const Catalog& cat) noexcept : cat{cat}, prev_{bind_types} { bind_types = this; }
   TypeScope(const TypeScope&) = delete;
   TypeScope& operator=(const TypeScope&) = delete;
   ~TypeScope() { bind_types = prev_; }
 
+  const Catalog& cat;
+  // The types of the columns of each view asked about, by its id
+  // (view_column_type).
+  std::map<std::uint32_t, std::vector<SqlType>> view_columns;
+
 private:
-  const Catalog* prev_;
+  TypeScope* prev_;
 };
 
 // An enum named `c` in the catalog of the bind in progress, unqualified in
 // public: its type, its labels with it. A modifier is PostgreSQL's 42601.
 auto enum_type_of(const ast::ColumnDefAst& c) -> std::optional<SqlType> {
   if (bind_types == nullptr) return std::nullopt;
-  auto schema = schema_id(c.type_schema, *bind_types);
+  auto schema = schema_id(c.type_schema, bind_types->cat);
   if (!schema) return std::nullopt;
-  const auto* t = bind_types->type(QualifiedName{*schema, c.type});
+  const auto* t = bind_types->cat.type(QualifiedName{*schema, c.type});
   if (t == nullptr || t->kind != TypeObject::Kind::Enum) return std::nullopt;
   if (!c.typmods.empty()) throw SqlError{"type modifier is not allowed for type \"" + c.type + "\"", c.pos};
   return t->as_column_type();
@@ -6658,10 +6665,13 @@ public:
 
   // An enum's label per row, as a value of string type `to`: one WHEN per
   // label, so a NULL is no label's and the CASE's NULL. v is evaluated once.
+  // The text has the cast alone, and IN repeats that for each value.
   auto enum_label_value(logical::Expr v, SqlType to) -> logical::Expr {
     auto out = logical::expr(logical::Expr::Kind::Case, to);
     const auto& labels = v.type.enum_type->labels;
     if (labels.empty()) return fixed(std::monostate{}, to);
+    constexpr std::size_t kPerLabel = 10;  // what a WHEN and its plan take, in expressions as written
+    ast::count_repeated(kPerLabel * labels.size(), -1);
     const auto itself = read_freely(v);
     const auto read = itself ? v : logical::expr(logical::Expr::Kind::Local, v.type);
     for (std::size_t i = 0; i < labels.size(); ++i) {
@@ -8999,6 +9009,7 @@ auto over_group(const ast::Compare& c, const std::vector<ast::Expr>& group) -> b
 struct ViewBody {
   ast::Select select;
   std::vector<std::string> names;
+  std::vector<SqlType> types;
   // What the view's query reads itself, not what the views it reads read:
   // the tables the binder resolved and, for the view being created (depth
   // 0), the views the expander expanded. CREATE VIEW's dependencies.
@@ -9060,7 +9071,19 @@ void path_names(ast::Select& s, const std::function<void(ast::ObjectName&)>& on_
   });
 }
 
-void earlier_items(ast::Select& s, const Catalog& cat);
+// The columns of a stored view, for the items of its query that name them:
+// all but the first `listed`, which its column list names. None for another
+// query.
+struct StoredNames {
+  std::span<const std::string> columns{};
+  std::size_t listed{0};
+  // For each of s's items, the column it is; "" for a * and where there is
+  // none, or the tables read have changed since, which is refused once the
+  // query's columns are known (ViewExpander::body).
+  [[nodiscard]] auto of(const ast::Select& s, const Catalog& cat) const -> std::vector<std::string>;
+};
+
+void earlier_items(ast::Select& s, const Catalog& cat, const StoredNames& stored);
 void place_order_names(ast::Select& s, const Catalog& cat);
 
 auto view_definition(const View& v, const Catalog& cat) -> ast::CreateView {
@@ -9068,7 +9091,7 @@ auto view_definition(const View& v, const Catalog& cat) -> ast::CreateView {
   auto* def = std::get_if<ast::CreateView>(&parsed);
   if (def == nullptr) throw SqlError{"the definition of view \"" + v.name + "\" is not a CREATE VIEW", -1};
   if (!v.public_names) stored_names(def->query, v, cat);
-  if (v.earlier_items) earlier_items(def->query, cat);
+  if (v.earlier_items) earlier_items(def->query, cat, {v.columns, def->columns.size()});
   place_order_names(def->query, cat);
   return std::move(*def);
 }
@@ -9184,8 +9207,34 @@ private:
     if (hits.size() == 1) return true;
     auto same = [&](const ast::Expr& x, const ast::Expr& y) { return same_column(x, y); };
     std::vector<ast::Expr> analysed;
-    for (const auto& e : hits) drop_casts(analysed.emplace_back(ast::clone(e)));
+    for (const auto& e : hits) {
+      auto& x = analysed.emplace_back(ast::clone(e));
+      drop_casts(x);
+      auto by_item = [&](std::shared_ptr<const ast::Select>& q) { q = std::make_shared<const ast::Select>(qualified(*q)); };
+      subqueries_in(x, by_item);
+    }
     return std::ranges::all_of(analysed, [&](const ast::Expr& e) { return ast::same_expr(e, analysed.front(), same); });
+  }
+
+  // A subquery with each column of its own FROM qualified by its item, as
+  // PostgreSQL's analysis knows it by more than its name: k and one.k are one.
+  [[nodiscard]] auto qualified(const ast::Select& q) const -> ast::Select {
+    ast::check_stack();
+    auto out = ast::clone(q);
+    if (q.set) {
+      out.set = std::make_shared<const ast::SetOperation>(
+          ast::SetOperation{q.set->kind, q.set->all, qualified(q.set->left), qualified(q.set->right)});
+      return out;
+    }
+    const OutputNames own{q, cat_};
+    const ColumnSwap by_item = [&](ast::Expr& ref) -> std::optional<ast::Expr> {
+      const auto of = own.origins(ref);
+      if (of.size() == 1 && of[0] < q.from.size()) ref.table = q.from[of[0]].name();
+      return std::nullopt;
+    };
+    ast::each_operand(out, [&](auto& x) { swap_columns(x, by_item); });
+    each_subquery(out, [&](std::shared_ptr<const ast::Select>& inner) { inner = std::make_shared<const ast::Select>(qualified(*inner)); });
+    return out;
   }
 
   // Drops from e each cast of a column, or of a cast, to the type it has, as
@@ -9300,20 +9349,54 @@ auto names_resolved(const ast::Select& s, const Catalog& cat) -> std::optional<a
   return out;
 }
 
+auto StoredNames::of(const ast::Select& s, const Catalog& cat) const -> std::vector<std::string> {
+  using K = ast::Expr::Kind;
+  std::vector<std::string> out(s.targets.size());
+  auto bare = [](const ast::Expr& e) { return e.kind == K::Star && e.table.empty(); };
+  auto width = [&](const ast::Expr& e) -> std::size_t {
+    if (e.kind != K::Star) return 1;
+    auto item = std::ranges::find_if(s.from, [&](const ast::FromItem& f) { return f.name() == e.table; });
+    auto of_item = item == s.from.end() ? std::nullopt : item_columns(*item, cat);
+    return of_item ? of_item->size() : 0;
+  };
+  // Each * without a table is as wide as another: they share what the rest leave.
+  std::size_t taken = 0;
+  std::size_t stars = 0;
+  for (const auto& e : s.targets) {
+    if (bare(e)) {
+      ++stars;
+    } else {
+      taken += width(e);
+    }
+  }
+  if (taken > columns.size()) return out;
+  const auto each = stars == 0 ? 0 : (columns.size() - taken) / stars;
+  if (taken + stars * each != columns.size()) return out;
+  std::size_t at = 0;
+  for (std::size_t i = 0; i < out.size(); ++i) {
+    const auto& e = s.targets[i];
+    if (e.kind != K::Star && at >= listed) out[i] = columns[at];
+    at += bare(e) ? each : width(e);
+  }
+  return out;
+}
+
 // The query of a view of an earlier record format (View::earlier_items),
 // each of its SELECTs with what that build's rules gave written into it, so
 // that the view keeps its columns and its order. An ORDER BY name was the
 // item it is the AS name or the column of, cast or subscripted too, and else
-// an input column; a scalar subquery's name counted in neither clause; and
-// an item was named "case" whatever its ELSE, and an EXISTS by the column of
-// its subquery.
-void earlier_items(ast::Select& s, const Catalog& cat) {
+// an input column; a scalar subquery's name counted in neither clause. An item's
+// name is the stored column's: that build named one that read another view by
+// what the view's column was. Where there is none, a column the view's list
+// names or an arm's of a set operation, it was "case" whatever its ELSE, and
+// an EXISTS's the column of its subquery.
+void earlier_items(ast::Select& s, const Catalog& cat, const StoredNames& stored) {
   ast::check_stack();
   using K = ast::Expr::Kind;
   if (s.set) {
     ast::SetOperation set{s.set->kind, s.set->all, ast::clone(s.set->left), ast::clone(s.set->right)};
-    earlier_items(set.left, cat);
-    earlier_items(set.right, cat);
+    earlier_items(set.left, cat, stored);
+    earlier_items(set.right, cat, {});
     s.set = std::make_shared<const ast::SetOperation>(std::move(set));
     return;
   }
@@ -9341,7 +9424,7 @@ void earlier_items(ast::Select& s, const Catalog& cat) {
   }
   each_subquery(s, [&](std::shared_ptr<const ast::Select>& q) {
     auto copy = ast::clone(*q);
-    earlier_items(copy, cat);
+    earlier_items(copy, cat, {});
     q = std::make_shared<const ast::Select>(std::move(copy));
   });
   auto named = [&](const ast::Expr& e) -> std::string {
@@ -9353,9 +9436,11 @@ void earlier_items(ast::Select& s, const Catalog& cat) {
     value.exists = false;
     return output_name(value, cat);
   };
-  for (auto& e : s.targets) {
+  const auto kept = stored.of(s, cat);
+  for (std::size_t i = 0; i < s.targets.size(); ++i) {
+    auto& e = s.targets[i];
     if (!e.alias.empty() || e.kind == K::Star) continue;
-    if (auto name = named(e); name != output_name(e, cat)) e.alias = std::move(name);
+    if (auto name = kept[i].empty() ? named(e) : kept[i]; name != output_name(e, cat)) e.alias = std::move(name);
   }
 }
 
@@ -9468,14 +9553,17 @@ public:
       views_read_.clear();
       view_names_read_.clear();
     }
-    ViewBody b{expand(query), {}, {}, {}};
+    ViewBody b{expand(query), {}, {}, {}, {}};
     Binder scratch{cat_, 0};
     if (!b.select.set &&
         std::ranges::any_of(b.select.targets, [](const ast::Expr& e) { return e.kind == ast::Expr::Kind::Star; })) {
       b.select.targets = scratch.expand_stars(b.select, scratch.relations(b.select));
     }
     auto root = scratch.select(b.select);
-    for (const auto& out : Binder::outputs_of(*root)) b.names.push_back(out.name);
+    for (const auto& out : Binder::outputs_of(*root)) {
+      b.names.push_back(out.name);
+      b.types.push_back(out.expr.type);
+    }
     if (!b.select.set && b.names.size() != b.select.targets.size()) {
       throw std::logic_error{"a view's columns are not its select list"};
     }
@@ -9504,6 +9592,9 @@ public:
     }
     return b;
   }
+
+  // The types of v's columns, its query bound.
+  auto column_types(const View& v) -> std::vector<SqlType> { return body(v).types; }
 
   // CREATE VIEW … WITH CHECK OPTION: refused (0A000, PostgreSQL's message,
   // the reason as its HINT) unless INSERT could write through the view
@@ -10387,14 +10478,18 @@ private:
   int depth_{0};
 };
 
-// The type of v's column number `column`: a SELECT of it alone, bound.
+// The type of v's column number `column`. A view is described once in a bind
+// (TypeScope): each view of a chain may ask about the one below it for every
+// item it has, and describing that one asks about the next.
 auto view_column_type(const View& v, std::size_t column, const Catalog& cat) -> SqlType {
-  ast::Select s;
-  s.from.emplace_back().table = {cat.schema_name(v.schema), v.name};
-  s.targets.push_back(ast::Expr{ast::Expr::Kind::Column, v.columns.at(column), 0, nullptr, nullptr, -1});
-  const auto body = ViewExpander{cat}.describe(s, {});
-  Binder scratch{cat, 0};
-  return Binder::outputs_of(*scratch.select(body.select)).at(0).expr.type;
+  if (bind_types == nullptr || &bind_types->cat != &cat) {
+    TypeScope types{cat};
+    return view_column_type(v, column, cat);
+  }
+  auto& known = bind_types->view_columns;
+  auto it = known.find(v.id);
+  if (it == known.end()) it = known.emplace(v.id, ViewExpander{cat}.column_types(v)).first;
+  return it->second.at(column);
 }
 
 // CREATE VIEW: the body is bound as a use would, so its errors are the
@@ -10727,6 +10822,7 @@ auto declared_type(const std::string& text, const Catalog& cat) -> SqlType {
 
 auto bind_procedure_statement(const std::string& sql, const ProcedureFrame& frame, const Catalog& cat)
     -> ProcedureStatement {
+  TypeScope types{cat};
   auto stmt = ast::parse(sql);
   VariableRewriter vars{frame, cat};
   vars.statement(stmt);
@@ -11036,7 +11132,7 @@ auto bind_statement(const ast::Statement& stmt, const Catalog& cat, std::span<co
 
 auto bind(const ast::Statement& stmt, const Catalog& cat, std::span<const SqlType> fixed_params) -> Bound {
   TypeScope types{cat};
-  const ast::Repeats counted;
+  const ast::Repeats counted{ast::Repeats::kMostBound};
   try {
     return bind_statement(stmt, cat, fixed_params);
   } catch (const ast::QualifiedTypeName& e) {
