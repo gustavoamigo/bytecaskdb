@@ -1838,6 +1838,7 @@ void resolve_schema_qualifier(Expr& e, std::span<const FromItem> items, bool nes
     auto named = [&](const FromItem& item) { return item.table.name == e.table && same_schema(item.table.schema, e.schema); };
     if (std::ranges::any_of(items, [&](const FromItem& item) { return item.alias.empty() && !item.unnest && named(item); })) {
       e.schema.clear();
+      e.schema_written = true;
     } else {
       // In a subquery the name may be an enclosing query's item, which
       // PostgreSQL then reads; this scope's items decide nothing.

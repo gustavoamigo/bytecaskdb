@@ -2801,6 +2801,65 @@ TEST_CASE("embedded API: a $n only ORDER BY names is one of the statement's para
   (void)run("CREATE UNIQUE INDEX pk ON p (k) WHERE s <> 'z'");
   CHECK(state("INSERT INTO p VALUES (1, 'a') ON CONFLICT (k) WHERE s <> 'z' DO NOTHING") == "ran");
   CHECK(state("INSERT INTO p VALUES ($1, $2) ON CONFLICT (k) WHERE s <> $2 DO NOTHING", {i(1), text("z")}) == "42P10");
+  // A $n only it names is a parameter of the statement, typed by what it meets.
+  const auto* skipped = "INSERT INTO p VALUES ($1, $2) ON CONFLICT (k) WHERE s <> 'z' AND k <> $3 DO NOTHING";
+  CHECK(db->prepare(skipped).param_types() == std::vector<PhysType>{PhysType::I64, PhysType::Bytes, PhysType::I64});
+  CHECK(db->execute(skipped, {i(1), text("b"), i(4)}).affected == 0);
+  CHECK(db->execute(skipped, {i(2), text("b"), i(4)}).affected == 1);
+  CHECK(db->execute("INSERT INTO p VALUES ($1, $2) ON CONFLICT (k) WHERE s <> 'z' AND k <> $3 DO UPDATE SET s = $4",
+                    {i(1), text("a"), i(4), text("new")}).affected == 1);
+  CHECK(run("SELECT k, s FROM p ORDER BY k") == Grid{{i(1), text("new")}, {i(2), text("b")}});
+  CHECK(db->execute("INSERT INTO t VALUES (1, 'a') ON CONFLICT (k) WHERE s <> $1 DO NOTHING", {text("q")}).affected == 0);
+  CHECK(state("INSERT INTO t VALUES (1, 'a') ON CONFLICT (k) WHERE nosuch = 1 DO NOTHING") == "42703");
+  // It is never evaluated: a $n with its type from a value may meet a column
+  // of another here, and one the WHERE leaves untyped has its type from it.
+  (void)run("CREATE TABLE w (id INTEGER PRIMARY KEY, k INTEGER UNIQUE, n NUMERIC(10,2), b BIGINT, c CHAR(5), ts TIMESTAMP, "
+            "tz TIMESTAMPTZ, a TEXT[], o BOOLEAN)");
+  (void)run("CREATE UNIQUE INDEX wb ON w (b) WHERE o");
+  auto takes = [&](const std::string& sql, const std::vector<Value>& params) {
+    INFO(sql);
+    CHECK(state(sql, params) == "ran");
+    (void)run("DELETE FROM w");
+  };
+  for (const std::string on : {"(id)", "(k)"}) {
+    takes("INSERT INTO w (id, b) VALUES ($1, 5) ON CONFLICT " + on + " WHERE b <> $1 DO NOTHING", {i(1)});
+    takes("INSERT INTO w (id, c) VALUES (1, $1) ON CONFLICT " + on + " WHERE c <> $1 DO NOTHING", {text("ab")});
+    takes("INSERT INTO w (id, k) VALUES (1, $1) ON CONFLICT " + on + " WHERE $1 IS NOT NULL DO NOTHING", {i(5)});
+    takes("INSERT INTO w (id, ts) VALUES (1, $1) ON CONFLICT " + on + " WHERE tz < $1 DO NOTHING", {i(1'600'000'000'000'000)});
+    takes("INSERT INTO w (id) VALUES (1) ON CONFLICT " + on + " WHERE id = $1 DO UPDATE SET b = $1", {i(1)});
+  }
+  takes("INSERT INTO w (id, b, o, k) VALUES (1, 5, true, $1) ON CONFLICT (b) WHERE o AND b <> $1 AND $1 IS NOT NULL DO NOTHING", {i(1)});
+  // Rounded to the column's scale as any assigned value is, not range-checked as a compared one.
+  const auto* rounded = "INSERT INTO w (id, n) VALUES ($1, $2) ON CONFLICT (id) WHERE n <> $2 DO UPDATE SET n = $2";
+  CHECK(db->prepare(rounded).params().at(1).assigned_only);
+  CHECK(state("INSERT INTO w (id) VALUES (1) ON CONFLICT (id) WHERE $1 IS NOT NULL DO NOTHING", {i(1)}) == "42P18");
+  CHECK(state("INSERT INTO w (id) VALUES (1) ON CONFLICT (id) WHERE c = $1 DO NOTHING", {text("a")}) == "42601");
+  // A conjunct the layer does not bind proves nothing: an error only where
+  // no constraint is found without it.
+  for (const std::string where : {"c LIKE 'ab%'", "k", "w IS NOT NULL", "ctid = '(0,1)'", "n::numeric > 1", "id = 1.5"}) {
+    takes("INSERT INTO w (id) VALUES (1) ON CONFLICT (id) WHERE " + where + " DO NOTHING", {});
+    takes("INSERT INTO w (id, b) VALUES (1, 1) ON CONFLICT (b) WHERE o AND " + where + " DO NOTHING", {});
+    CHECK(state("INSERT INTO w (id, b) VALUES (1, 1) ON CONFLICT (b) WHERE " + where + " DO NOTHING") != "ran");
+  }
+  // What PostgreSQL refuses in a predicate is found wherever it is in it.
+  for (const std::string where : {"nosuch = 1", "n::numeric > 1 AND nosuch = 1", "id = 1 OR (n::numeric > 1 AND NOT nosuch = 1)",
+                                  "n::numeric > 1 AND nosuch IS NULL", "abs(nosuch) > 1.5", "nosuch LIKE 'a'", "w.nosuch > 1"}) {
+    CHECK(state("INSERT INTO w (id) VALUES (1) ON CONFLICT (id) WHERE " + where + " DO NOTHING") == "42703");
+  }
+  CHECK(state("INSERT INTO w (id) VALUES (1) ON CONFLICT (id) WHERE excluded.id = 1 DO NOTHING") == "42P01");
+  CHECK(state("INSERT INTO w (id) VALUES (1) ON CONFLICT (id) WHERE z.ctid = '(0,1)' DO NOTHING") == "42P01");
+  CHECK(state("INSERT INTO w (id) VALUES (1) ON CONFLICT (id) WHERE n::numeric > 1 AND unnest(a) = 'x' DO NOTHING") == "0A000");
+  CHECK(state("INSERT INTO w (id) VALUES (1) ON CONFLICT (id) WHERE n::numeric > 1 AND max(id) = 1 DO NOTHING") == "42803");
+  // One the layer cannot bind yet does not stand beside a constraint of
+  // every row.
+  CHECK(state("INSERT INTO t VALUES (1, 'a') ON CONFLICT (k) WHERE k > 1.5 DO NOTHING") == "ran");
+  CHECK(state("INSERT INTO t VALUES (1, 'a') ON CONFLICT (k) WHERE random() > 0.5 DO NOTHING") == "ran");
+  CHECK(state("INSERT INTO p VALUES (1, 'a') ON CONFLICT (k) WHERE k = 'x' DO NOTHING") == "22P02");
+  CHECK(state("INSERT INTO p VALUES (1, 'a') ON CONFLICT (k) WHERE s = 1 DO NOTHING") == "42883");
+  CHECK(state("INSERT INTO p VALUES (1, 'a') ON CONFLICT (k) WHERE count(*) = 1 DO NOTHING") == "42803");
+  for (const auto* where : {"k = (SELECT 1/0)", "EXISTS (SELECT 1 FROM t)", "coalesce((SELECT 1), 2) = 1"}) {
+    CHECK(state("INSERT INTO p VALUES (1, 'a') ON CONFLICT (k) WHERE " + std::string{where} + " DO NOTHING") == "0A000");
+  }
 }
 
 TEST_CASE("embedded API: CASE, COALESCE and NULLIF over columns, parameters and subqueries", "[sql][api]") {
@@ -5314,6 +5373,111 @@ TEST_CASE("embedded API: a procedure's variable is read in a statement's ORDER B
   CHECK(walked("item", "SELECT t.id FROM t ORDER BY id DESC", "id") == Grid{{i(321)}});
   CHECK(walked("arms", "SELECT t.id FROM t UNION SELECT t.id + 3 FROM t ORDER BY id DESC", "id") == Grid{{i(654321)}});
   CHECK(walked("grouped", "SELECT t.id % 2 + 1 AS g FROM t GROUP BY g ORDER BY g DESC", "id") == Grid{{i(21)}});
+  // Alone it orders nothing, of any type.
+  proc("whole", "p INTEGER, INOUT r INTEGER", "BEGIN SELECT id INTO r FROM t ORDER BY p, id DESC LIMIT 1; END");
+  CHECK(db->call("whole", {i(5), Value{}}).rows == Grid{{i(3)}});
+}
+
+TEST_CASE("embedded API: a name in a procedure's statement is a column's where a FROM item in scope has it", "[sql][api][procedure]") {
+  sql_test::TempDir dir{"api_procedure_scope"};
+  auto db = Database::open(dir.path());
+  auto text = [](std::string_view v) { return Value{sql_test::bytes(v)}; };
+  (void)db->execute("CREATE TABLE t (id INTEGER PRIMARY KEY, v INTEGER, s TEXT)");
+  (void)db->execute("INSERT INTO t VALUES (1, 30, 'a'), (2, 20, 'b'), (3, 10, 'c')");
+  (void)db->execute("CREATE TABLE u (k INTEGER PRIMARY KEY, w INTEGER)");
+  (void)db->execute("INSERT INTO u VALUES (1, 7), (2, 8)");
+  // The answer of a body, its arguments n = 20 and str = 'b', or its
+  // SQLSTATE. What the body writes is rolled back.
+  auto answer = [&](const std::string& body, const std::string& declared = "") -> Value {
+    (void)db->execute("DROP PROCEDURE IF EXISTS p");
+    (void)db->execute("CREATE PROCEDURE p(n INTEGER, str TEXT, INOUT r INTEGER) LANGUAGE plpgsql AS $$ " + declared + " BEGIN " + body +
+                      " END $$");
+    auto t = db->begin();
+    try {
+      return t.call("p", {i(20), text("b"), Value{}}).rows.at(0).at(0);
+    } catch (const std::exception& e) {
+      return text(sqlstate(e));
+    }
+  };
+  const auto ambiguous = text("42702");
+  // A name the FROM alias's column list gives, wherever it is read.
+  CHECK(answer("SELECT x.i INTO r FROM t AS x (i, n, str) ORDER BY str DESC LIMIT 1;") == ambiguous);
+  CHECK(answer("SELECT x.i INTO r FROM t AS x (i, n, str) ORDER BY n + 0 LIMIT 1;") == ambiguous);
+  CHECK(answer("SELECT count(*) INTO r FROM t AS x (i, n) WHERE n > 15;") == ambiguous);
+  // The name it takes from the column is the variable's alone.
+  (void)db->execute("CREATE TABLE named (id INTEGER PRIMARY KEY, n INTEGER)");
+  (void)db->execute("INSERT INTO named VALUES (1, 20), (2, 40)");
+  CHECK(answer("SELECT id INTO r FROM named AS x (id, was) WHERE x.was = n;") == i(1));
+  CHECK(answer("SELECT id INTO r FROM named WHERE named.n = n;") == ambiguous);
+  // A subquery's columns are no names of the query around it; that one's are the subquery's.
+  CHECK(answer("SELECT id INTO r FROM t WHERE v = n AND id IN (SELECT named.id + 1 FROM named);") == i(2));
+  CHECK(answer("SELECT id INTO r FROM t WHERE id IN (SELECT named.id FROM named WHERE n = 20);") == ambiguous);
+  CHECK(answer("SELECT id INTO r FROM named WHERE id IN (SELECT k FROM u WHERE w > n);") == ambiguous);
+  CHECK(answer("UPDATE t SET v = n WHERE id = (SELECT named.id FROM named WHERE named.id = 1); SELECT v INTO r FROM t WHERE id = 1;") ==
+        i(20));
+  CHECK(answer("UPDATE named SET n = n WHERE id = 1;") == ambiguous);
+  // ORDER BY and GROUP BY find an item by the name PostgreSQL gives it before a variable.
+  CHECK(answer("SELECT id INTO r FROM t GROUP BY id ORDER BY max LIMIT 1;", "DECLARE max INTEGER := 1;") == i(1));
+  CHECK(answer("SELECT max(v), id INTO max, r FROM t GROUP BY id ORDER BY max LIMIT 1;", "DECLARE max INTEGER;") == i(3));
+  CHECK(answer("SELECT abs(-v), id INTO abs, r FROM t ORDER BY abs LIMIT 1;", "DECLARE abs INTEGER;") == i(3));
+  CHECK(answer("SELECT lower(s), id INTO lower, r FROM t ORDER BY lower DESC LIMIT 1;", "DECLARE lower TEXT;") == i(3));
+  CHECK(answer("SELECT v::bigint, id INTO int8, r FROM t ORDER BY int8 LIMIT 1;", "DECLARE int8 BIGINT;") == i(1));
+  CHECK(answer("SELECT (v + 0)::bigint, id INTO int8, r FROM t ORDER BY int8 LIMIT 1;", "DECLARE int8 BIGINT;") == i(3));
+  CHECK(answer("r := 0; FOR a, max IN SELECT id, max(v) FROM t GROUP BY id ORDER BY max LOOP r := r * 10 + a; END LOOP;", "DECLARE a INTEGER; max INTEGER;") == i(321));
+  CHECK(answer("SELECT count(*), v % 20 AS k INTO c, r FROM t GROUP BY k ORDER BY count DESC LIMIT 1;", "DECLARE c BIGINT; k INTEGER; count INTEGER;") == i(10));
+  CHECK(answer("SELECT DISTINCT id INTO r FROM t ORDER BY n LIMIT 1;") == text("42P10"));
+  CHECK(answer("SELECT id AS n INTO r FROM t UNION SELECT k FROM u ORDER BY n DESC LIMIT 1;") == i(3));
+  // An ON sees the FROM items of its own join.
+  CHECK(answer("SELECT a.id INTO r FROM t AS a JOIN t AS b ON a.id = b.id AND a.v = n JOIN named ON true WHERE named.id = 1;") == i(2));
+  CHECK(answer("SELECT a.id INTO r FROM t AS a JOIN t AS b ON a.id = b.id AND a.v = n, named WHERE named.id = 1;") == i(2));
+  CHECK(answer("SELECT a.id INTO r FROM t AS a JOIN named ON named.id = a.id AND a.v = n;") == text("42702"));
+  CHECK(answer("SELECT a.id INTO r FROM named, t AS a JOIN u ON u.k = a.id AND a.v = n WHERE named.id = 1;") == i(2));
+  CHECK(answer("SELECT a.id INTO r FROM t AS a JOIN u ON u.k = a.id AND a.id IN (SELECT w - 6 FROM u AS x WHERE x.k = 2 AND n = 20) JOIN named ON true WHERE named.id = 1;") == i(2));
+  // A FROM item's own name is its whole row in PostgreSQL.
+  CHECK(answer("SELECT id INTO r FROM t AS n WHERE v = n;") == text("42702"));
+  CHECK(answer("SELECT id INTO r FROM t ORDER BY t LIMIT 1;", "DECLARE t INTEGER := 1;") == text("42702"));
+  CHECK(answer("UPDATE t SET v = t WHERE id = 1; r := 1;", "DECLARE t INTEGER := 1;") == text("42702"));
+  // A variable may be qualified by its procedure's name.
+  CHECK(answer("SELECT id INTO r FROM t WHERE v = p.n;") == i(2));
+  CHECK(answer("r := p.n + 1;") == i(21));
+  CHECK(answer("IF p.n > 1 THEN r := 5; END IF;") == i(5));
+  CHECK(answer("SELECT n.id INTO r FROM named AS n WHERE n.n = p.n;") == i(1));
+  CHECK(answer("SELECT named.id INTO r FROM named WHERE named.n = p.n;") == i(1));
+  CHECK(answer("SELECT id INTO r FROM named AS p WHERE id = p.n;") == text("42702"));
+  CHECK(answer("SELECT id INTO r FROM t AS p WHERE v = p.n;") == i(2));
+  CHECK(answer("SELECT id INTO r FROM t WHERE v = q.n;") == text("42P01"));
+  CHECK(answer("SELECT id INTO p.r FROM t WHERE v = p.n;") == i(2));
+  CHECK(answer("SELECT id INTO r FROM t WHERE p.str = s;") == i(2));
+  CHECK(answer("SELECT id INTO r FROM t ORDER BY p.n, id DESC LIMIT 1;") == i(3));
+  CHECK(answer("PERFORM 1; IF p.found THEN SELECT CASE WHEN p.found THEN 4 END INTO r; END IF;") == i(4));
+  // That qualifies its arguments and FOUND, not what the body declares.
+  const auto missing = text("42P01");
+  CHECK(answer("r := p.x;", "DECLARE x INTEGER := 5;") == missing);
+  CHECK(answer("r := p.nosuch;") == missing);
+  CHECK(answer("FOR x IN 1..3 LOOP r := p.x; END LOOP;") == missing);
+  CHECK(answer("SELECT id INTO r FROM t WHERE v = p.x;", "DECLARE x INTEGER := 20;") == missing);
+  CHECK(answer("SELECT p.id INTO r FROM t AS p WHERE p.v = n;", "DECLARE v INTEGER := 5;") == i(2));
+  CHECK(answer("FOR id IN 1..1 LOOP SELECT p.id INTO r FROM t AS p WHERE p.v = n; END LOOP;") == i(2));
+  (void)db->execute("CREATE TABLE p (id INTEGER PRIMARY KEY, qty INTEGER)");
+  (void)db->execute("INSERT INTO p VALUES (1, 10), (2, 30)");
+  CHECK(answer("SELECT p.qty INTO qty FROM p WHERE p.id = 2; r := qty;", "DECLARE qty INTEGER;") == i(30));
+  // A name written with its schema is the table's column, never a variable:
+  // one the table lacks is no column.
+  (void)db->execute("CREATE SCHEMA o");
+  (void)db->execute("CREATE TABLE o.p (id INTEGER PRIMARY KEY, n INTEGER, qty INTEGER)");
+  (void)db->execute("INSERT INTO o.p VALUES (1, 100, 10), (2, 200, 30)");
+  for (const std::string schema : {"public", "o"}) {
+    CHECK(answer("DELETE FROM " + schema + ".p WHERE qty > " + schema + ".p.str; r := 1;") == text("42703"));
+    CHECK(answer("UPDATE " + schema + ".p SET qty = " + schema + ".p.r; r := 1;") == text("42703"));
+    CHECK(answer("SELECT id INTO r FROM " + schema + ".p WHERE qty > " + schema + ".p.r;") == text("42703"));
+    CHECK(answer("SELECT " + schema + ".p.str INTO r FROM " + schema + ".p;") == text("42703"));
+  }
+  CHECK(answer("SELECT o.p.n INTO r FROM o.p WHERE o.p.n = 100;") == i(100));
+  CHECK(answer("UPDATE o.p SET qty = o.p.n WHERE o.p.n = 200; SELECT o.p.qty INTO r FROM o.p WHERE o.p.id = 2;") == i(200));
+  CHECK(answer("DELETE FROM o.p WHERE o.p.n = 200; SELECT max(id) INTO r FROM o.p;", "DECLARE qty INTEGER;") == i(1));
+  CHECK(answer("SELECT o.p.qty INTO qty FROM o.p WHERE o.p.id = 2; r := qty;", "DECLARE qty INTEGER;") == i(30));
+  // An ESCAPE takes no $n of the body's.
+  CHECK(answer("SELECT count(*) INTO r FROM t WHERE s <> str AND s LIKE 'x!2y' ESCAPE $1;") == text("42P02"));
 }
 
 TEST_CASE("embedded API: a procedure's errors are PostgreSQL's, found at CREATE or at the call", "[sql][api][procedure]") {

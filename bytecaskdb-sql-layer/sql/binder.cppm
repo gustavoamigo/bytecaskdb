@@ -24,6 +24,7 @@ module;
 #include <map>
 #include <memory>
 #include <optional>
+#include <ranges>
 #include <span>
 #include <set>
 #include <string>
@@ -165,10 +166,20 @@ struct Bound {
 // looked for.
 [[nodiscard]] auto null_failing_constant(ast::Select& s, std::int32_t pos) -> bool;
 
-// A procedure's body (docs/procedures_design.md, *Compilation pipeline*).
-// `frame` is a table that is no catalog's: its columns are the procedure's
-// variables, each column's id its slot.
-//
+// A procedure's variables (docs/procedures_design.md, *Compilation
+// pipeline*): a table that is no catalog's, named as the procedure, whose
+// columns they are, each column's id its slot.
+struct ProcedureFrame {
+  Table vars;
+  std::uint32_t args{0};   // the first of them are the arguments
+  std::uint32_t found{0};  // FOUND
+  // The variable `name`, or null; `qualifier` is what it was written after,
+  // "" for nothing. The procedure's name qualifies its arguments and FOUND,
+  // which PL/pgSQL declares in the block of that name, and no variable of
+  // the body's own blocks.
+  [[nodiscard]] auto variable(const std::string& qualifier, const std::string& name) const -> const Column*;
+};
+
 // An expression over the variables, as PL/pgSQL evaluates `x := expr`, a
 // condition or a FOR bound: each variable becomes parameter $slot, and each
 // constant parameter $n from `first_constant` on, its value and type
@@ -178,7 +189,7 @@ struct ProcedureConstants {
   std::vector<Datum> values;
   std::vector<SqlType> types;
 };
-[[nodiscard]] auto bind_procedure_expr(const std::string& text, const Table& frame, const Catalog& cat,
+[[nodiscard]] auto bind_procedure_expr(const std::string& text, const ProcedureFrame& frame, const Catalog& cat,
                                        std::uint32_t first_constant, ProcedureConstants& constants,
                                        const Column* target = nullptr) -> logical::Expr;
 
@@ -191,7 +202,7 @@ struct ProcedureStatement {
   Bound bound;
   std::vector<std::uint32_t> param_vars;
 };
-[[nodiscard]] auto bind_procedure_statement(const std::string& sql, const Table& frame, const Catalog& cat)
+[[nodiscard]] auto bind_procedure_statement(const std::string& sql, const ProcedureFrame& frame, const Catalog& cat)
     -> ProcedureStatement;
 
 // Whether a value of type `from` may be stored as one of `to` without a
@@ -3145,6 +3156,10 @@ void params_used(const ast::Compare& c, std::set<std::uint32_t>& out) {
 // (OutputNames).
 auto output_name(const ast::Expr& e, const Catalog& cat) -> std::string;
 auto names_resolved(const ast::Select& s, const Catalog& cat) -> std::optional<ast::Select>;
+// Whether a condition holds a subquery, at any depth.
+auto holds_subquery(const std::vector<ast::Compare>& conjuncts) -> bool;
+// PostgreSQL's columns of every table, which the layer has none of.
+constexpr std::array<std::string_view, 6> kSystemColumns{"ctid", "xmin", "xmax", "cmin", "cmax", "tableoid"};
 
 auto select_param_count(const ast::Select& s) -> std::uint32_t {
   ast::check_stack();
@@ -3170,6 +3185,7 @@ auto param_count(const ast::Statement& stmt) -> std::uint32_t {
             for (const auto& e : row) params_in(e, n);
           }
           if (s.query) n = std::max(n, select_param_count(*s.query));
+          if (s.on_conflict && s.on_conflict->where) conjuncts(*s.on_conflict->where);
           if (s.on_conflict && s.on_conflict->update) {
             for (const auto& a : *s.on_conflict->update) params_in(a.value, n);
           }
@@ -5514,16 +5530,19 @@ public:
 
   // An expression of a procedure's body over `frame`, the variables
   // (bind_procedure_expr): a value, or, with `target`, one assigned to it.
-  auto frame_value(const Table& frame, const std::string& text, const Column* target) -> logical::Expr {
+  auto frame_value(const ProcedureFrame& frame, const std::string& text, const Column* target) -> logical::Expr {
     auto stmt = ast::parse("SELECT (" + text + "\n)");
     const auto* q = std::get_if<ast::Select>(&stmt);
     if (q == nullptr || q->targets.size() != 1 || !q->from.empty() || !q->where.empty() || q->set) {
       throw SqlError{"syntax error in the expression " + text, -1};
     }
     refuse_in_procedure(q->targets[0]);
-    const Table* rels[] = {&frame};
-    if (target != nullptr && is_constant(q->targets[0])) return value(frame, q->targets[0], *target);
-    return value(q->targets[0], [&](const ast::Expr& c) { return std::pair{&frame, column(rels, c).second}; });
+    if (target != nullptr && is_constant(q->targets[0])) return value(frame.vars, q->targets[0], *target);
+    return value(q->targets[0], [&](const ast::Expr& c) {
+      if (const auto* var = frame.variable(c.table, c.column)) return std::pair{&frame.vars, var};
+      if (!c.table.empty()) throw SqlError{"missing FROM-clause entry for table \"" + c.table + "\"", c.pos, kUndefinedTable};
+      return std::pair{&frame.vars, column(frame.vars, c.column, c.pos)};
+    });
   }
 
   static void refuse_in_procedure(const ast::Expr& e) {
@@ -5712,15 +5731,9 @@ public:
     if (oc.columns.empty()) return logical::kAnyArbiter;
     std::set<std::uint32_t> target;
     for (const auto& name : oc.columns) target.insert(Binder::column(t, name, oc.pos)->id);
+    const auto usable = oc.where ? arbiter_partial(t, *oc.where, oc.pos) : std::vector<std::uint32_t>{};
     auto same = [&](const auto& ids) { return std::set<std::uint32_t>(ids.begin(), ids.end()) == target; };
     if (t.row_id() == nullptr && same(t.pk_col_ids)) return t.id;
-    std::vector<std::uint32_t> usable;
-    if (oc.where) {
-      std::uint32_t own = 0;
-      for (const auto& c : *oc.where) params_in(c, own);
-      Binder scratch{cat_, own};
-      usable = scratch.usable_partial(t, scratch.where(t, *oc.where));
-    }
     for (const auto& ix : t.indexes) {
       if (!ix.unique || (ix.partial() && !std::ranges::contains(usable, ix.id))) continue;
       if (std::ranges::any_of(ix.parts, &IndexPart::lower)) continue;  // an expression index: no column target infers it
@@ -5728,8 +5741,74 @@ public:
       for (const auto& p : ix.parts) cols.push_back(p.col_id);
       if (same(cols)) return ix.id;
     }
+    if (arbiter_unbound_) throw *arbiter_unbound_;
     throw SqlError{"there is no unique or exclusion constraint matching the ON CONFLICT specification", oc.pos,
                    kInvalidColumnReference};
+  }
+
+  // The partial indexes the WHERE of ON CONFLICT's target implies. It is
+  // never evaluated, so it is bound apart from the statement: a $n that has
+  // its type from a value may meet a column of another type here, as in
+  // PostgreSQL. And a conjunct the layer cannot bind proves nothing, no more:
+  // it is an error (arbiter_unbound_) only where no constraint is found
+  // without it, or a $n of it has no other type.
+  auto arbiter_partial(const Table& t, const std::vector<ast::Compare>& in, std::int32_t pos) -> std::vector<std::uint32_t> {
+    if (holds_subquery(in)) throw SqlError{"cannot use subquery in index predicate", pos, kFeatureNotSupported};
+    Binder scratch{cat_, own_params_};
+    std::vector<logical::Expr> conjuncts;
+    for (const auto* w : top_level(in)) {
+      names_in_predicate(t, *w);
+      try {
+        conjuncts.push_back(scratch.conjunct(t, *w));
+      } catch (const SqlError& e) {
+        if (!arbiter_unbound_) arbiter_unbound_ = e;
+      }
+    }
+    for (std::uint32_t n = 0; n < scratch.params_.size(); ++n) {
+      if (const auto& first = scratch.params_[n].first) arbiter_params_.emplace_back(n, first->col->sql);
+    }
+    return scratch.usable_partial(t, conjuncts);
+  }
+
+  // Each $n that only ON CONFLICT's WHERE types, given the type it has
+  // there: called once the rest of the statement is bound.
+  void type_arbiter_params() {
+    for (const auto& [n, type] : arbiter_params_) {
+      if (params_.at(n).first) continue;
+      const auto& col =
+          typed_params_.emplace_back(Column{0, "$" + std::to_string(n + 1), type, phys_type(type), true, std::monostate{}});
+      use_param(n, phys_type(type), -1, col, 0, Use::Compared);
+    }
+    const auto untyped = [](const ParamUse& p) { return !p.first; };
+    if (arbiter_unbound_ && std::ranges::any_of(params_, untyped)) throw *arbiter_unbound_;
+  }
+
+  // What PostgreSQL refuses in an index's predicate, which the WHERE of ON
+  // CONFLICT's target is read as, whatever is around it: a column `t` lacks,
+  // an aggregate, a set-returning function. A system column and t's own name
+  // for a whole row are columns there, of a kind the layer does not bind.
+  static void names_in_predicate(const Table& t, const ast::Expr& e) {
+    ast::check_stack();
+    using K = ast::Expr::Kind;
+    if (e.kind == K::Aggregate) throw SqlError{"aggregate functions are not allowed in index predicates", e.pos, kGroupingError};
+    if (e.kind == K::Func && e.func == "unnest") {
+      throw SqlError{"set-returning functions are not allowed in index predicates", e.pos, kFeatureNotSupported};
+    }
+    const auto unread = std::ranges::contains(kSystemColumns, e.column) || (e.table.empty() && e.column == t.name);
+    if (e.kind == K::Column && !(unread && t.column(e.column) == nullptr && (e.table.empty() || e.table == t.name))) {
+      (void)column(t, e);
+    }
+    if (e.lhs) names_in_predicate(t, *e.lhs);
+    if (e.rhs) names_in_predicate(t, *e.rhs);
+    for (const auto& a : e.args) names_in_predicate(t, a);
+  }
+  static void names_in_predicate(const Table& t, const ast::Compare& c) {
+    ast::check_stack();
+    using K = ast::Compare::Kind;
+    const auto both = c.kind == K::Compare || c.kind == K::Quantified || c.kind == K::Like;
+    if (both || c.kind == K::IsNull || c.kind == K::Value) names_in_predicate(t, c.lhs);
+    if (both) names_in_predicate(t, c.rhs);
+    for (const auto& a : c.args) names_in_predicate(t, a);
   }
 
   // The table an UPDATE or DELETE writes; a view is refused (#678).
@@ -6426,9 +6505,15 @@ public:
 
   auto where(const Table& t, const std::vector<ast::Compare>& in) -> std::vector<logical::Expr> {
     std::vector<logical::Expr> out;
+    for (const auto* w : top_level(in)) out.push_back(conjunct(t, *w));
+    return out;
+  }
+
+  // One conjunct of a WHERE over `t` alone.
+  auto conjunct(const Table& t, const ast::Compare& w) -> logical::Expr {
     auto was = std::exchange(in_where_, true);
     Resolve resolve = [&](const ast::Expr& e) -> std::pair<const Table*, const Column*> { return {&t, column(t, e)}; };
-    for (const auto* w : top_level(in)) out.push_back(predicate(*w, resolve));
+    auto out = predicate(w, resolve);
     in_where_ = was;
     return out;
   }
@@ -8501,6 +8586,10 @@ private:
   std::vector<ViewName> resolved_names_;
   std::vector<ParamUse> params_;
   std::size_t fixed_params_{0};      // $1 .. $fixed_params_ were typed by fix_params
+  // ON CONFLICT's WHERE (arbiter_partial): the type each $n has there, and
+  // the first error of a conjunct that was not bound.
+  std::vector<std::pair<std::uint32_t, SqlType>> arbiter_params_;
+  std::optional<SqlError> arbiter_unbound_;
   std::deque<Column> typed_params_;  // what a $n typed by its place (function_value) is used as; never moves
   std::vector<Datum> fixed_;  // the constants' values, $own_params_ + 1 onwards
   // The operand a CASE or NULLIF tests, while its branches are bound
@@ -8565,6 +8654,13 @@ void subqueries_in_compare(C& c, F& f) {
   subqueries_in(c.rhs, f);
   if (c.subquery) f(c.subquery);
   for (auto& a : c.args) subqueries_in_compare(a, f);
+}
+
+auto holds_subquery(const std::vector<ast::Compare>& conjuncts) -> bool {
+  auto found = false;
+  auto see = [&](const std::shared_ptr<const ast::Select>&) { found = true; };
+  for (const auto& c : conjuncts) subqueries_in_compare(c, see);
+  return found;
 }
 
 template <typename S, typename F>
@@ -8819,8 +8915,6 @@ auto item_column(const ast::FromItem& item, const std::string& name, const Catal
 // select list; of a table, also PostgreSQL's system columns, which the layer
 // has none of, so binding refuses the name (42703), never takes it for an
 // output name.
-constexpr std::array<std::string_view, 6> kSystemColumns{"ctid", "xmin", "xmax", "cmin", "cmax", "tableoid"};
-
 auto input_column(const ast::Select& s, const std::string& name, const Catalog& cat) -> bool {
   return std::ranges::any_of(s.from, [&](const ast::FromItem& item) {
     if (item_column(item, name, cat)) return true;
@@ -9233,6 +9327,8 @@ public:
   // A view's body from its defining SELECT and column list: expanded, its
   // stars written out, its columns named and checked.
   auto describe(const ast::Select& query, const std::vector<std::string>& columns) -> ViewBody {
+    // A view stored before CREATE VIEW looked for one in every clause may have it.
+    if (select_param_count(query) != 0) throw SqlError{"there is no parameter $1", query.pos, kUndefinedParameter};
     auto top = depth_ == 0;
     if (top) {
       views_read_.clear();
@@ -10103,7 +10199,6 @@ auto view_column_type(const View& v, std::size_t column, const Catalog& cat) -> 
 // CREATE VIEW: the body is bound as a use would, so its errors are the
 // statement's; its definition is the statement's text.
 auto bind_create_view(const ast::CreateView& cv, const Catalog& cat) -> Bound {
-  if (select_param_count(cv.query) != 0) throw SqlError{"there is no parameter $1", cv.pos, kUndefinedParameter};
   ViewExpander views{cat};
   auto body = views.describe(cv.query, cv.columns);
   auto option = cv.check_option == ast::CheckOption::Local      ? kLocalCheckOption
@@ -10126,39 +10221,34 @@ namespace {
 
 // Each variable of a procedure's statement as a parameter
 // (bind_procedure_statement): an unqualified column reference that names a
-// variable becomes $k. `scope` is every table or view the statement names
-// but an INSERT's target, whose columns a VALUES list cannot name.
+// variable becomes $k.
 class VariableRewriter {
 public:
-  VariableRewriter(const Table& frame, const Catalog& cat) : frame_{frame}, cat_{cat} {}
+  VariableRewriter(const ProcedureFrame& frame, const Catalog& cat) : frame_{frame}, cat_{cat} {}
 
   void statement(ast::Statement& stmt) {
     std::visit(
         [&](auto& st) {
           using T = std::decay_t<decltype(st)>;
           if constexpr (std::is_same_v<T, ast::Select>) {
-            names(st);
             select(st);
           } else if constexpr (std::is_same_v<T, ast::Insert>) {
             if (!st.returning.empty()) not_yet("RETURNING in a procedure", st.pos);
             if (st.query) not_supported("INSERT … SELECT in a procedure", st.pos);
             if (st.on_conflict) not_supported("INSERT … ON CONFLICT in a procedure", st.on_conflict->pos);
+            // VALUES cannot name the target's columns: no scope.
             for (auto& row : st.rows) {
-              for (auto& v : row) names(v);
               for (auto& v : row) expr(v);
             }
           } else if constexpr (std::is_same_v<T, ast::Update>) {
             if (!st.returning.empty()) not_yet("RETURNING in a procedure", st.pos);
-            scope_.insert(lookup_name(st.table, cat_));
-            for (auto& a : st.set) names(a.value);
-            for (auto& c : st.where) names(c);
+            const Scope target{scopes_, {written(st.table)}};
             for (auto& a : st.set) expr(a.value);
             for (auto& c : st.where) expr(c);
             if (!st.current_of.empty()) not_yet("WHERE CURRENT OF in a procedure", st.pos);
           } else if constexpr (std::is_same_v<T, ast::Delete>) {
             if (!st.returning.empty()) not_yet("RETURNING in a procedure", st.pos);
-            scope_.insert(lookup_name(st.table, cat_));
-            for (auto& c : st.where) names(c);
+            const Scope target{scopes_, {written(st.table)}};
             for (auto& c : st.where) expr(c);
             if (!st.current_of.empty()) not_yet("WHERE CURRENT OF in a procedure", st.pos);
           } else {
@@ -10171,64 +10261,81 @@ public:
   [[nodiscard]] auto params() const -> const std::vector<std::uint32_t>& { return vars_; }
 
 private:
-  // The tables and views a statement names, in every FROM, subqueries' included.
-  void names(const ast::Select& q) {
-    ast::check_stack();
-    for (const auto& f : q.from) {
-      if (f.unnest) not_supported("unnest in a procedure", f.pos);
-      scope_.insert(lookup_name(f.table, cat_));
-    }
-    ast::each_operand(q, [&](const auto& x) { names(x); });
-    if (q.set) {
-      names(q.set->left);
-      names(q.set->right);
-    }
-  }
-  void names(const ast::Expr& e) {
-    ast::check_stack();
-    if (e.subquery) names(*e.subquery);
-    if (e.lhs) names(*e.lhs);
-    if (e.rhs) names(*e.rhs);
-    for (const auto& a : e.args) names(a);
-  }
-  void names(const ast::Compare& c) {
-    ast::check_stack();
-    names(c.lhs);
-    names(c.rhs);
-    for (const auto& a : c.args) names(a);
-    if (c.subquery) names(*c.subquery);
+  using From = std::vector<ast::FromItem>;
+
+  // The FROM items a query adds to what a name in it may be of, for as long
+  // as the query, or a part of it that sees no others, is rewritten.
+  struct Scope {
+    std::vector<From>& scopes;
+    Scope(std::vector<From>& all, From from) : scopes{all} { scopes.push_back(std::move(from)); }
+    ~Scope() { scopes.pop_back(); }
+    Scope(const Scope&) = delete;
+    Scope& operator=(const Scope&) = delete;
+  };
+
+  // The table an UPDATE or DELETE writes, as a FROM item.
+  static auto written(const ast::ObjectName& table) -> ast::FromItem {
+    ast::FromItem item;
+    item.table = table;
+    item.written = table.name;
+    return item;
   }
 
-  auto has_column(const QualifiedName& relation, const std::string& name) const -> bool {
-    if (const auto* t = cat_.table(relation)) return t->column(name) != nullptr;
-    if (const auto* v = cat_.view(relation)) return std::ranges::find(v->columns, name) != v->columns.end();
-    return false;
+  // Whether the name `e` may be read from a FROM item where the rewriter is,
+  // of the query it is in or of one around it: a column's, or the item's
+  // own, which PostgreSQL reads as its whole row. An item of no relation has
+  // no columns here: binding the statement reports it (42P01).
+  auto of_from(const ast::Expr& e) const -> bool {
+    return std::ranges::any_of(scopes_, [&](const From& from) {
+      return std::ranges::any_of(from, [&](const ast::FromItem& item) {
+        if (e.table.empty()) {
+          if (item.written == e.column) return true;
+        } else if (item.name() != e.table) {
+          return false;
+        }
+        const auto relation = lookup_name(item.table, cat_);
+        return (cat_.table(relation) != nullptr || cat_.view(relation) != nullptr) && item_column(item, e.column, cat_);
+      });
+    });
+  }
+
+  // What the column reference e is qualified by, as written: the parser has
+  // put its table's name in the place of an alias.
+  auto qualifier(const ast::Expr& e) const -> const std::string& {
+    for (const auto& from : std::views::reverse(scopes_)) {
+      const auto item = std::ranges::find(from, e.table, &ast::FromItem::name);
+      if (item != from.end()) return item->written;
+    }
+    return e.table;
+  }
+
+  // The variable the expression e is the name of, qualified by the
+  // procedure's or not; null for any other, and for a name written with a
+  // schema, which is a table's column. One that a FROM item may give too is
+  // 42702.
+  auto variable(const ast::Expr& e) const -> const Column* {
+    if (e.kind != ast::Expr::Kind::Column || e.schema_written) return nullptr;
+    const auto* var = frame_.variable(e.table.empty() ? e.table : qualifier(e), e.column);
+    if (var != nullptr && of_from(e)) {
+      throw SqlError{"column reference \"" + (e.table.empty() ? "" : frame_.vars.name + ".") + e.column +
+                         "\" is ambiguous: it could refer to either a PL/pgSQL variable or a table column",
+                     e.pos, kAmbiguousColumn};
+    }
+    return var;
   }
 
   void expr(ast::Expr& e) {
     ast::check_stack();
-    if (e.kind == ast::Expr::Kind::Column && e.table.empty()) {
-      if (const auto* var = frame_.column(e.column)) {
-        for (const auto& t : scope_) {
-          if (has_column(t, e.column)) {
-            throw SqlError{"column reference \"" + e.column + "\" is ambiguous: it could refer to either a PL/pgSQL "
-                               "variable or a table column",
-                           e.pos, kAmbiguousColumn};
-          }
-        }
-        auto it = std::ranges::find(vars_, var->id);
-        auto k = static_cast<std::uint32_t>(it - vars_.begin());
-        if (it == vars_.end()) vars_.push_back(var->id);
-        auto pos = e.pos;
-        auto name = e.alias.empty() ? e.column : e.alias;  // a select item keeps its output name
-        e = ast::Expr{ast::Expr::Kind::Param, {}, k, nullptr, nullptr, pos};
-        e.alias = std::move(name);
-        return;
-      }
+    if (const auto* var = variable(e)) {
+      auto it = std::ranges::find(vars_, var->id);
+      auto k = static_cast<std::uint32_t>(it - vars_.begin());
+      if (it == vars_.end()) vars_.push_back(var->id);
+      auto name = std::move(e.alias);
+      e = ast::Expr{ast::Expr::Kind::Param, {}, k, nullptr, nullptr, e.pos};
+      e.alias = std::move(name);
+      return;
     }
-    if (e.kind == ast::Expr::Kind::Param) {
-      throw SqlError{"there is no parameter $" + std::to_string(e.param + 1), e.pos, kUndefinedParameter};
-    }
+    if (e.kind == ast::Expr::Kind::Param) no_parameter(e.param, e.pos);
     if (e.subquery) e.subquery = rewritten(*e.subquery);
     if (e.lhs) expr(*e.lhs);
     if (e.rhs) expr(*e.rhs);
@@ -10238,42 +10345,69 @@ private:
     ast::check_stack();
     expr(c.lhs);
     expr(c.rhs);
+    if (c.escape_param) no_parameter(*c.escape_param, c.pos);
     for (auto& a : c.args) expr(a);
     if (c.subquery) c.subquery = rewritten(*c.subquery);
   }
-  // Whether q returns a column `name`, one of a star's or, unless
-  // `stars_only`, any item's; a set operation returns its left arm's.
-  auto returns(const ast::Select& q, const std::string& name, bool stars_only) const -> bool {
-    ast::check_stack();
-    if (q.set) return returns(q.set->left, name, stars_only);
+  [[noreturn]] static void no_parameter(std::uint32_t n, std::int32_t pos) {
+    throw SqlError{"there is no parameter $" + std::to_string(n + 1), pos, kUndefinedParameter};
+  }
+  // Whether a star of q's gives a column `name`.
+  auto starred(const ast::Select& q, const std::string& name) const -> bool {
     return std::ranges::any_of(q.targets, [&](const ast::Expr& e) {
-      if (e.kind != ast::Expr::Kind::Star) return !stars_only && output_name(e, cat_) == name;
-      return std::ranges::any_of(q.from, [&](const ast::FromItem& item) {
+      return e.kind == ast::Expr::Kind::Star && std::ranges::any_of(q.from, [&](const ast::FromItem& item) {
         return (e.table.empty() || item.name() == e.table) && item_column(item, name, cat_);
       });
     });
   }
-  // Whether key `e` of q's ORDER BY or GROUP BY is a name PostgreSQL finds
-  // among the columns q returns, so no variable's: an ORDER BY name first, a
-  // GROUP BY name where no input column has it. The parser has put the items
-  // a plain query's ORDER BY names in their place, all but a star's columns.
-  auto names_output(const ast::Select& q, const ast::Expr& e, bool group) const -> bool {
-    if (e.kind != ast::Expr::Kind::Column || !e.table.empty()) return false;
-    if (group) return !input_column(q, e.column, cat_) && returns(q, e.column, false);
-    return returns(q, e.column, !q.set);
+  // Whether the set operation q returns a column `name`: its left arm's names.
+  auto returns(const ast::Select& q, const std::string& name) const -> bool {
+    ast::check_stack();
+    if (q.set) return returns(q.set->left, name);
+    return starred(q, name) || std::ranges::any_of(q.targets, [&](const ast::Expr& e) {
+      return e.kind != ast::Expr::Kind::Star && output_name(e, cat_) == name;
+    });
   }
   void select(ast::Select& q) {
     ast::check_stack();
-    place_order_names(q, cat_);
-    std::set<const void*> outputs;
-    for (const auto& e : q.group_by) {
-      if (names_output(q, e, true)) outputs.insert(&e);
+    for (const auto& f : q.from) {
+      if (f.unnest) not_supported("unnest in a procedure", f.pos);
     }
+    // PostgreSQL looks for an ORDER BY or GROUP BY name among the columns
+    // the query returns before it asks for a variable, and names those
+    // before a variable is a $n.
+    if (auto resolved = names_resolved(q, cat_)) q = std::move(*resolved);
+    for (auto& e : q.targets) {
+      if (e.kind != ast::Expr::Kind::Star && e.alias.empty()) e.alias = output_name(e, cat_);
+    }
+    const Scope from{scopes_, q.from};
+    // Of the names left in ORDER BY, one of a column that a star or a set
+    // operation returns is that column.
+    auto returned = [&](const ast::Expr& e) {
+      return e.kind == ast::Expr::Kind::Column && e.table.empty() && (q.set ? returns(q, e.column) : starred(q, e.column));
+    };
+    // A variable alone orders nothing, whatever its type. Left where
+    // PostgreSQL refuses a key that is no column returned.
+    if (!q.distinct && !q.set) {
+      std::erase_if(q.order_by, [&](const ast::OrderItem& o) { return !returned(o.expr) && variable(o.expr) != nullptr; });
+    }
+    std::vector<const ast::Expr*> columns;
     for (const auto& o : q.order_by) {
-      if (names_output(q, o.expr, false)) outputs.insert(&o.expr);
+      if (returned(o.expr)) columns.push_back(&o.expr);
     }
     ast::each_operand(q, [&](auto& x) {
-      if (!outputs.contains(&x)) expr(x);
+      if constexpr (std::is_same_v<std::remove_cvref_t<decltype(x)>, ast::Compare>) {
+        if (x.on != 0) {  // an ON sees the items of its own join
+          const auto own = std::span{q.from}.subspan(x.on_from, x.on + 1 - x.on_from);
+          auto around = std::exchange(scopes_.back(), From{own.begin(), own.end()});
+          expr(x);
+          scopes_.back() = std::move(around);
+          return;
+        }
+      } else if (std::ranges::contains(columns, &x)) {
+        return;
+      }
+      expr(x);
     });
     if (q.set) {
       auto set = std::make_shared<ast::SetOperation>();
@@ -10293,9 +10427,9 @@ private:
     return copy;
   }
 
-  const Table& frame_;
+  const ProcedureFrame& frame_;
   const Catalog& cat_;
-  std::set<QualifiedName> scope_;  // the relations a statement names
+  std::vector<From> scopes_;  // the outermost query's first
   std::vector<std::uint32_t> vars_;  // $k+1's variable
 };
 
@@ -10312,14 +10446,22 @@ void to_frame(logical::Expr& e, const Table& frame, std::uint32_t first) {
 
 }  // namespace
 
-auto bind_procedure_expr(const std::string& text, const Table& frame, const Catalog& cat, std::uint32_t first_constant,
-                         ProcedureConstants& constants, const Column* target) -> logical::Expr {
+auto ProcedureFrame::variable(const std::string& qualifier, const std::string& name) const -> const Column* {
+  if (qualifier.empty()) return vars.column(name);
+  if (qualifier != vars.name) return nullptr;
+  const auto* var = vars.column(name);
+  return var != nullptr && (var->id < args || var->id == found) ? var : nullptr;
+}
+
+auto bind_procedure_expr(const std::string& text, const ProcedureFrame& frame, const Catalog& cat,
+                         std::uint32_t first_constant, ProcedureConstants& constants, const Column* target)
+    -> logical::Expr {
   TypeScope types{cat};
   Binder b{cat, 0};
   auto e = b.frame_value(frame, text, target);
   if (!b.take_clocks().empty() || !b.take_subqueries().empty()) not_yet("this expression in a procedure", -1);
   auto first = first_constant + bytecask::sql::narrow<std::uint32_t>(constants.values.size());
-  to_frame(e, frame, first);
+  to_frame(e, frame.vars, first);
   for (std::size_t i = 0; i < b.fixed_values().size(); ++i) {
     constants.values.push_back(b.fixed_values()[i]);
     constants.types.push_back(b.fixed_sql().at(i));
@@ -10382,7 +10524,8 @@ auto declared_type(const std::string& text, const Catalog& cat) -> SqlType {
   }
 }
 
-auto bind_procedure_statement(const std::string& sql, const Table& frame, const Catalog& cat) -> ProcedureStatement {
+auto bind_procedure_statement(const std::string& sql, const ProcedureFrame& frame, const Catalog& cat)
+    -> ProcedureStatement {
   TypeScope types{cat};
   auto stmt = ast::parse(sql);
   VariableRewriter vars{frame, cat};
@@ -10394,7 +10537,7 @@ auto bind_procedure_statement(const std::string& sql, const Table& frame, const 
   // A variable is its parameter's value as it is: of the type the statement
   // takes it as, or refused (no conversion is built).
   for (std::size_t k = 0; k < out.param_vars.size(); ++k) {
-    const auto* var = frame.column(out.param_vars[k]);
+    const auto* var = frame.vars.column(out.param_vars[k]);
     const auto& as = out.bound.params.at(k).type;
     if (!assignable(var->sql, as)) {
       not_yet("variable " + var->name + " (" + sql_type_name(var->sql) + ") used as " + sql_type_name(as), -1);
@@ -10965,6 +11108,7 @@ auto bind_statement(const ast::Statement& stmt, const Catalog& cat, std::span<co
         }
       },
       target);
+  b.type_arbiter_params();
   auto types = b.param_types(bound_stmt.second);
   types.insert(types.end(), b.fixed_types().begin(), b.fixed_types().end());
   Bound out{std::move(bound_stmt.first), std::move(types), b.param_sql(), b.param_table(), b.param_info(),
