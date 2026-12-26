@@ -166,10 +166,20 @@ struct Bound {
 // looked for.
 [[nodiscard]] auto null_failing_constant(ast::Select& s, std::int32_t pos) -> bool;
 
-// A procedure's body (docs/procedures_design.md, *Compilation pipeline*).
-// `frame` is a table that is no catalog's: its columns are the procedure's
-// variables, each column's id its slot.
-//
+// A procedure's variables (docs/procedures_design.md, *Compilation
+// pipeline*): a table that is no catalog's, named as the procedure, whose
+// columns they are, each column's id its slot.
+struct ProcedureFrame {
+  Table vars;
+  std::uint32_t args{0};   // the first of them are the arguments
+  std::uint32_t found{0};  // FOUND
+  // The variable `name`, or null; `qualifier` is what it was written after,
+  // "" for nothing. The procedure's name qualifies its arguments and FOUND,
+  // which PL/pgSQL declares in the block of that name, and no variable of
+  // the body's own blocks.
+  [[nodiscard]] auto variable(const std::string& qualifier, const std::string& name) const -> const Column*;
+};
+
 // An expression over the variables, as PL/pgSQL evaluates `x := expr`, a
 // condition or a FOR bound: each variable becomes parameter $slot, and each
 // constant parameter $n from `first_constant` on, its value and type
@@ -179,7 +189,7 @@ struct ProcedureConstants {
   std::vector<Datum> values;
   std::vector<SqlType> types;
 };
-[[nodiscard]] auto bind_procedure_expr(const std::string& text, const Table& frame, const Catalog& cat,
+[[nodiscard]] auto bind_procedure_expr(const std::string& text, const ProcedureFrame& frame, const Catalog& cat,
                                        std::uint32_t first_constant, ProcedureConstants& constants,
                                        const Column* target = nullptr) -> logical::Expr;
 
@@ -192,7 +202,7 @@ struct ProcedureStatement {
   Bound bound;
   std::vector<std::uint32_t> param_vars;
 };
-[[nodiscard]] auto bind_procedure_statement(const std::string& sql, const Table& frame, const Catalog& cat)
+[[nodiscard]] auto bind_procedure_statement(const std::string& sql, const ProcedureFrame& frame, const Catalog& cat)
     -> ProcedureStatement;
 
 // Whether a value of type `from` may be stored as one of `to` without a
@@ -3141,6 +3151,8 @@ auto output_name(const ast::Expr& e, const Catalog& cat) -> std::string;
 auto names_resolved(const ast::Select& s, const Catalog& cat) -> std::optional<ast::Select>;
 // Whether a condition holds a subquery, at any depth.
 auto holds_subquery(const std::vector<ast::Compare>& conjuncts) -> bool;
+// PostgreSQL's columns of every table, which the layer has none of.
+constexpr std::array<std::string_view, 6> kSystemColumns{"ctid", "xmin", "xmax", "cmin", "cmax", "tableoid"};
 
 auto select_param_count(const ast::Select& s) -> std::uint32_t {
   ast::check_stack();
@@ -5511,16 +5523,19 @@ public:
 
   // An expression of a procedure's body over `frame`, the variables
   // (bind_procedure_expr): a value, or, with `target`, one assigned to it.
-  auto frame_value(const Table& frame, const std::string& text, const Column* target) -> logical::Expr {
+  auto frame_value(const ProcedureFrame& frame, const std::string& text, const Column* target) -> logical::Expr {
     auto stmt = ast::parse("SELECT (" + text + "\n)");
     const auto* q = std::get_if<ast::Select>(&stmt);
     if (q == nullptr || q->targets.size() != 1 || !q->from.empty() || !q->where.empty() || q->set) {
       throw SqlError{"syntax error in the expression " + text, -1};
     }
     refuse_in_procedure(q->targets[0]);
-    const Table* rels[] = {&frame};
-    if (target != nullptr && is_constant(q->targets[0])) return value(frame, q->targets[0], *target);
-    return value(q->targets[0], [&](const ast::Expr& c) { return std::pair{&frame, column(rels, c).second}; });
+    if (target != nullptr && is_constant(q->targets[0])) return value(frame.vars, q->targets[0], *target);
+    return value(q->targets[0], [&](const ast::Expr& c) {
+      if (const auto* var = frame.variable(c.table, c.column)) return std::pair{&frame.vars, var};
+      if (!c.table.empty()) throw SqlError{"missing FROM-clause entry for table \"" + c.table + "\"", c.pos, kUndefinedTable};
+      return std::pair{&frame.vars, column(frame.vars, c.column, c.pos)};
+    });
   }
 
   static void refuse_in_procedure(const ast::Expr& e) {
@@ -5709,38 +5724,84 @@ public:
     if (oc.columns.empty()) return logical::kAnyArbiter;
     std::set<std::uint32_t> target;
     for (const auto& name : oc.columns) target.insert(Binder::column(t, name, oc.pos)->id);
+    const auto usable = oc.where ? arbiter_partial(t, *oc.where, oc.pos) : std::vector<std::uint32_t>{};
     auto same = [&](const auto& ids) { return std::set<std::uint32_t>(ids.begin(), ids.end()) == target; };
-    const auto key = t.row_id() == nullptr && same(t.pk_col_ids);
-    // The unique indexes over the target's columns, partial ones among them.
-    std::vector<const Index*> over;
+    if (t.row_id() == nullptr && same(t.pk_col_ids)) return t.id;
     for (const auto& ix : t.indexes) {
-      if (!ix.unique || std::ranges::any_of(ix.parts, &IndexPart::lower)) continue;  // no column target infers an expression's
+      if (!ix.unique || (ix.partial() && !std::ranges::contains(usable, ix.id))) continue;
+      if (std::ranges::any_of(ix.parts, &IndexPart::lower)) continue;  // an expression index: no column target infers it
       std::vector<std::uint32_t> cols;
       for (const auto& p : ix.parts) cols.push_back(p.col_id);
-      if (same(cols)) over.push_back(&ix);
+      if (same(cols)) return ix.id;
     }
-    std::vector<std::uint32_t> usable;
-    if (oc.where) {
-      if (holds_subquery(*oc.where)) throw SqlError{"cannot use subquery in index predicate", oc.pos, kFeatureNotSupported};
-      try {
-        usable = usable_partial(t, where(t, *oc.where));
-      } catch (const SqlError& e) {
-        // A constraint of every row takes any WHERE: one the layer cannot
-        // bind yet is then no reason to refuse the statement, unless a $n of
-        // it is left without a type.
-        std::set<std::uint32_t> params;
-        for (const auto& c : *oc.where) params_used(c, params);
-        const auto unsupported = e.sqlstate() == "42601" || e.sqlstate() == "0A000";
-        const auto every_row = key || std::ranges::any_of(over, [](const Index* ix) { return !ix->partial(); });
-        if (!unsupported || !every_row || !params.empty()) throw;
-      }
-    }
-    if (key) return t.id;
-    for (const auto* ix : over) {
-      if (!ix->partial() || std::ranges::contains(usable, ix->id)) return ix->id;
-    }
+    if (arbiter_unbound_) throw *arbiter_unbound_;
     throw SqlError{"there is no unique or exclusion constraint matching the ON CONFLICT specification", oc.pos,
                    kInvalidColumnReference};
+  }
+
+  // The partial indexes the WHERE of ON CONFLICT's target implies. It is
+  // never evaluated, so it is bound apart from the statement: a $n that has
+  // its type from a value may meet a column of another type here, as in
+  // PostgreSQL. And a conjunct the layer cannot bind proves nothing, no more:
+  // it is an error (arbiter_unbound_) only where no constraint is found
+  // without it, or a $n of it has no other type.
+  auto arbiter_partial(const Table& t, const std::vector<ast::Compare>& in, std::int32_t pos) -> std::vector<std::uint32_t> {
+    if (holds_subquery(in)) throw SqlError{"cannot use subquery in index predicate", pos, kFeatureNotSupported};
+    Binder scratch{cat_, own_params_};
+    std::vector<logical::Expr> conjuncts;
+    for (const auto* w : top_level(in)) {
+      names_in_predicate(t, *w);
+      try {
+        conjuncts.push_back(scratch.conjunct(t, *w));
+      } catch (const SqlError& e) {
+        if (!arbiter_unbound_) arbiter_unbound_ = e;
+      }
+    }
+    for (std::uint32_t n = 0; n < scratch.params_.size(); ++n) {
+      if (const auto& first = scratch.params_[n].first) arbiter_params_.emplace_back(n, first->col->sql);
+    }
+    return scratch.usable_partial(t, conjuncts);
+  }
+
+  // Each $n that only ON CONFLICT's WHERE types, given the type it has
+  // there: called once the rest of the statement is bound.
+  void type_arbiter_params() {
+    for (const auto& [n, type] : arbiter_params_) {
+      if (params_.at(n).first) continue;
+      const auto& col =
+          typed_params_.emplace_back(Column{0, "$" + std::to_string(n + 1), type, phys_type(type), true, std::monostate{}});
+      use_param(n, phys_type(type), -1, col, 0, Use::Compared);
+    }
+    const auto untyped = [](const ParamUse& p) { return !p.first; };
+    if (arbiter_unbound_ && std::ranges::any_of(params_, untyped)) throw *arbiter_unbound_;
+  }
+
+  // What PostgreSQL refuses in an index's predicate, which the WHERE of ON
+  // CONFLICT's target is read as, whatever is around it: a column `t` lacks,
+  // an aggregate, a set-returning function. A system column and t's own name
+  // for a whole row are columns there, of a kind the layer does not bind.
+  static void names_in_predicate(const Table& t, const ast::Expr& e) {
+    ast::check_stack();
+    using K = ast::Expr::Kind;
+    if (e.kind == K::Aggregate) throw SqlError{"aggregate functions are not allowed in index predicates", e.pos, kGroupingError};
+    if (e.kind == K::Func && e.func == "unnest") {
+      throw SqlError{"set-returning functions are not allowed in index predicates", e.pos, kFeatureNotSupported};
+    }
+    const auto unread = std::ranges::contains(kSystemColumns, e.column) || (e.table.empty() && e.column == t.name);
+    if (e.kind == K::Column && !(unread && t.column(e.column) == nullptr && (e.table.empty() || e.table == t.name))) {
+      (void)column(t, e);
+    }
+    if (e.lhs) names_in_predicate(t, *e.lhs);
+    if (e.rhs) names_in_predicate(t, *e.rhs);
+    for (const auto& a : e.args) names_in_predicate(t, a);
+  }
+  static void names_in_predicate(const Table& t, const ast::Compare& c) {
+    ast::check_stack();
+    using K = ast::Compare::Kind;
+    const auto both = c.kind == K::Compare || c.kind == K::Quantified || c.kind == K::Like;
+    if (both || c.kind == K::IsNull || c.kind == K::Value) names_in_predicate(t, c.lhs);
+    if (both) names_in_predicate(t, c.rhs);
+    for (const auto& a : c.args) names_in_predicate(t, a);
   }
 
   // The table an UPDATE or DELETE writes; a view is refused (#678).
@@ -6434,9 +6495,15 @@ public:
 
   auto where(const Table& t, const std::vector<ast::Compare>& in) -> std::vector<logical::Expr> {
     std::vector<logical::Expr> out;
+    for (const auto* w : top_level(in)) out.push_back(conjunct(t, *w));
+    return out;
+  }
+
+  // One conjunct of a WHERE over `t` alone.
+  auto conjunct(const Table& t, const ast::Compare& w) -> logical::Expr {
     auto was = std::exchange(in_where_, true);
     Resolve resolve = [&](const ast::Expr& e) -> std::pair<const Table*, const Column*> { return {&t, column(t, e)}; };
-    for (const auto* w : top_level(in)) out.push_back(predicate(*w, resolve));
+    auto out = predicate(w, resolve);
     in_where_ = was;
     return out;
   }
@@ -8509,6 +8576,10 @@ private:
   std::vector<ViewName> resolved_names_;
   std::vector<ParamUse> params_;
   std::size_t fixed_params_{0};      // $1 .. $fixed_params_ were typed by fix_params
+  // ON CONFLICT's WHERE (arbiter_partial): the type each $n has there, and
+  // the first error of a conjunct that was not bound.
+  std::vector<std::pair<std::uint32_t, SqlType>> arbiter_params_;
+  std::optional<SqlError> arbiter_unbound_;
   std::deque<Column> typed_params_;  // what a $n typed by its place (function_value) is used as; never moves
   std::vector<Datum> fixed_;  // the constants' values, $own_params_ + 1 onwards
   // The operand a CASE or NULLIF tests, while its branches are bound
@@ -8821,8 +8892,6 @@ auto item_column(const ast::FromItem& item, const std::string& name, const Catal
 // select list; of a table, also PostgreSQL's system columns, which the layer
 // has none of, so binding refuses the name (42703), never takes it for an
 // output name.
-constexpr std::array<std::string_view, 6> kSystemColumns{"ctid", "xmin", "xmax", "cmin", "cmax", "tableoid"};
-
 auto input_column(const ast::Select& s, const std::string& name, const Catalog& cat) -> bool {
   return std::ranges::any_of(s.from, [&](const ast::FromItem& item) {
     if (item_column(item, name, cat)) return true;
@@ -10060,7 +10129,7 @@ namespace {
 // variable becomes $k.
 class VariableRewriter {
 public:
-  VariableRewriter(const Table& frame, const Catalog& cat) : frame_{frame}, cat_{cat} {}
+  VariableRewriter(const ProcedureFrame& frame, const Catalog& cat) : frame_{frame}, cat_{cat} {}
 
   void statement(ast::Statement& stmt) {
     std::visit(
@@ -10146,13 +10215,14 @@ private:
   }
 
   // The variable the expression e is the name of, qualified by the
-  // procedure's or not; null for any other. One that a FROM item may give
-  // too is 42702.
+  // procedure's or not; null for any other, and for a name written with a
+  // schema, which is a table's column. One that a FROM item may give too is
+  // 42702.
   auto variable(const ast::Expr& e) const -> const Column* {
-    if (e.kind != ast::Expr::Kind::Column || (!e.table.empty() && qualifier(e) != frame_.name)) return nullptr;
-    const auto* var = frame_.column(e.column);
+    if (e.kind != ast::Expr::Kind::Column || e.schema_written) return nullptr;
+    const auto* var = frame_.variable(e.table.empty() ? e.table : qualifier(e), e.column);
     if (var != nullptr && of_from(e)) {
-      throw SqlError{"column reference \"" + (e.table.empty() ? "" : frame_.name + ".") + e.column +
+      throw SqlError{"column reference \"" + (e.table.empty() ? "" : frame_.vars.name + ".") + e.column +
                          "\" is ambiguous: it could refer to either a PL/pgSQL variable or a table column",
                      e.pos, kAmbiguousColumn};
     }
@@ -10262,7 +10332,7 @@ private:
     return copy;
   }
 
-  const Table& frame_;
+  const ProcedureFrame& frame_;
   const Catalog& cat_;
   std::vector<From> scopes_;  // the outermost query's first
   std::vector<std::uint32_t> vars_;  // $k+1's variable
@@ -10281,14 +10351,22 @@ void to_frame(logical::Expr& e, const Table& frame, std::uint32_t first) {
 
 }  // namespace
 
-auto bind_procedure_expr(const std::string& text, const Table& frame, const Catalog& cat, std::uint32_t first_constant,
-                         ProcedureConstants& constants, const Column* target) -> logical::Expr {
+auto ProcedureFrame::variable(const std::string& qualifier, const std::string& name) const -> const Column* {
+  if (qualifier.empty()) return vars.column(name);
+  if (qualifier != vars.name) return nullptr;
+  const auto* var = vars.column(name);
+  return var != nullptr && (var->id < args || var->id == found) ? var : nullptr;
+}
+
+auto bind_procedure_expr(const std::string& text, const ProcedureFrame& frame, const Catalog& cat,
+                         std::uint32_t first_constant, ProcedureConstants& constants, const Column* target)
+    -> logical::Expr {
   TypeScope types{cat};
   Binder b{cat, 0};
   auto e = b.frame_value(frame, text, target);
   if (!b.take_clocks().empty() || !b.take_subqueries().empty()) not_yet("this expression in a procedure", -1);
   auto first = first_constant + bytecask::sql::narrow<std::uint32_t>(constants.values.size());
-  to_frame(e, frame, first);
+  to_frame(e, frame.vars, first);
   for (std::size_t i = 0; i < b.fixed_values().size(); ++i) {
     constants.values.push_back(b.fixed_values()[i]);
     constants.types.push_back(b.fixed_sql().at(i));
@@ -10351,7 +10429,8 @@ auto declared_type(const std::string& text, const Catalog& cat) -> SqlType {
   }
 }
 
-auto bind_procedure_statement(const std::string& sql, const Table& frame, const Catalog& cat) -> ProcedureStatement {
+auto bind_procedure_statement(const std::string& sql, const ProcedureFrame& frame, const Catalog& cat)
+    -> ProcedureStatement {
   auto stmt = ast::parse(sql);
   VariableRewriter vars{frame, cat};
   vars.statement(stmt);
@@ -10362,7 +10441,7 @@ auto bind_procedure_statement(const std::string& sql, const Table& frame, const 
   // A variable is its parameter's value as it is: of the type the statement
   // takes it as, or refused (no conversion is built).
   for (std::size_t k = 0; k < out.param_vars.size(); ++k) {
-    const auto* var = frame.column(out.param_vars[k]);
+    const auto* var = frame.vars.column(out.param_vars[k]);
     const auto& as = out.bound.params.at(k).type;
     if (!assignable(var->sql, as)) {
       not_yet("variable " + var->name + " (" + sql_type_name(var->sql) + ") used as " + sql_type_name(as), -1);
@@ -10933,6 +11012,7 @@ auto bind_statement(const ast::Statement& stmt, const Catalog& cat, std::span<co
         }
       },
       target);
+  b.type_arbiter_params();
   auto types = b.param_types(bound_stmt.second);
   types.insert(types.end(), b.fixed_types().begin(), b.fixed_types().end());
   Bound out{std::move(bound_stmt.first), std::move(types), b.param_sql(), b.param_table(), b.param_info(),

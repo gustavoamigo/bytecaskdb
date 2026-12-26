@@ -2811,8 +2811,47 @@ TEST_CASE("embedded API: a $n only ORDER BY names is one of the statement's para
   CHECK(run("SELECT k, s FROM p ORDER BY k") == Grid{{i(1), text("new")}, {i(2), text("b")}});
   CHECK(db->execute("INSERT INTO t VALUES (1, 'a') ON CONFLICT (k) WHERE s <> $1 DO NOTHING", {text("q")}).affected == 0);
   CHECK(state("INSERT INTO t VALUES (1, 'a') ON CONFLICT (k) WHERE nosuch = 1 DO NOTHING") == "42703");
+  // It is never evaluated: a $n with its type from a value may meet a column
+  // of another here, and one the WHERE leaves untyped has its type from it.
+  (void)run("CREATE TABLE w (id INTEGER PRIMARY KEY, k INTEGER UNIQUE, n NUMERIC(10,2), b BIGINT, c CHAR(5), ts TIMESTAMP, "
+            "tz TIMESTAMPTZ, a TEXT[], o BOOLEAN)");
+  (void)run("CREATE UNIQUE INDEX wb ON w (b) WHERE o");
+  auto takes = [&](const std::string& sql, const std::vector<Value>& params) {
+    INFO(sql);
+    CHECK(state(sql, params) == "ran");
+    (void)run("DELETE FROM w");
+  };
+  for (const std::string on : {"(id)", "(k)"}) {
+    takes("INSERT INTO w (id, b) VALUES ($1, 5) ON CONFLICT " + on + " WHERE b <> $1 DO NOTHING", {i(1)});
+    takes("INSERT INTO w (id, c) VALUES (1, $1) ON CONFLICT " + on + " WHERE c <> $1 DO NOTHING", {text("ab")});
+    takes("INSERT INTO w (id, k) VALUES (1, $1) ON CONFLICT " + on + " WHERE $1 IS NOT NULL DO NOTHING", {i(5)});
+    takes("INSERT INTO w (id, ts) VALUES (1, $1) ON CONFLICT " + on + " WHERE tz < $1 DO NOTHING", {i(1'600'000'000'000'000)});
+    takes("INSERT INTO w (id) VALUES (1) ON CONFLICT " + on + " WHERE id = $1 DO UPDATE SET b = $1", {i(1)});
+  }
+  takes("INSERT INTO w (id, b, o, k) VALUES (1, 5, true, $1) ON CONFLICT (b) WHERE o AND b <> $1 AND $1 IS NOT NULL DO NOTHING", {i(1)});
+  // Rounded to the column's scale as any assigned value is, not range-checked as a compared one.
+  const auto* rounded = "INSERT INTO w (id, n) VALUES ($1, $2) ON CONFLICT (id) WHERE n <> $2 DO UPDATE SET n = $2";
+  CHECK(db->prepare(rounded).params().at(1).assigned_only);
+  CHECK(state("INSERT INTO w (id) VALUES (1) ON CONFLICT (id) WHERE $1 IS NOT NULL DO NOTHING", {i(1)}) == "42P18");
+  CHECK(state("INSERT INTO w (id) VALUES (1) ON CONFLICT (id) WHERE c = $1 DO NOTHING", {text("a")}) == "42601");
+  // A conjunct the layer does not bind proves nothing: an error only where
+  // no constraint is found without it.
+  for (const std::string where : {"c LIKE 'ab%'", "k", "w IS NOT NULL", "ctid = '(0,1)'", "n::numeric > 1", "id = 1.5"}) {
+    takes("INSERT INTO w (id) VALUES (1) ON CONFLICT (id) WHERE " + where + " DO NOTHING", {});
+    takes("INSERT INTO w (id, b) VALUES (1, 1) ON CONFLICT (b) WHERE o AND " + where + " DO NOTHING", {});
+    CHECK(state("INSERT INTO w (id, b) VALUES (1, 1) ON CONFLICT (b) WHERE " + where + " DO NOTHING") != "ran");
+  }
+  // What PostgreSQL refuses in a predicate is found wherever it is in it.
+  for (const std::string where : {"nosuch = 1", "n::numeric > 1 AND nosuch = 1", "id = 1 OR (n::numeric > 1 AND NOT nosuch = 1)",
+                                  "n::numeric > 1 AND nosuch IS NULL", "abs(nosuch) > 1.5", "nosuch LIKE 'a'", "w.nosuch > 1"}) {
+    CHECK(state("INSERT INTO w (id) VALUES (1) ON CONFLICT (id) WHERE " + where + " DO NOTHING") == "42703");
+  }
+  CHECK(state("INSERT INTO w (id) VALUES (1) ON CONFLICT (id) WHERE excluded.id = 1 DO NOTHING") == "42P01");
+  CHECK(state("INSERT INTO w (id) VALUES (1) ON CONFLICT (id) WHERE z.ctid = '(0,1)' DO NOTHING") == "42P01");
+  CHECK(state("INSERT INTO w (id) VALUES (1) ON CONFLICT (id) WHERE n::numeric > 1 AND unnest(a) = 'x' DO NOTHING") == "0A000");
+  CHECK(state("INSERT INTO w (id) VALUES (1) ON CONFLICT (id) WHERE n::numeric > 1 AND max(id) = 1 DO NOTHING") == "42803");
   // One the layer cannot bind yet does not stand beside a constraint of
-  // every row, unless a $n of it is then left without a type.
+  // every row.
   CHECK(state("INSERT INTO t VALUES (1, 'a') ON CONFLICT (k) WHERE k > 1.5 DO NOTHING") == "ran");
   CHECK(state("INSERT INTO t VALUES (1, 'a') ON CONFLICT (k) WHERE random() > 0.5 DO NOTHING") == "ran");
   CHECK(state("INSERT INTO p VALUES (1, 'a') ON CONFLICT (k) WHERE k = 'x' DO NOTHING") == "22P02");
@@ -5375,6 +5414,33 @@ TEST_CASE("embedded API: a name in a procedure's statement is a column's where a
   CHECK(answer("SELECT id INTO p.r FROM t WHERE v = p.n;") == i(2));
   CHECK(answer("SELECT id INTO r FROM t WHERE p.str = s;") == i(2));
   CHECK(answer("SELECT id INTO r FROM t ORDER BY p.n, id DESC LIMIT 1;") == i(3));
+  CHECK(answer("PERFORM 1; IF p.found THEN SELECT CASE WHEN p.found THEN 4 END INTO r; END IF;") == i(4));
+  // That qualifies its arguments and FOUND, not what the body declares.
+  const auto missing = text("42P01");
+  CHECK(answer("r := p.x;", "DECLARE x INTEGER := 5;") == missing);
+  CHECK(answer("r := p.nosuch;") == missing);
+  CHECK(answer("FOR x IN 1..3 LOOP r := p.x; END LOOP;") == missing);
+  CHECK(answer("SELECT id INTO r FROM t WHERE v = p.x;", "DECLARE x INTEGER := 20;") == missing);
+  CHECK(answer("SELECT p.id INTO r FROM t AS p WHERE p.v = n;", "DECLARE v INTEGER := 5;") == i(2));
+  CHECK(answer("FOR id IN 1..1 LOOP SELECT p.id INTO r FROM t AS p WHERE p.v = n; END LOOP;") == i(2));
+  (void)db->execute("CREATE TABLE p (id INTEGER PRIMARY KEY, qty INTEGER)");
+  (void)db->execute("INSERT INTO p VALUES (1, 10), (2, 30)");
+  CHECK(answer("SELECT p.qty INTO qty FROM p WHERE p.id = 2; r := qty;", "DECLARE qty INTEGER;") == i(30));
+  // A name written with its schema is the table's column, never a variable:
+  // one the table lacks is no column.
+  (void)db->execute("CREATE SCHEMA o");
+  (void)db->execute("CREATE TABLE o.p (id INTEGER PRIMARY KEY, n INTEGER, qty INTEGER)");
+  (void)db->execute("INSERT INTO o.p VALUES (1, 100, 10), (2, 200, 30)");
+  for (const std::string schema : {"public", "o"}) {
+    CHECK(answer("DELETE FROM " + schema + ".p WHERE qty > " + schema + ".p.str; r := 1;") == text("42703"));
+    CHECK(answer("UPDATE " + schema + ".p SET qty = " + schema + ".p.r; r := 1;") == text("42703"));
+    CHECK(answer("SELECT id INTO r FROM " + schema + ".p WHERE qty > " + schema + ".p.r;") == text("42703"));
+    CHECK(answer("SELECT " + schema + ".p.str INTO r FROM " + schema + ".p;") == text("42703"));
+  }
+  CHECK(answer("SELECT o.p.n INTO r FROM o.p WHERE o.p.n = 100;") == i(100));
+  CHECK(answer("UPDATE o.p SET qty = o.p.n WHERE o.p.n = 200; SELECT o.p.qty INTO r FROM o.p WHERE o.p.id = 2;") == i(200));
+  CHECK(answer("DELETE FROM o.p WHERE o.p.n = 200; SELECT max(id) INTO r FROM o.p;", "DECLARE qty INTEGER;") == i(1));
+  CHECK(answer("SELECT o.p.qty INTO qty FROM o.p WHERE o.p.id = 2; r := qty;", "DECLARE qty INTEGER;") == i(30));
   // An ESCAPE takes no $n of the body's.
   CHECK(answer("SELECT count(*) INTO r FROM t WHERE s <> str AND s LIKE 'x!2y' ESCAPE $1;") == text("42P02"));
 }

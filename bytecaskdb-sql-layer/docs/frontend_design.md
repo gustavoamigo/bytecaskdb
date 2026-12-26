@@ -133,15 +133,22 @@ kind the transformer doesn't take is refused with its position.
   commit a conflict, retried in autocommit, where the retry reads the row
   and skips it, and 40001 in a transaction. A row skipped because the
   snapshot holds it stays skipped when a concurrent commit deletes it
-  (*Known differences*). A `WHERE` on the target, `ON CONFLICT (cols)
-  WHERE pred`, infers a partial unique index over the columns whose
-  predicate's every conjunct is one of `pred`'s, bound as a `WHERE` of the
-  table, or a unique constraint of every row; without one, a partial index
-  is no arbiter, and a target only a partial index matches is 42P10, as in
-  PostgreSQL. With no target, a partial unique index is an arbiter for a
-  row it holds. Refused (0A000): `ON CONSTRAINT`, an expression, collation
-  or operator class in the target, `ON CONFLICT` into a view, and in a
-  procedure.
+  (*Known differences*). A `WHERE` on the target, `ON CONFLICT (cols) WHERE
+  pred`, infers a partial unique index over the columns whose predicate's
+  every conjunct is one of `pred`'s, or a unique constraint of every row;
+  without one, a partial index is no arbiter, and a target only a partial
+  index matches is 42P10, as in PostgreSQL. `pred` is compared with the
+  predicates and never evaluated, so each of its conjuncts is bound on its
+  own, in a scratch binder (`arbiter_partial`): what it reads of a `$n` is
+  not held against the statement's other uses, and gives the `$n` a type only
+  where nothing else in the statement does (`type_arbiter_params`). A
+  conjunct that does not bind as a `WHERE` of the table proves nothing. Its
+  error is the statement's where no constraint is found without it. A column
+  the table lacks (42703), an aggregate (42803), `unnest` and a subquery
+  (0A000) are errors anywhere in it, as in PostgreSQL (`names_in_predicate`).
+  With no target, a partial unique index is an arbiter for a row it holds.
+  Refused (0A000): `ON CONSTRAINT`, an expression, collation or operator
+  class in the target, `ON CONFLICT` into a view, and in a procedure.
 - `INSERT … VALUES … ON CONFLICT (columns) DO UPDATE SET …`: a row whose
   key under the arbiter (inferred as for `DO NOTHING`) is taken updates the
   row that holds it instead, and the rest are inserted. `DO UPDATE` with no
