@@ -265,8 +265,9 @@ struct OrderItem {
   // NULLS FIRST (true) or NULLS LAST (false); nullopt for PostgreSQL's
   // default, last under ASC and first under DESC.
   std::optional<bool> nulls_first;
-  // `expr` is an unqualified name the parser could not place: only the
-  // catalog tells which select item's output name it is, if any's.
+  // `expr` is an unqualified name a plain SELECT's ORDER BY reads: a select
+  // item's output name, else an input column's, as the catalog tells (the
+  // binder's place_order_names).
   bool unplaced{false};
 };
 
@@ -567,6 +568,10 @@ struct Select {
   // appends the table's primary key to the result as hidden trailing columns
   // when the query is a simple scan of one table, and adds nothing otherwise.
   bool row_key{false};
+  // The binder has given each output name its ORDER BY and GROUP BY read its
+  // item (names_resolved): a name still there is a column's, and is not
+  // looked up again.
+  bool names_placed{false};
   // A set operation: this query is `set->left` combined with `set->right`,
   // and has no select list or FROM of its own; its order_by and limit apply
   // to the combined rows. A parenthesised arm keeps its own.
@@ -621,6 +626,7 @@ struct SetOperation {
   for (const auto& c : s.having) out.having.push_back(clone(c));
   out.distinct = s.distinct;
   out.row_key = s.row_key;
+  out.names_placed = s.names_placed;
   out.set = s.set;  // never changed once parsed: shared
   return out;
 }
@@ -677,21 +683,22 @@ auto same_select(const Select& a, const Select& b) -> bool {
 // scalar subquery, named by its own column; 1 for the type of a cast and
 // "case"; 0 for ?column?, an operator's, a constant's or a parameter's. A
 // cast takes its operand's name, and a CASE its ELSE's, when that is a 2.
-// The name is "" where only the catalog has it: (SELECT * …)'s.
-[[nodiscard]] auto figure_colname(const Expr& e) -> std::pair<std::string, int>;
+// The name is "" where only the catalog has it: (SELECT * …)'s. Without
+// `subqueries` a scalar subquery gives none (View::earlier_items).
+[[nodiscard]] auto figure_colname(const Expr& e, bool subqueries = true) -> std::pair<std::string, int>;
 
 // A select item's output name: its AS name, else figure_colname's.
 [[nodiscard]] auto output_name(const Expr& e) -> std::string {
   return e.alias.empty() ? figure_colname(e).first : e.alias;
 }
 
-auto figure_colname(const Expr& e) -> std::pair<std::string, int> {
+auto figure_colname(const Expr& e, bool subqueries) -> std::pair<std::string, int> {
   check_stack();
   using K = Expr::Kind;
   switch (e.kind) {
     case K::Column: return {e.column, 2};
     case K::Func:
-      if (e.func == "subscript") return figure_colname(e.args[0]);
+      if (e.func == "subscript") return figure_colname(e.args[0], subqueries);
       // An operator's name is of symbols; x op ANY (array) is one too.
       if (e.func == "any" || e.func == "all" || e.func.find_first_of("abcdefghijklmnopqrstuvwxyz") != 0) break;
       return {e.func, 2};
@@ -701,16 +708,17 @@ auto figure_colname(const Expr& e) -> std::pair<std::string, int> {
     case K::Aggregate: return {std::string{function_name(e.fn)}, 2};
     case K::Case:
       if (e.rhs) {
-        if (auto r = figure_colname(*e.rhs); r.second > 1) return r;
+        if (auto r = figure_colname(*e.rhs, subqueries); r.second > 1) return r;
       }
       return {"case", 1};
     case K::Cast: {
-      if (auto r = figure_colname(*e.rhs); r.second > 1) return r;
+      if (auto r = figure_colname(*e.rhs, subqueries); r.second > 1) return r;
       auto type = std::string_view{e.cast_type};
       if (type.ends_with("[]")) type.remove_suffix(2);  // an array's is its element's
       return {std::string{type}, 1};
     }
     case K::Subquery: {
+      if (!subqueries) break;
       if (e.exists) return {"exists", 2};
       const auto* q = e.subquery.get();
       while (q->set) q = &q->set->left;

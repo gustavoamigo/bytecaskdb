@@ -307,23 +307,24 @@ kind the transformer doesn't take is refused with its position.
   column's, a `CASE`'s from its `ELSE` where that has one of these. An
   unqualified `ORDER BY name` that is an item's name orders by that item
   (PostgreSQL looks at output names first there, at input columns first
-  in `GROUP BY`: *GROUP BY and HAVING*, below). The parser resolves a
-  name that one item has to a copy of the item's expression, a column or any
-  other (`resolve_output_names`, before positions are resolved, so `ORDER BY
-  1` names item 1 whatever another item is called): the output name hides any
+  in `GROUP BY`: *GROUP BY and HAVING*, below): the output name hides any
   input column of that name, so `SELECT -a AS a ... ORDER BY a` orders by
   `-a`, and `SELECT CASE WHEN k = 1 THEN 9 ELSE k END ... ORDER BY k` by the
-  `CASE`. Where only the catalog can tell whose a name is, the parser leaves
-  it (`OrderItem::unplaced`): two items have it, or a `*` or a `(SELECT * …)`
-  stands beside it, whose column may. The binder then places it
-  (`place_order_names`, `sql/binder.cppm`), before a view is merged into the
-  query and before a procedure's variables are replaced, so among the items
-  as they are written: each item, `(SELECT * …)` named by its column, and
-  each column of a `*` (`OutputNames`). Two of the name are 42702 unless they
-  are one, as in PostgreSQL: one column named twice, qualified or not, or one
-  expression written twice alike (`ast::same_expr`, PostgreSQL's `equal()`),
-  a subquery's too. A
-  subquery resolves its own aliases; a qualifier in it that names the
+  `CASE`. Only the catalog can tell whose a name is where a `*` or a
+  `(SELECT * …)` stands beside it, whose column may have it too, so the
+  parser leaves every such name to the binder (`OrderItem::unplaced`), which
+  gives it a copy of its item's expression (`place_order_names`,
+  `sql/binder.cppm`). It does so before a view is merged into the query,
+  before a procedure's variables are replaced and before a subquery is
+  looked through for columns of the query around it, so among the items as
+  they are written: each item, `(SELECT * …)` named by its column, and each
+  column of a `*` (`OutputNames`). Two of the name are 42702 unless they are
+  one, as in PostgreSQL: one column named twice, qualified or not, or one
+  expression written twice alike (`ast::same_expr`), a subquery's too.
+  PostgreSQL compares them as analysed (its `equal()`), which has dropped a
+  cast to the type its operand has: so does `OutputNames`, of a column or
+  another cast, so `SELECT *, s::text ... ORDER BY s` of a text column runs.
+  A subquery resolves its own aliases; a qualifier in it that names the
   outer query's alias is the outer table's, as in the outer query (a
   correlated subquery, *Subqueries* below). One that names a table the
   subquery itself aliases, the outer query's table read again under an
@@ -881,16 +882,17 @@ EXISTS] name`:
   replace the name, and each reference to one of its columns becomes the
   select-list item it is. Planner, plans and runtime see base tables
   only. A view of views is expanded through, to a depth of 16.
-- **Its columns keep their names.** The catalog holds the names a view was
-  created with. The name of an item without `AS` is figured from the item,
-  by rules a later version may change, so parsing the stored text gives
-  such an item its stored name (`name_items`, `sql/parser.cppm`); PostgreSQL
-  stores the names with the query. An item between two `*` is the
-  exception: which columns are the stars' is not known there. Its `ORDER
-  BY` keeps its meaning too. An earlier version named fewer items, so it took
-  a name that is ambiguous now, beside a column list that hides the clash of
-  names, for the one item it did name, or for an input column; read from a
-  stored view, the name still is that (`OutputNames::find_stored`).
+- **It keeps the names it was created with.** What an item without `AS` is
+  named, and so what an `ORDER BY` or `GROUP BY` name means, is a rule of
+  the layer's, not of the text, and changed with view record format 3:
+  before it, every `CASE` was a column `case`, and an `ORDER BY` name was
+  only ever an item's `AS` name or column. PostgreSQL stores the query
+  analysed. The layer stores its text, so the record's format says which
+  rules it was written under, and a view of an earlier one is read by those
+  (`View::earlier_items`; `earlier_items`, `sql/binder.cppm`, which writes
+  what they gave into the parsed query: each such name's item, and `AS` for
+  each item named otherwise now). A change to these rules takes a new
+  format.
 - **Where it is read:** alone, as the table of a `FROM`; inner, `LEFT` and
   `RIGHT` joined with a table or another view; in a subquery (in the
   select list, `WHERE` or `ORDER BY`), and in the subquery of an
@@ -2761,12 +2763,13 @@ keys stay columns, so nothing below the binder changed.
   32 bits are 42601 `non-integer constant in GROUP BY`. It copies the item
   before `resolve_aliases`, so the copy is requalified as the item is.
 - The binder resolves a bare name that names no input column
-  (`group_names_resolved`, the input columns from the catalog by
+  (`names_resolved`, the input columns from the catalog by
   `input_column`, `sql/binder.cppm`): in `ViewExpander::expand`, against a
   view's columns before the view is merged away, and at the start of
   `Binder::select` for a query that reads no view. A view's own `GROUP BY`
   is resolved when its body is expanded, before a query merges it.
-  `ORDER BY`'s `place_order_names` and this share `OutputNames` (its 42702).
+  `ORDER BY`'s names are resolved with it, by the same `OutputNames` (its
+  42702).
 - A table's input columns include PG's system columns (`ctid`, `xmin`,
   `xmax`, `cmin`, `cmax`, `tableoid`), as PG's `colNameToVar` finds them:
   `SELECT a AS ctid … GROUP BY ctid` names the system column, which the

@@ -3137,8 +3137,7 @@ void params_used(const ast::Compare& c, std::set<std::uint32_t>& out) {
 // The output names of select items, and the clauses that may name one
 // (OutputNames).
 auto output_name(const ast::Expr& e, const Catalog& cat) -> std::string;
-void place_order_names(ast::Select& s, const Catalog& cat, bool stored = false);
-auto group_names_resolved(const ast::Select& s, const Catalog& cat) -> std::optional<ast::Select>;
+auto names_resolved(const ast::Select& s, const Catalog& cat) -> std::optional<ast::Select>;
 
 auto select_param_count(const ast::Select& s) -> std::uint32_t {
   ast::check_stack();
@@ -3611,10 +3610,11 @@ public:
   auto subquery(const ast::Select& written, logical::Subquery::Kind kind, std::int32_t pos, bool elements = false) -> BoundSubquery {
     if (depth_ > 0) not_yet("a subquery inside a subquery", pos);
     if (written.for_update) not_yet("FOR UPDATE in a subquery", pos);
-    // A GROUP BY output name is the subquery's item, never a column of the
-    // query around it (PostgreSQL reads only the subquery's own FROM for
-    // its input columns): resolved before correlation is looked for.
-    auto resolved = group_names_resolved(written, cat_);
+    // An output name in its ORDER BY or GROUP BY is the subquery's item,
+    // never a column of the query around it (PostgreSQL reads only the
+    // subquery's own FROM for its input columns): resolved before
+    // correlation is looked for.
+    auto resolved = names_resolved(written, cat_);
     const auto& q = resolved ? *resolved : written;
     if (correlated(q)) correlation(q, kind, pos);
     auto joins = std::move(joins_);
@@ -7342,14 +7342,8 @@ public:
       if (assign) not_supported("INSERT … SELECT of a set operation (UNION, INTERSECT, EXCEPT)", s.pos);
       return set_operation(s);
     }
-    if (std::ranges::any_of(s.order_by, &ast::OrderItem::unplaced)) {
-      auto placed = ast::clone(s);
-      place_order_names(placed, cat_);
-      assign_ = std::move(assign);
-      return select(placed);
-    }
-    // GROUP BY k naming no input column: the item named k (PostgreSQL's rule).
-    if (auto resolved = group_names_resolved(s, cat_)) {
+    // ORDER BY k and GROUP BY k that name an item of the select list.
+    if (auto resolved = names_resolved(s, cat_)) {
       assign_ = std::move(assign);
       return select(*resolved);
     }
@@ -8751,12 +8745,16 @@ void path_names(ast::Select& s, const std::function<void(ast::ObjectName&)>& on_
   });
 }
 
+void earlier_items(ast::Select& s, const Catalog& cat);
+void place_order_names(ast::Select& s, const Catalog& cat);
+
 auto view_definition(const View& v, const Catalog& cat) -> ast::CreateView {
-  auto parsed = ast::parse(v.definition, v.columns);
+  auto parsed = ast::parse(v.definition);
   auto* def = std::get_if<ast::CreateView>(&parsed);
   if (def == nullptr) throw SqlError{"the definition of view \"" + v.name + "\" is not a CREATE VIEW", -1};
   if (!v.public_names) stored_names(def->query, v, cat);
-  place_order_names(def->query, cat, true);
+  if (v.earlier_items) earlier_items(def->query, cat);
+  place_order_names(def->query, cat);
   return std::move(*def);
 }
 
@@ -8828,6 +8826,8 @@ auto output_name(const ast::Expr& e, const Catalog& cat) -> std::string {
   return "?column?";
 }
 
+auto view_column_type(const View& v, std::size_t column, const Catalog& cat) -> SqlType;
+
 // The output names of a plain SELECT whose views are not yet merged, one of
 // which an ORDER BY or a GROUP BY name may be: its items', and the columns
 // each * stands for.
@@ -8841,67 +8841,67 @@ public:
   // equal() finds them: one column, or expressions written alike.
   [[nodiscard]] auto find(const std::string& name, const std::string& clause, std::int32_t pos) const -> std::optional<ast::Expr> {
     auto hits = named(name);
+    if (hits.empty()) return std::nullopt;
     if (!alike(hits)) throw SqlError{clause + " \"" + name + "\" is ambiguous", pos, kAmbiguousColumn};
-    return first(std::move(hits));
-  }
-
-  // The same in the query of a stored view. A version that named fewer items
-  // took a name that is ambiguous now for the one item it named so, an item
-  // with AS or a column, cast or subscripted too; else for an input column.
-  // The view keeps that meaning.
-  [[nodiscard]] auto find_stored(const std::string& name) const -> std::optional<ast::Expr> {
-    auto hits = named(name);
-    if (!alike(hits)) std::erase_if(hits, [](const Hit& h) { return h.star || !named_before(h.item); });
-    return first(std::move(hits));
+    return std::move(hits.front());
   }
 
 private:
-  struct Hit {
-    ast::Expr item;
-    bool star;
-  };
-
-  static auto first(std::vector<Hit> hits) -> std::optional<ast::Expr> {
-    return hits.empty() ? std::nullopt : std::optional{std::move(hits.front().item)};
-  }
-
-  static auto named_before(const ast::Expr& e) -> bool {
-    if (!e.alias.empty()) return true;
-    const auto* x = &e;
-    while (true) {
-      if (x->kind == ast::Expr::Kind::Cast) {
-        x = x->rhs.get();
-      } else if (x->kind == ast::Expr::Kind::Func && x->func == "subscript") {
-        x = &x->args[0];
-      } else {
-        return x->kind == ast::Expr::Kind::Column;
-      }
-    }
-  }
-
-  [[nodiscard]] auto named(const std::string& name) const -> std::vector<Hit> {
-    std::vector<Hit> hits;
+  [[nodiscard]] auto named(const std::string& name) const -> std::vector<ast::Expr> {
+    std::vector<ast::Expr> hits;
     for (const auto& e : s_.targets) {
       if (e.kind != ast::Expr::Kind::Star) {
         if (output_name(e, cat_) != name) continue;
-        hits.push_back({ast::clone(e), false});
-        hits.back().item.alias = e.alias;
+        hits.push_back(ast::clone(e));
+        hits.back().alias = e.alias;
         continue;
       }
       ast::Expr column{ast::Expr::Kind::Column, name, 0, nullptr, nullptr, e.pos};
       column.table = e.table;
       const auto of = origins(column);
       for (auto k : of) {
-        hits.push_back({ast::clone(column), true});
-        if (of.size() > 1) hits.back().item.table = s_.from[k % s_.from.size()].name();
+        hits.push_back(ast::clone(column));
+        if (of.size() > 1) hits.back().table = s_.from[k % s_.from.size()].name();
       }
     }
     return hits;
   }
 
-  [[nodiscard]] auto alike(const std::vector<Hit>& hits) const -> bool {
+  [[nodiscard]] auto alike(const std::vector<ast::Expr>& hits) const -> bool {
+    if (hits.size() == 1) return true;
     auto same = [&](const ast::Expr& x, const ast::Expr& y) { return same_column(x, y); };
-    return std::ranges::all_of(hits, [&](const Hit& h) { return ast::same_expr(h.item, hits.front().item, same); });
+    std::vector<ast::Expr> analysed;
+    for (const auto& e : hits) drop_casts(analysed.emplace_back(ast::clone(e)));
+    return std::ranges::all_of(analysed, [&](const ast::Expr& e) { return ast::same_expr(e, analysed.front(), same); });
+  }
+
+  // Drops from e each cast of a column, or of a cast, to the type it has, as
+  // PostgreSQL's analysis does before equal() compares what is left.
+  void drop_casts(ast::Expr& e) const {
+    ast::check_stack();
+    if (e.lhs) drop_casts(*e.lhs);
+    if (e.rhs) drop_casts(*e.rhs);
+    for (auto& a : e.args) drop_casts(a);
+    if (e.kind != ast::Expr::Kind::Cast) return;
+    if (type_of(*e.rhs) == type_of(e)) e = ast::Expr{std::move(*e.rhs)};
+  }
+
+  // The type of a column of one FROM item, or of a cast; else nullopt.
+  [[nodiscard]] auto type_of(const ast::Expr& e) const -> std::optional<SqlType> {
+    if (e.kind == ast::Expr::Kind::Cast) return cast_sql_type(e);
+    if (e.kind != ast::Expr::Kind::Column) return std::nullopt;
+    const auto of = origins(e);
+    if (of.size() != 1 || of[0] >= s_.from.size()) return std::nullopt;
+    const auto& item = s_.from[of[0]];
+    const auto columns = item_columns(item, cat_);
+    if (item.derived || item.unnest || !columns) return std::nullopt;
+    const auto at = std::ranges::find(*columns, e.column) - columns->begin();
+    const auto relation = lookup_name(item.table, cat_);
+    if (const auto* v = cat_.view(relation)) return view_column_type(*v, static_cast<std::size_t>(at), cat_);
+    for (auto k = at; const auto& c : cat_.table(relation)->columns) {
+      if (!c.hidden && k-- == 0) return c.sql;
+    }
+    return std::nullopt;
   }
 
   // Whether two column references are one column. One of no FROM item, or of
@@ -8940,41 +8940,110 @@ private:
   const Catalog& cat_;
 };
 
-// s's ORDER BY names that the parser left (ast::OrderItem::unplaced), each
-// given its item's expression, or left an input column. Before s's views are
-// merged and a procedure's variables replaced. `stored`: s is a stored
-// view's query.
-void place_order_names(ast::Select& s, const Catalog& cat, bool stored) {
+// s's ORDER BY names (ast::OrderItem::unplaced), each given its item's
+// expression, which hides any input column of the name, or left an input
+// column. Before s's views are merged and a procedure's variables replaced.
+void place_order_names(ast::Select& s, const Catalog& cat) {
   const OutputNames names{s, cat};
   // A relation that does not exist is 42P01 as the FROM is bound, before this.
   auto known = std::ranges::all_of(s.from, [&](const ast::FromItem& item) { return item_columns(item, cat).has_value(); });
   for (auto& o : s.order_by) {
     if (!std::exchange(o.unplaced, false) || !known) continue;
-    auto item = stored ? names.find_stored(o.expr.column) : names.find(o.expr.column, "ORDER BY", o.pos);
-    if (item) o.expr = std::move(*item);
+    if (auto item = names.find(o.expr.column, "ORDER BY", o.pos)) o.expr = std::move(*item);
   }
 }
 
-// s with each GROUP BY name that is no input column given the item whose
-// output name it is (PostgreSQL 17's findTargetlistEntrySQL92); nullopt
-// where there is none (docs/frontend_design.md, *GROUP BY of an expression*).
-auto group_names_resolved(const ast::Select& s, const Catalog& cat) -> std::optional<ast::Select> {
-  if (s.set) return std::nullopt;
+// s, and each arm of a set operation, with every output name its ORDER BY
+// and GROUP BY read given its item: place_order_names, and a GROUP BY name
+// that is no input column (PostgreSQL 17's findTargetlistEntrySQL92;
+// docs/frontend_design.md, *GROUP BY of an expression*). nullopt where
+// there is none.
+auto names_resolved(const ast::Select& s, const Catalog& cat) -> std::optional<ast::Select> {
+  ast::check_stack();
+  if (s.names_placed) return std::nullopt;
   std::optional<ast::Select> out;
+  if (s.set) {
+    auto left = names_resolved(s.set->left, cat);
+    auto right = names_resolved(s.set->right, cat);
+    if (!left && !right) return std::nullopt;
+    out = ast::clone(s);
+    out->set = std::make_shared<const ast::SetOperation>(ast::SetOperation{
+        s.set->kind, s.set->all, left ? std::move(*left) : ast::clone(s.set->left), right ? std::move(*right) : ast::clone(s.set->right)});
+    return out;
+  }
+  if (std::ranges::any_of(s.order_by, &ast::OrderItem::unplaced)) {
+    out = ast::clone(s);
+    place_order_names(*out, cat);
+  }
   for (std::size_t i = 0; i < s.group_by.size(); ++i) {
     const auto& g = s.group_by[i];
     if (g.kind != ast::Expr::Kind::Column || !g.table.empty() || input_column(s, g.column, cat)) continue;
     auto item = OutputNames{s, cat}.find(g.column, "GROUP BY", g.pos);
     if (!item) continue;  // no column of the name: 42703 as it is bound
-    // An item that is itself no input column: PostgreSQL reports it first,
-    // binding its select list before its GROUP BY.
-    if (item->kind == ast::Expr::Kind::Column && item->table.empty() && !input_column(s, item->column, cat)) {
-      throw SqlError{"column \"" + item->column + "\" does not exist", item->pos, kUndefinedColumn};
-    }
     if (!out) out = ast::clone(s);
     out->group_by[i] = ast::group_key(*item);
   }
+  if (out) out->names_placed = true;
   return out;
+}
+
+// The query of a view of an earlier record format (View::earlier_items),
+// each of its SELECTs with what that build's rules gave written into it, so
+// that the view keeps its columns and its order. An ORDER BY name was the
+// item it is the AS name or the column of, cast or subscripted too, and else
+// an input column; a scalar subquery's name counted in neither clause; and
+// an item was named "case" whatever its ELSE, and an EXISTS by the column of
+// its subquery.
+void earlier_items(ast::Select& s, const Catalog& cat) {
+  ast::check_stack();
+  using K = ast::Expr::Kind;
+  if (s.set) {
+    ast::SetOperation set{s.set->kind, s.set->all, ast::clone(s.set->left), ast::clone(s.set->right)};
+    earlier_items(set.left, cat);
+    earlier_items(set.right, cat);
+    s.set = std::make_shared<const ast::SetOperation>(std::move(set));
+    return;
+  }
+  auto ordered_as = [](const ast::Expr& e) -> std::string {
+    if (!e.alias.empty()) return e.alias;
+    const auto* x = &e;
+    while (x->kind == K::Cast || (x->kind == K::Func && x->func == "subscript")) x = x->kind == K::Cast ? x->rhs.get() : &x->args[0];
+    return x->kind == K::Column ? x->column : "";
+  };
+  for (auto& o : s.order_by) {
+    if (!std::exchange(o.unplaced, false)) continue;
+    const ast::Expr* item = nullptr;
+    for (const auto& e : s.targets) {
+      // Of two that are one column, the qualified one.
+      if (e.kind != K::Star && ordered_as(e) == o.expr.column && (item == nullptr || (item->table.empty() && !e.table.empty()))) item = &e;
+    }
+    if (item != nullptr) o.expr = ast::clone(*item);
+  }
+  for (auto& g : s.group_by) {
+    if (g.kind != K::Column || !g.table.empty() || input_column(s, g.column, cat)) continue;
+    auto item = std::ranges::find_if(s.targets, [&](const ast::Expr& e) {
+      return e.kind != K::Star && (e.alias.empty() ? ast::figure_colname(e, false).first : e.alias) == g.column;
+    });
+    if (item != s.targets.end()) g = ast::group_key(*item);
+  }
+  each_subquery(s, [&](std::shared_ptr<const ast::Select>& q) {
+    auto copy = ast::clone(*q);
+    earlier_items(copy, cat);
+    q = std::make_shared<const ast::Select>(std::move(copy));
+  });
+  auto named = [&](const ast::Expr& e) -> std::string {
+    if (e.kind == K::Case) return "case";
+    const auto* x = &e;
+    while (x->kind == K::Cast) x = x->rhs.get();
+    if (x->kind != K::Subquery) return ast::figure_colname(e, false).first;
+    auto value = ast::clone(*x);
+    value.exists = false;
+    return output_name(value, cat);
+  };
+  for (auto& e : s.targets) {
+    if (!e.alias.empty() || e.kind == K::Star) continue;
+    if (auto name = named(e); name != output_name(e, cat)) e.alias = std::move(name);
+  }
 }
 
 class ViewMarker {
@@ -9466,6 +9535,9 @@ private:
       refuse_correlated(outer, q.set->right);
       return;
     }
+    // An output name in its ORDER BY or GROUP BY is q's item, no outer column.
+    auto resolved = names_resolved(q, cat_);
+    if (resolved) return refuse_correlated(outer, *resolved);
     auto columns_of = [&](const ast::FromItem& item) -> std::vector<std::string> {
       if (item.derived) return item.column_aliases;
       if (item.unnest) return item.unnest_columns();
@@ -9496,9 +9568,7 @@ private:
       for (const auto& a : c.args) compare(a);
     };
     for (const auto& e : q.targets) expr(e);
-    // A GROUP BY output name is q's item, read above, not an outer column.
-    auto resolved = group_names_resolved(q, cat_);
-    for (const auto& e : resolved ? resolved->group_by : q.group_by) expr(e);
+    for (const auto& e : q.group_by) expr(e);
     for (const auto& o : q.order_by) expr(o.expr);
     for (const auto& c : q.where) compare(c);
     for (const auto& c : q.having) compare(c);
@@ -9590,8 +9660,8 @@ private:
     };
     each_subquery(s, expand_slot);
     // Resolved against the views' columns, before they are merged away.
-    place_order_names(s, cat_);
-    if (auto resolved = group_names_resolved(s, cat_)) s.group_by = std::move(resolved->group_by);
+    if (auto resolved = names_resolved(s, cat_)) s = std::move(*resolved);
+    s.names_placed = true;
     if (views == 0) return s;
     if (std::ranges::any_of(s.from, [](const ast::FromItem& item) { return item.unnest != nullptr; })) {
       not_supported("a view joined with unnest", s.from[0].pos);
@@ -9924,6 +9994,16 @@ private:
   std::vector<ViewName> view_names_read_;  // of views_read_, each read by an unqualified name
   int depth_{0};
 };
+
+// The type of v's column number `column`: a SELECT of it alone, bound.
+auto view_column_type(const View& v, std::size_t column, const Catalog& cat) -> SqlType {
+  ast::Select s;
+  s.from.emplace_back().table = {cat.schema_name(v.schema), v.name};
+  s.targets.push_back(ast::Expr{ast::Expr::Kind::Column, v.columns.at(column), 0, nullptr, nullptr, -1});
+  const auto body = ViewExpander{cat}.describe(s, {});
+  Binder scratch{cat, 0};
+  return Binder::outputs_of(*scratch.select(body.select)).at(0).expr.type;
+}
 
 // CREATE VIEW: the body is bound as a use would, so its errors are the
 // statement's; its definition is the statement's text.

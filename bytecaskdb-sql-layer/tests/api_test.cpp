@@ -4182,6 +4182,48 @@ TEST_CASE("embedded API: ORDER BY finds an item by the name PostgreSQL gives it"
   // The item, not the input column its name hides.
   CHECK(rows("SELECT CASE WHEN k = 1 THEN 9 ELSE k END FROM t ORDER BY k") == Grid{{i(2)}, {i(3)}, {i(9)}});
   CHECK(rows("SELECT CASE WHEN k = 1 THEN 9 ELSE k END FROM t ORDER BY k DESC LIMIT 1") == Grid{{i(9)}});
+  CHECK(rows("SELECT -k AS k FROM t ORDER BY k") == Grid{{i(-3)}, {i(-2)}, {i(-1)}});
+  CHECK(rows("SELECT -k AS id, id AS k FROM t ORDER BY k DESC") == Grid{{i(-3), i(3)}, {i(-2), i(2)}, {i(-1), i(1)}});
+  CHECK(rows("SELECT k % 2 AS m, count(*) AS k FROM t GROUP BY m ORDER BY k") == Grid{{i(0), i(1)}, {i(1), i(2)}});
+  // A qualified name is the input column.
+  CHECK(rows("SELECT -k AS k FROM t ORDER BY t.k") == Grid{{i(-1)}, {i(-2)}, {i(-3)}});
+  // In a subquery, its own item and no column of the query around it.
+  for (const auto* q : {"SELECT id FROM t WHERE EXISTS (SELECT *, k + 1 AS s FROM one ORDER BY s) ORDER BY id",
+                        "SELECT id FROM t WHERE EXISTS (SELECT *, k + 1 AS s FROM one WHERE one.k > t.id ORDER BY s) ORDER BY id",
+                        "SELECT id FROM t WHERE NOT EXISTS (SELECT k AS s, k AS s FROM one WHERE k = 1 ORDER BY s) ORDER BY id",
+                        "SELECT id FROM t WHERE EXISTS ((SELECT *, k + 1 AS s FROM one ORDER BY s) UNION SELECT 1, 2) ORDER BY id"}) {
+    CHECK(rows(q) == Grid{{i(1)}, {i(2)}, {i(3)}});
+  }
+  (void)db->execute("CREATE VIEW ones AS SELECT k FROM one");
+  CHECK(rows("SELECT id FROM t WHERE EXISTS (SELECT *, k + 1 AS s FROM ones ORDER BY s) ORDER BY id").size() == 3);
+  // A cast to the type its operand has leaves the column it is of.
+  CHECK(rows("SELECT *, s::text FROM t ORDER BY s").at(0).back() == Value{bytes("a")});
+  CHECK(rows("SELECT *, s::text::text AS s FROM t ORDER BY s").at(0).back() == Value{bytes("a")});
+  CHECK(rows("SELECT upper(s::text) AS s, upper(s) AS s FROM t ORDER BY s").at(0).back() == Value{bytes("A")});
+  (void)db->execute("CREATE TABLE ty (n NUMERIC(6, 2) PRIMARY KEY, u INTEGER, v VARCHAR(5), a TEXT[], d DATE, j JSONB)");
+  (void)db->execute("INSERT INTO ty VALUES (2, 1, 'b', '{b}', '2020-01-02', '2'), (1, 2, 'a', '{a}', '2020-01-01', '1')");
+  (void)db->execute("CREATE VIEW tv AS SELECT * FROM ty");
+  for (const auto* q : {"SELECT *, n::numeric(6, 2) FROM ty ORDER BY n", "SELECT *, a::text[] FROM ty ORDER BY a", "SELECT *, d::date FROM ty ORDER BY d",
+                        "SELECT *, j::jsonb FROM ty ORDER BY j", "SELECT *, n::numeric(6, 2) FROM tv ORDER BY n",
+                        "SELECT DISTINCT *, d::date FROM ty ORDER BY d"}) {
+    INFO(q);
+    CHECK(rows(q).at(0).at(2) == Value{bytes("a")});
+  }
+  auto state = [&](std::string_view sql) -> std::string {
+    try {
+      (void)db->execute(sql);
+    } catch (const ast::SqlError& e) {
+      return std::string{e.sqlstate()};
+    }
+    return "ran";
+  };
+  for (const auto* q : {"SELECT *, n::numeric(7, 2) FROM ty ORDER BY n", "SELECT *, v::text FROM ty ORDER BY v",
+                        "SELECT *, v::varchar FROM ty ORDER BY v", "SELECT *, d::timestamp FROM ty ORDER BY d",
+                        "SELECT *, v::text FROM tv ORDER BY v",
+                        "SELECT *, u::bigint FROM ty ORDER BY u"}) {
+    INFO(q);
+    CHECK(state(q) == "42702");
+  }
   // No item's name: the input column.
   CHECK(rows("SELECT CASE WHEN k = 1 THEN 9 ELSE k + 0 END FROM t ORDER BY k") == Grid{{i(9)}, {i(2)}, {i(3)}});
   CHECK(rows("SELECT id FROM t GROUP BY id, s ORDER BY s") == Grid{{i(3)}, {i(1)}, {i(2)}});

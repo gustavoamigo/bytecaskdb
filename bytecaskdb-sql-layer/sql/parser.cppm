@@ -43,9 +43,7 @@ export namespace bytecask::sql::ast {
 
 // Parses exactly one statement. Throws SqlError for a syntax error (with
 // PostgreSQL's message and position) or a form the prototype does not take.
-// `view_columns`, of a stored CREATE VIEW: its columns' names, which a select
-// item without AS keeps whatever name it would be given now.
-[[nodiscard]] auto parse(std::string_view sql, std::span<const std::string> view_columns = {}) -> Statement;
+[[nodiscard]] auto parse(std::string_view sql) -> Statement;
 
 // Parses a DECLARE, FETCH, MOVE or CLOSE; nullopt for any other statement,
 // which is parse()'s to take. Throws SqlError as parse() does. A DECLARE's
@@ -271,9 +269,7 @@ auto object_name(const PgQuery__Node* n, std::int32_t pos) -> ObjectName;
 // `into_taken`: the statement's INTO, which its caller reads (SELECT … INTO);
 // an INTO anywhere else is refused. `nested`: a subquery's, whose
 // qualifiers may name the query around it (resolve_aliases).
-// `names`, of a stored view's query: its columns' (name_items).
-auto select(const PgQuery__SelectStmt* s, std::int32_t pos, bool into_taken = false, bool nested = false,
-            std::span<const std::string> names = {}) -> Select;
+auto select(const PgQuery__SelectStmt* s, std::int32_t pos, bool into_taken = false, bool nested = false) -> Select;
 
 // A subquery's SELECT, parsed as any SELECT is.
 auto subquery(const PgQuery__SubLink* l) -> std::shared_ptr<const Select> {
@@ -1565,8 +1561,7 @@ auto insert(const PgQuery__InsertStmt* s, std::int32_t pos) -> Insert {
 // CREATE VIEW name [(columns)] AS SELECT … [WITH [LOCAL | CASCADED] CHECK
 // OPTION]: not OR REPLACE, TEMPORARY or view options (WITH (check_option=…)
 // among them).
-// `stored`: the view's columns, where s is a stored view's.
-auto create_view(const PgQuery__ViewStmt* s, std::int32_t pos, std::span<const std::string> stored = {}) -> CreateView {
+auto create_view(const PgQuery__ViewStmt* s, std::int32_t pos) -> CreateView {
   auto name = from_relation(s->view);
   if (s->replace || s->n_options != 0 || (!empty(s->view->relpersistence) && s->view->relpersistence[0] != 'p')) {
     reject("CREATE VIEW takes no OR REPLACE, TEMPORARY or options", s->view->location);
@@ -1576,11 +1571,7 @@ auto create_view(const PgQuery__ViewStmt* s, std::int32_t pos, std::span<const s
   }
   std::vector<std::string> columns;
   for (std::size_t i = 0; i < s->n_aliases; ++i) columns.push_back(str(s->aliases[i]));
-  // A column CREATE VIEW's own list names says nothing of its item's name.
-  std::vector<std::string> names{stored.begin(), stored.end()};
-  for (std::size_t i = 0; i < columns.size() && i < names.size(); ++i) names[i].clear();
-  auto query = select(s->query->select_stmt, pos, false, false, names);
-  CreateView out{std::move(name), std::move(columns), std::move(query), pos, {}, CheckOption::None};
+  CreateView out{std::move(name), std::move(columns), select(s->query->select_stmt, pos), pos, {}, CheckOption::None};
   switch (s->with_check_option) {
     case PG_QUERY__VIEW_CHECK_OPTION__LOCAL_CHECK_OPTION: out.check_option = CheckOption::Local; break;
     case PG_QUERY__VIEW_CHECK_OPTION__CASCADED_CHECK_OPTION: out.check_option = CheckOption::Cascaded; break;
@@ -1731,24 +1722,6 @@ void requalify(Compare& c, const Names& n) {
   requalify(c.lhs, n);
   requalify(c.rhs, n);
   for (auto& a : c.args) requalify(a, n);
-}
-
-// An unqualified ORDER BY name of a plain SELECT is an output name first, as
-// PostgreSQL reads it (output_name). It orders by that item's expression,
-// which hides any input column of the name; only a name no item has is an
-// input column. Left to the binder (OrderItem::unplaced), which knows the
-// columns: a name two items have, or one beside a * or a (SELECT * …), whose
-// column may have it too. Runs before resolve_positions, whose positions
-// already name their item.
-void resolve_output_names(Select& sel) {
-  auto unnamed = std::ranges::any_of(sel.targets, [](const Expr& t) { return t.kind == Expr::Kind::Star || output_name(t).empty(); });
-  for (auto& o : sel.order_by) {
-    if (o.position != 0 || o.expr.kind != Expr::Kind::Column || !o.expr.table.empty()) continue;
-    auto named = [&](const Expr& t) { return output_name(t) == o.expr.column; };
-    auto hit = std::ranges::find_if(sel.targets, named);
-    o.unplaced = unnamed || (hit != sel.targets.end() && std::find_if(hit + 1, sel.targets.end(), named) != sel.targets.end());
-    if (!o.unplaced && hit != sel.targets.end()) o.expr = clone(*hit);
-  }
 }
 
 // The aggregate call in e, or null: the first, outermost and leftmost.
@@ -2044,7 +2017,7 @@ void refuse_arm_into(const PgQuery__SelectStmt* s, bool leftmost, std::int32_t p
 // UNION, INTERSECT or EXCEPT of the statement's two queries, whose own
 // ORDER BY and LIMIT are the combined rows'. Each arm is parsed as any
 // SELECT is; a parenthesised one keeps its ORDER BY and LIMIT.
-auto set_operation(const PgQuery__SelectStmt* s, std::int32_t pos, bool nested, std::span<const std::string> names) -> Select {
+auto set_operation(const PgQuery__SelectStmt* s, std::int32_t pos, bool nested) -> Select {
   if (s->larg == nullptr || s->rarg == nullptr) reject("a set operation needs two queries", pos);
   refuse_arm_into(s->larg, true, pos);
   refuse_arm_into(s->rarg, false, pos);
@@ -2063,7 +2036,7 @@ auto set_operation(const PgQuery__SelectStmt* s, std::int32_t pos, bool nested, 
   sel.limit_written = s->limit_count != nullptr;
   sel.order_by = order_items(s, pos);
   sel.set = std::make_shared<const SetOperation>(
-      SetOperation{kind, s->all != 0, select(s->larg, pos, false, nested, names), select(s->rarg, pos, false, nested)});
+      SetOperation{kind, s->all != 0, select(s->larg, pos, false, nested), select(s->rarg, pos, false, nested)});
   return sel;
 }
 
@@ -2237,34 +2210,9 @@ void join_items(const PgQuery__Node* n, std::int32_t pos, std::vector<FromItem>&
   for (auto i = written; i < on.size(); ++i) scope_on(on[i], first);
 }
 
-// The items of a stored view's query named as they were when it was created,
-// `names` its columns: each that is written without AS and is no column, so a
-// view keeps its columns where output_name gives an item another name than
-// it did. A * stands for as many columns as its table has, so the items past
-// one are counted from the end; between two there is no telling.
-void name_items(std::vector<Expr>& items, std::span<const std::string> names) {
-  auto name = [](std::span<Expr> of, std::span<const std::string> as) {
-    for (std::size_t i = 0; i < of.size(); ++i) {
-      if (of[i].alias.empty() && of[i].kind != Expr::Kind::Column) of[i].alias = as[i];
-    }
-  };
-  const std::span all{items};
-  auto star = [](const Expr& e) { return e.kind == Expr::Kind::Star; };
-  if (std::ranges::none_of(items, star)) {
-    if (names.size() == all.size()) name(all, names);
-    return;
-  }
-  const auto before = static_cast<std::size_t>(std::ranges::find_if(items, star) - items.begin());
-  const auto after = static_cast<std::size_t>(std::ranges::find_if(items.rbegin(), items.rend(), star) - items.rbegin());
-  if (names.size() < before + after) return;
-  name(all.first(before), names.first(before));
-  name(all.last(after), names.last(after));
-}
-
-auto select(const PgQuery__SelectStmt* s, std::int32_t pos, bool into_taken, bool nested, std::span<const std::string> names)
-    -> Select {
+auto select(const PgQuery__SelectStmt* s, std::int32_t pos, bool into_taken, bool nested) -> Select {
   check_stack();
-  if (s->op != PG_QUERY__SET_OPERATION__SETOP_NONE) return set_operation(s, pos, nested, names);
+  if (s->op != PG_QUERY__SET_OPERATION__SETOP_NONE) return set_operation(s, pos, nested);
   // No table, or tables joined: FROM a, b, c, or a [INNER] JOIN b ON … JOIN
   // c …, or both, whose ON conjuncts join the WHERE's.
   if (s->n_values_lists != 0) reject("VALUES is supported only in INSERT", pos);
@@ -2326,13 +2274,13 @@ auto select(const PgQuery__SelectStmt* s, std::int32_t pos, bool into_taken, boo
     sel.targets.push_back(expr(rt->val));
     if (!empty(rt->name)) sel.targets.back().alias = rt->name;
   }
-  if (!names.empty()) name_items(sel.targets, names);
   sel.where = std::move(on);
   where(s->where_clause, sel.where);
   group_items(s, sel, pos);
   where(s->having_clause, sel.having, "HAVING", pos);
   if (sel.from.empty()) unnest_in_select_list(sel);
-  resolve_output_names(sel);
+  // Before resolve_positions, whose positions name their items already.
+  for (auto& o : sel.order_by) o.unplaced = o.position == 0 && o.expr.kind == Expr::Kind::Column && o.expr.table.empty();
   resolve_positions(sel);
   resolve_aliases(sel, nested);
   return sel;
@@ -3104,7 +3052,7 @@ auto group_key(const Expr& key) -> Expr {
   return clone(key);
 }
 
-auto parse(std::string_view sql, std::span<const std::string> view_columns) -> Statement {
+auto parse(std::string_view sql) -> Statement {
   std::string text{sql};  // libpg_query takes a NUL-terminated string
   ParseResources res{text};
   res.check();
@@ -3118,7 +3066,7 @@ auto parse(std::string_view sql, std::span<const std::string> view_columns) -> S
   if (n->node_case == PG_QUERY__NODE__NODE_DROP_STMT) return drop(n->drop_stmt, pos);
   if (n->node_case == PG_QUERY__NODE__NODE_ALTER_TABLE_STMT) return alter_table(n->alter_table_stmt, pos, sql);
   if (n->node_case == PG_QUERY__NODE__NODE_VIEW_STMT) {
-    auto view = create_view(n->view_stmt, pos, view_columns);
+    auto view = create_view(n->view_stmt, pos);
     view.definition = std::string{sql};
     return view;
   }

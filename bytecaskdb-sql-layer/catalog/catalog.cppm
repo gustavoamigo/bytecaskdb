@@ -537,6 +537,10 @@ struct View {
   // Written before schemas (record format 1): it stores no names, and each
   // name its query reads is public's, the only schema there was.
   bool public_names{false};
+  // Written before record format 3: an item of its query without AS, and
+  // what an ORDER BY or GROUP BY name means, are by the rules of that time
+  // (docs/frontend_design.md, *Views*).
+  bool earlier_items{false};
 };
 
 // A stored procedure (docs/procedures_design.md): the text of the CREATE
@@ -1314,10 +1318,10 @@ constexpr std::byte kCounterLast = kCounterVersion;
 constexpr std::uint8_t kKindTable = 1;
 constexpr std::uint8_t kKindIndex = 2;
 constexpr std::uint8_t kKindView = 3;
-// Format 2 of a view, procedure, type, sequence and ACL record appends what
+// Format 2 of a view, procedure, type, sequence and ACL record appended what
 // schemas need (docs/catalog_design.md, *Schema catalog record and name
 // entry keys*); format 1 still reads, as an object of public.
-constexpr std::uint16_t kViewRecordFormat = 2;
+constexpr std::uint16_t kViewRecordFormat = 3;  // of the fields of 2 (View::earlier_items)
 constexpr std::uint8_t kKindProcedure = 4;
 constexpr std::uint16_t kProcedureRecordFormat = 2;
 constexpr std::uint8_t kKindRole = 5;
@@ -2308,11 +2312,11 @@ auto serialize_table(const Table& t) -> Bytes {
 
 namespace {
 
-// A record's format: `format` or, read as an object of public, 1. Any other
-// is a later build's.
+// A record's format: `format`, or an earlier one that still reads, the
+// first as an object of public. Any other is a later build's.
 auto record_format(RecordReader& r, std::uint16_t format, std::string_view what) -> std::uint32_t {
   auto f = r.u16();
-  if (f != format && f != 1) {
+  if (f < 1 || f > format) {
     throw std::runtime_error("catalog " + std::string{what} + " record format " + std::to_string(f) + " is not " +
                              std::to_string(format) + ": the database was written by a later SQL-layer build");
   }
@@ -2322,7 +2326,7 @@ auto record_format(RecordReader& r, std::uint16_t format, std::string_view what)
 }  // namespace
 
 // A view record: u16 format, u32 id, str name, blob definition,
-// u16 ndeps { u32 id }, u16 ncols { str name }; format 2 then u32 schema,
+// u16 ndeps { u32 id }, u16 ncols { str name }; from format 2 u32 schema,
 // u8 check_option, u16 nnames { u8 kind, str name, u32 schema }.
 // Append-only, as a table's.
 auto serialize_view(const View& v) -> Bytes {
@@ -2357,8 +2361,9 @@ auto parse_view(BytesView in) -> View {
   for (std::uint32_t i = 0; i < ndeps; ++i) v.depends_on.push_back(r.u32());
   auto ncols = r.u16();
   for (std::uint32_t i = 0; i < ncols; ++i) v.columns.push_back(r.str());
-  v.public_names = format != kViewRecordFormat;
-  if (format == kViewRecordFormat) {
+  v.public_names = format == 1;
+  v.earlier_items = format != kViewRecordFormat;
+  if (!v.public_names) {
     v.schema = r.u32();
     v.check_option = r.u8();
     auto nnames = r.u16();
@@ -4122,7 +4127,7 @@ auto Catalog::next_version(const Ddl& ddl, const RowSource& rows, std::vector<Dd
     name_free(cv->name);
     type_free(cv->name);
     if (cv->check_option > kCascadedCheckOption) throw std::logic_error("view " + cv->name.name + " of an unknown check option");
-    View v{0, cv->name.name, cv->definition, cv->depends_on, cv->columns, cv->name.schema, cv->check_option, cv->names, false};
+    View v{0, cv->name.name, cv->definition, cv->depends_on, cv->columns, cv->name.schema, cv->check_option, cv->names, false, false};
     std::ranges::sort(v.depends_on);
     v.depends_on.erase(std::unique(v.depends_on.begin(), v.depends_on.end()), v.depends_on.end());
     for (auto dep : v.depends_on) {
