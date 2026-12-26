@@ -907,15 +907,20 @@ EXISTS] name`:
   a grouped view joined with another view.
 - **On the side an outer join NULL-extends**, a merged view's column is NULL
   in a row the join has no row of the view for, whatever its item would give
-  over a row of NULLs. An item that is not NULL there for certain
-  (`null_with_its_row`: a column is, and a cast or arithmetic of one) becomes
-  `CASE WHEN key IS NOT NULL THEN item END` (`ViewExpander::null_extended`),
-  `key` the first column of the table's primary key, its hidden row id where
-  it declares none: a row the join gives has one. PostgreSQL's
-  `PlaceHolderVar` does the same. Every clause reads it so but the `ON`,
-  which reads the view's rows before any is NULL-extended. Like any `CASE`
-  without `ELSE`, the column's type has no modifier in the result's
-  description, where PostgreSQL keeps `NUMERIC(8, 3)`'s.
+  over a row of NULLs. An item that is a column, or casts and arithmetic of
+  columns and literals alone (`null_with_its_row`), is NULL there and raises
+  no error; any other becomes `CASE WHEN key IS NOT NULL THEN item END`
+  (`ViewExpander::null_extended`), `key` the first column of the table's
+  primary key, its hidden row id where it declares none: a row the join gives
+  has one. PostgreSQL's `PlaceHolderVar` does the same. Every clause reads it
+  so but the `ON`, which reads the view's rows before any is NULL-extended.
+- **That `CASE` is the item, not a `CASE`, where types are decided**
+  (`ast::Expr::null_extended`): it has the item's type, its modifier
+  included. Where the item is a constant, a strict operator, function or
+  `NULLIF` over it and operands that raise no error (columns, parameters,
+  other constants) moves inside the `CASE` (`over_constants`,
+  `over_constant`): `v.one = t.f` of a `DOUBLE PRECISION` `f` is bound as
+  `1 = t.f` is, where a value of `INTEGER` beside it is refused.
 - **Over a grouped view** (`GROUP BY`, `HAVING` or an aggregate) a query
   selects its columns, orders by its group columns, and its `WHERE` keeps
   groups: it becomes the view's `HAVING`. It may group again by exactly the

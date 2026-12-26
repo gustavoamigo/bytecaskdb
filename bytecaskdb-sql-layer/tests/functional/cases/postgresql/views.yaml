@@ -173,6 +173,175 @@
     - DROP TABLE vo_u
     - DROP TABLE vo_k
 
+- name: a view's constant or DECIMAL column under an outer join keeps its type and compares as written
+  features: [F031-02, F041-03]
+  ordered: true
+  setup:
+    - CREATE TABLE vc_t (id INTEGER PRIMARY KEY, disc DECIMAL(4,1))
+    - CREATE TABLE vc_o (id INTEGER PRIMARY KEY, item INTEGER, rate DECIMAL(6,2), at TIMESTAMP, f DOUBLE PRECISION, c CHAR(5))
+    - INSERT INTO vc_t VALUES (1, 1.5), (2, NULL)
+    - INSERT INTO vc_o VALUES (10, 1, 1.50, '2020-02-02 00:00:00', 1, 'abc'), (11, 2, 0, NULL, 1, 'b'), (12, 9, 2, '2020-02-02 00:00:00', 1, NULL)
+    - CREATE VIEW vc_i AS SELECT id, 1.5 AS std, COALESCE(disc, 0)::DECIMAL(4,1) AS disc, 1 AS one, DATE '2020-02-02' AS day, 'a' AS word FROM vc_t
+  steps:
+    - sql: SELECT vc_o.id FROM vc_o LEFT JOIN vc_i ON vc_i.id = vc_o.item WHERE vc_i.disc = vc_o.rate ORDER BY vc_o.id
+      expected: [[10], [11]]
+    - sql: SELECT vc_o.id FROM vc_o LEFT JOIN vc_i ON vc_i.id = vc_o.item WHERE vc_i.std = vc_o.rate ORDER BY vc_o.id
+      expected: [[10]]
+    - sql: SELECT vc_o.id FROM vc_o LEFT JOIN vc_i ON vc_i.id = vc_o.item WHERE vc_i.day = vc_o.at ORDER BY vc_o.id
+      expected: [[10]]
+    - sql: SELECT vc_o.id FROM vc_o LEFT JOIN vc_i ON vc_i.id = vc_o.item WHERE vc_i.one = vc_o.f ORDER BY vc_o.id
+      expected: [[10], [11]]
+    - sql: SELECT vc_o.id FROM vc_o LEFT JOIN vc_i ON vc_i.id = vc_o.item WHERE NOT (vc_o.f <> vc_i.one) ORDER BY vc_o.id
+      expected: [[10], [11]]
+    - sql: SELECT vc_o.id FROM vc_o LEFT JOIN vc_i ON vc_i.id = vc_o.item WHERE vc_i.std > 1.25 ORDER BY vc_o.id
+      expected: [[10], [11]]
+    - sql: SELECT vc_o.id FROM vc_o LEFT JOIN vc_i ON vc_i.id = vc_o.item WHERE vc_i.disc > 1.25 ORDER BY vc_o.id
+      expected: [[10]]
+    - sql: SELECT vc_o.id FROM vc_o LEFT JOIN vc_i ON vc_i.id = vc_o.item WHERE vc_i.day = '2020-02-02' ORDER BY vc_o.id
+      expected: [[10], [11]]
+    - sql: SELECT vc_o.id FROM vc_o LEFT JOIN vc_i ON vc_i.id = vc_o.item WHERE vc_i.one = 1.5 OR vc_o.id = 12 ORDER BY vc_o.id
+      expected: [[12]]
+    - sql: SELECT vc_o.id, vc_i.disc + vc_o.rate, vc_i.disc * vc_o.rate, vc_i.std - vc_o.rate FROM vc_o LEFT JOIN vc_i ON vc_i.id = vc_o.item ORDER BY vc_o.id
+      expected:
+        - [10, "3.00", "2.250", "0.00"]
+        - [11, "0.00", "0.000", "1.50"]
+        - [12, null, null, null]
+    - sql: SELECT vc_o.id, NULLIF(vc_i.disc, vc_o.rate), NULLIF(vc_i.std, 1.5), NULLIF(vc_i.one, 2) FROM vc_o LEFT JOIN vc_i ON vc_i.id = vc_o.item ORDER BY vc_o.id
+      expected: [[10, null, null, 1], [11, null, null, 1], [12, null, null, null]]
+    - sql: SELECT vc_o.id, COALESCE(vc_i.one, 7), COALESCE(vc_i.word, 'none'), COALESCE(vc_o.c, vc_i.word) FROM vc_o LEFT JOIN vc_i ON vc_i.id = vc_o.item ORDER BY vc_o.id
+      expected: [[10, 1, a, "abc  "], [11, 1, a, "b    "], [12, 7, none, null]]
+    - sql: SELECT vc_o.id, vc_i.word || '!', upper(vc_i.word), vc_i.one + 1, -vc_i.one, vc_i.day::TEXT, vc_i.word = 'a' FROM vc_o LEFT JOIN vc_i ON vc_i.id = vc_o.item ORDER BY vc_o.id
+      expected:
+        - [10, a!, A, 2, -1, "2020-02-02", t]
+        - [11, a!, A, 2, -1, "2020-02-02", t]
+        - [12, null, null, null, null, null, null]
+    - sql: SELECT count(vc_i.one), sum(vc_i.disc), max(vc_i.std) FROM vc_o LEFT JOIN vc_i ON vc_i.id = vc_o.item
+      expected: [[2, "1.5", "1.5"]]
+    # A table made of them has their types; a view of the join compares them.
+    - sql: CREATE TABLE vc_s AS SELECT vc_o.id, vc_i.disc, vc_i.one, vc_i.day FROM vc_o LEFT JOIN vc_i ON vc_i.id = vc_o.item
+      rowcount: 3
+    - sql: SELECT * FROM vc_s ORDER BY id
+      expected:
+        - [10, "1.5", 1, "2020-02-02"]
+        - [11, "0.0", 1, "2020-02-02"]
+        - [12, null, null, null]
+    - sql: CREATE VIEW vc_w AS SELECT vc_o.id, vc_i.disc FROM vc_o LEFT JOIN vc_i ON vc_i.id = vc_o.item WHERE vc_i.disc = vc_o.rate
+    - sql: SELECT * FROM vc_w ORDER BY id
+      expected: [[10, "1.5"], [11, "0.0"]]
+  teardown:
+    - DROP TABLE vc_s
+    - DROP VIEW vc_w
+    - DROP VIEW vc_i
+    - DROP TABLE vc_t
+    - DROP TABLE vc_o
+
+- name: a view's column that would raise an error over a row of NULLs is not computed where the join has no row of the view
+  features: [F031-02, F041-03, F041-04]
+  ordered: true
+  setup:
+    - CREATE TABLE ve_a (id INTEGER PRIMARY KEY, x INTEGER, y INTEGER, s TEXT)
+    - CREATE TABLE ve_b (id INTEGER PRIMARY KEY, x INTEGER)
+    - INSERT INTO ve_a VALUES (1, 1, 2, '5'), (2, 2, 5, '6')
+    - INSERT INTO ve_b VALUES (1, 1), (2, 2), (3, 9)
+    - CREATE VIEW ve_v AS SELECT id, x + 10 / COALESCE(y, 0) AS q, x * CAST(COALESCE(s, 'none') AS INTEGER) AS r, x - (CASE WHEN y IS NULL THEN 2147483647 ELSE 1 END + 1) AS o, -(10 / COALESCE(y, 0)) AS neg FROM ve_a
+  steps:
+    - sql: SELECT ve_b.id, ve_v.q, ve_v.r, ve_v.o, ve_v.neg FROM ve_b LEFT JOIN ve_v ON ve_v.id = ve_b.x ORDER BY ve_b.id
+      expected: [[1, 6, 5, -1, -5], [2, 4, 12, 0, -2], [3, null, null, null, null]]
+    - sql: SELECT count(ve_v.q), count(*) FROM ve_b LEFT JOIN ve_v ON ve_v.id = ve_b.x
+      expected: [[2, 3]]
+    - sql: SELECT ve_b.id FROM ve_b LEFT JOIN ve_v ON ve_v.id = ve_b.x WHERE ve_v.q IS NULL
+      expected: [[3]]
+    - sql: SELECT ve_b.id, ve_v.r FROM ve_v RIGHT JOIN ve_b ON ve_v.id = ve_b.x ORDER BY ve_b.id
+      expected: [[1, 5], [2, 12], [3, null]]
+    - sql: SELECT ve_b.id, ve_v.o FROM ve_b FULL JOIN ve_v ON ve_v.id = ve_b.x ORDER BY ve_b.id
+      expected: [[1, -1], [2, 0], [3, null]]
+  teardown:
+    - DROP VIEW ve_v
+    - DROP TABLE ve_a
+    - DROP TABLE ve_b
+
+- name: the operators of a jsonb column of a view under an outer join
+  features: [F031-02, F041-03]
+  ordered: true
+  setup:
+    - CREATE TABLE vj_a (id INTEGER PRIMARY KEY, x INTEGER, s TEXT, j JSONB)
+    - CREATE TABLE vj_b (id INTEGER PRIMARY KEY, x INTEGER)
+    - INSERT INTO vj_a VALUES (1, 1, 'p', '{"a":1,"b":2}'), (2, 2, 'q', '{"a":3}')
+    - INSERT INTO vj_b VALUES (1, 1), (2, 2), (3, 9)
+    - CREATE VIEW vj_v AS SELECT id, '{"a":1}'::JSONB AS j, jsonb_build_object('a', x) AS o, jsonb_build_array(x, s) AS arr, j || '{"b":5}' AS c, j AS plain, COALESCE(j, '{}'::JSONB) AS co FROM vj_a
+  steps:
+    - sql: SELECT vj_b.id, vj_v.j - 'a', vj_v.o - 'a', vj_v.c - 'a', vj_v.plain - 'a', vj_v.co - 'a' FROM vj_b LEFT JOIN vj_v ON vj_v.id = vj_b.x ORDER BY vj_b.id
+      expected:
+        - [1, "{}", "{}", "{\"b\": 5}", "{\"b\": 2}", "{\"b\": 2}"]
+        - [2, "{}", "{}", "{\"b\": 5}", "{}", "{}"]
+        - [3, null, null, null, null, null]
+    - sql: SELECT vj_b.id, vj_v.j - 'a'::TEXT, vj_v.o - 'a'::TEXT, vj_v.arr - 0, vj_v.j || '{"z":1}' FROM vj_b LEFT JOIN vj_v ON vj_v.id = vj_b.x ORDER BY vj_b.id
+      expected:
+        - [1, "{}", "{}", "[\"p\"]", "{\"a\": 1, \"z\": 1}"]
+        - [2, "{}", "{}", "[\"q\"]", "{\"a\": 1, \"z\": 1}"]
+        - [3, null, null, null, null]
+    - sql: SELECT vj_b.id, vj_v.j -> 'a', vj_v.o ->> 'a', vj_v.j ? 'a', vj_v.co @> '{"a":1}' FROM vj_b LEFT JOIN vj_v ON vj_v.id = vj_b.x ORDER BY vj_b.id
+      expected: [[1, 1, 1, t, t], [2, 1, 2, t, f], [3, null, null, null, null]]
+    - sql: SELECT id, COALESCE(j, '{}') - 'a', (CASE WHEN x = 1 THEN j END) - 'a' FROM vj_a ORDER BY id
+      expected: [[1, "{\"b\": 2}", "{\"b\": 2}"], [2, "{}", null]]
+  teardown:
+    - DROP VIEW vj_v
+    - DROP TABLE vj_a
+    - DROP TABLE vj_b
+
+- name: a join of a view gives no name of the view's table
+  features: [F031-02, F041-01]
+  ordered: true
+  setup:
+    - CREATE TABLE vn_a (id INTEGER PRIMARY KEY, secret TEXT, y INTEGER)
+    - CREATE TABLE vn_b (id INTEGER PRIMARY KEY, x INTEGER)
+    - INSERT INTO vn_a VALUES (1, 's1', 1), (2, 's2', 2)
+    - INSERT INTO vn_b VALUES (1, 1), (2, 9)
+    - CREATE VIEW vn_v AS SELECT id AS vid FROM vn_a
+  steps:
+    - sql: SELECT vn_b.id, vid FROM vn_b LEFT JOIN vn_v ON vn_v.vid = vn_b.x ORDER BY vn_b.id
+      expected: [[1, 1], [2, null]]
+    - sql: SELECT secret FROM vn_b LEFT JOIN vn_v ON vn_v.vid = vn_b.x
+      error: "42703"
+    - sql: SELECT vn_v.secret FROM vn_b LEFT JOIN vn_v ON vn_v.vid = vn_b.x
+      error: "42703"
+    - sql: SELECT vn_a.secret FROM vn_b JOIN vn_v ON vn_v.vid = vn_b.x
+      error: "42P01"
+    - sql: SELECT vn_b.id FROM vn_b JOIN vn_v ON vn_v.vid = vn_b.x WHERE vn_a.y = 1
+      error: "42P01"
+    - sql: SELECT vn_b.id FROM vn_b JOIN vn_v ON vn_v.vid = vn_b.x WHERE y = 1
+      error: "42703"
+    - sql: SELECT vn_b.id FROM vn_b JOIN vn_v ON vn_a.id = vn_b.x
+      error: "42P01"
+    - sql: SELECT vn_b.id FROM vn_b JOIN vn_v ON vn_v.vid = vn_b.x ORDER BY y
+      error: "42703"
+  teardown:
+    - DROP VIEW vn_v
+    - DROP TABLE vn_a
+    - DROP TABLE vn_b
+
+- name: an aggregate, a GROUP BY or a DISTINCT over a view with an ORDER BY
+  features: [F031-02, E091-02]
+  ordered: true
+  setup:
+    - CREATE TABLE va_t (id INTEGER PRIMARY KEY, w INTEGER)
+    - INSERT INTO va_t VALUES (1, 5), (2, 20), (3, NULL), (4, 5)
+    - CREATE VIEW va_v AS SELECT id, w FROM va_t ORDER BY w DESC, id
+  steps:
+    - sql: SELECT count(*), max(w), sum(w) FROM va_v
+      expected: [[4, 20, 30]]
+    - sql: SELECT w, count(*) FROM va_v GROUP BY w ORDER BY w
+      expected: [[5, 2], [20, 1], [null, 1]]
+    - sql: SELECT count(*) FROM va_v HAVING count(*) > 1
+      expected: [[4]]
+    - sql: SELECT DISTINCT w FROM va_v ORDER BY w
+      expected: [[5], [20], [null]]
+    - sql: SELECT id FROM va_v
+      expected: [[3], [2], [1], [4]]
+  teardown:
+    - DROP VIEW va_v
+    - DROP TABLE va_t
+
 - name: INSERT through a simple view reaches its table
   features: [F031-02]
   setup:

@@ -1033,6 +1033,81 @@
     - DROP TABLE oo_p
     - DROP TABLE oo_f
 
+- name: a row read alone by its key, joined by a text key
+  features: [F041-01, F041-03]
+  ordered: true
+  setup:
+    - CREATE TABLE tk_t (id INTEGER PRIMARY KEY, s TEXT)
+    - CREATE TABLE tk_q (s TEXT PRIMARY KEY, i INTEGER)
+    - CREATE TABLE tk_p (id INTEGER PRIMARY KEY, tid INTEGER, n INTEGER)
+    - INSERT INTO tk_t VALUES (1, 'a'), (2, 'b'), (3, 'zz'), (4, NULL)
+    - INSERT INTO tk_q VALUES ('a', 10), ('b', 20)
+    - INSERT INTO tk_p VALUES (1, 1, 1), (2, 2, 2), (3, 1, 5), (4, 3, 7), (5, 4, 8)
+  steps:
+    - sql: SELECT tk_q.i, tk_p.n FROM tk_t JOIN tk_q ON tk_q.s = tk_t.s LEFT JOIN tk_p ON tk_p.tid = tk_t.id WHERE tk_t.id = 1 ORDER BY tk_p.n
+      expected: [[10, 1], [10, 5]]
+    - sql: SELECT tk_q.i, tk_p.n FROM tk_t LEFT JOIN tk_p ON tk_p.tid = tk_t.id JOIN tk_q ON tk_q.s = tk_t.s WHERE tk_t.id = 1 ORDER BY tk_p.n DESC
+      expected: [[10, 5], [10, 1]]
+    - sql: SELECT tk_q.i, tk_p.n FROM tk_t LEFT JOIN tk_p ON tk_p.tid = tk_t.id LEFT JOIN tk_q ON tk_q.s = tk_t.s WHERE tk_t.id = 3 ORDER BY tk_p.n
+      expected: [[null, 7]]
+    - sql: SELECT tk_q.i, tk_p.n FROM tk_t LEFT JOIN tk_q ON tk_q.s = tk_t.s LEFT JOIN tk_p ON tk_p.tid = tk_t.id WHERE tk_t.id = 4 ORDER BY tk_p.n
+      expected: [[null, 8]]
+    - sql: SELECT count(*) FROM tk_t JOIN tk_q ON tk_q.s = tk_t.s LEFT JOIN tk_p ON tk_p.tid = tk_t.id WHERE tk_t.id = 1
+      expected: [[2]]
+    - sql: SELECT count(*) FROM tk_t JOIN tk_q ON tk_q.s = tk_t.s LEFT JOIN tk_p ON tk_p.tid = tk_t.id WHERE tk_t.id = 3
+      expected: [[0]]
+  teardown:
+    - DROP TABLE tk_t
+    - DROP TABLE tk_q
+    - DROP TABLE tk_p
+
+- name: DISTINCT or GROUP BY of an expression of the joined table, sorted by the first table
+  features: [F041-01, E051-02]
+  ordered: true
+  setup:
+    - CREATE TABLE ge_u (id INTEGER PRIMARY KEY, n INTEGER)
+    - CREATE TABLE ge_h (id INTEGER PRIMARY KEY, n INTEGER, t TEXT)
+    - INSERT INTO ge_u VALUES (1, 1), (2, 2), (3, 1), (4, 3)
+    - INSERT INTO ge_h VALUES (1, 1, 'a'), (2, 2, 'b'), (3, 1, 'A')
+    - CREATE VIEW ge_v AS SELECT id, n, upper(t) AS t, n + 1 AS m, 1 AS one FROM ge_h
+  steps:
+    - sql: SELECT DISTINCT ge_u.id, upper(ge_h.t) FROM ge_u JOIN ge_h ON ge_u.n = ge_h.n ORDER BY ge_u.id
+      expected: [[1, A], [2, B], [3, A]]
+    - sql: SELECT ge_u.id, upper(ge_h.t), count(*) FROM ge_u JOIN ge_h ON ge_u.n = ge_h.n GROUP BY ge_u.id, upper(ge_h.t) ORDER BY ge_u.id
+      expected: [[1, A, 2], [2, B, 1], [3, A, 2]]
+    - sql: SELECT ge_u.id, COALESCE(ge_h.t, 'x'), count(*) FROM ge_u LEFT JOIN ge_h ON ge_u.n = ge_h.n AND ge_h.t = 'a' GROUP BY ge_u.id, COALESCE(ge_h.t, 'x') ORDER BY ge_u.id
+      expected: [[1, a, 1], [2, x, 1], [3, a, 1], [4, x, 1]]
+    - sql: SELECT DISTINCT ge_u.id, ge_v.t, ge_v.m, ge_v.one FROM ge_u LEFT JOIN ge_v ON ge_u.n = ge_v.n ORDER BY ge_u.id
+      expected: [[1, A, 2, 1], [2, B, 3, 1], [3, A, 2, 1], [4, null, null, null]]
+  teardown:
+    - DROP VIEW ge_v
+    - DROP TABLE ge_u
+    - DROP TABLE ge_h
+
+- name: two rows found by unique keys, joined with a pair of tables joined on text, sorted
+  features: [F041-01]
+  ordered: true
+  setup:
+    - CREATE TABLE rk_p (i INTEGER PRIMARY KEY, w INTEGER, bi INTEGER)
+    - CREATE UNIQUE INDEX rk_pw ON rk_p (w)
+    - CREATE TABLE rk_q (s TEXT PRIMARY KEY, bi INTEGER)
+    - CREATE TABLE rk_y (id INTEGER PRIMARY KEY, s TEXT)
+    - CREATE TABLE rk_t (id INTEGER PRIMARY KEY, v TEXT)
+    - INSERT INTO rk_p VALUES (1, 2, 3), (2, 3, 1), (3, 4, 3)
+    - INSERT INTO rk_q VALUES ('a', 5), ('b', 6)
+    - INSERT INTO rk_y VALUES (1, 'b'), (2, 'c'), (3, NULL), (4, NULL)
+    - INSERT INTO rk_t VALUES (1, 'd'), (2, NULL), (3, 'b')
+  steps:
+    - sql: SELECT rk_p.bi, rk_q.bi FROM rk_p JOIN rk_q ON true JOIN rk_y ON true JOIN rk_t ON rk_t.v = rk_y.s WHERE rk_p.w = 4 AND rk_q.s = 'a' ORDER BY rk_p.bi
+      expected: [[3, 5]]
+    - sql: SELECT rk_p.bi, rk_q.bi, rk_y.id FROM rk_p JOIN rk_q ON true JOIN rk_y ON true WHERE rk_p.w = 4 AND rk_q.s = 'a' ORDER BY rk_y.s, rk_y.id
+      expected: [[3, 5, 1], [3, 5, 2], [3, 5, 3], [3, 5, 4]]
+  teardown:
+    - DROP TABLE rk_p
+    - DROP TABLE rk_q
+    - DROP TABLE rk_y
+    - DROP TABLE rk_t
+
 - name: a join in parentheses
   features: [F041-05]
   setup:
