@@ -2264,34 +2264,73 @@ private:
     return "BC_ANY_EQ";
   }
 
-  // A text search function or @@ (docs/text_search_design.md): NULL if an
-  // operand is. The configuration is the plan's own number for it.
+  // A text search function or operator (docs/text_search_design.md): NULL if
+  // an operand is. The configuration is the plan's own number for it, or
+  // the last operand's.
   auto eval_search(const Expr& e) -> Val {
     using S = Expr::Search;
-    auto x = eval(e.args[0]);
+    std::vector<Val> xs;
+    std::string null;
+    for (const auto& a : e.args) {
+      xs.push_back(eval(a));
+      null = either(null, xs.back().null);
+    }
+    // fn(cx, …) of the operands from `first` on, after `leading`.
+    auto call = [&](const char* fn, const std::string& leading = {}) {
+      auto out = std::string{fn} + "(cx" + leading;
+      for (const auto& x : xs) out += ", " + x.value;
+      return out + ")";
+    };
+    auto vector = [&](const std::string& value) { return guarded("bc_tsv", "", null, value, PhysType::TsVector); };
+    auto query = [&](const std::string& value) { return guarded("bc_tsq", "", null, value, PhysType::TsQuery); };
+    auto number = [&](const std::string& value) { return guarded("int64_t", "0", null, value, PhysType::I64); };
+    auto text = [&](const std::string& value) { return guarded("bc_view", "bc_empty(cx)", null, value, PhysType::Bytes); };
     auto config = std::to_string(e.constant);
-    auto query = [&](const char* from) {
-      return guarded("bc_tsq", "", x.null, "bc_tsq_of(cx, " + std::string{from} + ", " + config + ", " + x.value + ")", PhysType::TsQuery);
+    if (reads_config(e.search) && e.constant == 0) {
+      config = "(uint32_t)(" + xs.back().value + ")";
+      xs.pop_back();
+    }
+    config = ", " + config;
+    auto rank = [&](const char* cover_density) {
+      auto weights = xs.size() > 3 ? ", 1, " + xs[3].value : std::string{", 0, bc_empty(cx)"};
+      return guarded("double", "0", null, std::string{"bc_ts_rank(cx, "} + cover_density + weights + ", " + xs[0].value + ", " +
+                                              xs[1].value + ", " + xs[2].value + ")", PhysType::F64);
     };
     switch (e.search) {
-      case S::ToTsvector:
-        return guarded("bc_tsv", "", x.null, "bc_tsv_of(cx, " + config + ", " + x.value + ")", PhysType::TsVector);
-      case S::ToTsquery: return query("BC_TS_TO");
-      case S::PlaintoTsquery: return query("BC_TS_PLAIN");
-      case S::PhrasetoTsquery: return query("BC_TS_PHRASE");
-      case S::WebsearchToTsquery: return query("BC_TS_WEB");
-      case S::Match: {
-        auto q = eval(e.args[1]);
-        const auto null = either(x.null, q.null);
-        // A text is analyzed only where neither operand is NULL.
-        if (x.type == PhysType::Bytes) {
-          x = guarded("bc_tsv", "", null, "bc_tsv_of(cx, " + config + ", " + x.value + ")", PhysType::TsVector);
-        }
-        if (q.type == PhysType::Bytes) {
-          q = guarded("bc_tsq", "", null, "bc_tsq_of(cx, BC_TS_PLAIN, " + config + ", " + q.value + ")", PhysType::TsQuery);
-        }
-        return guarded("bool", "0", null, "bc_ts_match(cx, " + x.value + ", " + q.value + ")", PhysType::Bool);
+      case S::ToTsvector: return vector(call("bc_tsv_of", config));
+      case S::JsonbToTsvector: return vector(call("bc_tsv_of_jsonb", config));
+      case S::ToTsquery: return query(call("bc_tsq_of", ", BC_TS_TO" + config));
+      case S::PlaintoTsquery: return query(call("bc_tsq_of", ", BC_TS_PLAIN" + config));
+      case S::PhrasetoTsquery: return query(call("bc_tsq_of", ", BC_TS_PHRASE" + config));
+      case S::WebsearchToTsquery: return query(call("bc_tsq_of", ", BC_TS_WEB" + config));
+      case S::Headline: {
+        auto options = xs.size() > 2 ? "1, " + xs[2].value : std::string{"0, bc_empty(cx)"};
+        return text("bc_ts_headline(cx" + config + ", " + xs[0].value + ", " + xs[1].value + ", " + options + ")");
       }
+      case S::Config: return number(call("bc_ts_config"));
+      case S::Match: {
+        // A text is analyzed only where neither operand is NULL.
+        if (xs.size() == 3) {
+          config = ", (uint32_t)(" + xs[2].value + "), ";
+          if (xs[0].type == PhysType::Bytes) xs[0] = vector("bc_tsv_of(cx" + config + xs[0].value + ")");
+          if (xs[1].type == PhysType::Bytes) xs[1] = query("bc_tsq_of(cx, BC_TS_PLAIN" + config + xs[1].value + ")");
+          xs.pop_back();
+        }
+        return guarded("bool", "0", null, call("bc_ts_match"), PhysType::Bool);
+      }
+      case S::Strip: return vector(call("bc_tsv_strip"));
+      case S::Length: return number(call("bc_tsv_length"));
+      case S::SetWeight: return vector(call("bc_tsv_setweight"));
+      case S::SetWeightOf: return vector(call("bc_tsv_setweight_of"));
+      case S::Concat: return vector(call("bc_tsv_concat"));
+      case S::NumNode: return number(call("bc_tsq_nodes"));
+      case S::QueryTree: return text(call("bc_tsq_tree"));
+      case S::And: return query("bc_tsq_join(cx, BC_TS_AND, " + xs[0].value + ", " + xs[1].value + ", 0)");
+      case S::Or: return query("bc_tsq_join(cx, BC_TS_OR, " + xs[0].value + ", " + xs[1].value + ", 0)");
+      case S::Not: return query(call("bc_tsq_not"));
+      case S::Phrase: return query(call("bc_tsq_join", ", BC_TS_FOLLOWED"));
+      case S::Rank: return rank("0");
+      case S::RankCd: return rank("1");
     }
     throw std::logic_error{"physical plan: a text search function codegen does not print"};
   }
@@ -3756,9 +3795,7 @@ private:
     for (std::size_t i = 0; i < s.rows.size(); ++i) {
       if (blocks) w_.open("");
       w_.line("bc_row r = bc_row_begin(cx, " + w_.tbl(s.table) + ");");
-      for (const auto& [col, e] : s.rows[i]) {
-        w_.line("bc_row_set_param(cx, r, " + w_.col(col) + ", " + std::to_string(e.param) + ");");
-      }
+      for (const auto& [col, e] : s.rows[i]) set(col, e);  // which reads no row
       insert_row(s.table, s.checks, s.view_checks, s.returning, s.arbiter, count, s.partial,
                  s.update.empty() ? nullptr : &s.update[i]);
       if (blocks) w_.close();

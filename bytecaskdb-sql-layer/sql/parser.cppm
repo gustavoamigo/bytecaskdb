@@ -101,15 +101,16 @@ void refuse_jsonb_operator(const std::string& op, std::int32_t pos) {
 
 // PostgreSQL's text search the layer does not have (docs/text_search_design.md,
 // *Types, functions and operators*): 0A000, as for JSON's above.
-constexpr std::array<std::string_view, 22> kAbsentSearchFunctions{
-    "ts_rank",           "ts_rank_cd",        "ts_headline",   "ts_rewrite",      "ts_delete",        "ts_filter",
-    "ts_lexize",         "ts_parse",          "ts_token_type", "ts_debug",        "ts_stat",          "tsquery_phrase",
-    "tsquery_and",       "tsquery_or",        "tsquery_not",   "setweight",       "strip",            "numnode",
-    "querytree",         "tsvector_to_array", "array_to_tsvector", "get_current_ts_config"};
+constexpr std::array<std::string_view, 11> kAbsentSearchFunctions{
+    "ts_rewrite", "ts_delete", "ts_filter",         "ts_lexize",         "ts_parse",              "ts_token_type",
+    "ts_debug",   "ts_stat",   "tsvector_to_array", "array_to_tsvector", "get_current_ts_config"};
 
-void refuse_search_operator(const std::string& op, std::int32_t pos) {
-  if (op == "!!" || op == "<->") reject("operator " + op + " is not supported yet", pos, kFeatureNotSupported);
-}
+// The text search functions it has, parsed as calls of plain arguments, but
+// for length, which strings have too.
+constexpr std::array<std::string_view, 16> kSearchFunctions{
+    "to_tsvector", "to_tsquery",     "plainto_tsquery", "phraseto_tsquery", "websearch_to_tsquery", "ts_rank",
+    "ts_rank_cd",  "ts_headline",    "setweight",       "strip",            "numnode",              "querytree",
+    "tsquery_and", "tsquery_or",     "tsquery_not",     "tsquery_phrase"};
 
 void refuse_search_function(const std::string& name, std::int32_t pos) {
   if (std::ranges::contains(kAbsentSearchFunctions, name)) reject("function " + name + " is not supported yet", pos, kFeatureNotSupported);
@@ -386,7 +387,6 @@ auto expr(const PgQuery__Node* n) -> Expr {
     const auto* a = n->a_expr;
     auto op = a->kind == PG_QUERY__A__EXPR__KIND__AEXPR_OP && a->n_name == 1 ? str(a->name[0]) : "";
     refuse_jsonb_operator(op, a->location);
-    refuse_search_operator(op, a->location);
     // A comparison as a value; PostgreSQL's grammar spells != as <>.
     if (a->lexpr != nullptr && (op == "=" || op == "<>" || op == "<" || op == "<=" || op == ">" || op == ">=")) {
       Expr e{Expr::Kind::Compare, {}, 0, nullptr, nullptr, a->location};
@@ -401,12 +401,13 @@ auto expr(const PgQuery__Node* n) -> Expr {
       e.rhs = std::make_unique<Expr>(operand(a->rexpr));
       return e;
     }
-    // jsonb's accessors, the array operators and text search's @@, the binder's to resolve
+    // jsonb's accessors, the array operators and text search's, the binder's to resolve
     // (docs/jsonb_design.md, *Operator resolution for jsonb, with unknown literals and parameters*).
-    if ((op == "||" || op == "%" || op == "&&" || op == "@@" || is_jsonb_operator(op)) && a->lexpr != nullptr) {
+    const auto binary = op == "||" || op == "%" || op == "&&" || op == "@@" || op == "<->" || is_jsonb_operator(op);
+    if (a->lexpr != nullptr ? binary : op == "!!") {
       Expr e{Expr::Kind::Func, {}, 0, nullptr, nullptr, a->location};
       e.func = op;
-      e.args.push_back(operand(a->lexpr));
+      if (a->lexpr != nullptr) e.args.push_back(operand(a->lexpr));
       e.args.push_back(operand(a->rexpr));
       return e;
     }
@@ -449,10 +450,10 @@ auto expr(const PgQuery__Node* n) -> Expr {
     static constexpr std::array kStringFunctions{"upper",        "lower",         "substring", "btrim",  "ltrim",  "rtrim",
                                                  "position",     "char_length",   "character_length", "octet_length", "overlay",
                                                  "to_timestamp", "substr", "random", "abs", "extract", "unnest", "translate",
-                                                 "to_tsvector", "to_tsquery", "plainto_tsquery", "phraseto_tsquery",
-                                                 "websearch_to_tsquery"};
+                                                 "length"};
     auto plain = std::ranges::find(kStringFunctions, name) != kStringFunctions.end() ||
-                 std::ranges::find(kJsonbFunctions, name) != kJsonbFunctions.end() || std::ranges::contains(ast::kArrayFunctions, name);
+                 std::ranges::find(kJsonbFunctions, name) != kJsonbFunctions.end() || std::ranges::contains(ast::kArrayFunctions, name) ||
+                 std::ranges::contains(kSearchFunctions, name);
     if (plain &&
         (f->n_funcname == 1 || (f->n_funcname == 2 && str(f->funcname[0]) == "pg_catalog"))) {
       if (f->agg_star || f->agg_distinct || f->n_agg_order != 0 || f->agg_filter != nullptr || f->over != nullptr ||
@@ -1694,6 +1695,17 @@ void requalify_outer(Compare& c, const Names& outer, const std::vector<std::stri
   for (auto& a : c.args) requalify_outer(a, outer, own);
 }
 
+// Each function sel's FROM calls (FromItem::call), to be changed.
+template <typename F>
+void each_call(Select& sel, F&& f) {
+  for (auto& item : sel.from) {
+    if (!item.call) continue;
+    auto call = clone(*item.call);
+    f(call);
+    item.call = std::make_shared<const Expr>(std::move(call));
+  }
+}
+
 void requalify_outer(Select& q, const Names& outer) {
   if (q.set) {
     auto set = std::make_shared<SetOperation>(SetOperation{q.set->kind, q.set->all, clone(q.set->left), clone(q.set->right)});
@@ -1709,6 +1721,7 @@ void requalify_outer(Select& q, const Names& outer) {
   for (auto& c : q.having) requalify_outer(c, outer, own);
   for (auto& e : q.group_by) requalify_outer(e, outer, own);
   for (auto& o : q.order_by) requalify_outer(o.expr, outer, own);
+  each_call(q, [&](Expr& call) { requalify_outer(call, outer, own); });
 }
 
 // A subquery is shared once parsed: requalified as a copy.
@@ -1954,7 +1967,7 @@ auto same_schema(std::string_view a, std::string_view b) -> bool {
 void resolve_schema_qualifier(Expr& e, std::span<const FromItem> items, bool nested) {
   if (!e.schema.empty()) {
     auto named = [&](const FromItem& item) { return item.table.name == e.table && same_schema(item.table.schema, e.schema); };
-    if (std::ranges::any_of(items, [&](const FromItem& item) { return item.alias.empty() && !item.unnest && named(item); })) {
+    if (std::ranges::any_of(items, [&](const FromItem& item) { return item.alias.empty() && item.names_relation() && named(item); })) {
       e.schema.clear();
     } else {
       // In a subquery the name may be an enclosing query's item, which
@@ -1992,6 +2005,7 @@ void resolve_schema_qualifiers(Select& sel, bool nested) {
   for (auto& c : sel.having) resolve_schema_qualifier(c, sel.from, nested);
   for (auto& e : sel.group_by) resolve_schema_qualifier(e, sel.from, nested);
   for (auto& o : sel.order_by) resolve_schema_qualifier(o.expr, sel.from, nested);
+  each_call(sel, [&](Expr& call) { resolve_schema_qualifier(call, sel.from, nested); });
 }
 
 // An INSERT's, UPDATE's or DELETE's table, as the one FROM item its own
@@ -2055,6 +2069,7 @@ void resolve_aliases(Select& sel, bool nested) {
   for (auto& c : sel.having) requalify(c, names);
   for (auto& e : sel.group_by) requalify(e, names);
   for (auto& o : sel.order_by) requalify(o.expr, names);
+  each_call(sel, [&](Expr& call) { requalify(call, names); });
   if (names.keep) return;
   for (auto& item : sel.from) item.alias.clear();
 }
@@ -2189,15 +2204,44 @@ auto from_item(const PgQuery__RangeVar* rv) -> FromItem {
   return item;
 }
 
-// unnest(array) [WITH ORDINALITY] [AS] alias (columns): the one function FROM
-// takes. LATERAL changes nothing for an array of no column, the only one the
-// binder takes.
+// The FROM item of a call that gives one value (FromItem::call), its column
+// named by its alias, or by the function.
+auto called_item(Expr call, const PgQuery__RangeFunction* rf) -> FromItem {
+  // A value of each row's own, or of no plain function (COALESCE, now()).
+  if (call.kind != Expr::Kind::Func || call.func == "random") reject("this function in FROM is not supported yet", call.pos, kFeatureNotSupported);
+  if (rf->ordinality) reject("WITH ORDINALITY of a function other than unnest is not supported yet", call.pos, kFeatureNotSupported);
+  std::function<void(const Expr&)> check = [&](const Expr& e) {
+    if (e.kind == Expr::Kind::Aggregate) reject("aggregate functions are not allowed in functions in FROM", e.pos, kGroupingError);
+    if (e.subquery) reject("a subquery in the arguments of a function in FROM is not supported yet", e.pos, kFeatureNotSupported);
+    if (e.lhs) check(*e.lhs);
+    if (e.rhs) check(*e.rhs);
+    for (const auto& a : e.args) check(a);
+  };
+  check(call);
+  FromItem item;
+  item.pos = call.pos;
+  item.table.name = rf->alias == nullptr ? call.func : table_alias(rf->alias);
+  item.written = item.table.name;
+  auto columns = table_column_aliases(rf->alias);
+  if (columns.size() > 1) {
+    reject("table \"" + item.written + "\" has 1 columns available but " + std::to_string(columns.size()) + " columns specified", item.pos,
+           kInvalidColumnReference);
+  }
+  item.call_column = columns.empty() ? item.written : columns[0];
+  item.call = std::make_shared<const Expr>(std::move(call));
+  return item;
+}
+
+// unnest(array) [WITH ORDINALITY] [AS] alias (columns), or a function that
+// gives one value, [AS] alias (column). LATERAL changes nothing: unnest's
+// array reads no column, the only one the binder takes, and a function's
+// arguments read the items before it with or without the word.
 auto from_item(const PgQuery__RangeFunction* rf, std::int32_t pos) -> FromItem {
   if (rf->is_rowsfrom) reject("ROWS FROM is not supported yet", pos, kFeatureNotSupported);
   if (rf->n_coldeflist != 0) reject("a column definition list is not supported yet", pos, kFeatureNotSupported);
   const auto* written = rf->functions[0]->list->items[0];
   auto call = expr(written);
-  if (!is_unnest(call)) reject("a function in FROM other than unnest is not supported yet", call.pos, kFeatureNotSupported);
+  if (!is_unnest(call)) return called_item(std::move(call), rf);
   auto item = unnest_item(std::move(call));
   item.table.name = rf->alias == nullptr ? "unnest" : table_alias(rf->alias);
   item.written = item.table.name;
@@ -2375,8 +2419,11 @@ auto select(const PgQuery__SelectStmt* s, std::int32_t pos, bool into_taken, boo
     for (std::size_t k = 0; k < lc->n_locked_rels; ++k) {
       const auto* rv = lc->locked_rels[k]->range_var;
       if (!empty(rv->schemaname)) reject("schema-qualified names are not supported", rv->location);
-      auto named = std::ranges::any_of(sel.from, [&](const FromItem& f) { return f.name() == rv->relname; });
-      if (!named) {
+      auto named = std::ranges::find(sel.from, std::string_view{rv->relname}, &FromItem::name);
+      if (named != sel.from.end() && named->call) {
+        reject("FOR UPDATE cannot be applied to a function", rv->location, kFeatureNotSupported);
+      }
+      if (named == sel.from.end()) {
         reject(std::string{"relation \""} + rv->relname + "\" in FOR UPDATE clause not found in FROM clause",
                rv->location, kUndefinedTable);
       }

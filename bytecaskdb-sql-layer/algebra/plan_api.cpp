@@ -5201,6 +5201,30 @@ auto tsquery_from(bc_ctx* cx, tsearch::QueryFrom from, tsearch::Config config, B
   return cx->make_value<bc_tsq>(value->data(), value->size());
 }
 
+// What `function` gives of `args`; nullopt once the statement has failed.
+auto search_call(bc_ctx* cx, tsearch::Function function, const tsearch::Arguments& args) -> std::optional<tsearch::Result> {
+  if (!cx->ok()) return std::nullopt;
+  SearchMemory memory{cx};
+  auto made = tsearch::call(function, args, memory.limits());
+  if (made) return std::move(*made);
+  fail_search(cx, made.error());
+  return std::nullopt;
+}
+
+// The bytes it gives, as a value of the step.
+template <typename H>
+auto search_call_value(bc_ctx* cx, tsearch::Function function, const tsearch::Arguments& args) -> H {
+  auto made = search_call(cx, function, args);
+  if (!made) return {};
+  const auto* p = cx->arena_copy(cx->arena, std::as_bytes(std::span{made->data}));
+  return p == nullptr ? H{} : cx->make_value<H>(p, made->data.size());
+}
+
+auto search_call_text(bc_ctx* cx, tsearch::Function function, const tsearch::Arguments& args) -> bc_view {
+  auto made = search_call(cx, function, args);
+  return made ? cx->arena_view(std::as_bytes(std::span{made->data})) : bc_view{};
+}
+
 // A value in the form asked for, the step's.
 auto search_form(bc_ctx* cx, bc_tsv v, tsearch::Form form) -> std::optional<BytesView> {
   auto value = cx->resolve_value(v);
@@ -7634,6 +7658,189 @@ bool bc_ts_match(bc_ctx* cx, bc_tsv v, bc_tsq q) {
   auto matches = tsearch::matches(text_of(*vector), text_of(*query), memory.limits());
   if (!matches) fail_search(cx, matches.error());
   return matches.value_or(false);
+  BC_GUARD_END(cx)
+  return {};
+}
+
+uint32_t bc_ts_config(bc_ctx* cx, bc_view name) {
+  BC_GUARD_BEGIN
+  auto text = cx->resolve(name);
+  if (!text || !cx->ok()) return 0;
+  auto config = tsearch::config_of(text_of(*text));
+  if (config) return static_cast<std::uint32_t>(*config);
+  fail_search(cx, config.error());
+  BC_GUARD_END(cx)
+  return 0;
+}
+
+bc_tsv bc_tsv_of_jsonb(bc_ctx* cx, uint32_t config, bc_jsonb j) {
+  BC_GUARD_BEGIN
+  auto src = jsonb_arg(cx, j);
+  auto c = search_config(cx, config);
+  if (!src || !c) return {};
+  std::size_t count = 0;
+  if (auto r = jsonb::string_values(src->node, jsonb_memory(cx), count, nullptr); !r.ok()) {
+    fail_jsonb(cx, r);
+    return {};
+  }
+  const auto held = count * sizeof(std::string_view);
+  if (!cx->take(held)) return {};
+  const Release release{cx, held};
+  std::vector<std::string_view> strings;
+  strings.reserve(count);
+  if (auto r = jsonb::string_values(src->node, jsonb_memory(cx), count, &strings); !r.ok()) {
+    fail_jsonb(cx, r);
+    return {};
+  }
+  return search_call_value<bc_tsv>(cx, tsearch::Function::OfStrings, {.strings = strings, .config = *c});
+  BC_GUARD_END(cx)
+  return {};
+}
+
+bc_tsv bc_tsv_strip(bc_ctx* cx, bc_tsv v) {
+  BC_GUARD_BEGIN
+  auto value = cx->resolve_value(v);
+  return value ? search_call_value<bc_tsv>(cx, tsearch::Function::Strip, {.first = text_of(*value)}) : bc_tsv{};
+  BC_GUARD_END(cx)
+  return {};
+}
+
+int64_t bc_tsv_length(bc_ctx* cx, bc_tsv v) {
+  BC_GUARD_BEGIN
+  auto value = cx->resolve_value(v);
+  auto made = value ? search_call(cx, tsearch::Function::Length, {.first = text_of(*value)}) : std::nullopt;
+  return made ? made->number : 0;
+  BC_GUARD_END(cx)
+  return 0;
+}
+
+bc_tsv bc_tsv_concat(bc_ctx* cx, bc_tsv a, bc_tsv b) {
+  BC_GUARD_BEGIN
+  auto x = cx->resolve_value(a);
+  auto y = cx->resolve_value(b);
+  if (!x || !y) return {};
+  return search_call_value<bc_tsv>(cx, tsearch::Function::Concat, {.first = text_of(*x), .second = text_of(*y)});
+  BC_GUARD_END(cx)
+  return {};
+}
+
+bc_tsv bc_tsv_setweight(bc_ctx* cx, bc_tsv v, bc_view weight) {
+  BC_GUARD_BEGIN
+  auto value = cx->resolve_value(v);
+  auto w = cx->resolve(weight);
+  if (!value || !w) return {};
+  return search_call_value<bc_tsv>(cx, tsearch::Function::SetWeight,
+                                   {.first = text_of(*value), .weight = tsearch::weight_of(text_of(*w))});
+  BC_GUARD_END(cx)
+  return {};
+}
+
+bc_tsv bc_tsv_setweight_of(bc_ctx* cx, bc_tsv v, bc_view weight, bc_tarr lexemes) {
+  BC_GUARD_BEGIN
+  auto value = cx->resolve_value(v);
+  auto w = cx->resolve(weight);
+  auto array = cx->resolve_value(lexemes);
+  if (!value || !w || !array) return {};
+  bc_tsv out{};
+  with_tarr_elements(cx, *array, [&](std::span<const std::optional<std::string>> elements) {
+    const auto held = elements.size() * sizeof(std::string_view);
+    if (!cx->take(held)) return;
+    const Release release{cx, held};
+    std::vector<std::string_view> strings;  // a NULL lexeme is none's
+    strings.reserve(elements.size());
+    for (const auto& e : elements) {
+      if (e) strings.push_back(*e);
+    }
+    out = search_call_value<bc_tsv>(cx, tsearch::Function::SetWeightOf,
+                                    {.first = text_of(*value), .strings = strings, .weight = tsearch::weight_of(text_of(*w))});
+  });
+  return out;
+  BC_GUARD_END(cx)
+  return {};
+}
+
+int64_t bc_tsq_nodes(bc_ctx* cx, bc_tsq q) {
+  BC_GUARD_BEGIN
+  auto value = cx->resolve_value(q);
+  auto made = value ? search_call(cx, tsearch::Function::NumNode, {.first = text_of(*value)}) : std::nullopt;
+  return made ? made->number : 0;
+  BC_GUARD_END(cx)
+  return 0;
+}
+
+bc_view bc_tsq_tree(bc_ctx* cx, bc_tsq q) {
+  BC_GUARD_BEGIN
+  auto value = cx->resolve_value(q);
+  return value ? search_call_text(cx, tsearch::Function::QueryTree, {.first = text_of(*value)}) : bc_view{};
+  BC_GUARD_END(cx)
+  return {};
+}
+
+bc_tsq bc_tsq_join(bc_ctx* cx, uint32_t join, bc_tsq a, bc_tsq b, int64_t distance) {
+  BC_GUARD_BEGIN
+  auto x = cx->resolve_value(a);
+  auto y = cx->resolve_value(b);
+  if (!x || !y) return {};
+  tsearch::Arguments args{.first = text_of(*x), .second = text_of(*y)};
+  switch (join) {
+    case BC_TS_AND: return search_call_value<bc_tsq>(cx, tsearch::Function::And, args);
+    case BC_TS_OR: return search_call_value<bc_tsq>(cx, tsearch::Function::Or, args);
+    case BC_TS_FOLLOWED:
+      args.number = static_cast<std::int32_t>(distance);
+      return search_call_value<bc_tsq>(cx, tsearch::Function::Phrase, args);
+    default: break;
+  }
+  cx->fail(BC_E_HANDLE, "bc_tsq_join: not a bc_ts_join");
+  BC_GUARD_END(cx)
+  return {};
+}
+
+bc_tsq bc_tsq_not(bc_ctx* cx, bc_tsq q) {
+  BC_GUARD_BEGIN
+  auto value = cx->resolve_value(q);
+  return value ? search_call_value<bc_tsq>(cx, tsearch::Function::Not, {.first = text_of(*value)}) : bc_tsq{};
+  BC_GUARD_END(cx)
+  return {};
+}
+
+double bc_ts_rank(bc_ctx* cx, bool cover_density, bool weighted, bc_view weights, bc_tsv v, bc_tsq q, int64_t method) {
+  BC_GUARD_BEGIN
+  auto vector = cx->resolve_value(v);
+  auto query = cx->resolve_value(q);
+  if (!vector || !query) return 0;
+  tsearch::Arguments args{.first = text_of(*vector), .second = text_of(*query), .number = static_cast<std::int32_t>(method)};
+  if (weighted) {
+    auto text = cx->resolve(weights);
+    if (!text) return 0;
+    const auto held = array_temporaries(*text);
+    if (!cx->take(held)) return 0;
+    const Release release{cx, held};
+    try {
+      args.weights = sqlt::weights_in(text_of(*text));
+    } catch (const sqlt::TextError& e) {
+      fail_cast(cx, e, sqlt::SqlKind::Real, 0);
+      return 0;
+    }
+  }
+  auto made = search_call(cx, cover_density ? tsearch::Function::RankCd : tsearch::Function::Rank, args);
+  return made ? static_cast<double>(made->rank) : 0;
+  BC_GUARD_END(cx)
+  return 0;
+}
+
+bc_view bc_ts_headline(bc_ctx* cx, uint32_t config, bc_view text, bc_tsq q, bool has_options, bc_view options) {
+  BC_GUARD_BEGIN
+  auto t = cx->resolve(text);
+  auto query = cx->resolve_value(q);
+  auto c = search_config(cx, config);
+  if (!t || !query || !c) return {};
+  tsearch::Arguments args{.first = text_of(*query), .text = text_of(*t), .config = *c};
+  if (has_options) {
+    auto o = cx->resolve(options);
+    if (!o) return {};
+    args.options = text_of(*o);
+  }
+  return search_call_text(cx, tsearch::Function::Headline, args);
   BC_GUARD_END(cx)
   return {};
 }

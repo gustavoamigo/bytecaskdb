@@ -101,8 +101,13 @@ struct Expr {
   // array_remove, array_replace, array_to_string and string_to_array.
   enum class Array { Contains, Overlaps, Concat, Element, Length, Cardinality, Position, Remove, Replace, Join, Split };
   // Search's function (docs/text_search_design.md): PostgreSQL's of the
-  // same name, of a text and a configuration, or @@ (Match).
-  enum class Search { ToTsvector, ToTsquery, PlaintoTsquery, PhrasetoTsquery, WebsearchToTsquery, Match };
+  // same name; @@ (Match), || of two tsvectors (Concat), &&,
+  // || and !! of tsqueries (And, Or, Not), tsquery_phrase and <-> (Phrase),
+  // to_tsvector of a jsonb, setweight of some lexemes alone (SetWeightOf),
+  // length of a tsvector, and the configuration a text names (Config).
+  enum class Search { ToTsvector, ToTsquery, PlaintoTsquery, PhrasetoTsquery, WebsearchToTsquery, Match,
+                      Config, JsonbToTsvector, Strip, Length, SetWeight, SetWeightOf, Concat, NumNode, QueryTree,
+                      And, Or, Not, Phrase, Rank, RankCd, Headline };
   Kind kind{Kind::Param};
   SqlType type{};
   ColumnRef col{};              // Column
@@ -110,7 +115,8 @@ struct Expr {
   std::int64_t constant{0};     // Const: in its type's representation, a DECIMAL's scaled; a BOOLEAN's 0 or 1;
                                 // Like: the escape's code point, -1 for none; InSet: its subquery;
                                 // Extract: the field, a DateField (bc_plan.h's bc_date_field);
-                                // Search: the configuration, a tsearch::Config, of its texts;
+                                // Search: the configuration, a tsearch::Config, of a function that reads one,
+                                // 0 where its last operand gives it, as Match's always does;
                                 // GroupKey: the index of its key in Aggregate::group_by
   Op op{Op::Eq};                // Compare
   Fn fn{Fn::Count};             // Aggregate
@@ -148,15 +154,50 @@ struct Expr {
                                 // text values; ArrayAny (x op ANY (array)): x, a text value, and the
                                 // text[], `constant` the operator, an ast::ValueCompare, BOOLEAN; ArrayFn:
                                 // the function's arguments in PostgreSQL's order, Join's and Split's
-                                // null_string always given, a NULL one for none; Search: a text, or
-                                // Match's tsvector and tsquery, or the text of a document and of a plain
-                                // search in place of either, analyzed where neither operand is NULL;
+                                // null_string always given, a NULL one for none; Search: the
+                                // function's arguments in PostgreSQL's order, but for a configuration, which
+                                // is `constant` or, the last, a BIGINT's value (a Config's, a parameter's);
+                                // Phrase's distance always given; Rank's and RankCd's: the tsvector, the
+                                // tsquery, the method, always given, and the weights (an array's text) if
+                                // given; Match's: the tsvector and the tsquery, or the text of a document and
+                                // of a plain search in place of either, analyzed where neither operand is
+                                // NULL, in the configuration the last then gives;
                                 // GroupKey: none
 
   [[nodiscard]] auto phys() const -> PhysType { return phys_type(type); }
 
   friend auto operator==(const Expr&, const Expr&) -> bool = default;
 };
+
+// Whether a text search function reads a configuration (Expr::constant).
+[[nodiscard]] auto reads_config(Expr::Search fn) -> bool {
+  using S = Expr::Search;
+  switch (fn) {
+    case S::ToTsvector:
+    case S::ToTsquery:
+    case S::PlaintoTsquery:
+    case S::PhrasetoTsquery:
+    case S::WebsearchToTsquery:
+    case S::JsonbToTsvector:
+    case S::Headline: return true;
+    case S::Match:
+    case S::Config:
+    case S::Strip:
+    case S::Length:
+    case S::SetWeight:
+    case S::SetWeightOf:
+    case S::Concat:
+    case S::NumNode:
+    case S::QueryTree:
+    case S::And:
+    case S::Or:
+    case S::Not:
+    case S::Phrase:
+    case S::Rank:
+    case S::RankCd: break;
+  }
+  return false;
+}
 
 // Whether an aggregate's DISTINCT values are kept in a structure as rows are
 // read: an array_agg sorts and drops the repeated ones once it has them all.

@@ -2,7 +2,8 @@
 // Copyright (c) 2026 Gustavo Amigo
 //
 // pg_tsearch_port.h — included ahead of every one of PostgreSQL's text
-// search files, which are compiled unmodified. It points what they ask of
+// search files, which are compiled unmodified, but for four places (the
+// package postgresql_tsearch, in xmake.lua). It points what they ask of
 // the server at pg_tsearch.c instead: the stack check and the interrupt
 // check, which libpg_query's runtime leaves out; allocation, which is
 // bounded; and character classes and case, which come from PostgreSQL's
@@ -24,11 +25,13 @@ void pg_ts_check_interrupts(void);
 void *pg_ts_palloc(Size size);
 void *pg_ts_palloc0(Size size);
 void *pg_ts_repalloc(void *pointer, Size size);
+char *pg_ts_pstrdup(const char *in);
 
 // The runtime's own, which the macros below hide.
 static inline void *runtime_palloc(Size size) { return palloc(size); }
 static inline void *runtime_palloc0(Size size) { return palloc0(size); }
 static inline void *runtime_repalloc(void *pointer, Size size) { return repalloc(pointer, size); }
+static inline char *runtime_pstrdup(const char *in) { return pstrdup(in); }
 
 #define check_stack_depth pg_ts_check_stack
 #undef CHECK_FOR_INTERRUPTS
@@ -36,6 +39,7 @@ static inline void *runtime_repalloc(void *pointer, Size size) { return repalloc
 #define palloc pg_ts_palloc
 #define palloc0 pg_ts_palloc0
 #define repalloc pg_ts_repalloc
+#define pstrdup pg_ts_pstrdup
 
 int pg_ts_is_alpha(unsigned c);
 int pg_ts_is_alnum(unsigned c);

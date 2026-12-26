@@ -115,6 +115,10 @@ private:
 // PostgreSQL's explicit cast cuts it.
 [[nodiscard]] auto text_array_cut(std::string_view text, std::uint32_t element_length) -> std::string;
 
+// Text as PostgreSQL 17's array_in reads an array of real, for ts_rank's
+// weights: text_array_in's refusals, 22P02 and 22003 for an element.
+[[nodiscard]] auto weights_in(std::string_view text) -> tsearch::Weights;
+
 // Why an array does not fit a varchar(n)[] column: 22001's message for an
 // element past n characters, else nullopt.
 [[nodiscard]] auto text_array_too_long(std::string_view text, std::uint32_t element_length) -> std::optional<std::string>;
@@ -1572,6 +1576,16 @@ auto text_array_in(std::string_view text, std::uint32_t element_length) -> std::
   const auto elements = text_array_elements(text);
   if (auto why = too_long(elements, element_length)) throw TextError(*why, "22001");
   return text_array_out(elements);
+}
+
+auto weights_in(std::string_view text) -> tsearch::Weights {
+  const auto elements = text_array_elements(text);
+  tsearch::Weights out{{}, elements.empty() ? 0 : 1, false};
+  for (const auto& e : elements) {
+    out.values.push_back(e ? static_cast<float>(float_from(*e, true)) : 0);
+    out.nulls = out.nulls || !e;
+  }
+  return out;
 }
 
 auto text_array_too_long(std::string_view text, std::uint32_t element_length) -> std::optional<std::string> {

@@ -53,6 +53,55 @@ enum pg_ts_query_source {
   PG_TS_WEBSEARCH_TO_TSQUERY
 };
 
+// The bytes of one argument.
+struct pg_ts_bytes {
+  const char* data;
+  size_t size;
+};
+
+// PostgreSQL's functions and operators over tsvectors and tsqueries, and
+// which of pg_ts_arguments each reads. A tsvector or a tsquery is a value,
+// and one they give is given as one.
+enum pg_ts_function {
+  PG_TS_STRIP,         // strip(first)
+  PG_TS_LENGTH,        // length(first): `number`
+  PG_TS_SETWEIGHT,     // setweight(first, weight)
+  PG_TS_SETWEIGHT_OF,  // setweight(first, weight, strings)
+  PG_TS_CONCAT,        // first || second, of tsvectors
+  PG_TS_NUMNODE,       // numnode(first): `number`
+  PG_TS_QUERYTREE,     // querytree(first): a text
+  PG_TS_AND,           // first && second
+  PG_TS_OR,            // first || second, of tsqueries
+  PG_TS_NOT,           // !! first
+  PG_TS_PHRASE,        // tsquery_phrase(first, second, number)
+  PG_TS_RANK,          // ts_rank(weights, first, second, number): `rank`
+  PG_TS_RANK_CD,       // ts_rank_cd(weights, first, second, number): `rank`
+  PG_TS_HEADLINE,      // ts_headline(config, text, first, options): a text
+  PG_TS_STRINGS_TO_TSVECTOR  // to_tsvector(config, jsonb), of the strings the jsonb holds, in its order
+};
+
+// ts_rank's array of weights, for D, C, B and A: PostgreSQL's checks of one
+// ask how many dimensions it has and whether it holds a NULL.
+struct pg_ts_weights {
+  const float* data;
+  int count;
+  int dimensions;
+  bool nulls;
+};
+
+struct pg_ts_arguments {
+  struct pg_ts_bytes first;
+  struct pg_ts_bytes second;
+  struct pg_ts_bytes text;
+  struct pg_ts_bytes options;  // null data: none
+  const struct pg_ts_bytes* strings;
+  size_t string_count;
+  struct pg_ts_weights weights;
+  int config;
+  int number;
+  char weight;
+};
+
 // What bounds a call. Its functions may be null; they must return, by no
 // exception and no longjmp.
 struct pg_ts_limits {
@@ -83,6 +132,8 @@ struct pg_ts_result {
   const char* data;  // the value, in the form asked for
   size_t size;
   bool matches;      // pg_ts_match's
+  int number;
+  float rank;
   char sqlstate[6];
   const char* message;
   const char* detail;  // may be null
@@ -92,7 +143,8 @@ struct pg_ts_result {
 };
 
 // `config` is read for a document or a search text alone. `data` may be any
-// bytes, but for a value: text that is no UTF-8 or holds a NUL is an error.
+// bytes, but for a value: text that is no UTF-8 or holds a NUL is an error,
+// here and in pg_ts_arguments.
 struct pg_ts_result pg_ts_vector(struct pg_ts_limits limits, enum pg_ts_vector_source from, int config, const char* data,
                                  size_t size, enum pg_ts_form as);
 struct pg_ts_result pg_ts_query(struct pg_ts_limits limits, enum pg_ts_query_source from, int config, const char* data,
@@ -101,6 +153,8 @@ struct pg_ts_result pg_ts_query(struct pg_ts_limits limits, enum pg_ts_query_sou
 // `tsvector @@ tsquery`, of two values.
 struct pg_ts_result pg_ts_match(struct pg_ts_limits limits, const char* vector, size_t vector_size, const char* query,
                                 size_t query_size);
+
+struct pg_ts_result pg_ts_call(struct pg_ts_limits limits, enum pg_ts_function function, const struct pg_ts_arguments* args);
 
 void pg_ts_free(struct pg_ts_result* result);
 

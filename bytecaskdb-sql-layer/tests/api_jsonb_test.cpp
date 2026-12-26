@@ -315,8 +315,8 @@ TEST_CASE("embedded API jsonb: the accessors and casts out of columns, parameter
   // In WHERE, an evaluated filter; $n typed text, its path text[].
   const auto& q = db->prepare("SELECT id FROM j WHERE v ->> 'k' = $1 OR v #>> $2 = '1'");
   CHECK(q.param_types() == std::vector<PhysType>{PhysType::Bytes, PhysType::Bytes});
-  CHECK(q.params()[1].path);
-  CHECK_FALSE(q.params()[0].path);
+  CHECK(q.params()[1].role == bytecask::sql::bound::ParamInfo::Role::Path);
+  CHECK(q.params()[0].role == bytecask::sql::bound::ParamInfo::Role::Value);
   CHECK(db->execute(q, {t("v"), t("{a,b,0}")}).rows == Grid{{i(1)}});
   CHECK(db->execute(q, {t("w"), t("{0}")}).rows.empty());
   CHECK(db->execute("SELECT id FROM j WHERE v #> ARRAY['a', $1] IS NOT NULL", {t("b")}).rows == Grid{{i(1)}});
@@ -340,7 +340,7 @@ TEST_CASE("embedded API jsonb: containment, existence, modification and construc
   // In WHERE and ON, evaluated filters; $n typed jsonb, text and text[].
   const auto& q = db->prepare("SELECT id FROM j WHERE v @> $1 OR v ? $2 OR v ?& $3 ORDER BY id");
   CHECK(q.param_types() == std::vector<PhysType>{PhysType::Jsonb, PhysType::Bytes, PhysType::Bytes});
-  CHECK(q.params()[2].path);
+  CHECK(q.params()[2].role == bytecask::sql::bound::ParamInfo::Role::Path);
   CHECK(db->execute(q, {t(R"({"b": [2]})"), t("z"), t("{z}")}).rows == Grid{{i(1)}});
   CHECK(db->execute(q, {t("[[2]]"), t("a"), t("{}")}).rows == Grid{{i(1)}, {i(2)}});
   CHECK(db->execute("SELECT x.id FROM j x JOIN j y ON x.v <@ y.v WHERE x.id <> y.id").rows.empty());

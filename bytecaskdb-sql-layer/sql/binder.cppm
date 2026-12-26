@@ -24,6 +24,7 @@ module;
 #include <map>
 #include <memory>
 #include <optional>
+#include <ranges>
 #include <span>
 #include <set>
 #include <string>
@@ -52,12 +53,17 @@ export namespace bytecask::sql::bound {
 struct ParamInfo {
   SqlType type;
   bool assigned_only{true};
-  // A jsonb path's text[] (docs/jsonb_design.md, *Path arguments*): its text
-  // as TEXT, described as text[] (OID 1009).
-  bool path{false};
-  // An argument of a text search function or @@, uncast. A client's json is
-  // no text there: PostgreSQL has other functions for one (to_tsvector(json)).
-  bool searched{false};
+  // What it is to a client where `type` does not say: TEXT to the layer.
+  enum class Role : std::uint8_t {
+    Value,
+    Path,      // a jsonb path's text[] (docs/jsonb_design.md, *Path arguments*): an array's text
+    Searched,  // an argument of a text search function or @@, uncast. A client's json is no text there:
+               // PostgreSQL has other functions for one (to_tsvector(json))
+    Config,    // a text search configuration, a regconfig: its name
+    Weight,    // setweight's weight, a "char"
+    Weights    // ts_rank's weights, a real[]: an array's text
+  };
+  Role role{Role::Value};
 };
 
 // A constant of the statement that is the time, not a literal: its slot among
@@ -65,11 +71,12 @@ struct ParamInfo {
 // when it was compiled (docs/frontend_design.md, *The time*).
 // The session functions are such constants too: their slots are filled with
 // the session's user, the database's name or the schema (Kind::User,
-// Catalog, Schema), so a cached plan serves every session. A Snapshot slot,
+// Catalog, Schema), so a cached plan serves every session. So is
+// default_text_search_config (SearchConfig), a tsearch::Config's number. A Snapshot slot,
 // pg_current_snapshot()::text, is filled by the runtime instead, from the
 // snapshot each run reads (bc_params::snapshot_slots).
 struct ClockSlot {
-  enum class Kind { Date, Time, Timestamp, TimestampTz, User, Catalog, Schema, TimeTz, Snapshot };
+  enum class Kind { Date, Time, Timestamp, TimestampTz, User, Catalog, Schema, TimeTz, Snapshot, SearchConfig };
   std::uint32_t slot;  // index into Bound::fixed
   Kind kind;
   std::uint8_t precision;  // fractional digits of a time or timestamp, 0 to 6
@@ -185,6 +192,7 @@ struct ProcedureConstants {
   std::vector<Datum> values;
   std::vector<SqlType> types;
   std::vector<tsearch::Notice> notices;  // of folding them
+  std::vector<std::uint32_t> search_configs;  // the values that are default_text_search_config, each CALL's
 };
 [[nodiscard]] auto bind_procedure_expr(const std::string& text, const Table& frame, const Catalog& cat,
                                        std::uint32_t first_constant, ProcedureConstants& constants,
@@ -903,29 +911,85 @@ auto is_array_any(const ast::Expr& e) -> bool {
 
 auto is_constant(const ast::Expr& e) -> bool;
 auto fold(const ast::Expr& e) -> Constant;
+auto is_search_name(std::string_view name) -> bool;
+auto search_type_of(std::string_view name) -> std::optional<SqlKind>;
 
-// Whether e is an array as it is written; `leaf` answers for a column, a $n
-// or a scalar subquery.
+// What an expression is as it is written. It is found in one walk from the
+// operands out: what an operator is depends on what its operands are, and to
+// ask them again at each operator would walk a chain of them once for each.
+struct Shape {
+  bool constant{false};             // folded before the statement runs
+  bool array{false};
+  std::optional<SqlKind> search{};  // a tsvector or a tsquery
+};
+
+// Whether a text search call reads default_text_search_config, where that is
+// told by its arguments: @@ of a text, ts_headline's three, and the functions
+// that may name a configuration.
+auto reads_default_config(const ast::Expr& e, const std::vector<Shape>& args) -> bool;
+
+// The shape of x || y or x && y, of theirs. A tsvector or a tsquery beside
+// a string literal or a $n is joined to it as another; beside a text it is
+// its text that is joined.
+auto shape_of_pair(const ast::Expr& e, const Shape& x, const Shape& y) -> Shape {
+  auto untyped = [](const ast::Expr& a) { return a.kind == ast::Expr::Kind::Literal || a.kind == ast::Expr::Kind::Param; };
+  Shape out{.array = e.func == "||" && (x.array || y.array)};
+  if (x.search && y.search) {
+    if (x.search == y.search) out.search = x.search;
+  } else if (x.search && untyped(e.args[1])) {
+    out.search = x.search;
+  } else if (y.search && untyped(e.args[0])) {
+    out.search = y.search;
+  }
+  // An array operator is bound over its constants, as of any values.
+  const auto of_arrays = !x.search && !y.search && (e.func == "&&" || out.array);
+  out.constant = !of_arrays && x.constant && y.constant;
+  return out;
+}
+
+// `leaf` gives the shape of a column, a $n or a scalar subquery; it is asked
+// only where the shape depends on it.
 template <typename Leaf>
-auto written_array(const ast::Expr& e, const Leaf& leaf) -> bool {
+auto shape_of(const ast::Expr& e, const Leaf& leaf) -> Shape {
   using K = ast::Expr::Kind;
-  auto array = [&](const ast::Expr& x) { return written_array(x, leaf); };
+  auto of = [&](const ast::Expr& x) { return shape_of(x, leaf); };
+  // Of the branches of a conditional: an array where one is, a tsvector or a
+  // tsquery where the first that is one or the other is.
+  auto one_of = [](Shape a, const Shape& b) -> Shape {
+    return {.constant = a.constant && b.constant, .array = a.array || b.array, .search = a.search ? a.search : b.search};
+  };
   switch (e.kind) {
     case K::Column:
     case K::Param:
     case K::Subquery: return leaf(e);
-    case K::Cast: return e.cast_type.ends_with("[]");
-    case K::Func:
-      if (e.func == "||") return std::ranges::any_of(e.args, array);
-      return e.func == "array" || e.func == "string_to_array" || e.func == "array_append" || e.func == "array_prepend" ||
-             e.func == "array_cat" || e.func == "array_remove" || e.func == "array_replace";
-    case K::Coalesce: return std::ranges::any_of(e.args, array);
-    case K::NullIf: return array(*e.lhs) || (is_constant(*e.lhs) && fold(*e.lhs).unknown && array(*e.rhs));
-    case K::Case:
-      for (std::size_t i = 1; i < e.args.size(); i += 2) {
-        if (array(e.args[i])) return true;
+    case K::Cast: {
+      Shape out{.constant = is_constant(*e.rhs), .array = e.cast_type.ends_with("[]")};
+      if (e.cast_schema.empty() && e.cast_type == "tsvector") out.search = SqlKind::TsVector;
+      if (e.cast_schema.empty() && e.cast_type == "tsquery") out.search = SqlKind::TsQuery;
+      return out;
+    }
+    case K::Coalesce: {
+      Shape out{.constant = true};
+      for (const auto& a : e.args) out = one_of(out, of(a));
+      return out;
+    }
+    case K::NullIf: {
+      const auto a = of(*e.lhs);
+      const auto b = of(*e.rhs);
+      return {.constant = a.constant && b.constant, .array = a.array || (b.array && a.constant && fold(*e.lhs).unknown), .search = a.search};
+    }
+    case K::Case: {
+      Shape out{.constant = !e.lhs || is_constant(*e.lhs)};
+      for (std::size_t i = 0; i < e.args.size(); ++i) {
+        if (i % 2 == 0) {
+          out.constant = is_constant(e.args[i]) && out.constant;
+        } else {
+          out = one_of(out, of(e.args[i]));
+        }
       }
-      return e.rhs && array(*e.rhs);
+      return e.rhs ? one_of(out, of(*e.rhs)) : out;
+    }
+    case K::Func: break;
     case K::Const:
     case K::Literal:
     case K::Plus:
@@ -942,55 +1006,108 @@ auto written_array(const ast::Expr& e, const Leaf& leaf) -> bool {
     case K::Aggregate:
     case K::Star:
     case K::Clock:
-    case K::Default: return false;
+    case K::Default: return {.constant = is_constant(e)};
   }
-  return false;
+  if (e.func == "||" || e.func == "&&") return shape_of_pair(e, of(e.args[0]), of(e.args[1]));
+  if (e.func == "@@" || is_search_name(e.func)) {
+    std::vector<Shape> args;
+    for (const auto& a : e.args) args.push_back(of(a));
+    const auto settled = tsearch::Scope::config().has_value() || !reads_default_config(e, args);
+    return {.constant = settled && std::ranges::all_of(args, &Shape::constant), .search = search_type_of(e.func)};
+  }
+  // An array call is bound over its constants, as of any values, and x op ANY
+  // (array) too; random(lo, hi) draws anew at each evaluation; unnest gives
+  // rows, not a value.
+  if (std::ranges::contains(ast::kArrayFunctions, e.func)) {
+    static constexpr std::array<std::string_view, 6> kMakeArrays{"string_to_array", "array_append", "array_prepend",
+                                                                 "array_cat",       "array_remove", "array_replace"};
+    return {.array = std::ranges::contains(kMakeArrays, e.func)};
+  }
+  if (e.func == "subscript" || e.func == "random" || e.func == "unnest" || is_array_any(e)) return {};
+  if (e.func == "@>" || e.func == "<@") {
+    const auto a = of(e.args[0]);
+    const auto b = of(e.args[1]);
+    return {.constant = !a.array && !b.array && a.constant && b.constant};
+  }
+  return {.constant = std::ranges::all_of(e.args, is_constant), .array = e.func == "array"};
 }
 
-// Whether e calls an array function or operator, its operands' columns and
-// parameters arrays as `leaf` says. The binder leaves out one beside a jsonb.
-template <typename Leaf>
-auto is_array_call(const ast::Expr& e, const Leaf& leaf) -> bool {
-  if (e.kind != ast::Expr::Kind::Func) return false;
-  if (e.func == "&&" || e.func == "subscript" || std::ranges::contains(ast::kArrayFunctions, e.func)) return true;
-  return (e.func == "||" || e.func == "@>" || e.func == "<@") &&
-         std::ranges::any_of(e.args, [&](const ast::Expr& a) { return written_array(a, leaf); });
+// With the columns, the parameters and the subqueries unknown.
+auto shape_of(const ast::Expr& e) -> Shape {
+  return shape_of(e, [](const ast::Expr&) { return Shape{}; });
 }
 
+// Whether e is folded before the statement runs: a value of no column, $n,
+// subquery, clock or random number, nor of the session's text search
+// configuration, unless that is known (tsearch::Scope).
 auto is_constant(const ast::Expr& e) -> bool {
   using K = ast::Expr::Kind;
   switch (e.kind) {
     case K::Const:
     case K::Literal: return true;
     case K::Plus:
-    case K::Neg: return is_constant(*e.rhs);
+    case K::Neg:
+    case K::Cast:
+    case K::IsNull: return is_constant(*e.rhs);
     case K::Add:
     case K::Sub:
     case K::Mul:
     case K::Div:
-    case K::Compare: return is_constant(*e.lhs) && is_constant(*e.rhs);
-    case K::Cast:
-    case K::IsNull: return is_constant(*e.rhs);
+    case K::Compare:
     case K::NullIf: return is_constant(*e.lhs) && is_constant(*e.rhs);
     case K::Coalesce:
     case K::Not:
     case K::And:
-    case K::Or:
-    // random(lo, hi) draws anew at each evaluation: never folded.
-    // unnest gives rows, not a value. Nor is x op ANY (array), or another array call: bound over its constants, as of any values.
-    case K::Func:
-      return e.func != "random" && e.func != "unnest" && !is_array_any(e) && !is_array_call(e, [](const ast::Expr&) { return false; }) &&
-             std::ranges::all_of(e.args, is_constant);
+    case K::Or: return std::ranges::all_of(e.args, is_constant);
     case K::Case:
       return (!e.lhs || is_constant(*e.lhs)) && (!e.rhs || is_constant(*e.rhs)) && std::ranges::all_of(e.args, is_constant);
+    case K::Func: return shape_of(e).constant;
     case K::Column:
     case K::Param:
     case K::Aggregate:
     case K::Star:
     case K::Clock:
+    case K::Default:
     case K::Subquery: return false;
   }
   return false;
+}
+
+// Whether e has one value for the whole statement: it is a constant, or is
+// computed from constants as the statement runs, as a search in the session's
+// configuration is.
+auto is_settled(const ast::Expr& e) -> bool {
+  using K = ast::Expr::Kind;
+  switch (e.kind) {
+    case K::Column:
+    case K::Param:
+    case K::Aggregate:
+    case K::Star:
+    case K::Clock:
+    case K::Default:
+    case K::Subquery: return false;
+    case K::Const:
+    case K::Literal:
+    case K::Plus:
+    case K::Neg:
+    case K::Add:
+    case K::Sub:
+    case K::Mul:
+    case K::Div:
+    case K::Compare:
+    case K::Cast:
+    case K::IsNull:
+    case K::Not:
+    case K::And:
+    case K::Or:
+    case K::Case:
+    case K::Coalesce:
+    case K::NullIf: break;
+    case K::Func:
+      if (e.func == "random" || e.func == "unnest") return false;
+      break;
+  }
+  return (!e.lhs || is_settled(*e.lhs)) && (!e.rhs || is_settled(*e.rhs)) && std::ranges::all_of(e.args, is_settled);
 }
 
 // An integer or numeric constant as a numeric: its scaled value and scale.
@@ -1645,7 +1762,8 @@ auto cast_constant(const ast::Expr& e, const Constant& arg) -> Constant {
 // A conditional's branch, folded. A runtime error (SQLSTATE class 22, or a
 // text search function's) is kept, not thrown, and so are the notices:
 // PostgreSQL raises them only if the branch is evaluated, and a branch the
-// conditional does not reach is not.
+// conditional does not reach is not. A literal its own type refuses is no
+// such error: PostgreSQL reads it before it evaluates anything.
 struct Branch {
   std::optional<Constant> value;  // beside a text search function's error, a NULL of the type it gives
   std::optional<SqlError> error;
@@ -1653,12 +1771,12 @@ struct Branch {
 };
 
 auto fold_branch(const ast::Expr& e) -> Branch {
-  tsearch::Scope own{tsearch::Scope::limits()};
+  tsearch::Scope own{tsearch::Scope::limits(), tsearch::Scope::config()};
   try {
     auto value = fold(e);
     return {std::move(value), std::nullopt, own.take_notices()};
   } catch (const SqlError& err) {
-    if (!err.sqlstate().starts_with("22") && !err.at_folding()) throw;
+    if (err.at_analysis() || (!err.sqlstate().starts_with("22") && !err.at_folding())) throw;
     return {null_of_search(e), err, {}};
   }
 }
@@ -1945,9 +2063,6 @@ auto fold_concat(const Constant& a, const Constant& b, std::int32_t pos) -> Cons
     }
     if (!is_string(other.type)) no_operator(a, "||", b, pos);
   }
-  for (const auto* c : {&a, &b}) {
-    if (!c->unknown && is_search(c->type.kind)) refuse_uncompared(c->type, "|| of", "value", pos);
-  }
   auto is_bytea = [](const Constant& c) { return !c.unknown && c.type.kind == SqlKind::Bytea; };
   if (is_bytea(a) && is_bytea(b)) {
     if (is_null(a) || is_null(b)) return null_constant(SqlKind::Bytea, pos);
@@ -2085,10 +2200,10 @@ enum class JsonbKey : std::uint8_t { Key, Index };
       .with_notes("", "Could not choose a best candidate operator. You might need to add explicit type casts.");
 }
 
-// tsquery's &&, @> and <@, which PostgreSQL has and the layer not yet
+// tsquery's @> and <@, which PostgreSQL has and the layer not yet
 // (docs/text_search_design.md): named by their operands' types.
 void refuse_query_operator(std::string_view lhs, std::string_view op, std::string_view rhs, std::int32_t pos) {
-  const auto absent = op == "&&" || op == "@>" || op == "<@";
+  const auto absent = op == "@>" || op == "<@";
   if (absent && (lhs == "tsquery" || rhs == "tsquery")) not_supported(std::string{op} + " of a tsquery value", pos);
 }
 
@@ -2342,7 +2457,10 @@ auto is_jsonb_function4(std::string_view name) -> bool {
 }
 
 // An operator's name in an expression: its column is ?column?.
-auto is_operator_name(std::string_view f) -> bool { return f == "||" || f == "%" || f == "&&" || f == "@@" || f == "any" || f == "all" || is_jsonb_accessor(f) || is_jsonb_operator4(f); }
+auto is_operator_name(std::string_view f) -> bool {
+  return f == "||" || f == "%" || f == "&&" || f == "@@" || f == "!!" || f == "<->" || f == "any" || f == "all" || is_jsonb_accessor(f) ||
+         is_jsonb_operator4(f);
+}
 
 // PostgreSQL's 42883 for a call no function takes, with its HINT.
 [[noreturn]] void missing_function(const std::string& name, const std::vector<std::string>& types, std::int32_t pos) {
@@ -2796,39 +2914,148 @@ auto fold_cast_array(const ast::Expr& array) -> Constant {
 // docs/text_search_design.md, *Types, functions and operators*. A call is
 // resolved here as PostgreSQL 17 resolves it. A constant is folded through
 // sql/tsearch.cppm; a value only run time gives is bound by the Binder's
-// search_value.
+// search_call. A call that reads default_text_search_config is no constant.
 
 using SearchFn = logical::Expr::Search;
 
-auto search_function(std::string_view name) -> std::optional<SearchFn> {
-  if (name == "to_tsvector") return SearchFn::ToTsvector;
-  if (name == "to_tsquery") return SearchFn::ToTsquery;
-  if (name == "plainto_tsquery") return SearchFn::PlaintoTsquery;
-  if (name == "phraseto_tsquery") return SearchFn::PhrasetoTsquery;
-  if (name == "websearch_to_tsquery") return SearchFn::WebsearchToTsquery;
-  return std::nullopt;
-}
+// What a text search function reads an argument as.
+enum class SearchSlot : std::uint8_t { None, Config, Text, Jsonb, Vector, Query, Integer, Weights, Weight, Lexemes };
+
+// A function's name, or an operator's, and its arguments' types, None past
+// the last one.
+struct SearchSignature {
+  std::string_view name;
+  SearchFn fn{};
+  std::array<SearchSlot, 4> slots{};
+
+  [[nodiscard]] constexpr auto arity() const -> std::size_t {
+    return static_cast<std::size_t>(std::ranges::find(slots, SearchSlot::None) - slots.begin());
+  }
+  [[nodiscard]] constexpr auto names_config() const -> bool { return slots[0] == SearchSlot::Config; }
+};
+
+constexpr auto kSearchSignatures = [] {
+  using enum SearchSlot;
+  using F = SearchFn;
+  return std::to_array<SearchSignature>({
+      {"to_tsvector", F::ToTsvector, {Text}},
+      {"to_tsvector", F::ToTsvector, {Config, Text}},
+      {"to_tsvector", F::JsonbToTsvector, {Jsonb}},
+      {"to_tsvector", F::JsonbToTsvector, {Config, Jsonb}},
+      {"to_tsquery", F::ToTsquery, {Text}},
+      {"to_tsquery", F::ToTsquery, {Config, Text}},
+      {"plainto_tsquery", F::PlaintoTsquery, {Text}},
+      {"plainto_tsquery", F::PlaintoTsquery, {Config, Text}},
+      {"phraseto_tsquery", F::PhrasetoTsquery, {Text}},
+      {"phraseto_tsquery", F::PhrasetoTsquery, {Config, Text}},
+      {"websearch_to_tsquery", F::WebsearchToTsquery, {Text}},
+      {"websearch_to_tsquery", F::WebsearchToTsquery, {Config, Text}},
+      {"ts_headline", F::Headline, {Text, Query}},
+      {"ts_headline", F::Headline, {Text, Query, Text}},
+      {"ts_headline", F::Headline, {Config, Text, Query}},
+      {"ts_headline", F::Headline, {Config, Text, Query, Text}},
+      {"ts_rank", F::Rank, {Vector, Query}},
+      {"ts_rank", F::Rank, {Vector, Query, Integer}},
+      {"ts_rank", F::Rank, {Weights, Vector, Query}},
+      {"ts_rank", F::Rank, {Weights, Vector, Query, Integer}},
+      {"ts_rank_cd", F::RankCd, {Vector, Query}},
+      {"ts_rank_cd", F::RankCd, {Vector, Query, Integer}},
+      {"ts_rank_cd", F::RankCd, {Weights, Vector, Query}},
+      {"ts_rank_cd", F::RankCd, {Weights, Vector, Query, Integer}},
+      {"setweight", F::SetWeight, {Vector, Weight}},
+      {"setweight", F::SetWeightOf, {Vector, Weight, Lexemes}},
+      {"strip", F::Strip, {Vector}},
+      {"length", F::Length, {Vector}},
+      {"||", F::Concat, {Vector, Vector}},
+      {"numnode", F::NumNode, {Query}},
+      {"querytree", F::QueryTree, {Query}},
+      {"tsquery_phrase", F::Phrase, {Query, Query}},
+      {"tsquery_phrase", F::Phrase, {Query, Query, Integer}},
+      {"<->", F::Phrase, {Query, Query}},
+      {"&&", F::And, {Query, Query}},
+      {"tsquery_and", F::And, {Query, Query}},
+      {"||", F::Or, {Query, Query}},
+      {"tsquery_or", F::Or, {Query, Query}},
+      {"!!", F::Not, {Query}},
+      {"tsquery_not", F::Not, {Query}},
+  });
+}();
 
 auto search_type(SearchFn fn) -> SqlType {
-  return SqlType{fn == SearchFn::ToTsvector ? SqlKind::TsVector : fn == SearchFn::Match ? SqlKind::Boolean : SqlKind::TsQuery};
+  switch (fn) {
+    case SearchFn::ToTsvector:
+    case SearchFn::JsonbToTsvector:
+    case SearchFn::Strip:
+    case SearchFn::SetWeight:
+    case SearchFn::SetWeightOf:
+    case SearchFn::Concat: return SqlType{SqlKind::TsVector};
+    case SearchFn::ToTsquery:
+    case SearchFn::PlaintoTsquery:
+    case SearchFn::PhrasetoTsquery:
+    case SearchFn::WebsearchToTsquery:
+    case SearchFn::And:
+    case SearchFn::Or:
+    case SearchFn::Not:
+    case SearchFn::Phrase: return SqlType{SqlKind::TsQuery};
+    case SearchFn::Length:
+    case SearchFn::NumNode: return SqlType{SqlKind::Integer};
+    case SearchFn::Rank:
+    case SearchFn::RankCd: return SqlType{SqlKind::Real};
+    case SearchFn::QueryTree:
+    case SearchFn::Headline: return SqlType{SqlKind::Text};
+    case SearchFn::Config: return SqlType{SqlKind::BigInt};
+    case SearchFn::Match: break;
+  }
+  return SqlType{SqlKind::Boolean};
 }
 
 // The analyzer's name for a function that makes a tsquery of a text.
-auto query_from(SearchFn fn) -> tsearch::QueryFrom {
-  switch (fn) {
-    case SearchFn::ToTsquery: return tsearch::QueryFrom::To;
-    case SearchFn::PlaintoTsquery: return tsearch::QueryFrom::Plain;
-    case SearchFn::PhrasetoTsquery: return tsearch::QueryFrom::Phrase;
-    case SearchFn::WebsearchToTsquery: return tsearch::QueryFrom::Web;
-    case SearchFn::ToTsvector:
-    case SearchFn::Match: break;
-  }
-  throw std::logic_error{"a text search function that makes no tsquery"};
+auto query_from(SearchFn fn) -> std::optional<tsearch::QueryFrom> {
+  if (fn == SearchFn::ToTsquery) return tsearch::QueryFrom::To;
+  if (fn == SearchFn::PlaintoTsquery) return tsearch::QueryFrom::Plain;
+  if (fn == SearchFn::PhrasetoTsquery) return tsearch::QueryFrom::Phrase;
+  if (fn == SearchFn::WebsearchToTsquery) return tsearch::QueryFrom::Web;
+  return std::nullopt;
 }
 
-// default_text_search_config, which SET does not change yet
-// (server/pg_session.cppm).
-auto default_config() -> tsearch::Config { return tsearch::config_named("english").value(); }
+// Whether every call of this name is text search's: its functions, but for
+// length, which strings have too, and the operators no other type here has.
+auto is_search_name(std::string_view name) -> bool {
+  return name != "length" && name != "||" && name != "&&" && std::ranges::contains(kSearchSignatures, name, &SearchSignature::name);
+}
+
+// The tsvector or the tsquery that every call of this name gives.
+auto search_type_of(std::string_view name) -> std::optional<SqlKind> {
+  if (!is_search_name(name)) return std::nullopt;
+  auto type = search_type(std::ranges::find(kSearchSignatures, name, &SearchSignature::name)->fn).kind;
+  return is_search(type) ? std::optional{type} : std::nullopt;
+}
+
+auto is_regconfig_cast(const ast::Expr& e) -> bool {
+  return e.kind == ast::Expr::Kind::Cast && e.cast_type == "regconfig" && e.cast_schema.empty();
+}
+
+auto reads_default_config(const ast::Expr& e, const std::vector<Shape>& args) -> bool {
+  if (e.func == "@@") return !args[0].search && args[1].search != SqlKind::TsVector;
+  if (e.func == "ts_headline") return args.size() < 3 || (args.size() == 3 && !is_regconfig_cast(e.args[0]) && args[2].search != SqlKind::TsQuery);
+  return args.size() == 1 && (e.func == "to_tsvector" || e.func == "to_tsquery" || e.func == "plainto_tsquery" ||
+                              e.func == "phraseto_tsquery" || e.func == "websearch_to_tsquery");
+}
+
+// Whether e, a call of arguments of these shapes, is text search's: ||, &&
+// and length are where an argument is a tsvector or a tsquery.
+auto is_search_call(const ast::Expr& e, const std::vector<Shape>& args) -> bool {
+  if (e.func == "@@" || is_search_name(e.func)) return true;
+  return (e.func == "||" || e.func == "&&" || e.func == "length") &&
+         std::ranges::any_of(args, [](const Shape& a) { return a.search.has_value(); });
+}
+
+// Whether it is an array's: && and the array functions are, the others where
+// an argument is one.
+auto is_array_call(const ast::Expr& e, const std::vector<Shape>& args) -> bool {
+  if (e.func == "&&" || e.func == "subscript" || std::ranges::contains(ast::kArrayFunctions, e.func)) return true;
+  return (e.func == "||" || e.func == "@>" || e.func == "<@") && std::ranges::any_of(args, &Shape::array);
+}
 
 // The value of a search call on constants, at `pos`. PostgreSQL's error is
 // raised as they are folded (SqlError::at_folding), at no position; a cancel
@@ -2844,182 +3071,390 @@ auto searched(std::expected<T, tsearch::Failure> r, std::int32_t pos) -> T {
 
 // The NULL of the type a search call, or a cast to a search type, gives.
 auto null_of_search(const ast::Expr& e) -> std::optional<Constant> {
-  using K = ast::Expr::Kind;
-  auto null = [&](SqlKind k) { return std::optional{null_constant(k, e.pos)}; };
-  if (e.kind == K::Cast && e.cast_type == "tsvector") return null(SqlKind::TsVector);
-  if (e.kind == K::Cast && e.cast_type == "tsquery") return null(SqlKind::TsQuery);
-  if (e.kind != K::Func) return std::nullopt;
-  if (e.func == "@@") return null(SqlKind::Boolean);
-  auto fn = search_function(e.func);
-  return fn ? null(search_type(*fn).kind) : std::nullopt;
-}
-
-// The parts of a qualified name written in a string, as PostgreSQL's
-// SplitIdentifierString reads them: an unquoted one in lower case. nullopt
-// where it is no such name.
-auto name_parts(std::string_view s) -> std::optional<std::vector<std::string>> {
-  std::size_t i = 0;
-  auto spaces = [&] {
-    while (i < s.size() && std::string_view{" \t\n\r\v\f"}.contains(s[i])) ++i;
-  };
-  std::vector<std::string> parts;
-  for (;;) {
-    spaces();
-    std::string part;
-    if (i < s.size() && s[i] == '"') {
-      for (++i;; ++i) {
-        if (i == s.size()) return std::nullopt;
-        if (s[i] == '"') {
-          if (i + 1 == s.size() || s[i + 1] != '"') break;
-          ++i;  // a doubled one is one of the name's
-        }
-        part.push_back(s[i]);
-      }
-      ++i;
-    } else {
-      auto end = std::min(s.find_first_of(". \t\n\r\v\f", i), s.size());
-      if (end == i) return std::nullopt;
-      part = ascii_case(std::string{s.substr(i, end - i)}, false);
-      i = end;
-    }
-    parts.push_back(std::move(part));
-    spaces();
-    if (i == s.size()) return parts;
-    if (s[i++] != '.') return std::nullopt;
+  auto type = shape_of(e).search;
+  if (!type && e.kind == ast::Expr::Kind::Func) {
+    if (e.func == "@@") type = SqlKind::Boolean;
+    if (is_search_name(e.func)) type = search_type(std::ranges::find(kSearchSignatures, std::string_view{e.func}, &SearchSignature::name)->fn).kind;
   }
+  return type ? std::optional{null_constant(*type, e.pos)} : std::nullopt;
 }
 
-// The configuration a string names, as regconfigin reads one.
-auto config_of(std::string_view text, std::int32_t pos) -> tsearch::Config {
-  auto refuse = [&] [[noreturn]] (const std::string& why, SqlState state) {
-    SqlError err{why, pos, state};
-    err.mark_at_analysis();
-    throw err;
-  };
-  auto digits = [](char ch) { return ch >= '0' && ch <= '9'; };
-  if (text == "-" || (!text.empty() && std::ranges::all_of(text, digits))) {
-    refuse("a text search configuration given by its OID is not supported yet", kFeatureNotSupported);
-  }
-  auto parts = name_parts(text);
-  if (!parts) refuse("invalid name syntax", kInvalidName);
-  std::string name;
-  for (const auto& p : *parts) name += (name.empty() ? "" : ".") + p;
-  if (parts->size() > 3) refuse("improper qualified name (too many dotted names): " + name, kSyntaxError);
-  if (parts->size() == 3) refuse("cross-database references are not implemented: " + name, kFeatureNotSupported);
-  auto system = parts->size() == 1 || parts->front() == "pg_catalog";
-  auto config = system ? tsearch::config_named(parts->back()) : std::nullopt;
-  if (!config) refuse("text search configuration \"" + name + "\" does not exist", kUndefinedObject);
-  return *config;
-}
+// An argument of a text search call, bound once: a constant, a value, or a
+// $n that waits for what the call reads it as.
+struct SearchArg {
+  const ast::Expr* ast{nullptr};   // the argument, or what is cast to a type only `slot` reads
+  std::string type{"unknown"};     // its type's name in a message
+  bool untyped{true};
+  std::optional<SearchSlot> slot{};  // regconfig, "char" and real[], which the layer has only here; None: another array
+  SqlType sql{};
+  std::optional<Constant> c{};
+  std::optional<logical::Expr> v{};
 
-// The first of a search function's two arguments: its type's name, and once
-// the call is resolved, the configuration it names, nullopt for NULL.
-struct ConfigArg {
-  std::string type;
-  Constant name;
-
-  [[nodiscard]] auto fits() const -> bool { return type == "unknown" || type == "regconfig"; }
-  [[nodiscard]] auto read() const -> std::optional<tsearch::Config> {
-    if (is_null(name)) return std::nullopt;
-    return config_of(text_of(name), name.pos);
+  [[nodiscard]] auto is_param() const -> bool { return !c && !v && ast->kind == ast::Expr::Kind::Param; }
+  void typed(SqlType t) {
+    untyped = false;
+    sql = t;
+    type = pg_type_name(t);
   }
 };
 
-// A configuration as a constant gives it: a string literal, or a string cast
-// to regconfig.
-auto config_argument(const ast::Expr& a) -> ConfigArg {
-  auto cast = a.kind == ast::Expr::Kind::Cast && a.cast_type == "regconfig" && a.cast_schema.empty();
-  const auto& source = cast ? *a.rhs : a;
-  if (!is_constant(source)) not_supported("a text search configuration that is not a constant", a.pos);
-  auto c = fold(source);
-  if (!c.unknown && is_integer(c.type)) not_supported("a text search configuration given by its OID", a.pos);
-  if (cast && !c.unknown && !is_string(c.type)) {
-    throw SqlError{"cannot cast type " + pg_type_name(c.type) + " to regconfig", a.pos, kCannotCoerce};
-  }
-  return {cast ? "regconfig" : operand_type_name(c), std::move(c)};
+auto search_arg_of(const ast::Expr& a, Constant c) -> SearchArg {
+  SearchArg out{.ast = &a};
+  if (!c.unknown) out.typed(c.type);
+  out.c = std::move(c);
+  return out;
 }
 
-// Checks that `name` takes a text, `text`, after the configuration if one is
-// given: 42883 if not.
-void search_resolved(const std::string& name, const std::optional<ConfigArg>& config, const JArg& text, std::int32_t pos) {
-  if ((!config || config->fits()) && !text.array && (text.untyped || holds_string(text.type))) return;
-  // PostgreSQL's to_tsvector takes json and jsonb too.
-  if (name == "to_tsvector" && !text.untyped && text.type.kind == SqlKind::Jsonb) not_supported("to_tsvector of a jsonb value", pos);
-  std::vector<std::string> types;
-  if (config) types.push_back(config->type);
-  types.push_back(text.name);
-  missing_function(name, types, pos);
+// ARRAY[…] of constants as the array of numbers ts_rank reads its weights
+// from: under a cast to real[], of whatever each element's text gives, else of
+// the numbers' common type, which a quoted element beside them is read as.
+// nullopt for another array.
+auto number_array(const ast::Expr& a, bool cast) -> std::optional<SearchArg> {
+  if (a.kind != ast::Expr::Kind::Func || a.func != "array" || !std::ranges::all_of(a.args, is_constant)) return std::nullopt;
+  std::vector<Constant> given;
+  std::optional<SqlType> type;
+  for (const auto& x : a.args) {
+    const auto& c = given.emplace_back(fold(x));
+    if (c.unknown || (cast && is_string(c.type))) continue;
+    if (!is_number(c.type) && !is_float(c.type)) return std::nullopt;
+    auto wider = !type || is_float(c.type) || (is_integer(*type) && is_integer(c.type) ? wider_integer(*type, c.type) == c.type : !is_float(*type) && !is_integer(c.type));
+    if (wider && !(type && type->kind == SqlKind::Double)) type = c.type;
+  }
+  if (!type && !cast) return std::nullopt;
+  std::vector<std::optional<std::string>> elements;
+  for (const auto& c : given) {
+    elements.push_back(is_null(c) ? std::nullopt : std::optional{text_of(c.unknown && !cast ? resolved(c, *type) : c)});
+  }
+  SearchArg out{.ast = &a, .untyped = false};
+  if (type) out.type = (type->kind == SqlKind::Decimal ? "numeric" : pg_type_name(*type)) + "[]";
+  out.slot = type && type->kind == SqlKind::Double ? SearchSlot::None : SearchSlot::Weights;  // no implicit cast to real[]
+  out.c = Constant{bytes_of(text_array_out(elements)), SqlType{SqlKind::Text}, false, {}, a.pos};
+  return out;
+}
+
+// An argument whose value or type the statement writes: a constant, or a cast
+// to a type only `slot` reads, of anything. nullopt for another, which the
+// Binder binds.
+auto written_search_arg(const ast::Expr& a) -> std::optional<SearchArg> {
+  if (auto numbers = number_array(a, false)) return numbers;
+  if (a.kind == ast::Expr::Kind::Cast && a.cast_schema.empty()) {
+    auto slot = is_regconfig_cast(a)           ? std::optional{SearchSlot::Config}
+                : a.cast_type == "char"        ? std::optional{SearchSlot::Weight}
+                : a.cast_type == "float4[]"    ? std::optional{SearchSlot::Weights}
+                                               : std::nullopt;
+    if (slot) {
+      SearchArg out{.ast = a.rhs.get(), .type = slot == SearchSlot::Config ? "regconfig" : slot == SearchSlot::Weight ? "\"char\"" : "real[]",
+                    .untyped = false, .slot = slot};
+      if (auto numbers = slot == SearchSlot::Weights ? number_array(*a.rhs, true) : std::nullopt) {
+        out.c = std::move(numbers->c);
+      } else if (is_constant(*a.rhs)) {
+        out.c = fold(*a.rhs);
+        const auto t = out.c->type;
+        if (!out.c->unknown && !is_string(t) && !(slot == SearchSlot::Config && is_integer(t))) {
+          throw SqlError{"cannot cast type " + pg_type_name(t) + " to " + out.type, a.pos, kCannotCoerce};
+        }
+      }
+      return out;
+    }
+  }
+  if (!is_constant(a)) return std::nullopt;
+  return search_arg_of(a, fold(a));
+}
+
+auto search_fits(const SearchArg& a, SearchSlot slot) -> bool {
+  if (a.slot) return *a.slot == slot;
+  if (a.untyped) return true;
+  switch (slot) {
+    case SearchSlot::Text: return holds_string(a.sql);
+    case SearchSlot::Jsonb: return a.sql.kind == SqlKind::Jsonb;
+    case SearchSlot::Vector: return a.sql.kind == SqlKind::TsVector;
+    case SearchSlot::Query: return a.sql.kind == SqlKind::TsQuery;
+    case SearchSlot::Integer: return a.sql.kind == SqlKind::SmallInt || a.sql.kind == SqlKind::Integer;
+    case SearchSlot::Lexemes: return a.sql.kind == SqlKind::TextArray;
+    case SearchSlot::None:
+    case SearchSlot::Config:
+    case SearchSlot::Weights:
+    case SearchSlot::Weight: break;
+  }
+  return false;
+}
+
+auto search_type_names(const std::vector<SearchArg>& args) -> std::vector<std::string> {
+  std::vector<std::string> out;
+  for (const auto& a : args) out.push_back(a.type);
+  return out;
+}
+
+// 42883: no function, or no operator, takes arguments of these types.
+[[noreturn]] void missing_search(const std::string& name, const std::vector<SearchArg>& args, std::int32_t pos) {
+  auto types = search_type_names(args);
+  if (!is_operator_name(name)) missing_function(name, types, pos);
+  if (types.size() == 2) missing_operator(types[0], name, types[1], pos);
+  throw SqlError{"operator does not exist: " + name + " " + types[0], pos, kUndefinedFunction}.with_notes(
+      "", "No operator matches the given name and argument type. You might need to add an explicit type cast.");
+}
+
+// The function a call resolves to. Of several that take its typed arguments,
+// the ones that read a string where an untyped one stands; still several is
+// 42725.
+auto search_signature(const std::string& name, const std::vector<SearchArg>& args, std::int32_t pos) -> const SearchSignature& {
+  std::vector<const SearchSignature*> fits;
+  for (const auto& s : kSearchSignatures) {
+    if (s.name != name || s.arity() != args.size()) continue;
+    if (std::ranges::equal(args, s.slots | std::views::take(args.size()), search_fits)) fits.push_back(&s);
+    if (s.names_config() && !args[0].untyped && !args[0].slot && is_integer(args[0].sql)) {
+      not_supported("a text search configuration given by its OID", args[0].ast->pos);
+    }
+  }
+  auto text_at = [](std::size_t i) { return [i](const SearchSignature* s) { return s->slots[i] == SearchSlot::Text; }; };
+  auto strings = fits;
+  for (std::size_t i = 0; i < args.size(); ++i) {
+    if (args[i].untyped && std::ranges::any_of(fits, text_at(i))) std::erase_if(strings, std::not_fn(text_at(i)));
+  }
+  if (!strings.empty()) fits = std::move(strings);
+  // PostgreSQL's geometric types have a <-> too.
+  const auto open = name == "<->" && std::ranges::all_of(args, &SearchArg::untyped);
+  if (fits.size() == 1 && !open) return *fits[0];
+  if (fits.empty()) {
+    auto jsonb = [](const SearchArg& a) { return !a.untyped && !a.slot && a.sql.kind == SqlKind::Jsonb; };
+    if (name == "ts_headline" && std::ranges::any_of(args, jsonb)) not_supported("ts_headline of a jsonb value", pos);
+    missing_search(name, args, pos);
+  }
+  const auto types = search_type_names(args);
+  if (is_operator_name(name)) ambiguous_operator(types[0], name, types[1], pos);
+  std::string list;
+  for (const auto& t : types) list += (list.empty() ? "" : ", ") + t;
+  throw SqlError{"function " + name + "(" + list + ") is not unique", pos, kAmbiguousFunction}.with_notes(
+      "", "Could not choose a best candidate function. You might need to add explicit type casts.");
+}
+
+// The configuration a constant names, nullopt for NULL.
+auto named_config(const Constant& c) -> std::optional<tsearch::Config> {
+  if (is_null(c)) return std::nullopt;
+  if (!c.unknown && is_integer(c.type)) not_supported("a text search configuration given by its OID", c.pos);
+  auto config = tsearch::config_of(text_of(c));
+  if (config) return *config;
+  SqlError err{config.error().message, c.pos, config.error().state};
+  err.mark_at_analysis();
+  throw err;
+}
+
+// The SQL type a slot's constant or $n is of.
+auto search_slot_type(SearchSlot slot) -> SqlType {
+  switch (slot) {
+    case SearchSlot::Jsonb: return SqlType{SqlKind::Jsonb};
+    case SearchSlot::Vector: return SqlType{SqlKind::TsVector};
+    case SearchSlot::Query: return SqlType{SqlKind::TsQuery};
+    case SearchSlot::Integer: return SqlType{SqlKind::Integer};
+    case SearchSlot::Lexemes: return SqlType{SqlKind::TextArray};
+    case SearchSlot::None:
+    case SearchSlot::Text:
+    case SearchSlot::Config:
+    case SearchSlot::Weights:
+    case SearchSlot::Weight: break;
+  }
+  return SqlType{SqlKind::Text};
+}
+
+// A constant argument as its slot reads it: an unknown literal through its
+// type's input function, the weights checked as an array of real.
+auto search_constant(const Constant& c, SearchSlot slot) -> Constant {
+  const auto type = search_slot_type(slot);
+  if (is_null(c)) return null_constant(type.kind, c.pos);
+  if (slot == SearchSlot::Weights) {
+    try {
+      (void)weights_in(text_of(c));
+    } catch (const TextError& e) {
+      literal_input_error(c, e.what(), known_sqlstate(e.sqlstate()).value_or(kInvalidTextRepresentation));
+    }
+  }
+  if (c.unknown) return resolved(c, type);
+  if (!is_string(c.type) && c.type.kind != SqlKind::Char) return c;
+  auto text = text_of(c);
+  if (c.type.kind == SqlKind::Char) text.resize(text.find_last_not_of(' ') + 1);
+  return text_constant(std::move(text), c.pos);
+}
+
+// A tsvector's or a tsquery's value, of its text.
+auto search_value_of(const Constant& c, std::int32_t pos) -> std::string {
+  constexpr auto simple = tsearch::Config::Simple;
+  const tsearch::Scope quiet{tsearch::Scope::limits(), tsearch::Scope::config()};  // the text's notices were given as it was folded
+  return c.type.kind == SqlKind::TsVector ? searched(tsearch::vector(tsearch::VectorFrom::Text, simple, text_of(c), tsearch::Form::Value), pos)
+                                          : searched(tsearch::query(tsearch::QueryFrom::Text, simple, text_of(c), tsearch::Form::Value), pos);
+}
+
+// The function of sql/tsearch.cppm that `fn` is; nullopt for @@, and for the
+// ones that read a text or a configuration's name, which have calls of their own.
+auto search_library_function(SearchFn fn) -> std::optional<tsearch::Function> {
+  using F = tsearch::Function;
+  switch (fn) {
+    case SearchFn::JsonbToTsvector: return F::OfStrings;
+    case SearchFn::Strip: return F::Strip;
+    case SearchFn::Length: return F::Length;
+    case SearchFn::SetWeight: return F::SetWeight;
+    case SearchFn::SetWeightOf: return F::SetWeightOf;
+    case SearchFn::Concat: return F::Concat;
+    case SearchFn::NumNode: return F::NumNode;
+    case SearchFn::QueryTree: return F::QueryTree;
+    case SearchFn::And: return F::And;
+    case SearchFn::Or: return F::Or;
+    case SearchFn::Not: return F::Not;
+    case SearchFn::Phrase: return F::Phrase;
+    case SearchFn::Rank: return F::Rank;
+    case SearchFn::RankCd: return F::RankCd;
+    case SearchFn::Headline: return F::Headline;
+    case SearchFn::ToTsvector:
+    case SearchFn::ToTsquery:
+    case SearchFn::PlaintoTsquery:
+    case SearchFn::PhrasetoTsquery:
+    case SearchFn::WebsearchToTsquery:
+    case SearchFn::Match:
+    case SearchFn::Config: break;
+  }
+  return std::nullopt;
+}
+
+// The strings a jsonb constant holds, views of `value`, which they fill.
+auto jsonb_strings(const Constant& c, std::vector<std::byte>& value) -> std::vector<std::string_view> {
+  std::vector<std::string_view> out;
+  std::size_t count = 0;
+  if (!jsonb::parse_value(text_of(c), value).ok()) throw std::logic_error{"a jsonb constant that is none"};
+  if (!jsonb::string_values(jsonb::node_of(value).value(), {}, count, &out).ok()) throw std::logic_error{"a jsonb constant that is none"};
+  return out;
+}
+
+// A call of constants alone: of the configuration it names, else the scope's.
+auto fold_search_call(const SearchSignature& s, const std::vector<SearchArg>& args, std::int32_t pos) -> Constant {
+  const auto type = search_type(s.fn);
+  std::vector<Constant> values;
+  auto config = tsearch::Scope::config().value_or(tsearch::Config::Simple);
+  auto null = false;
+  for (std::size_t i = 0; i < args.size(); ++i) {
+    if (s.slots[i] == SearchSlot::Config) {
+      auto named = named_config(args[i].c.value());
+      null = null || !named;
+      config = named.value_or(config);
+      continue;
+    }
+    values.push_back(search_constant(args[i].c.value(), s.slots[i]));
+    null = null || is_null(values.back());
+  }
+  if (null) return null_constant(type.kind, pos);
+  if (s.fn == SearchFn::ToTsvector) {
+    return {bytes_of(searched(tsearch::vector(tsearch::VectorFrom::Document, config, text_of(values[0]), tsearch::Form::Text), pos)), type, false,
+            {}, pos};
+  }
+  if (auto from = query_from(s.fn)) {
+    return {bytes_of(searched(tsearch::query(*from, config, text_of(values[0]), tsearch::Form::Text), pos)), type, false, {}, pos};
+  }
+
+  tsearch::Arguments in{.config = config, .number = s.fn == SearchFn::Phrase ? 1 : 0};
+  std::deque<std::string> held;  // what `in` views
+  std::vector<std::byte> jsonb;
+  std::vector<std::optional<std::string>> lexemes;
+  std::vector<std::string_view> strings;
+  auto text = [&](const Constant& c) -> std::string_view { return held.emplace_back(text_of(c)); };
+  auto value = values.cbegin();
+  for (auto slot : s.slots | std::views::take(args.size())) {
+    if (slot == SearchSlot::Config) continue;
+    const auto& c = *value++;
+    switch (slot) {
+      case SearchSlot::Vector:
+      case SearchSlot::Query: (in.first.data() == nullptr ? in.first : in.second) = held.emplace_back(search_value_of(c, pos)); break;
+      case SearchSlot::Text:
+        if (in.text.data() == nullptr) {
+          in.text = text(c);
+        } else {
+          in.options = text(c);
+        }
+        break;
+      case SearchSlot::Integer: in.number = static_cast<std::int32_t>(std::get<std::int64_t>(c.value)); break;
+      case SearchSlot::Weights: in.weights = weights_in(text_of(c)); break;
+      case SearchSlot::Weight: in.weight = tsearch::weight_of(text(c)); break;
+      case SearchSlot::Lexemes:
+        lexemes = text_array_elements(text_of(c));
+        for (const auto& e : lexemes) {
+          if (e) strings.emplace_back(*e);
+        }
+        break;
+      case SearchSlot::Jsonb: strings = jsonb_strings(c, jsonb); break;
+      case SearchSlot::None:
+      case SearchSlot::Config: break;
+    }
+  }
+  in.strings = strings;
+  auto made = searched(tsearch::call(search_library_function(s.fn).value(), in), pos);
+  switch (type.kind) {
+    case SqlKind::Integer: return {std::int64_t{made.number}, type, false, {}, pos};
+    case SqlKind::Real: return {static_cast<double>(made.rank), type, false, {}, pos};
+    case SqlKind::TsVector:
+      return {bytes_of(searched(tsearch::vector(tsearch::VectorFrom::Value, config, made.data, tsearch::Form::Text), pos)), type, false, {}, pos};
+    case SqlKind::TsQuery:
+      return {bytes_of(searched(tsearch::query(tsearch::QueryFrom::Value, config, made.data, tsearch::Form::Text), pos)), type, false, {}, pos};
+    default: return {bytes_of(made.data), type, false, {}, pos};
+  }
 }
 
 // What @@ reads each operand as: a tsvector and a tsquery, in either order,
 // a TEXT as a document (to_tsvector) on the left and, beside another, as a
 // plain search (plainto_tsquery) on the right.
 struct MatchOperands {
-  SqlKind left;
-  SqlKind right;
+  SearchSlot left;
+  SearchSlot right;
 };
 
-auto match_operands(const JArg& a, const JArg& b, std::int32_t pos) -> MatchOperands {
-  auto is = [](const JArg& x, SqlKind k) { return !x.untyped && !x.array && x.type.kind == k; };
-  auto text = [](const JArg& x) { return x.untyped || (!x.array && holds_string(x.type)); };
+auto match_operands(const SearchArg& a, const SearchArg& b, std::int32_t pos) -> MatchOperands {
+  auto is = [](const SearchArg& x, SqlKind k) { return !x.untyped && !x.slot && x.sql.kind == k; };
+  auto text = [](const SearchArg& x) { return x.untyped || (!x.slot && holds_string(x.sql)); };
   using K = SqlKind;
-  if (text(a) && text(b)) return {K::Text, K::Text};
-  if (text(a) && is(b, K::TsQuery)) return {K::Text, K::TsQuery};
-  if (is(a, K::TsVector) && (b.untyped || is(b, K::TsQuery))) return {K::TsVector, K::TsQuery};
-  if (is(a, K::TsQuery) && (b.untyped || is(b, K::TsVector))) return {K::TsQuery, K::TsVector};
-  if (a.untyped && is(b, K::TsVector)) return {K::TsQuery, K::TsVector};
+  using S = SearchSlot;
+  if (text(a) && text(b)) return {S::Text, S::Text};
+  if (text(a) && is(b, K::TsQuery)) return {S::Text, S::Query};
+  if (is(a, K::TsVector) && (b.untyped || is(b, K::TsQuery))) return {S::Vector, S::Query};
+  if (is(a, K::TsQuery) && (b.untyped || is(b, K::TsVector))) return {S::Query, S::Vector};
+  if (a.untyped && is(b, K::TsVector)) return {S::Query, S::Vector};
   if (is(a, K::Jsonb) && b.untyped) not_supported("operator @@ of a jsonb value", pos);
-  missing_operator(a.name, "@@", b.name, pos);
+  missing_operator(a.type, "@@", b.type, pos);
 }
 
-// `fn` of the text constant `c`.
-auto fold_search_text(SearchFn fn, tsearch::Config config, const Constant& c, std::int32_t pos) -> Constant {
-  const auto type = search_type(fn);
-  if (is_null(c)) return null_constant(type.kind, pos);
-  auto text = text_of(c);
-  auto value = fn == SearchFn::ToTsvector
-                   ? tsearch::vector(tsearch::VectorFrom::Document, config, text, tsearch::Form::Text)
-                   : tsearch::query(query_from(fn), config, text, tsearch::Form::Text);
-  return {bytes_of(searched(std::move(value), pos)), type, false, {}, pos};
+// Whether || or && of these is text search's: of a tsvector or a tsquery
+// beside another or an untyped operand, but for || with a string, which
+// joins the texts, and @@'s kin of other types.
+auto is_search_operator(std::string_view name, const std::vector<SearchArg>& args) -> bool {
+  auto search = [](const SearchArg& a) { return !a.untyped && !a.slot && is_search(a.sql.kind); };
+  if (!search(args[0]) && !search(args[1])) return false;
+  auto string = [](const SearchArg& a) { return !a.untyped && !a.slot && holds_string(a.sql); };
+  return name != "||" || (!string(args[0]) && !string(args[1]));
 }
 
-// A constant operand of @@ as `kind`: an unknown literal read as it, a TEXT
-// as a document or a plain search, `as_text`.
-auto fold_match_operand(const Constant& c, SqlKind kind, SearchFn as_text) -> Constant {
-  if (kind == SqlKind::Text) return fold_search_text(as_text, default_config(), c, c.pos);
-  return c.unknown ? resolved(c, SqlType{kind}) : c;
+auto fold_search_args(const ast::Expr& e) -> std::vector<SearchArg> {
+  std::vector<SearchArg> out;
+  for (const auto& a : e.args) out.push_back(written_search_arg(a).value());
+  return out;
 }
 
-auto fold_match(const Constant& a, const Constant& b, std::int32_t pos) -> Constant {
-  auto as = match_operands(jarg_of(a), jarg_of(b), pos);
-  // Beside a NULL a text is not read: the operator, which is strict, is not called.
-  const auto null = is_null(a) || is_null(b);
-  auto operand = [&](const Constant& c, SqlKind kind, SearchFn as_text) {
-    return null && kind == SqlKind::Text ? null_constant(search_type(as_text).kind, c.pos) : fold_match_operand(c, kind, as_text);
-  };
-  auto left = operand(a, as.left, SearchFn::ToTsvector);
-  auto right = operand(b, as.right, SearchFn::PlaintoTsquery);
-  if (as.left == SqlKind::TsQuery) std::swap(left, right);
-  if (is_null(left) || is_null(right)) return null_constant(SqlKind::Boolean, pos);
-  constexpr auto simple = tsearch::Config::Simple;
-  const tsearch::Scope quiet{tsearch::Scope::limits()};  // the operands' notices were given as they were folded
-  auto vector = searched(tsearch::vector(tsearch::VectorFrom::Text, simple, text_of(left), tsearch::Form::Value), pos);
-  auto query = searched(tsearch::query(tsearch::QueryFrom::Text, simple, text_of(right), tsearch::Form::Value), pos);
-  return {searched(tsearch::matches(vector, query), pos), SqlType{SqlKind::Boolean}, false, {}, pos};
+// @@ of constants. One that reads a text is one only where the scope has the
+// configuration it reads it in.
+auto fold_match(const ast::Expr& e) -> Constant {
+  auto args = fold_search_args(e);
+  auto as = match_operands(args[0], args[1], e.pos);
+  auto left = search_constant(args[0].c.value(), as.left);
+  auto right = search_constant(args[1].c.value(), as.right);
+  if (as.left == SearchSlot::Query) std::swap(left, right);
+  if (is_null(left) || is_null(right)) return null_constant(SqlKind::Boolean, e.pos);
+  const auto config = tsearch::Scope::config().value_or(tsearch::Config::Simple);
+  auto vector = as.left == SearchSlot::Text
+                    ? searched(tsearch::vector(tsearch::VectorFrom::Document, config, text_of(left), tsearch::Form::Value), e.pos)
+                    : search_value_of(left, e.pos);
+  auto query = as.right == SearchSlot::Text
+                   ? searched(tsearch::query(tsearch::QueryFrom::Plain, config, text_of(right), tsearch::Form::Value), e.pos)
+                   : search_value_of(right, e.pos);
+  return {searched(tsearch::matches(vector, query), e.pos), SqlType{SqlKind::Boolean}, false, {}, e.pos};
 }
 
-auto fold_search(SearchFn fn, const ast::Expr& e) -> Constant {
-  if (e.args.empty() || e.args.size() > 2) {
-    std::vector<std::string> types;
-    for (const auto& a : e.args) types.push_back(operand_type_name(fold(a)));
-    missing_function(e.func, types, e.pos);
-  }
-  auto config = e.args.size() == 2 ? std::optional{config_argument(e.args[0])} : std::nullopt;
-  auto text = fold(e.args.back());
-  search_resolved(e.func, config, jarg_of(text), e.pos);
-  auto in = config ? config->read() : default_config();
-  if (!in) return null_constant(search_type(fn).kind, e.pos);
-  return fold_search_text(fn, *in, text, e.pos);
+auto fold_search(const ast::Expr& e) -> Constant {
+  auto args = fold_search_args(e);
+  return fold_search_call(search_signature(e.func, args, e.pos), args, e.pos);
 }
 
 auto fold_function(const ast::Expr& e) -> Constant {
@@ -3031,14 +3466,18 @@ auto fold_function(const ast::Expr& e) -> Constant {
     return fold_jsonb_call(e.func, is_jsonb_operator4(e.func), std::move(args), e.pos);
   }
   if (e.func == "array") return fold_array(e);
-  if (auto fn = search_function(e.func)) return fold_search(*fn, e);
+  if (e.func == "@@") return fold_match(e);
+  if (is_search_name(e.func)) return fold_search(e);
   std::vector<Constant> given;
   for (const auto& a : e.args) given.push_back(fold(a));
   // substr is substring's function-call form, its arguments in the same order.
   const std::string name = e.func == "substr" ? "substring" : e.func;
-  if (name == "||") return fold_concat(given[0], given[1], e.pos);
+  if (name == "||" || name == "&&") {
+    std::vector<SearchArg> args{search_arg_of(e.args[0], given[0]), search_arg_of(e.args[1], given[1])};
+    if (is_search_operator(name, args)) return fold_search_call(search_signature(name, args, e.pos), args, e.pos);
+    if (name == "||") return fold_concat(given[0], given[1], e.pos);
+  }
   if (name == "%") return fold_mod(given[0], given[1], e.pos);
-  if (name == "@@") return fold_match(given[0], given[1], e.pos);
   if (name == "extract") {
     if (given.size() != 2) no_function("pg_catalog.extract", given, e.pos);
     return fold_extract(given[0], given[1], e.pos);
@@ -3060,7 +3499,15 @@ auto fold_function(const ast::Expr& e) -> Constant {
     if (auto n = strict(args, SqlKind::Text)) return *n;
     return text_constant(ascii_case(text_of(args[0]), name == "upper"), e.pos);
   }
-  if (name == "char_length" || name == "character_length" || name == "octet_length") {
+  if (name == "length") {
+    arity(1, 1);
+    if (!given[0].unknown && is_search(given[0].type.kind)) return fold_search(e);
+    if (!given[0].unknown && given[0].type.kind == SqlKind::Bytea) {
+      if (is_null(given[0])) return null_constant(SqlKind::Integer, e.pos);
+      return {std::ssize(std::get<Bytes>(given[0].value)), SqlType{SqlKind::Integer}, false, {}, e.pos};
+    }
+  }
+  if (name == "length" || name == "char_length" || name == "character_length" || name == "octet_length") {
     arity(1, 1);
     auto args = bind_args(name, given, std::vector{Slot::Text}, name == "octet_length", e.pos);
     if (auto n = strict(args, SqlKind::Integer)) return *n;
@@ -3454,6 +3901,7 @@ auto select_param_count(const ast::Select& s) -> std::uint32_t {
   ast::each_operand(s, [&](const auto& x) { params_in(x, n); });
   for (const auto& item : s.from) {
     if (item.unnest) params_in(*item.unnest, n);
+    if (item.call) params_in(*item.call, n);
   }
   if (s.set) n = std::max({n, select_param_count(s.set->left), select_param_count(s.set->right)});
   return n;
@@ -3761,6 +4209,20 @@ void check_foreign_key(const CreateTableDdl& t, const ast::ForeignKeyAst& f, con
                      f.pos, kFeatureNotSupported};
     }
   }
+}
+
+// Calls `visit` with every expression of a condition, but a subquery's.
+template <typename Visit>
+void each_expression(const ast::Compare& w, const Visit& visit) {
+  auto walk = [&](this const auto& self, const ast::Expr& e) -> void {
+    visit(e);
+    if (e.lhs) self(*e.lhs);
+    if (e.rhs) self(*e.rhs);
+    for (const auto& a : e.args) self(a);
+  };
+  walk(w.lhs);
+  walk(w.rhs);
+  for (const auto& a : w.args) each_expression(a, visit);
 }
 
 class Binder {
@@ -4260,7 +4722,47 @@ public:
   };
 
   auto value(const ast::Expr& e, const Resolve& resolve, const std::optional<Peer>& peer = std::nullopt) -> logical::Expr {
+    if (left_type(e)) return std::move(std::exchange(left_, std::nullopt)->value);
     return strict_null(bound_value(e, resolve, peer));
+  }
+
+  // The left operand of an operator of a chain, a || b || c, which is bound
+  // before the operator is looked at (chain_value).
+  struct Left {
+    const ast::Expr* at;
+    logical::Expr value;
+  };
+
+  // The type of e where it is that operand.
+  [[nodiscard]] auto left_type(const ast::Expr& e) const -> std::optional<SqlType> {
+    return left_ && left_->at == &e ? std::optional{left_->value.type} : std::nullopt;
+  }
+
+  // A chain of || and && from its innermost operator out. What each operator
+  // is depends on its left operand's type, which its text would tell only by
+  // walking the whole chain below it again. The constants the chain begins
+  // with are folded as one.
+  auto chain_value(const ast::Expr& e, const Resolve& resolve) -> logical::Expr {
+    std::vector<const ast::Expr*> outward;
+    for (const auto* x = &e; x->kind == ast::Expr::Kind::Func && (x->func == "||" || x->func == "&&"); x = &x->args[0]) outward.push_back(x);
+    std::ranges::reverse(outward);
+    std::size_t first = 0;
+    for (auto shape = shape_of(*outward[0]); shape.constant && first + 1 < outward.size();) {
+      const auto& next = *outward[++first];
+      shape = shape_of_pair(next, shape, shape_of(next.args[1]));
+    }
+    auto out = call_value(*outward[first], resolve);
+    // What it was before, whatever ends the binding of this one.
+    struct Restored {
+      std::optional<Left>& left;
+      std::optional<Left> was;
+      ~Restored() { left = std::move(was); }
+    } restored{left_, std::exchange(left_, std::nullopt)};
+    for (const auto* x : std::span{outward}.subspan(first + 1)) {
+      left_ = Left{&x->args[0], strict_null(std::move(out))};
+      out = call_value(*x, resolve);
+    }
+    return out;
   }
 
   // A NULL constant's slot (null_consts_), never a subquery's, which is
@@ -4377,7 +4879,7 @@ public:
       case K::Case:
       case K::Coalesce:
       case K::NullIf: return conditional_value(e, resolve);
-      case K::Func: return function_value(e, resolve);
+      case K::Func: return e.func == "||" || e.func == "&&" ? chain_value(e, resolve) : call_value(e, resolve);
       case K::Const:
       case K::Literal: break;  // constants, above
     }
@@ -4513,7 +5015,7 @@ public:
 
   auto array_args(const ast::Expr& e, const Resolve& resolve) -> std::vector<ArrayArg> {
     std::vector<ArrayArg> args;
-    for (const auto& a : e.args) args.push_back({&a, untyped(a) ? std::nullopt : std::optional{value(a, resolve)}});
+    for (const auto& a : e.args) args.push_back({&a, !left_type(a) && untyped(a) ? std::nullopt : std::optional{value(a, resolve)}});
     return args;
   }
 
@@ -4697,31 +5199,51 @@ public:
     throw std::logic_error{"an array function of no signature"};
   }
 
-  // An array call, where e is one; an operator beside a jsonb is jsonb's.
-  // Whether a scalar subquery's one item is an array as it is written, its
-  // columns those of the tables it reads.
-  auto array_subquery(const ast::Select& q) const -> bool {
-    auto leaf = [&](const ast::Expr& x) {
-      if (x.kind == ast::Expr::Kind::Subquery) return array_subquery(*x.subquery);
-      if (x.kind != ast::Expr::Kind::Column) return false;
-      return std::ranges::any_of(q.from, [&](const ast::FromItem& item) {
-        if (item.unnest || (!x.table.empty() && x.table != item.name())) return false;
-        const auto* t = cat_.table(lookup_name(item.table, cat_));
-        return t != nullptr && std::ranges::any_of(t->columns, [&](const Column& c) {
-                 return !c.hidden && c.name == x.column && c.sql.kind == SqlKind::TextArray;
-               });
-      });
-    };
-    return q.targets.size() == 1 && written_array(q.targets[0], leaf);
+  // The shape of a value of this type, which only running gives.
+  static auto shape_of_type(SqlKind k) -> Shape {
+    return {.array = k == SqlKind::TextArray, .search = is_search(k) ? std::optional{k} : std::nullopt};
   }
 
-  auto array_call(const ast::Expr& e, const Resolve& resolve) -> std::optional<logical::Expr> {
-    auto leaf = [&](const ast::Expr& x) {
-      if (x.kind == ast::Expr::Kind::Column) return resolve(x).second->sql.kind == SqlKind::TextArray;
-      if (x.kind == ast::Expr::Kind::Subquery) return array_subquery(*x.subquery);
-      return x.param < params_.size() && params_[x.param].first && params_[x.param].first->col->sql.kind == SqlKind::TextArray;
-    };
-    if (!is_array_call(e, leaf)) return std::nullopt;
+  // The shape of a scalar subquery's one item as it is written, its columns
+  // those of the tables it reads.
+  auto subquery_shape(const ast::Select& q) const -> Shape {
+    if (q.targets.size() != 1) return {};
+    auto out = shape_of(q.targets[0], [&](const ast::Expr& x) -> Shape {
+      if (x.kind == ast::Expr::Kind::Subquery) return subquery_shape(*x.subquery);
+      if (x.kind != ast::Expr::Kind::Column) return {};
+      for (const auto& item : q.from) {
+        if (item.unnest || item.call || (!x.table.empty() && x.table != item.name())) continue;
+        const auto* t = cat_.table(lookup_name(item.table, cat_));
+        if (t == nullptr) continue;
+        const auto c = std::ranges::find_if(t->columns, [&](const Column& column) { return !column.hidden && column.name == x.column; });
+        if (c != t->columns.end()) return shape_of_type(c->sql.kind);
+      }
+      return {};
+    });
+    out.constant = false;
+    return out;
+  }
+
+  // The shapes of a call's arguments, where they tell whose call it is.
+  auto argument_shapes(const ast::Expr& e, const Resolve& resolve) const -> std::vector<Shape> {
+    static constexpr std::array<std::string_view, 5> kShared{"||", "&&", "length", "@>", "<@"};
+    std::vector<Shape> out;
+    if (!std::ranges::contains(kShared, e.func)) return out;
+    for (const auto& a : e.args) {
+      const auto left = left_type(a);
+      out.push_back(left ? shape_of_type(left->kind) : shape_of(a, [&](const ast::Expr& x) -> Shape {
+        if (x.kind == ast::Expr::Kind::Subquery) return subquery_shape(*x.subquery);
+        if (x.kind == ast::Expr::Kind::Column) return shape_of_type(resolve(x).second->sql.kind);
+        const auto typed = x.param < params_.size() && params_[x.param].first;
+        return typed ? shape_of_type(params_[x.param].first->col->sql.kind) : Shape{};
+      }));
+    }
+    return out;
+  }
+
+  // An array call, where e is one; an operator beside a jsonb is jsonb's.
+  auto array_call(const ast::Expr& e, const std::vector<Shape>& shapes, const Resolve& resolve) -> std::optional<logical::Expr> {
+    if (!is_array_call(e, shapes)) return std::nullopt;
     if (e.func == "subscript") return array_subscript(e, resolve);
     if (std::ranges::contains(ast::kArrayFunctions, e.func)) return array_function(e, resolve);
     // && is no jsonb operator: beside one it is array_operator's 42883.
@@ -4786,7 +5308,7 @@ public:
     const auto& a = e.args[1];
     if (!fixed_value(a)) return false;
     if (untyped(a)) return !is_constant(a) || !std::holds_alternative<std::monostate>(fold(a).value);
-    return written_array(a, [](const ast::Expr&) { return false; });
+    return shape_of(a).array;
   }
 
   // The array of array_as_rows as the rows of a subquery, SELECT array.
@@ -4803,8 +5325,10 @@ public:
     return q;
   }
 
-  auto function_value(const ast::Expr& e, const Resolve& resolve) -> logical::Expr {
-    if (auto array = array_call(e, resolve)) return std::move(*array);
+  auto call_value(const ast::Expr& e, const Resolve& resolve) -> logical::Expr {
+    const auto shapes = argument_shapes(e, resolve);
+    if (auto search = search_call(e, shapes, resolve)) return std::move(*search);
+    if (auto array = array_call(e, shapes, resolve)) return std::move(*array);
     if (is_jsonb_accessor(e.func)) return jsonb_accessor(e, resolve);
     if (e.func == "jsonb_typeof" || e.func == "jsonb_array_length") return jsonb_function(e, resolve);
     if (is_jsonb_operator4(e.func) || is_jsonb_function4(e.func)) {
@@ -4815,8 +5339,6 @@ public:
     if (e.func == "array") return array_value(e, resolve);
     if (is_array_any(e)) return array_any(e, resolve);
     if (e.func == "unnest") not_supported("unnest other than in FROM, or as an item of a SELECT without FROM,", e.pos);
-    if (e.func == "@@") return match_value(e, resolve);
-    if (auto fn = search_function(e.func)) return search_value(*fn, e, resolve);
     auto texty = [](SqlType t) { return holds_string(t); };
     auto exact = [](SqlType t) {
       return t.kind == SqlKind::SmallInt || t.kind == SqlKind::Integer || t.kind == SqlKind::BigInt || t.kind == SqlKind::Decimal;
@@ -4871,7 +5393,6 @@ public:
       for (const auto* x : {&a, &b}) {
         if (x->type.kind == SqlKind::Numeric) refuse_numeric("|| of a NUMERIC", e.pos);
         if (x->type.kind == SqlKind::TextArray) not_supported("|| of an array", e.pos);
-        if (is_search(x->type.kind)) refuse_uncompared(x->type, "|| of", "value", e.pos);
         if (!texty(x->type) && !exact(x->type)) not_yet("|| of a " + pg_type_name(x->type) + " value", e.pos);
       }
       if (!texty(a.type) && !texty(b.type)) {
@@ -4898,10 +5419,11 @@ public:
     // The string functions of a value only run time gives: each argument
     // text, as a $n is taken to be.
     using Text = logical::Expr::Text;
-    static const std::array<std::pair<std::string_view, Text>, 10> kTextFunctions{{{"upper", Text::Upper},
+    static const std::array<std::pair<std::string_view, Text>, 11> kTextFunctions{{{"upper", Text::Upper},
                                                                                  {"lower", Text::Lower},
                                                                                  {"char_length", Text::CharLength},
                                                                                  {"character_length", Text::CharLength},
+                                                                                 {"length", Text::CharLength},
                                                                                  {"octet_length", Text::OctetLength},
                                                                                  {"btrim", Text::Btrim},
                                                                                  {"ltrim", Text::Ltrim},
@@ -4916,7 +5438,8 @@ public:
       auto hi = three ? 3U : two || trim ? 2U : 1U;
       std::vector<logical::Expr> args;
       for (const auto& a : e.args) args.push_back(arg(a, SqlType{SqlKind::Text}));
-      if (args.size() < lo || args.size() > hi || !std::ranges::all_of(args, [&](const logical::Expr& a) { return texty(a.type); })) {
+      auto bytes = (e.func == "length" || f->second == Text::OctetLength) && args.size() == 1 && args[0].type.kind == SqlKind::Bytea;
+      if (args.size() < lo || args.size() > hi || (!bytes && !std::ranges::all_of(args, [&](const logical::Expr& a) { return texty(a.type); }))) {
         std::string types;
         for (const auto& a : args) types += (types.empty() ? "" : ", ") + pg_type_name(a.type);
         // POSITION is grammar for pg_catalog.position, which PostgreSQL names so.
@@ -4925,7 +5448,7 @@ public:
       }
       auto counts = f->second == Text::CharLength || f->second == Text::OctetLength || two;
       auto out = logical::expr(logical::Expr::Kind::TextFn, SqlType{counts ? SqlKind::Integer : SqlKind::Text});
-      out.text = f->second;
+      out.text = bytes ? Text::OctetLength : f->second;
       out.args = std::move(args);
       return out;
     }
@@ -5168,6 +5691,7 @@ public:
   // or #> (whose own binding refuses a left operand that is no jsonb).
   auto jsonb_operand(const ast::Expr& x, const Resolve& resolve) -> bool {
     using K = ast::Expr::Kind;
+    if (const auto left = left_type(x)) return left->kind == SqlKind::Jsonb;
     switch (x.kind) {
       case K::Column: return resolve(x).second->sql.kind == SqlKind::Jsonb;
       case K::Cast: return x.cast_type == "jsonb" && x.cast_schema.empty();
@@ -5232,7 +5756,7 @@ public:
       r.desc.array_text = true;
       r.desc.name = "text[]";
       if (a.rhs->kind == ast::Expr::Kind::Param) {
-        path_params_.push_back(a.rhs->param);
+        roles_.try_emplace(a.rhs->param, ParamInfo::Role::Path);
         auto in = logical::expr(logical::Expr::Kind::Jsonb, SqlType{SqlKind::Text});
         in.jsonb = logical::Expr::Jsonb::PathIn;
         in.args.push_back(typed_param(*a.rhs, SqlType{SqlKind::Text}, Use::Operand));
@@ -5273,7 +5797,7 @@ public:
       // A $n an earlier use typed is of that type, as PostgreSQL's.
       if (a.param < params_.size() && params_[a.param].first) {
         auto t = params_[a.param].first->col->sql;
-        if (std::ranges::contains(path_params_, a.param)) {
+        if (role_of(a.param) == ParamInfo::Role::Path) {
           r.desc.array = true;
           r.desc.array_text = true;
           r.desc.name = "text[]";
@@ -5295,7 +5819,7 @@ public:
       r.desc.name = "unknown";
       return r;
     }
-    if (is_constant(a)) {
+    if (!left_type(a) && is_constant(a)) {
       r.c = numeric_cast_constant(a);
       if (!r.c) r.c = fold(a);
       r.desc = jarg_of(*r.c);
@@ -5331,55 +5855,164 @@ public:
     return std::move(*a.v);
   }
 
-  // `fn` of the text `a`: a constant's folded, so its error and NOTICEs are
-  // the statement's and it is computed once.
-  auto search_text(SearchFn fn, tsearch::Config config, JsonbArg& a, std::int32_t pos) -> logical::Expr {
-    if (a.c) return constant_value(fold_search_text(fn, config, *a.c, pos));
+  // An argument of a text search call. A $n an earlier use typed is of that
+  // type, as PostgreSQL's.
+  auto search_arg(const ast::Expr& a, const Resolve& resolve) -> SearchArg {
+    using Role = ParamInfo::Role;
+    if (a.kind == ast::Expr::Kind::Param) {
+      SearchArg out{.ast = &a};
+      if (a.param >= params_.size() || !params_[a.param].first) return out;
+      const auto type = params_[a.param].first->col->sql;
+      out.typed(type);
+      const auto role = role_of(a.param);
+      if (role == Role::Config || role == Role::Weight || role == Role::Weights) {
+        out.slot = role == Role::Config ? SearchSlot::Config : role == Role::Weight ? SearchSlot::Weight : SearchSlot::Weights;
+        out.type = role == Role::Config ? "regconfig" : role == Role::Weight ? "\"char\"" : "real[]";
+      }
+      out.v = typed_param(a, type, Use::Operand);
+      return out;
+    }
+    auto out = left_type(a) ? std::nullopt : written_search_arg(a);
+    if (!out) {
+      out = SearchArg{.ast = &a};
+      out->v = value(a, resolve);
+      out->typed(out->v->type);
+      return std::move(*out);
+    }
+    if (out->c || out->is_param()) return std::move(*out);
+    if (out->slot == SearchSlot::Weights) not_supported("ts_rank's weights other than a constant or a parameter", a.pos);
+    out->v = value(*out->ast, resolve);
+    const auto t = out->v->type;
+    if (out->slot == SearchSlot::Config && is_integer(t)) not_supported("a text search configuration given by its OID", a.pos);
+    if (!is_string(t) && t.kind != SqlKind::Char) throw SqlError{"cannot cast type " + pg_type_name(t) + " to " + out->type, a.pos, kCannotCoerce};
+    return std::move(*out);
+  }
+
+  // It as the value its slot reads: a $n of the slot's type.
+  auto search_operand(SearchArg& a, SearchSlot slot) -> logical::Expr {
+    using Role = ParamInfo::Role;
+    if (a.is_param()) {
+      auto role = slot == SearchSlot::Text      ? Role::Searched
+                  : slot == SearchSlot::Config  ? Role::Config
+                  : slot == SearchSlot::Weight  ? Role::Weight
+                  : slot == SearchSlot::Weights ? Role::Weights
+                                                : Role::Value;
+      if (role != Role::Value) roles_.try_emplace(a.ast->param, role);
+      return typed_param(*a.ast, search_slot_type(slot), Use::Operand);
+    }
+    if (a.c) return constant_value(search_constant(*a.c, slot));
+    return a.v->type.kind == SqlKind::Char ? cast_node(std::move(*a.v), SqlType{SqlKind::Text}) : std::move(*a.v);
+  }
+
+  // default_text_search_config: one slot for the statement, which the API
+  // fills on each run (ClockSlot).
+  auto default_config() -> logical::Expr {
+    if (!default_config_) {
+      default_config_ = fixed(std::int64_t{0}, SqlType{SqlKind::BigInt});
+      clocks_.push_back({default_config_->param - own_params_, ClockSlot::Kind::SearchConfig, 0});
+    }
+    return *default_config_;
+  }
+
+  // `fn` of `operands`, in the configuration `config` gives where it reads one.
+  auto search_node(SearchFn fn, std::vector<logical::Expr> operands, std::variant<tsearch::Config, logical::Expr> config) -> logical::Expr {
     auto out = logical::expr(logical::Expr::Kind::Search, search_type(fn));
     out.search = fn;
-    out.constant = static_cast<std::int64_t>(config);
-    out.args.push_back(arg_as(a, SqlKind::Text));
-    if (a.desc.param) searched_params_.push_back(a.ast->param);
+    out.args = std::move(operands);
+    if (logical::reads_config(fn)) {
+      if (auto* at_run = std::get_if<logical::Expr>(&config)) {
+        out.args.push_back(std::move(*at_run));
+      } else {
+        out.constant = static_cast<std::int64_t>(std::get<tsearch::Config>(config));
+      }
+    }
     return strict_null(std::move(out));
   }
 
-  // to_tsvector and the functions that make a tsquery, of a text only run
-  // time gives, in a configuration the statement names.
-  auto search_value(SearchFn fn, const ast::Expr& e, const Resolve& resolve) -> logical::Expr {
-    if (e.args.empty() || e.args.size() > 2) {
-      std::vector<std::string> types;
-      for (const auto& a : e.args) types.push_back(jsonb_arg(a, resolve).desc.name);
-      missing_function(e.func, types, e.pos);
+  // A call of a text search function or operator but @@. One of constants
+  // alone is folded, so its error and NOTICEs are the statement's and it is
+  // computed once.
+  auto search_value(const std::string& name, std::vector<SearchArg> args, std::int32_t pos) -> logical::Expr {
+    const auto& s = search_signature(name, args, pos);
+    std::variant<tsearch::Config, logical::Expr> config{tsearch::Config::Simple};
+    if (s.names_config()) {
+      if (args[0].c) {
+        auto named = named_config(*args[0].c);
+        if (!named) {
+          for (std::size_t i = 1; i < args.size(); ++i) {
+            if (args[i].is_param()) (void)search_operand(args[i], s.slots[i]);  // typed, though NULL whatever it is
+          }
+          return constant_value(bound::null_constant(search_type(s.fn).kind, pos));
+        }
+        config = *named;
+      } else {
+        config = search_node(SearchFn::Config, one(search_operand(args[0], SearchSlot::Config)), tsearch::Config::Simple);
+      }
+    } else if (logical::reads_config(s.fn)) {
+      config = default_config();
     }
-    auto config = e.args.size() == 2 ? std::optional{config_argument(e.args[0])} : std::nullopt;
-    auto text = jsonb_arg(e.args.back(), resolve);
-    search_resolved(e.func, config, text.desc, e.pos);
-    auto in = config ? config->read() : default_config();
-    if (!in) {
-      if (text.desc.param) (void)arg_as(text, SqlKind::Text);  // typed, though NULL whatever it is
-      return constant_value(bound::null_constant(search_type(fn).kind, e.pos));
+    if (std::holds_alternative<tsearch::Config>(config) && std::ranges::all_of(args, [](const SearchArg& a) { return a.c.has_value(); })) {
+      return constant_value(fold_search_call(s, args, pos));
     }
-    return search_text(fn, *in, text, e.pos);
+    std::vector<logical::Expr> operands;
+    std::optional<logical::Expr> weights;
+    for (std::size_t i = 0; i < args.size(); ++i) {
+      if (s.slots[i] == SearchSlot::Config) continue;
+      auto v = search_operand(args[i], s.slots[i]);
+      if (s.slots[i] == SearchSlot::Weights) {
+        weights = std::move(v);
+      } else {
+        operands.push_back(std::move(v));
+      }
+    }
+    // A distance of 1, and no normalization, by default.
+    const auto ranks = s.fn == SearchFn::Rank || s.fn == SearchFn::RankCd;
+    if ((ranks || s.fn == SearchFn::Phrase) && !std::ranges::contains(s.slots, SearchSlot::Integer)) {
+      operands.push_back(fixed(std::int64_t{ranks ? 0 : 1}, SqlType{SqlKind::Integer}));
+    }
+    if (weights) operands.push_back(std::move(*weights));
+    return search_node(s.fn, std::move(operands), std::move(config));
   }
 
   auto match_value(const ast::Expr& e, const Resolve& resolve) -> logical::Expr {
-    auto a = jsonb_arg(e.args[0], resolve);
-    auto b = jsonb_arg(e.args[1], resolve);
-    auto as = match_operands(a.desc, b.desc, e.pos);
+    auto a = search_arg(e.args[0], resolve);
+    auto b = search_arg(e.args[1], resolve);
+    auto as = match_operands(a, b, e.pos);
+    std::vector<logical::Expr> operands;
+    operands.push_back(search_operand(a, as.left));
+    operands.push_back(search_operand(b, as.right));
+    if (as.left == SearchSlot::Query) std::swap(operands[0], operands[1]);
     // A text is left for the operator to analyze, which does not beside a
     // NULL: a to_tsvector of it here would be an operand, computed whatever
     // the other is.
-    auto operand = [&](JsonbArg& x, SqlKind kind) {
-      if (kind == SqlKind::Text && x.desc.param) searched_params_.push_back(x.ast->param);
-      return arg_as(x, kind);
-    };
-    auto left = operand(a, as.left);
-    auto right = operand(b, as.right);
-    if (as.left == SqlKind::TsQuery) std::swap(left, right);
-    auto out = logical::binary(logical::Expr::Kind::Search, std::move(left), std::move(right), search_type(SearchFn::Match));
-    out.search = SearchFn::Match;
-    out.constant = static_cast<std::int64_t>(default_config());
-    return strict_null(std::move(out));
+    if (as.left == SearchSlot::Text || as.right == SearchSlot::Text) operands.push_back(default_config());
+    return search_node(SearchFn::Match, std::move(operands), tsearch::Config::Simple);
+  }
+
+  static auto one(logical::Expr e) -> std::vector<logical::Expr> {
+    std::vector<logical::Expr> out;
+    out.push_back(std::move(e));
+    return out;
+  }
+
+  // A tsvector or a tsquery beside || and a string: its text joined to it.
+  auto search_text_concat(std::vector<SearchArg> args) -> logical::Expr {
+    std::vector<logical::Expr> sides;
+    for (auto& a : args) {
+      auto v = a.c ? constant_value(std::move(*a.c)) : std::move(*a.v);
+      sides.push_back(is_search(v.type.kind) ? cast_node(std::move(v), SqlType{SqlKind::Text}) : std::move(v));
+    }
+    return strict_null(logical::binary(logical::Expr::Kind::Concat, std::move(sides[0]), std::move(sides[1]), SqlType{SqlKind::Text}));
+  }
+
+  // A text search call, where e is one.
+  auto search_call(const ast::Expr& e, const std::vector<Shape>& shapes, const Resolve& resolve) -> std::optional<logical::Expr> {
+    if (!is_search_call(e, shapes)) return std::nullopt;
+    if (e.func == "@@") return match_value(e, resolve);
+    std::vector<SearchArg> args;
+    for (const auto& a : e.args) args.push_back(search_arg(a, resolve));
+    if (e.func == "||" && !is_search_operator(e.func, args)) return search_text_concat(std::move(args));
+    return search_value(e.func, std::move(args), e.pos);
   }
 
   // An argument as its kind reads it: a $n of that type (a path's text,
@@ -5395,7 +6028,7 @@ public:
       case JKind::Path: {
         if (a.desc.array) return std::move(*a.v);
         if (a.desc.param) {
-          path_params_.push_back(a.ast->param);
+          roles_.try_emplace(a.ast->param, ParamInfo::Role::Path);
           auto in = logical::expr(logical::Expr::Kind::Jsonb, SqlType{SqlKind::Text});
           in.jsonb = logical::Expr::Jsonb::PathIn;
           in.args.push_back(typed_param(*a.ast, SqlType{SqlKind::Text}, Use::Operand));
@@ -5557,7 +6190,7 @@ public:
         out.jsonb = as_text ? J::FieldText : J::Field;
         return finish(std::move(p));
       }
-      path_params_.push_back(r.param);
+      roles_.try_emplace(r.param, ParamInfo::Role::Path);
       auto in = logical::expr(logical::Expr::Kind::Jsonb, SqlType{SqlKind::Text});
       in.jsonb = J::PathIn;
       in.args.push_back(std::move(p));
@@ -5945,7 +6578,10 @@ public:
     auto found = false;
     for (const auto& w : parsed_predicate(predicate).where) {
       each_expression(w, [&](const ast::Expr& e) {
-        found = found || (e.kind == ast::Expr::Kind::Func && (e.func == "@@" || search_function(e.func)));
+        if (e.kind != ast::Expr::Kind::Func) return;
+        std::vector<Shape> args;
+        for (const auto& a : e.args) args.push_back(shape_of(a));
+        found = found || is_search_call(e, args);
       });
     }
     return found;
@@ -6589,7 +7225,7 @@ public:
 
   // A value assigned to column `target`: of an INSERT's VALUES or of an
   // INSERT … SELECT's deferred item (a constant, a parameter, DEFAULT, the
-  // clock), or, `computed`, of UPDATE's or ON CONFLICT DO UPDATE's SET, any
+  // clock, or another of one value for the statement), or, `computed`, of UPDATE's or ON CONFLICT DO UPDATE's SET, any
   // value expression over t's columns, computed from the row as read and
   // assigned by PostgreSQL 17's assignment cast (assignment).
   auto value(const Table& t, const ast::Expr& e, const Column& target, bool computed = false) -> logical::Expr {
@@ -6652,7 +7288,7 @@ public:
       case ast::Expr::Kind::Const:
       case ast::Expr::Kind::Literal: break;
     }
-    if (!computed) throw SqlError{"INSERT values must be parameters or constants", e.pos};
+    if (!computed && !is_settled(e)) throw SqlError{"INSERT values must be parameters or constants", e.pos};
     set_refusals(e);
     Resolve resolve = [&](const ast::Expr& x) -> std::pair<const Table*, const Column*> { return {&t, column(t, x)}; };
     // Restored however the value's binding ends: a folding error it throws
@@ -6662,7 +7298,7 @@ public:
       bool was;
       ~InSet() { flag = was; }
     } in_set{in_set_, std::exchange(in_set_, true)};
-    return assignment(value(e, resolve), target, e.pos, "SET");
+    return assignment(value(e, resolve), target, e.pos, computed ? "SET" : "INSERT");
   }
 
   // What a SET value may not hold, wherever in it: an aggregate (42803, as
@@ -6884,19 +7520,6 @@ public:
     });
   }
 
-  // Calls `visit` with every expression of a condition, but a subquery's.
-  template <typename Visit>
-  static void each_expression(const ast::Compare& w, const Visit& visit) {
-    auto walk = [&](this const auto& self, const ast::Expr& e) -> void {
-      visit(e);
-      if (e.lhs) self(*e.lhs);
-      if (e.rhs) self(*e.rhs);
-      for (const auto& a : e.args) self(a);
-    };
-    walk(w.lhs);
-    walk(w.rhs);
-    for (const auto& a : w.args) each_expression(a, visit);
-  }
 
   // A conjunct: a comparison, or a predicate's tree, each comparison in it
   // bound as a WHERE's is, IS NULL and LIKE, or a BOOLEAN expression
@@ -7438,6 +8061,7 @@ public:
         rels.push_back(unnest_relation(item, pos));
         continue;
       }
+      if (item.call) not_supported("a function in FROM here", item.pos);  // where a query is never expanded
       auto seen = read;
       seen.insert(seen.end(), rels.begin(), rels.end());
       const auto* t = table(item.table, pos);
@@ -8696,18 +9320,22 @@ public:
   // BIGINT is (compared_type), MIN's and MAX's their column's (of text,
   // text); SUM's, MIN's and MAX's of a DOUBLE PRECISION a double precision, compared in
   // PostgreSQL's float8 order. HAVING on AVG is not supported: its quotient
-  // is numeric text (PhysType::Num), which a plan does not compare.
+  // is numeric text (PhysType::Num), which a plan does not compare. An
+  // operand computed from constants as the statement runs is a scalar
+  // subquery of it, run once before the groups are read.
   auto having_conjunct(const ast::Compare& w, const auto& resolve, const auto& grouped, const auto& key_of,
                        const auto& check_grouped) -> logical::Expr {
     if (w.kind != ast::Compare::Kind::Compare) not_yet("HAVING with AND, OR, NOT, IS NULL, <>, BETWEEN, IN or a constant", w.pos);
     const auto* lhs = &w.lhs;
     const auto* rhs = &w.rhs;
     auto op = w.op;
-    if (lhs->kind == ast::Expr::Kind::Param || is_constant(*lhs)) {
+    if (lhs->kind == ast::Expr::Kind::Param || is_constant(*lhs) ||
+        (is_settled(*lhs) && !is_settled(*rhs) && rhs->kind != ast::Expr::Kind::Param)) {
       std::swap(lhs, rhs);
       op = mirrored(op);
     }
     auto constant = is_constant(*rhs);
+    const auto settled = constant || is_settled(*rhs);
     // A text constant (a ::text cast, ||, lower()) beside a CHAR value:
     // PostgreSQL casts the CHAR to text, so the constant's trailing spaces
     // count. The CHAR's value is stored without its own, so it is compared
@@ -8722,6 +9350,19 @@ public:
       synthetic_.push_back(Column{0, c.name, SqlType{SqlKind::Text}, PhysType::Bytes, true, {}});
       return synthetic_.back();
     };
+    // The settled operand, compared with a value of type c.
+    auto operand = [&](const Column& c) -> logical::Expr {
+      if (constant) {
+        const auto& as = compared_as(c);
+        return fixed(coerce(fold(*rhs), as, false, op_text(op)), as.sql);
+      }
+      if (depth_ > 0) not_supported("an operand the HAVING of a subquery computes as the statement runs", rhs->pos);
+      ast::Select once;
+      once.targets.push_back(ast::clone(*rhs));
+      const auto s = subquery(once, logical::Subquery::Kind::Value, rhs->pos);
+      comparable(s.type, c, op_text(op), rhs->pos);
+      return logical::param(s.param, subquery_param_type(s.type, c));
+    };
     // An expression key written alike: the group's value of it, compared as
     // a value of the key's type.
     std::optional<logical::Expr> key;
@@ -8730,23 +9371,20 @@ public:
       if (!key) check_grouped(*lhs);
     }
     if ((lhs->kind != ast::Expr::Kind::Column && lhs->kind != ast::Expr::Kind::Aggregate && !key) ||
-        (rhs->kind != ast::Expr::Kind::Param && !constant)) {
+        (rhs->kind != ast::Expr::Kind::Param && !settled)) {
       throw SqlError{"HAVING must compare a grouped column or an aggregate with a parameter or a constant", w.pos};
     }
     if (key) {
       synthetic_.push_back(Column{0, "?column?", key->type, key->phys(), true, {}});
       const auto& as = synthetic_.back();
-      if (constant) return logical::compare(op, std::move(*key), fixed(coerce(fold(*rhs), as, false, op_text(op)), as.sql));
+      if (settled) return logical::compare(op, std::move(*key), operand(as));
       auto sql = having_param(rhs->param, as.type, rhs->pos, as, 0);
       return logical::compare(op, std::move(*key), logical::param(rhs->param, sql));
     }
     if (lhs->kind == ast::Expr::Kind::Column) {
       auto [t, c] = resolve(*lhs);
       auto g = grouped(*t, *c, lhs->pos);
-      if (constant) {
-        const auto& as = compared_as(*c);
-        return logical::compare(op, std::move(g), fixed(coerce(fold(*rhs), as, false, op_text(op)), as.sql));
-      }
+      if (settled) return logical::compare(op, std::move(g), operand(*c));
       auto sql = having_param(rhs->param, c->type, rhs->pos, *c, t->id);
       return logical::compare(op, std::move(g), logical::param(rhs->param, sql));
     }
@@ -8773,10 +9411,7 @@ public:
       synthetic_.push_back(Column{0, agg.name, agg.expr.type, phys, true, {}});
       as = &synthetic_.back();
     }
-    if (constant) {
-      const auto& to = compared_as(*as);
-      return logical::compare(op, std::move(agg.expr), fixed(coerce(fold(*rhs), to, false, op_text(op)), to.sql));
-    }
+    if (settled) return logical::compare(op, std::move(agg.expr), operand(*as));
     auto sql = having_param(rhs->param, phys, rhs->pos, *as, table_id);
     return logical::compare(op, std::move(agg.expr), logical::param(rhs->param, sql));
   }
@@ -8828,12 +9463,16 @@ public:
     return out;
   }
 
+  auto role_of(std::uint32_t n) const -> ParamInfo::Role {
+    auto r = roles_.find(n);
+    return r == roles_.end() ? ParamInfo::Role::Value : r->second;
+  }
+
   // Every parameter has a first use once param_types() has passed.
   auto param_info() const -> std::vector<ParamInfo> {
     std::vector<ParamInfo> out;
     for (std::uint32_t i = 0; i < params_.size(); ++i) {
-      out.push_back({params_[i].first->col->sql, params_[i].assigned_only, std::ranges::contains(path_params_, i),
-                     std::ranges::contains(searched_params_, i)});
+      out.push_back({params_[i].first->col->sql, params_[i].assigned_only, role_of(i)});
     }
     return out;
   }
@@ -8927,11 +9566,12 @@ private:
   std::vector<ViewName> resolved_names_;
   std::vector<ParamUse> params_;
   std::size_t fixed_params_{0};      // $1 .. $fixed_params_ were typed by fix_params
-  std::deque<Column> typed_params_;  // what a $n typed by its place (function_value) is used as; never moves
+  std::deque<Column> typed_params_;  // what a $n typed by its place (call_value) is used as; never moves
   std::vector<Datum> fixed_;  // the constants' values, $own_params_ + 1 onwards
   std::vector<std::uint32_t> null_consts_;  // the slots of NULL constants among them (strict_null)
-  std::vector<std::uint32_t> path_params_;  // the $n a jsonb path takes, text[] to a client (ParamInfo::path)
-  std::vector<std::uint32_t> searched_params_;  // ParamInfo::searched
+  std::map<std::uint32_t, ParamInfo::Role> roles_;  // ParamInfo::role of the $n that have one: its first use's
+  std::optional<logical::Expr> default_config_;     // default_config's
+  std::optional<Left> left_;  // the operand value() is about to read, already bound (left_type)
   std::vector<PhysType> fixed_types_;
   std::vector<SqlType> fixed_sql_;
   std::vector<ClockSlot> clocks_;
@@ -9129,7 +9769,7 @@ void stored_names(ast::Select& s, const View& v, const Catalog& cat) {
     return;
   }
   for (auto& item : s.from) {
-    if (!item.table.schema.empty() || item.unnest) continue;
+    if (!item.table.schema.empty() || !item.names_relation()) continue;
     auto it = std::ranges::find(v.names, item.table.name, &ViewName::name);
     if (it == v.names.end()) {
       throw SqlError{"view " + v.name + " has no stored resolution for " + item.table.name, -1, kInternalError};
@@ -9155,7 +9795,7 @@ void path_names(ast::Select& s, const std::function<void(ast::ObjectName&)>& on_
     return;
   }
   for (auto& item : s.from) {
-    if (!item.unnest) on_path(item.table);
+    if (item.names_relation()) on_path(item.table);
   }
   each_subquery(s, [&](std::shared_ptr<const ast::Select>& q) {
     auto copy = ast::clone(*q);
@@ -9178,12 +9818,13 @@ auto view_definition(const View& v, const Catalog& cat) -> ast::CreateView {
 // stays one, so the binder still finds them alike.
 // Whether FROM item `item` gives a column `name`: a table's visible column
 // or a view's, under the names the item's alias gives the first of them, a
-// derived relation's or an unnest's. An item that names no relation counts
+// derived relation's or a function's. An item that names no relation counts
 // as having it: binding the query reports that.
 auto item_column(const ast::FromItem& item, const std::string& name, const Catalog& cat) -> bool {
   if (std::ranges::contains(item.column_aliases, name)) return true;
   if (item.derived) return false;
   if (item.unnest) return std::ranges::contains(item.unnest_columns(), name);
+  if (item.call) return item.call_column == name;
   auto past_aliases = [&](const std::vector<std::string>& columns) {
     for (std::size_t i = item.column_aliases.size(); i < columns.size(); ++i) {
       if (columns[i] == name) return true;
@@ -9212,7 +9853,7 @@ constexpr std::array<std::string_view, 6> kSystemColumns{"ctid", "xmin", "xmax",
 auto input_column(const ast::Select& s, const std::string& name, const Catalog& cat) -> bool {
   return std::ranges::any_of(s.from, [&](const ast::FromItem& item) {
     if (item_column(item, name, cat)) return true;
-    return !item.derived && !item.unnest && cat.table(lookup_name(item.table, cat)) != nullptr &&
+    return !item.derived && item.names_relation() && cat.table(lookup_name(item.table, cat)) != nullptr &&
            std::ranges::contains(kSystemColumns, name);
   });
 }
@@ -9237,6 +9878,356 @@ auto group_names_resolved(const ast::Select& s, const Catalog& cat) -> std::opti
   out.group_by = std::move(*keys);
   return out;
 }
+
+// The functions a SELECT's FROM calls for one value (ast::FromItem::call),
+// taken out of it: a relation of one row, one column, adds nothing to a join
+// but the value beside each row, so each reference to its column is the call
+// itself (docs/frontend_design.md, *A function in FROM*). As a view's, it is
+// a rewrite of the statement: nothing after it sees such an item.
+class CalledItems {
+public:
+  using Froms = std::vector<const std::vector<ast::FromItem>*>;
+
+  // `around` are the FROMs of the queries around s, whose columns s may read.
+  static void merge(ast::Select& s, const Catalog& cat, const Froms& around) {
+    if (std::ranges::any_of(s.from, [](const ast::FromItem& item) { return item.call != nullptr; })) CalledItems{s, cat, around}.merged();
+  }
+
+private:
+  static constexpr std::size_t kNone = std::numeric_limits<std::size_t>::max();
+
+  struct Call {
+    std::size_t at;  // the item's, in FROM
+    ast::Expr value;
+    std::size_t reads_from{kNone};  // the first item whose columns the value reads
+    bool read{false};
+  };
+
+  // The items a reference may name, first to last: an ON sees those of its own
+  // join, a function's arguments those before it, all else each of them.
+  struct Scope {
+    std::size_t first{0}, end;
+  };
+
+  CalledItems(ast::Select& s, const Catalog& cat, const Froms& around) : s_{s}, from_{s.from}, cat_{cat}, around_{around} {}
+
+  void merged() {
+    for (const auto& item : from_) {
+      if (item.derived || !item.names_relation()) continue;
+      const auto relation = lookup_name(item.table, cat_);
+      if (cat_.table(relation) != nullptr || cat_.view(relation) != nullptr) continue;
+      throw SqlError{"relation \"" + item.table.written() + "\" does not exist", item.pos, kUndefinedTable};
+    }
+    for (std::size_t i = 0; i < from_.size(); ++i) {
+      if (from_[i].call) add(i);
+    }
+    const Scope all{0, from_.size()};
+    const ColumnSwap swap = [&](ast::Expr& ref) { return value_of(ref, {}, all); };
+    stars();
+    std::vector<std::string> output_names;
+    for (auto& e : s_.targets) {
+      const auto alias = e.alias;
+      output_names.push_back(alias.empty() ? implicit_name(e) : alias);
+      swap_columns(e, swap);
+      e.alias = alias;
+    }
+    for (auto& c : s_.where) {
+      const auto scope = c.on == 0 ? all : Scope{c.on_from, c.on + std::size_t{1}};
+      const auto reaches_out = reads_before(c, scope);
+      if (reaches_out && from_[c.on].kind != ast::JoinKind::Inner) {
+        not_supported("the ON of an outer join that reads a function in FROM of an item before the join", c.pos);
+      }
+      const auto moved = c.on != 0 && (reaches_out || from_[c.on].call || std::ranges::all_of(from_ | std::views::take(c.on), is_call));
+      swap_columns(c, [&](ast::Expr& ref) {
+        if (moved) hold(ref, scope);
+        return value_of(ref, {}, scope);
+      });
+      auto in_scope = [&](std::shared_ptr<const ast::Select>& q) { q = inside(*q, {}, scope); };
+      subqueries_in_compare(c, in_scope);
+      if (reaches_out) to_where(c);
+    }
+    for (auto& c : s_.having) swap_columns(c, swap);
+    for (auto& g : s_.group_by) swap_columns(g, swap);
+    for (auto& o : s_.order_by) swap_columns(o.expr, swap);
+    auto in_all = [&](std::shared_ptr<const ast::Select>& q) { q = inside(*q, {}, all); };
+    for (auto& e : s_.targets) subqueries_in(e, in_all);
+    for (auto& c : s_.having) subqueries_in_compare(c, in_all);
+    for (auto& g : s_.group_by) subqueries_in(g, in_all);
+    for (auto& o : s_.order_by) subqueries_in(o.expr, in_all);
+    for (std::size_t i = 0; i < output_names.size(); ++i) {
+      auto& e = s_.targets[i];
+      if (e.alias.empty() && implicit_name(e) != output_names[i]) e.alias = std::move(output_names[i]);
+    }
+    for (const auto& c : calls_) {
+      if (!c.read) not_supported("a function in FROM whose value the query does not read", from_[c.at].pos);
+    }
+    take_out();
+  }
+
+  static auto is_call(const ast::FromItem& item) -> bool { return item.call != nullptr; }
+
+  // Whether an ON of `scope` reads a function whose value reads an item
+  // before its join. Of an inner join it is the WHERE's as well, where every
+  // item is read.
+  auto reads_before(const ast::Compare& c, Scope scope) -> bool {
+    auto out = false;
+    each_expression(c, [&](const ast::Expr& e) {
+      if (e.kind != ast::Expr::Kind::Column) return;
+      const auto* call = call_named(e, scope);
+      out = out || (call != nullptr && call->reads_from < scope.first);
+    });
+    return out;
+  }
+  static void to_where(ast::Compare& c) {
+    c.on = 0;
+    c.on_from = 0;
+    for (auto& a : c.args) to_where(a);
+  }
+
+  // The call of item i, its arguments' columns named by the items before it,
+  // which they may read as a LATERAL item's.
+  void add(std::size_t i) {
+    const auto& item = from_[i];
+    refuse_outer_join(i);
+    refuse_joined_column(i);
+    Call out{i, ast::clone(*item.call)};
+    const Scope before{0, i};
+    swap_columns(out.value, [&](ast::Expr& ref) -> std::optional<ast::Expr> {
+      // A name of a later item is no name here, though the query around the
+      // item sees it.
+      if (named(ref, before).empty() && !named(ref, {i, from_.size()}).empty()) {
+        if (std::ranges::any_of(around_, [&](const auto* from) {
+              return std::ranges::any_of(*from, [&](const ast::FromItem& x) { return names(ref, x); });
+            })) {
+          not_supported("a function in FROM that reads a column of the query around it, whose name a later item of its FROM has,", ref.pos);
+        }
+        throw ref.table.empty() ? SqlError{"column \"" + ref.column + "\" does not exist", ref.pos, kUndefinedColumn}
+                                : SqlError{"missing FROM-clause entry for table \"" + ref.table + "\"", ref.pos, kUndefinedTable};
+      }
+      hold(ref, before);
+      if (const auto* call = call_named(ref, before)) {
+        out.reads_from = std::min(out.reads_from, call->reads_from);
+      } else if (const auto read = named(ref, before); !read.empty()) {
+        out.reads_from = std::min(out.reads_from, read[0]);
+      }
+      return value_of(ref, {}, before);
+    });
+    calls_.push_back(std::move(out));
+  }
+
+  // The items of `scope` with the relation or the column `ref` names.
+  auto named(const ast::Expr& ref, Scope scope) const -> std::vector<std::size_t> {
+    std::vector<std::size_t> out;
+    for (auto i = scope.first; i < scope.end; ++i) {
+      if (names(ref, from_[i])) out.push_back(i);
+    }
+    return out;
+  }
+  auto names(const ast::Expr& ref, const ast::FromItem& item) const -> bool {
+    return ref.table.empty() ? item_column(item, ref.column, cat_) : item.name() == ref.table;
+  }
+  auto call_named(const ast::Expr& ref, Scope scope) -> Call* {
+    for (auto i : named(ref, scope)) {
+      if (auto* c = call_at(i)) return c;
+    }
+    return nullptr;
+  }
+
+  // Names the relation of a column of `scope` whose place the rewrite
+  // changes to one that sees every item.
+  void hold(ast::Expr& ref, Scope scope) const {
+    const auto found = named(ref, scope);
+    if (found.empty() && !named(ref, {0, from_.size()}).empty()) throw out_of_reach(ref, scope);
+    if (const auto owner = owner_of(ref, found); owner && !from_[*owner].call) ref.table = from_[*owner].name();
+  }
+
+  // The item, of those `found`, whose column `ref` is: the one, or the side
+  // of a USING or NATURAL join that gives the joined column. nullopt where it
+  // is ambiguous, or neither side's (FULL JOIN).
+  auto owner_of(const ast::Expr& ref, const std::vector<std::size_t>& found) const -> std::optional<std::size_t> {
+    std::optional<std::size_t> owner;
+    for (const auto i : found) {
+      if (!owner) {
+        owner = i;
+        continue;
+      }
+      const auto& x = from_[i];
+      const auto joined = ref.table.empty() && x.join_from <= *owner && (x.natural || std::ranges::contains(x.using_columns, ref.column));
+      if (!joined || x.kind == ast::JoinKind::Full) return std::nullopt;
+      if (x.kind == ast::JoinKind::Right) owner = i;
+    }
+    return owner;
+  }
+
+  // A reference in an ON to an item of another join, as PostgreSQL has it:
+  // the items before the join it knows of, those after it not.
+  auto out_of_reach(const ast::Expr& ref, Scope scope) const -> SqlError {
+    const auto before = named(ref, {0, scope.first});
+    if (ref.table.empty()) {
+      SqlError missing{"column \"" + ref.column + "\" does not exist", ref.pos, kUndefinedColumn};
+      if (before.empty()) return missing;
+      return std::move(missing).with_notes("There is a column named \"" + ref.column + "\" in table \"" + from_[before[0]].written +
+                                               "\", but it cannot be referenced from this part of the query.",
+                                           "");
+    }
+    if (before.empty()) return {"missing FROM-clause entry for table \"" + ref.table + "\"", ref.pos, kUndefinedTable};
+    return SqlError{"invalid reference to FROM-clause entry for table \"" + ref.table + "\"", ref.pos, kUndefinedTable}.with_notes(
+        "There is an entry for table \"" + ref.table + "\", but it cannot be referenced from this part of the query.", "");
+  }
+
+  auto call_at(std::size_t i) -> Call* {
+    auto it = std::ranges::find(calls_, i, &Call::at);
+    return it == calls_.end() ? nullptr : &*it;
+  }
+
+  // Whether the item is on a side of an outer join that gives NULLs, or is
+  // all of the side that keeps its rows: without it the join is another.
+  void refuse_outer_join(std::size_t i) const {
+    const auto& item = from_[i];
+    auto refused = item.kind != ast::JoinKind::Inner;
+    for (auto j = i + 1; j < from_.size(); ++j) {
+      const auto& after = from_[j];
+      if (after.kind == ast::JoinKind::Inner || after.join_from > i) continue;
+      const auto left = std::span{from_}.subspan(after.join_from, j - after.join_from);
+      refused = refused || after.kind != ast::JoinKind::Left ||
+                std::ranges::all_of(left, is_call);
+    }
+    if (refused) not_supported("an outer join of a function in FROM", item.pos);
+  }
+
+  // Whether the item's column is one a USING or NATURAL join joins by, its own
+  // or a later one, or it is all of the side such a join looks for them in.
+  void refuse_joined_column(std::size_t i) const {
+    const auto& item = from_[i];
+    auto merges = [](const ast::FromItem& x) { return x.natural || !x.using_columns.empty(); };
+    auto refused = merges(item);
+    for (auto j = i + 1; j < from_.size(); ++j) {
+      const auto& after = from_[j];
+      if (!merges(after) || after.join_from > i) continue;
+      const auto joined = after.natural ? item_column(after, item.call_column, cat_)
+                                        : std::ranges::contains(after.using_columns, item.call_column);
+      refused = refused || joined || std::ranges::all_of(std::span{from_}.subspan(after.join_from, j - after.join_from), is_call);
+    }
+    if (refused) not_supported("USING or NATURAL join of a function in FROM", item.pos);
+  }
+
+  // What replaces `ref`: a call's value, where it is a call's column. `inner`
+  // are the subqueries' FROMs around the reference, whose names come first.
+  auto value_of(const ast::Expr& ref, const Froms& inner, Scope scope) -> std::optional<ast::Expr> {
+    if (std::ranges::any_of(inner, [&](const auto* from) {
+          return std::ranges::any_of(*from, [&](const ast::FromItem& x) { return names(ref, x); });
+        })) {
+      return std::nullopt;
+    }
+    const auto found = named(ref, scope);
+    if (found.empty()) {
+      if (call_named(ref, {0, from_.size()}) != nullptr) throw out_of_reach(ref, scope);
+      if (ref.table.empty() && std::ranges::any_of(calls_, [&](const Call& c) { return from_[c.at].name() == ref.column; })) {
+        not_supported("the name of a function in FROM as its row, for the name of its column", ref.pos);
+      }
+      return std::nullopt;
+    }
+    auto* c = call_named(ref, scope);
+    if (c == nullptr) return std::nullopt;
+    if (ref.column != from_[c->at].call_column) {
+      throw SqlError{"column " + ref.table + "." + ref.column + " does not exist", ref.pos, kUndefinedColumn};
+    }
+    if (found.size() > 1) throw SqlError{"column reference \"" + ref.column + "\" is ambiguous", ref.pos, kAmbiguousColumn};
+    if (!inner.empty() && c->reads_from != kNone) not_supported("a subquery that reads a function in FROM of a row's columns", ref.pos);
+    c->read = true;
+    return ast::repeated(c->value);
+  }
+
+  // A subquery of the query, or of one of its subqueries.
+  auto inside(const ast::Select& in, Froms inner, Scope scope) -> std::shared_ptr<const ast::Select> {
+    // A GROUP BY name its own FROM does not have is its select item's, before
+    // it is a column of the query around it.
+    auto grouped = group_names_resolved(in, cat_);
+    auto q = grouped ? std::move(*grouped) : ast::clone(in);
+    if (q.set) {
+      const auto& set = *in.set;
+      q.set = std::make_shared<const ast::SetOperation>(
+          ast::SetOperation{set.kind, set.all, ast::clone(*inside(set.left, inner, scope)), ast::clone(*inside(set.right, inner, scope))});
+    }
+    inner.push_back(&in.from);
+    const ColumnSwap swap = [&](ast::Expr& ref) { return value_of(ref, inner, scope); };
+    for (auto& e : q.targets) {
+      const auto alias = e.alias;
+      swap_columns(e, swap);
+      e.alias = alias;
+    }
+    for (auto& c : q.where) swap_columns(c, swap);
+    for (auto& c : q.having) swap_columns(c, swap);
+    for (auto& g : q.group_by) swap_columns(g, swap);
+    for (auto& o : q.order_by) swap_columns(o.expr, swap);
+    for (auto& item : q.from) {
+      for (auto* held : {&item.call, &item.unnest}) {
+        if (!*held) continue;
+        auto e = ast::clone(**held);
+        swap_columns(e, swap);
+        *held = std::make_shared<const ast::Expr>(std::move(e));
+      }
+    }
+    each_subquery(q, [&](std::shared_ptr<const ast::Select>& nested) { nested = inside(*nested, inner, scope); });
+    return std::make_shared<const ast::Select>(std::move(q));
+  }
+
+  // The items' columns where a star stands for them, in FROM's order.
+  void stars() {
+    const auto merges = std::ranges::any_of(from_, [](const ast::FromItem& x) { return x.natural || !x.using_columns.empty(); });
+    const auto last_table = std::ranges::find_last_if(from_, [](const ast::FromItem& x) { return x.call == nullptr; }).begin();
+    const auto tables_first = std::none_of(from_.begin(), last_table, [](const ast::FromItem& x) { return x.call != nullptr; });
+    std::vector<ast::Expr> out;
+    for (auto& e : s_.targets) {
+      const auto star = e.kind == ast::Expr::Kind::Star;
+      const auto whole = star && e.table.empty();
+      const auto named = [&](const ast::FromItem& x) { return whole || x.name() == e.table; };
+      if (!star || std::ranges::none_of(from_, [&](const ast::FromItem& x) { return x.call && named(x); })) {
+        out.push_back(std::move(e));
+        continue;
+      }
+      if (merges && !tables_first) not_supported("a * over USING or NATURAL and a function before it in FROM", e.pos);
+      if (whole && tables_first && last_table != from_.end()) out.push_back(ast::clone(e));
+      for (const auto& x : from_) {
+        if (!named(x) || (x.call == nullptr && tables_first)) continue;
+        auto column = ast::clone(e);
+        column.table = x.name();
+        if (x.call) {
+          column.kind = ast::Expr::Kind::Column;
+          column.column = x.call_column;
+        }
+        out.push_back(std::move(column));
+      }
+    }
+    s_.targets = std::move(out);
+  }
+
+  // FROM without the items, and the joins' places in it. An ON of an item is
+  // the WHERE's: its join is inner.
+  void take_out() {
+    std::vector<std::uint32_t> places;  // of each item, or of the first kept one after it
+    std::vector<ast::FromItem> kept;
+    for (const auto& item : from_) {
+      places.push_back(static_cast<std::uint32_t>(kept.size()));
+      if (!item.call) kept.push_back(item);
+    }
+    for (auto& item : kept) item.join_from = places[item.join_from];
+    std::function<void(ast::Compare&)> place = [&](ast::Compare& c) {
+      const auto called = from_[c.on].call != nullptr;
+      c.on_from = called ? 0 : places[c.on_from];
+      c.on = called ? 0 : places[c.on];
+      for (auto& a : c.args) place(a);
+    };
+    for (auto& c : s_.where) place(c);
+    s_.from = std::move(kept);
+  }
+
+  ast::Select& s_;
+  const std::vector<ast::FromItem> from_;  // as written
+  const Catalog& cat_;
+  const Froms& around_;
+  std::vector<Call> calls_;
+};
 
 class ViewMarker {
 public:
@@ -9322,7 +10313,7 @@ public:
       for (const auto& a : u->set) out.set.push_back({a.column, ast::clone(a.value), a.pos});
       for (const auto& c : u->where) out.where.push_back(ast::clone(c));
       out.returning = cloned(u->returning);
-      if (!rewrite(out.table, out.set, out.where)) return std::nullopt;
+      if (!rewrite(out.table, out.set, out.where, out.returning)) return std::nullopt;
       return std::optional<ast::Statement>{std::in_place, std::in_place_type<ast::Update>, std::move(out)};
     }
     if (const auto* d = std::get_if<ast::Delete>(&stmt)) {
@@ -9330,7 +10321,7 @@ public:
       for (const auto& c : d->where) out.where.push_back(ast::clone(c));
       out.returning = cloned(d->returning);
       std::vector<ast::Assignment> none;
-      if (!rewrite(out.table, none, out.where)) return std::nullopt;
+      if (!rewrite(out.table, none, out.where, out.returning)) return std::nullopt;
       return std::optional<ast::Statement>{std::in_place, std::in_place_type<ast::Delete>, std::move(out)};
     }
     return std::nullopt;
@@ -9499,7 +10490,7 @@ private:
       if (std::ranges::find(v.columns, ref.column) == v.columns.end()) {
         throw SqlError{"column \"" + ref.column + "\" does not exist", ref.pos, kUndefinedColumn};
       }
-      auto out = ast::clone(item_of(ref.column));
+      auto out = ast::repeated(item_of(ref.column));
       swap_columns(out, to_base);
       return out;
     };
@@ -9578,7 +10569,7 @@ private:
       if (k + 1 == chain.size()) return column_named(ref, "", column);
       const auto& below = chain[k + 1];
       auto i = static_cast<std::size_t>(std::ranges::find(below.view->columns, column) - below.view->columns.begin());
-      auto e = ast::clone(below.items.at(i));
+      auto e = ast::repeated(below.items.at(i));
       swap_columns(e, [&](ast::Expr& r) -> std::optional<ast::Expr> { return down(k + 1, r); });
       return e;
     };
@@ -9723,6 +10714,7 @@ private:
     auto columns_of = [&](const ast::FromItem& item) -> std::vector<std::string> {
       if (item.derived) return item.column_aliases;
       if (item.unnest) return item.unnest_columns();
+      if (item.call) return {item.call_column};
       if (cat_.table(lookup_name(item.table, cat_)) == nullptr && cat_.view(lookup_name(item.table, cat_)) == nullptr) return {};
       return relation_columns(item.table);
     };
@@ -9754,36 +10746,47 @@ private:
     for (const auto& o : q.order_by) expr(o.expr);
     for (const auto& c : q.where) compare(c);
     for (const auto& c : q.having) compare(c);
+    for (const auto& item : q.from) {
+      for (const auto* held : {item.call.get(), item.unnest.get()}) {
+        if (held != nullptr) expr(*held);
+      }
+    }
   }
 
   // A FROM item that names a view still to expand: not one already read
   // as a derived relation.
   [[nodiscard]] auto names_view(const ast::FromItem& item) const -> bool {
-    return item.derived == nullptr && item.unnest == nullptr && cat_.view(lookup_name(item.table, cat_)) != nullptr;
+    return item.derived == nullptr && item.names_relation() && cat_.view(lookup_name(item.table, cat_)) != nullptr;
   }
 
-  [[nodiscard]] auto mentions(const ast::Select& s) const -> bool {
-    if (s.set) return mentions(s.set->left) || mentions(s.set->right);
-    auto found = std::ranges::any_of(s.from, [&](const ast::FromItem& item) { return names_view(item); });
-    each_subquery(s, [&](const std::shared_ptr<const ast::Select>& q) { found = found || mentions(*q); });
+  // Whether the query reads a view, or calls a function in FROM, which its
+  // expansion takes out (CalledItems).
+  [[nodiscard]] auto mentions(const ast::Select& s, bool views_alone = false) const -> bool {
+    if (s.set) return mentions(s.set->left, views_alone) || mentions(s.set->right, views_alone);
+    auto found = std::ranges::any_of(s.from, [&](const ast::FromItem& item) { return names_view(item) || (item.call && !views_alone); });
+    each_subquery(s, [&](const std::shared_ptr<const ast::Select>& q) { found = found || mentions(*q, views_alone); });
     return found;
   }
+  [[nodiscard]] auto reads_view(const ast::Select& s) const -> bool { return mentions(s, true); }
 
-  // Whether a view is named in the SET values or WHERE, subqueries included;
-  // if so they are rewritten in place.
-  auto rewrite(const ast::ObjectName& table, std::vector<ast::Assignment>& set, std::vector<ast::Compare>& where) -> bool {
+  // Whether a subquery of the SET values, the WHERE or the RETURNING list
+  // reads a view or calls a function in FROM; if so they are rewritten in
+  // place.
+  auto rewrite(const ast::ObjectName& table, std::vector<ast::Assignment>& set, std::vector<ast::Compare>& where,
+               std::vector<ast::Expr>& returning) -> bool {
     auto found = false;
     ast::FromItem written;
     written.table = table;
     const std::vector<ast::FromItem> outer{written};
     auto expand_slot = [&](std::shared_ptr<const ast::Select>& q) {
       if (!mentions(*q)) return;
-      refuse_correlated(outer, *q);
-      q = std::make_shared<const ast::Select>(expand(*q));
+      if (reads_view(*q)) refuse_correlated(outer, *q);
+      q = std::make_shared<const ast::Select>(expand_in(outer, *q));
       found = true;
     };
     for (auto& a : set) subqueries_in(a.value, expand_slot);
     for (auto& c : where) subqueries_in_compare(c, expand_slot);
+    for (auto& e : returning) subqueries_in(e, expand_slot);
     return found;
   }
 
@@ -9814,6 +10817,14 @@ private:
     return c;
   }
 
+  // `q`, a subquery of a query over `from`, expanded.
+  auto expand_in(const std::vector<ast::FromItem>& from, const ast::Select& q) -> ast::Select {
+    around_.push_back(&from);
+    auto out = expand(q);
+    around_.pop_back();
+    return out;
+  }
+
   auto expand(const ast::Select& in) -> ast::Select {
     auto s = ast::clone(in);
     if (s.set) {
@@ -9823,6 +10834,7 @@ private:
       }
       return s;
     }
+    CalledItems::merge(s, cat_, around_);
     auto views = std::ranges::count_if(s.from, [&](const ast::FromItem& item) { return names_view(item); });
     if (depth_ == 0) {
       for (const auto& item : s.from) {
@@ -9834,9 +10846,8 @@ private:
       }
     }
     auto expand_slot = [&](std::shared_ptr<const ast::Select>& q) {
-      auto inner = mentions(*q);
-      if (views > 0 || inner) refuse_correlated(s.from, *q);
-      if (inner) q = std::make_shared<const ast::Select>(expand(*q));
+      if (views > 0 || reads_view(*q)) refuse_correlated(s.from, *q);
+      if (mentions(*q)) q = std::make_shared<const ast::Select>(expand_in(s.from, *q));
     };
     each_subquery(s, expand_slot);
     // Resolved against the views' columns, before they are merged away.
@@ -9896,7 +10907,7 @@ private:
       }
       auto at = std::ranges::find(v.names, ref.column);
       if (at == v.names.end()) throw SqlError{"column \"" + ref.column + "\" does not exist", ref.pos, kUndefinedColumn};
-      return ast::clone(view.targets[static_cast<std::size_t>(at - v.names.begin())]);
+      return ast::repeated(view.targets[static_cast<std::size_t>(at - v.names.begin())]);
     };
     if (grouped && again && groups_by_expression(merged, v)) {
       derive(s, v);
@@ -10119,7 +11130,7 @@ private:
       if (at == side.view->names.end()) {
         throw SqlError{"column \"" + ref.column + "\" does not exist", ref.pos, kUndefinedColumn};
       }
-      auto item = ast::clone(side.view->select.targets[static_cast<std::size_t>(at - side.view->names.begin())]);
+      auto item = ast::repeated(side.view->select.targets[static_cast<std::size_t>(at - side.view->names.begin())]);
       qualify(item, side.view->select.from[0].table.name);
       return item;
     };
@@ -10182,6 +11193,7 @@ private:
   std::vector<std::uint32_t> views_read_;
   std::vector<ViewName> view_names_read_;  // of views_read_, each read by an unqualified name
   int depth_{0};
+  std::vector<const std::vector<ast::FromItem>*> around_;  // the FROMs of the queries around the one being expanded
 };
 
 // CREATE VIEW: the body is bound as a use would, so its errors are the
@@ -10259,6 +11271,7 @@ private:
   void names(const ast::Select& q) {
     for (const auto& f : q.from) {
       if (f.unnest) not_supported("unnest in a procedure", f.pos);
+      if (f.call) not_supported("a function in FROM in a procedure", f.pos);
       scope_.insert(lookup_name(f.table, cat_));
     }
     ast::each_operand(q, [&](const auto& x) { names(x); });
@@ -10393,7 +11406,10 @@ auto bind_procedure_expr(const std::string& text, const Table& frame, const Cata
   tsearch::Scope search{tsearch::Scope::limits()};
   Binder b{cat, 0};
   auto e = b.frame_value(frame, text, target);
-  if (!b.take_clocks().empty() || !b.take_subqueries().empty()) not_yet("this expression in a procedure", -1);
+  const auto clocks = b.take_clocks();
+  auto timed = [](const ClockSlot& c) { return c.kind != ClockSlot::Kind::SearchConfig; };
+  if (std::ranges::any_of(clocks, timed) || !b.take_subqueries().empty()) not_yet("this expression in a procedure", -1);
+  for (const auto& c : clocks) constants.search_configs.push_back(bytecask::sql::narrow<std::uint32_t>(constants.values.size()) + c.slot);
   auto first = first_constant + bytecask::sql::narrow<std::uint32_t>(constants.values.size());
   to_frame(e, frame, first);
   for (std::size_t i = 0; i < b.fixed_values().size(); ++i) {
@@ -10770,6 +11786,7 @@ auto bind_statement(const ast::Statement& stmt, const Catalog& cat, std::span<co
 }  // namespace
 
 auto bind(const ast::Statement& stmt, const Catalog& cat, std::span<const SqlType> fixed_params) -> Bound {
+  const ast::Repeats counted;
   TypeScope types{cat};
   tsearch::Scope search{tsearch::Scope::limits()};
   try {
@@ -11002,9 +12019,6 @@ auto bind_statement(const ast::Statement& stmt, const Catalog& cat, std::span<co
             for (std::size_t i = 0; i < targets.size(); ++i) {
               auto at = static_cast<std::size_t>(targets[i] - t->columns.data());
               row[at] = b.value(*t, values[i], *targets[i]);
-              if (row[at]->kind != logical::Expr::Kind::Param) {
-                throw SqlError{"INSERT values must be parameters or constants", values[i].pos};
-              }
             }
             for (std::size_t at = 0; at < t->columns.size(); ++at) {
               const auto& c = t->columns[at];

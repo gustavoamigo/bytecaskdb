@@ -244,11 +244,15 @@ struct TransactionDefaults {
   Setting<bool> read_only{false, {}};
   Setting<bool> deferrable{false, {}};
   Setting<std::string_view> replication_role{"origin", {}};
+  // default_text_search_config, which a statement reads as it runs
+  // (ExecutionOptions::text_search_config).
+  Setting<tsearch::Config> text_search_config{tsearch::default_config(), {}};
   void end_block() {
     isolation.local.reset();
     read_only.local.reset();
     deferrable.local.reset();
     replication_role.local.reset();
+    text_search_config.local.reset();
   }
 };
 
@@ -546,7 +550,6 @@ constexpr std::array kFixedSettings{
     FixedSetting{"integer_datetimes", "integer_datetimes", "on"},
     FixedSetting{"standard_conforming_strings", "standard_conforming_strings", "on"},
     FixedSetting{"max_identifier_length", "max_identifier_length", "63"},
-    FixedSetting{"default_text_search_config", "default_text_search_config", "pg_catalog.english"},
     FixedSetting{"is_superuser", "is_superuser", "off"},
     FixedSetting{"extra_float_digits", "extra_float_digits", std::nullopt},
     FixedSetting{"application_name", "application_name", std::nullopt},
@@ -655,6 +658,7 @@ constexpr std::string_view kDefaultIsolation = "default_transaction_isolation";
 constexpr std::string_view kDefaultReadOnly = "default_transaction_read_only";
 constexpr std::string_view kDefaultDeferrable = "default_transaction_deferrable";
 constexpr std::string_view kReplicationRole = "session_replication_role";
+constexpr std::string_view kTextSearchConfig = "default_text_search_config";
 
 // A parameter's name as PostgreSQL's lookup matches it: any case, so that a
 // quoted "Transaction_Isolation" is transaction_isolation. An error names the
@@ -667,7 +671,7 @@ auto session_variable(const ast::VariableStatement& v) -> bool {
   if (v.kind == Kind::Other) return false;
   const auto key = parameter_key(v.name);
   for (auto name : {kTransactionIsolation, kTransactionReadOnly, kTransactionDeferrable, kDefaultIsolation,
-                    kDefaultReadOnly, kDefaultDeferrable, kReplicationRole}) {
+                    kDefaultReadOnly, kDefaultDeferrable, kReplicationRole, kTextSearchConfig}) {
     if (key == name) return true;
   }
   return v.kind == Kind::Show && (key == "client_encoding" || fixed_setting(key) != nullptr);
@@ -703,6 +707,18 @@ auto replication_role_value(const std::string& name, const std::string& value) -
   }
   throw SessionError("invalid value for parameter \"" + name + "\": \"" + value + "\"", "22023",
                      "Available values: origin, replica, local.");
+}
+
+// default_text_search_config's value: a configuration's name, qualified or
+// not, as PostgreSQL's check of it reads one. No number is a name.
+auto text_search_config_value(const std::string& name, const std::string& value) -> tsearch::Config {
+  auto config = tsearch::config_of(value);
+  if (config) return *config;
+  const auto number = !value.empty() && std::ranges::all_of(value, [](char c) { return c >= '0' && c <= '9'; });
+  const auto& f = config.error();
+  if (!number && f.state.view() == kSyntaxError.view()) throw SessionError(f.message, "42601");
+  if (!number && f.state.view() == kFeatureNotSupported.view()) throw SessionError(f.message, "0A000");
+  throw SessionError("invalid value for parameter \"" + name + "\": \"" + value + "\"", "22023");
 }
 
 // A Boolean, as PostgreSQL's parse_bool reads it: a prefix of true, false,
@@ -1239,6 +1255,9 @@ private:
     return rows;
   }
 
+  // default_text_search_config, unqualified.
+  [[nodiscard]] auto text_search_config() const -> std::string_view { return tsearch::config_name(defaults_.text_search_config.value()); }
+
   // The options a statement runs with: the session's cancel flag (cleared
   // when its command's first message was taken, step()), and the earlier of
   // the statement's and its transaction's deadlines. A statement outside a
@@ -1250,7 +1269,8 @@ private:
                           .user = user_,
                           .isolation = api_isolation(defaults_.isolation.value()),
                           .check_foreign_keys = defaults_.replication_role.value() != "replica",
-                          .result_formats = result_formats_};
+                          .result_formats = result_formats_,
+                          .text_search_config = text_search_config()};
     txn_deadline_ = {};
     if (cfg_.statement_timeout.count() > 0) opts.deadline = now + cfg_.statement_timeout;
     if (cfg_.transaction_timeout.count() > 0) {
@@ -1809,6 +1829,7 @@ private:
       defaults_.read_only.set(false);
       defaults_.deferrable.set(false);
       defaults_.replication_role.set("origin");
+      defaults_.text_search_config.set(tsearch::default_config());
       return "RESET";
     }
     const auto tag = v.kind == Kind::Reset ? "RESET" : "SET";
@@ -1847,6 +1868,8 @@ private:
       apply(defaults_.read_only, given && bool_value(v.name, one_value(v)));
     } else if (key == kReplicationRole) {
       apply(defaults_.replication_role, given ? replication_role_value(v.name, one_value(v)) : std::string_view{"origin"});
+    } else if (key == kTextSearchConfig) {
+      apply(defaults_.text_search_config, given ? text_search_config_value(v.name, one_value(v)) : tsearch::default_config());
     } else {
       apply(defaults_.deferrable, given && bool_value(v.name, one_value(v)));
     }
@@ -1876,6 +1899,8 @@ private:
       value = on_off(defaults_.deferrable.value());
     } else if (key == kReplicationRole) {
       value = std::string{defaults_.replication_role.value()};
+    } else if (key == kTextSearchConfig) {
+      value = "pg_catalog." + std::string{text_search_config()};
     } else if (key == "client_encoding") {
       value = encoding_;
     } else {
@@ -1983,14 +2008,14 @@ private:
     auto kind = d.hold || !in_block_ ? Holdability::Hold : Holdability::Plain;
     auto scrolling = d.scroll == ast::DeclareCursor::Scroll::NoScroll ? Scrolling::ForwardOnly : Scrolling::Any;
     const auto none = ResultCheck::none();
-    if (in_block_) return txn_->open_cursor(d.query, none, params, kind, scrolling);
-    if (implicit_) return implicit_->open_cursor(d.query, none, params, kind, scrolling);
+    if (in_block_) return txn_->open_cursor(d.query, none, params, kind, scrolling, text_search_config());
+    if (implicit_) return implicit_->open_cursor(d.query, none, params, kind, scrolling, text_search_config());
     // Its own transaction writes nothing but a FOR UPDATE's guards, so it is
     // read-only otherwise: a hold cursor at SERIALIZABLE is taken then.
     auto o = autocommit_options();
     o.read_only = o.read_only || !d.for_update;
     auto t = db_.begin(o);
-    auto cursor = t.open_cursor(d.query, none, params, kind, scrolling);
+    auto cursor = t.open_cursor(d.query, none, params, kind, scrolling, text_search_config());
     (void)t.commit();
     return cursor;
   }
@@ -2374,7 +2399,7 @@ private:
       auto infos = p.record ? p.record->params : std::vector<ParamInfo>{};
       out_.begin('t');
       out_.i16(static_cast<std::int16_t>(infos.size()));
-      for (const auto& i : infos) out_.i32(i.path ? 1009 : type_info(i.type).oid);  // a jsonb path: text[]
+      for (const auto& i : infos) out_.i32(inferred_oid(i));
       out_.end();
       describe_result(p);
     } else if (what == 'P') {
@@ -2581,7 +2606,7 @@ private:
       throw ast::SqlError{"procedure " + name.written() + "() does not exist", c.call->pos, kUndefinedFunction}.with_notes(
           "", "No procedure matches the given name and argument types. You might need to add explicit type casts.");
     }
-    tsearch::Scope folding{tsearch::Scope::limits()};
+    tsearch::Scope folding{tsearch::Scope::limits(), defaults_.text_search_config.value()};
     auto args = bound::call_arguments(*c.call, *def);
     const auto folded = folding.take_notices();
     auto opts = run_options();

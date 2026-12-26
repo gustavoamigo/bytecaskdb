@@ -323,8 +323,8 @@ zone)`. Phase 3 serves that (`server/pg_session.cppm`, `run_call`):
   `DECIMAL`'s scale, a value outside the type refused (22003, 22001). An
   `OUT` argument's value is ignored. A count other than the procedure's is
   42883; an argument that is not a constant, 42601. A text search among them
-  gives its NOTICE with the `CALL`'s own, as do the constants of the body's
-  expressions.
+  reads the configuration the session has at the `CALL`, and gives its NOTICE
+  with the `CALL`'s own, as do the constants of the body's expressions.
 - **`TO_TIMESTAMP(text, 'YYYYMMDDHH24MISS')`** folds to a `timestamptz`, in
   UTC, the layer's one time zone (`frontend_design.md`, *The dialect*);
   another format is refused (42601). `::timestamp without time zone` is the

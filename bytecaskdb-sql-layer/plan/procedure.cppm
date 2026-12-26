@@ -39,6 +39,7 @@ struct ProcedureStatementPlan {
   std::vector<std::uint32_t> param_table;
   std::vector<bound::ParamInfo> params;
   std::vector<Datum> fixed;
+  std::vector<bound::ClockSlot> clocks;  // default_text_search_config alone
   std::vector<std::uint32_t> views;
   std::vector<std::uint32_t> param_vars;  // $k+1's variable slot
   bool into{false};
@@ -59,6 +60,7 @@ struct GeneratedProcedure {
   // What folding those constants reported: a CALL's own, whether or not it
   // runs the statement an expression is of.
   std::vector<tsearch::Notice> notices;
+  std::vector<std::uint32_t> search_configs;  // the constants' slots that take default_text_search_config at each CALL
   std::uint32_t found{0};
 };
 
@@ -138,6 +140,7 @@ private:
       out_.slot_types.push_back(k.types[i]);
     }
     std::ranges::move(k.notices, std::back_inserter(out_.notices));
+    for (auto i : k.search_configs) out_.search_configs.push_back(first + i);
     return e;
   }
 
@@ -228,7 +231,9 @@ private:
     sp.params = st.bound.params;
     sp.fixed = st.bound.fixed;
     sp.views = st.bound.views;
-    if (!st.bound.clocks.empty()) refuse("the time (CURRENT_DATE, CURRENT_TIMESTAMP, now(), LOCALTIME, LOCALTIMESTAMP) or a session function (CURRENT_USER, SESSION_USER, CURRENT_CATALOG, CURRENT_SCHEMA, …) in a procedure's statement");
+    sp.clocks = st.bound.clocks;
+    auto timed = [](const bound::ClockSlot& c) { return c.kind != bound::ClockSlot::Kind::SearchConfig; };
+    if (std::ranges::any_of(sp.clocks, timed)) refuse("the time (CURRENT_DATE, CURRENT_TIMESTAMP, now(), LOCALTIME, LOCALTIMESTAMP) or a session function (CURRENT_USER, SESSION_USER, CURRENT_CATALOG, CURRENT_SCHEMA, …) in a procedure's statement");
     sp.param_vars = std::move(st.param_vars);
     sp.into = x.into;
     sp.strict = x.strict;

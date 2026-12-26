@@ -497,7 +497,9 @@ kind the transformer doesn't take is refused with its position.
 - **Where expressions may appear:** `SET col = expr`, `VALUES`, a select
   list, and any operand of a `WHERE` or `ON` (*Expressions in WHERE, ON and
   HAVING (stage P)*, stage P1a). A constant expression may also be a
-  `HAVING` operand.
+  `HAVING` operand. One that reads the session's text search configuration is
+  computed once, as a scalar subquery is; in a subquery's `HAVING` it is
+  0A000.
 - **`DEFAULT`** as a `VALUES` item of an `INSERT` or the value of a `SET`
   assignment is the column's default constant, NULL where it has none (a
   NOT NULL column without one is 23502). The binder replaces it with that
@@ -1335,10 +1337,13 @@ errors stay: a comparison with another type 42883, a set operation with
 another type 42804, `MIN` and `MAX` 42883. Not built with them: `GREATEST`
 and `LEAST` (42601, as for every type).
 
-**Text search** (`text_search_design.md`, stage 2). `to_tsvector([config,]
-text)`, `to_tsquery`, `plainto_tsquery`, `phraseto_tsquery` and
-`websearch_to_tsquery` (also `pg_catalog.`-qualified), `@@`, and casts of a
-string to and from `tsvector` and `tsquery`, of columns, `$n` and constants,
+**Text search** (`text_search_design.md`, stages 2 and 3).
+`to_tsvector([config,] text | jsonb)`, `to_tsquery`, `plainto_tsquery`,
+`phraseto_tsquery` and `websearch_to_tsquery` (also `pg_catalog.`-qualified),
+`@@`, and casts of a string to and from `tsvector` and `tsquery`; `ts_rank`
+and `ts_rank_cd`, `ts_headline`, `setweight`, `strip`, `length`, `numnode`,
+`querytree` and `tsquery_phrase`; `||` of vectors, and `&&`, `||`, `!!` and
+`<->` of queries. Of columns, `$n` and constants,
 wherever an expression goes; `@@` is a boolean, taken in a `WHERE` or `ON`
 under `NOT`, `AND` and `OR` too. Constants are folded as the statement is
 compiled, their notices given at each run. An operand of `AND` or `OR` the
@@ -1346,7 +1351,9 @@ others decide, and a branch of `CASE` or `COALESCE` not taken, raises neither
 its error nor its notice in a select list's constant `AND` or `OR`, and in a
 constant `CASE` or `COALESCE` of `@@` or of the two types. Elsewhere (in a
 `WHERE`, beside a column, in a `CASE` of texts) it raises one, as any constant
-there does (`true OR 1/0 = id`).
+there does (`true OR 1/0 = id`). A literal its type's input refuses is an
+error in a branch not taken too, as PostgreSQL reads it before it chooses one:
+`CASE WHEN false THEN ts_rank('{a}', …) END` is 22P02.
 
 - **`@@` resolves as PostgreSQL's operators do.** `tsvector @@ tsquery`
   either way round; a `text` on the left is a document, read as
@@ -1355,14 +1362,24 @@ there does (`true OR 1/0 = id`).
   or work comes of it. An unknown literal or `$n` beside a `tsvector` is a
   `tsquery`; before a `tsquery` it is a `text`, after one a `tsvector`; beside
   another it is a `text`. Any other pair is 42883.
-- **The configuration** is an unknown literal, or one cast to `regconfig`,
+- **A function resolves by a table** of PostgreSQL's signatures
+  (`kSearchSignatures` in `sql/binder.cppm`): the one whose arguments the
+  call's types fit, an unknown literal or `$n` fitting each; 42883 where none
+  does, 42725 where two do (`ts_headline('a', 'b', 'c')`, `'a' <-> 'b'`). A
+  `$n` takes the type of its argument there: `regconfig` (OID 3734), `"char"`
+  (18), `real[]` (1021, text or binary).
+- **The configuration** is an unknown literal, or a string cast to
+  `regconfig`, a column's or a `$n`'s too,
   read as PostgreSQL reads a name: folded to lower case unless quoted,
   qualified by `pg_catalog` or not. One it does not install is 42704, a name
-  of no form 42602; a configuration that is not a constant is 0A000.
+  of no form 42602. A call without one takes the session's, by a slot of the
+  statement as the time's are (`ClockSlot::Kind::SearchConfig`), in a
+  procedure too.
 - Refused (0A000): a column of either type, `ORDER BY`, `GROUP BY`,
   `DISTINCT` and comparisons of them, `@@` with `ANY` or `ALL`, tsquery's
-  `&&`, `||`, `!!`, `<->`, `@>` and `<@`, `unnest` of a `tsvector`, the
-  functions of later stages, `USING gin` and `USING gist`, an index of a
+  `@>` and `<@`, `unnest` of a `tsvector`, the
+  functions the design leaves out, weights of a rank that are neither a
+  constant nor a `$n`, `USING gin` and `USING gist`, an index of a
   `to_tsvector`, a text search in a partial index's predicate (one of
   constants included), and `CREATE TEXT SEARCH`.
 
@@ -1471,6 +1488,61 @@ That includes:
   beside a date or time value under `+`, `*` or `/`.
 
 The list and its order of work are #534.
+
+### A function in FROM
+
+`FROM t, to_tsquery('cat') query` puts a function's value beside each row,
+as PostgreSQL's manual writes a ranked search. The layer takes any function
+the select list takes whose result is one value, not only text search's:
+`FROM t, length(title) n`. `unnest` is an item of its own, of many rows
+(`arrays_design.md`).
+
+**It is a rewrite.** A relation of one row and one column adds nothing to a
+join but that value, so `CalledItems` (`sql/binder.cppm`) takes the item out
+of `FROM` before the statement is bound and puts the call wherever its column
+is read. The planner and the plans see no such item.
+
+- **Its name.** `f(…) x` is a relation `x` with a column `x`; `f(…) x(c)`
+  names the column `c`; without an alias both are the function's name. A `*`
+  gives the column at its place in `FROM`, and an output column keeps its name.
+- **What it reads.** Its arguments may name the columns of the items before
+  it, as PostgreSQL lets a function without the word `LATERAL`, other such
+  functions among them. A name only a later item has is 42703, or 42P01 where
+  it is qualified.
+- **Joined** by a comma, `CROSS JOIN` or `JOIN … ON`, whose condition becomes
+  the `WHERE`'s. An `ON` still sees the items of its own join alone.
+- **Computed where it is read.** The value is computed at each place that
+  names it: in a `WHERE` and an `ORDER BY`, twice for a row both reach.
+  PostgreSQL computes it once for each row of the items it reads, whether or
+  not the query needs it, so an error a row's value raises there may not come
+  here. A chain of functions that name one another doubles what it stands for
+  at each step, so a statement may repeat 65,536 expressions (`ast::Repeats`),
+  in all its queries and in the views they read; past that it is 54001 `the
+  statement repeats more than 65536 expressions`.
+- **An `ON` after it that reads it** is moved to the `WHERE` where the
+  function reads an item before that join: `FROM t, lower(title) a JOIN u ON
+  u.x = a`. The two are the same for an inner join. An outer join's is
+  refused.
+- **In a view and a procedure:** a view may be defined with one, and one may
+  read a view's columns. A procedure's statement may not use one yet.
+
+Refused (0A000): an outer join of one; `USING` or `NATURAL` of one, of a
+later table by its column, or of a later table to such functions alone (one
+that joins the tables by their own columns is taken); an outer join whose `ON`
+reads one that reads an item before the join; `WITH ORDINALITY`; a function
+whose value the query never reads; the name of the item for its value where
+the column has another (`SELECT x FROM f() x(c)`); a subquery that reads one
+whose arguments are a row's columns; one that reads a column of the query
+around it, beside an item that has a column of that name; `FOR UPDATE OF` one;
+one in an index's predicate; `random()`, the time and the forms that are no
+plain call (`COALESCE`, `CASE`); and a subquery among its arguments. A query
+of such functions alone is a `SELECT` without `FROM`, so it takes no `WHERE`
+or `ORDER BY`.
+
+**Taken where PostgreSQL refuses it**, because the value is its expression:
+`length(title)` selected beside `GROUP BY k`, or an `ORDER BY` of it beside
+`SELECT DISTINCT k`, where `k` is `length(title)` in `FROM` (42803 and 42P10
+there); and `WHERE CURRENT OF` a cursor over a table and such a function.
 
 ### Literals
 
@@ -3150,9 +3222,10 @@ DECIMAL literal that would rescale past 18 digits refused at bind.
   constant operand of `+` or `-` past 18 digits at the sum's scale is
   22003 `numeric field overflow`, at bind, as `literal()` raised it;
   elsewhere it stays 42601.
-- **INSERT VALUES** of anything but a constant, a parameter, `DEFAULT` or
-  the clock is 42601 `INSERT values must be parameters or constants`
-  before it is bound, so the general path never sees a VALUES item.
+- **INSERT VALUES** takes a constant, a parameter, `DEFAULT`, the clock, and
+  a text search of constants that reads the session's configuration, which is
+  computed as the statement runs (`VALUES (1, to_tsvector('fat cats')::text)`).
+  Anything else is 42601 `INSERT values must be parameters or constants`.
 - **The arithmetic operator's 42883** names an untyped operand `unknown`
   and carries PostgreSQL's HINT, in a select list and a `SET` alike
   (`SET b = b - $1` of a bytea is `operator does not exist: bytea -

@@ -28,9 +28,11 @@
 #include "tsearch/ts_locale.h"
 #include "tsearch/ts_public.h"
 #include "tsearch/ts_utils.h"
+#include "utils/array.h"
 #include "utils/builtins.h"
 #include "utils/fmgrprotos.h"
 #include "utils/guc.h"
+#include "utils/jsonfuncs.h"
 #include "utils/memutils.h"
 #include "utils/pg_locale.h"
 #include "varatt.h"
@@ -164,6 +166,13 @@ void* pg_ts_repalloc(void* pointer, Size size) {
   return runtime_repalloc(pointer, size);
 }
 
+// Of the runtime's own functions that allocate, the one the parser of
+// ts_headline's options calls for each of them.
+char* pg_ts_pstrdup(const char* in) {
+  before_allocating(strlen(in) + 1);
+  return runtime_pstrdup(in);
+}
+
 void pg_ts_check_stack(void) {
   const char* here = __builtin_frame_address(0);
   ptrdiff_t used = call.stack_base - here;
@@ -282,11 +291,11 @@ struct Source {
 };
 
 // PostgreSQL's functions read text as valid UTF-8, unchecked.
-static void check_text(const struct Source* s) {
-  if (s->size > MaxAllocSize - VARHDRSZ) {
-    ereport(ERROR, (errcode(ERRCODE_PROGRAM_LIMIT_EXCEEDED), errmsg("a text of %zu bytes is too large for text search", s->size)));
+static void check_text(const char* data, size_t size) {
+  if (size > MaxAllocSize - VARHDRSZ) {
+    ereport(ERROR, (errcode(ERRCODE_PROGRAM_LIMIT_EXCEEDED), errmsg("a text of %zu bytes is too large for text search", size)));
   }
-  pg_verify_mbstr(PG_UTF8, s->data, (int)s->size, false);
+  pg_verify_mbstr(PG_UTF8, data, (int)size, false);
 }
 
 static Datum cstring_of(const struct Source* s) {
@@ -319,14 +328,18 @@ static Datum varlena_of(const char* data, size_t size) {
   return PointerGetDatum(cstring_to_text_with_len(data, (int)size));
 }
 
+static Datum text_of(struct pg_ts_bytes text) {
+  check_text(text.data, text.size);
+  return varlena_of(text.data, text.size);
+}
+
 static Datum input(PGFunction in, const struct Source* s) {
-  check_text(s);
+  check_text(s->data, s->size);
   return DirectFunctionCall1(in, cstring_of(s));
 }
 
 static Datum analyzed(PGFunction function, const struct Source* s) {
-  check_text(s);
-  return DirectFunctionCall2(function, ObjectIdGetDatum((Oid)s->config), varlena_of(s->data, s->size));
+  return DirectFunctionCall2(function, ObjectIdGetDatum((Oid)s->config), text_of((struct pg_ts_bytes){s->data, s->size}));
 }
 
 static Datum vector_of(const struct Source* s) {
@@ -432,6 +445,117 @@ static void match(const void* arg) {
       DirectFunctionCall2(ts_match_vq, varlena_of(m->vector, m->vector_size), varlena_of(m->query, m->query_size)));
 }
 
+// A list of strings, where a PostgreSQL function takes an array of text or a
+// jsonb: the function passes it on unread to deconstruct_array_builtin or
+// iterate_jsonb_values, which are below.
+struct Strings {
+  int32 header;  // a varlena's, as the function reads it before
+  const struct pg_ts_bytes* data;
+  size_t count;
+};
+
+static Datum strings_of(const struct pg_ts_arguments* a) {
+  struct Strings* strings = palloc(sizeof *strings);
+  SET_VARSIZE(strings, sizeof *strings);
+  strings->data = a->strings;
+  strings->count = a->string_count;
+  return PointerGetDatum(strings);
+}
+
+void deconstruct_array_builtin(ArrayType* array, Oid element, Datum** elements, bool** nulls, int* count) {
+  (void)element;
+  const struct Strings* strings = (const struct Strings*)array;
+  if (strings->count > INT_MAX) elog(ERROR, "an array of %zu elements", strings->count);
+  *elements = palloc(sizeof(Datum) * strings->count);
+  *nulls = palloc0(sizeof(bool) * strings->count);
+  *count = (int)strings->count;
+  for (size_t i = 0; i < strings->count; ++i) (*elements)[i] = text_of(strings->data[i]);
+}
+
+void iterate_jsonb_values(Jsonb* jb, uint32 flags, void* state, JsonIterateStringValuesAction action) {
+  (void)flags;
+  const struct Strings* strings = (const struct Strings*)jb;
+  for (size_t i = 0; i < strings->count; ++i) {
+    check_text(strings->data[i].data, strings->data[i].size);
+    action(state, (char*)(strings->data[i].data), (int)strings->data[i].size);
+  }
+}
+
+// The array of real that tsrank.c reads the weights from, after it checked
+// what ArrayGetNItems and array_contains_nulls say of it.
+static Datum weights_of(const struct pg_ts_weights* w) {
+  Size data = MAXALIGN(sizeof(ArrayType) + 2 * MAXDIM * sizeof(int));
+  ArrayType* array = palloc0(data + (Size)w->count * sizeof(float4));
+  SET_VARSIZE(array, data + (Size)w->count * sizeof(float4));
+  array->ndim = w->dimensions;
+  array->dataoffset = w->nulls ? (int32)data : 0;
+  if (w->dimensions == 1) *ARR_DIMS(array) = w->count;
+  if (w->count > 0) memcpy(ARR_DATA_PTR(array), w->data, (Size)w->count * sizeof(float4));
+  return PointerGetDatum(array);
+}
+
+int ArrayGetNItems(int dimensions, const int* sizes) { return dimensions == 1 ? sizes[0] : 0; }
+bool array_contains_nulls(ArrayType* array) { return ARR_HASNULL(array); }
+
+struct Call {
+  enum pg_ts_function function;
+  const struct pg_ts_arguments* args;
+};
+
+static Datum first_of(const struct pg_ts_arguments* a) { return varlena_of(a->first.data, a->first.size); }
+static Datum second_of(const struct pg_ts_arguments* a) { return varlena_of(a->second.data, a->second.size); }
+
+static void give_value(Datum value) { give(value, PG_TS_VALUE, NULL, NULL); }
+
+static Datum rank_of(PGFunction function, const struct pg_ts_arguments* a) {
+  return DirectFunctionCall4(function, weights_of(&a->weights), first_of(a), second_of(a), Int32GetDatum(a->number));
+}
+
+static Datum headline_of(const struct pg_ts_arguments* a) {
+  Datum options = a->options.data == NULL ? PointerGetDatum(NULL) : text_of(a->options);
+  return DirectFunctionCall4(ts_headline_byid_opt, ObjectIdGetDatum((Oid)a->config), text_of(a->text), first_of(a), options);
+}
+
+// One a function made of others: joining them can nest it past what its text
+// may (check_reads_back).
+static void give_query(Datum query) {
+  check_reads_back(DatumGetTSQuery(query));
+  give_value(query);
+}
+
+static void call_one(const void* arg) {
+  const struct pg_ts_arguments* a = ((const struct Call*)arg)->args;
+  switch (((const struct Call*)arg)->function) {
+    case PG_TS_STRIP: give_value(DirectFunctionCall1(tsvector_strip, first_of(a))); return;
+    case PG_TS_LENGTH: call.result.number = DatumGetInt32(DirectFunctionCall1(tsvector_length, first_of(a))); return;
+    case PG_TS_SETWEIGHT: give_value(DirectFunctionCall2(tsvector_setweight, first_of(a), CharGetDatum(a->weight))); return;
+    case PG_TS_SETWEIGHT_OF:
+      give_value(DirectFunctionCall3(tsvector_setweight_by_filter, first_of(a), CharGetDatum(a->weight), strings_of(a)));
+      return;
+    case PG_TS_CONCAT: give_value(DirectFunctionCall2(tsvector_concat, first_of(a), second_of(a))); return;
+    case PG_TS_NUMNODE: call.result.number = DatumGetInt32(DirectFunctionCall1(tsquery_numnode, first_of(a))); return;
+    case PG_TS_QUERYTREE: give_value(DirectFunctionCall1(tsquerytree, first_of(a))); return;
+    case PG_TS_AND: give_query(DirectFunctionCall2(tsquery_and, first_of(a), second_of(a))); return;
+    case PG_TS_OR: give_query(DirectFunctionCall2(tsquery_or, first_of(a), second_of(a))); return;
+    case PG_TS_NOT: give_query(DirectFunctionCall1(tsquery_not, first_of(a))); return;
+    case PG_TS_PHRASE:
+      give_query(DirectFunctionCall3(tsquery_phrase_distance, first_of(a), second_of(a), Int32GetDatum(a->number)));
+      return;
+    case PG_TS_RANK: call.result.rank = DatumGetFloat4(rank_of(ts_rank_wttf, a)); return;
+    case PG_TS_RANK_CD: call.result.rank = DatumGetFloat4(rank_of(ts_rankcd_wttf, a)); return;
+    case PG_TS_HEADLINE: give_value(headline_of(a)); return;
+    case PG_TS_STRINGS_TO_TSVECTOR:
+      give_value(DirectFunctionCall2(jsonb_string_to_tsvector_byid, ObjectIdGetDatum((Oid)a->config), strings_of(a)));
+      return;
+  }
+  elog(ERROR, "unknown text search function: %d", (int)((const struct Call*)arg)->function);
+}
+
+struct pg_ts_result pg_ts_call(struct pg_ts_limits limits, enum pg_ts_function function, const struct pg_ts_arguments* args) {
+  const struct Call c = {.function = function, .args = args};
+  return run(limits, call_one, &c);
+}
+
 struct pg_ts_result pg_ts_vector(struct pg_ts_limits limits, enum pg_ts_vector_source from, int config, const char* data,
                                  size_t size, enum pg_ts_form as) {
   const struct Source s = {.from = (int)from, .config = config, .data = data, .size = size, .as = as};
@@ -514,9 +638,11 @@ static Datum snowball_lexize(PG_FUNCTION_ARGS) {
 
 TSParserCacheEntry* lookup_ts_parser_cache(Oid id) {
   static const TSParserCacheEntry parser = {.isvalid = true,
+                                            .headlineOid = 1,  // read for being there
                                             .prsstart = {.fn_addr = prsd_start},
                                             .prstoken = {.fn_addr = prsd_nexttoken},
-                                            .prsend = {.fn_addr = prsd_end}};
+                                            .prsend = {.fn_addr = prsd_end},
+                                            .prsheadline = {.fn_addr = prsd_headline}};
   (void)id;
   return (TSParserCacheEntry*)(&parser);
 }
@@ -715,6 +841,12 @@ Datum DirectFunctionCall1Coll(PGFunction function, Oid collation, Datum a) {
 Datum DirectFunctionCall2Coll(PGFunction function, Oid collation, Datum a, Datum b) {
   return call_function(function, NULL, collation, 2, (Datum[]){a, b});
 }
+Datum DirectFunctionCall3Coll(PGFunction function, Oid collation, Datum a, Datum b, Datum c) {
+  return call_function(function, NULL, collation, 3, (Datum[]){a, b, c});
+}
+Datum DirectFunctionCall4Coll(PGFunction function, Oid collation, Datum a, Datum b, Datum c, Datum d) {
+  return call_function(function, NULL, collation, 4, (Datum[]){a, b, c, d});
+}
 Datum FunctionCall1Coll(FmgrInfo* info, Oid collation, Datum a) {
   return call_function(info->fn_addr, info, collation, 1, (Datum[]){a});
 }
@@ -751,6 +883,28 @@ char* text_to_cstring(const text* t) {
   memcpy(out, VARDATA_ANY(t), size);
   out[size] = '\0';
   return out;
+}
+
+// ------------------------------------------- define.c, numutils.c, string.c
+
+// The text of an option deserialize_deflist read, which makes no node but
+// these four.
+char* defGetString(DefElem* option) {
+  switch (nodeTag(option->arg)) {
+    case T_Integer: return psprintf("%ld", (long)intVal(option->arg));
+    case T_Float: return castNode(Float, option->arg)->fval;
+    case T_Boolean: return boolVal(option->arg) ? "true" : "false";
+    case T_String: return strVal(option->arg);
+    default: elog(ERROR, "unrecognized node type: %d", (int)nodeTag(option->arg));
+  }
+}
+
+int32 pg_strtoint32(const char* s) { return pg_strtoint32_safe(s, NULL); }
+
+int strtoint(const char* restrict s, char** restrict end, int base) {
+  long value = strtol(s, end, base);
+  if (value != (int)value) errno = ERANGE;
+  return (int)value;
 }
 
 // ----------------------------------------------------- pqformat.c: binary forms

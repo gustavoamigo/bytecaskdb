@@ -646,17 +646,23 @@ struct ExecutionOptions {
   // statement can give (docs/text_search_design.md, *Values and stored
   // columns*). Borrowed for the call.
   std::span<const std::int16_t> result_formats{};
+  // default_text_search_config: the configuration of the text search
+  // functions a statement calls with none, as regconfig reads its name.
+  // Empty for pg_catalog.english.
+  std::string_view text_search_config{};
 };
 
 class Database;
 class Cursor;
 
 // What a run's clock and session functions read: the statement's or its
-// transaction's time, the session's user (empty for kBootstrapUser) and the
-// database's name. Internal to the API: built by Database::reading.
+// transaction's time, the session's user (empty for kBootstrapUser), its
+// default_text_search_config (ExecutionOptions') and the database's name.
+// Internal to the API: built by Database::reading.
 struct Reading {
   std::int64_t now_us;
   std::string_view user;
+  std::string_view text_search_config;
   std::string_view database;
 };
 
@@ -1139,10 +1145,13 @@ public:
   // (docs/cursor_design.md, *WHERE CURRENT OF*), bound as the statement is;
   // a query the planner cannot plan with the key reads its own plan. A
   // private plan is held by the cursor, and reserved with its pin.
+  //
+  // `text_search_config` is ExecutionOptions', which every fetch reads.
   auto open_cursor(const Statement& stmt, const std::vector<Value>& params, Holdability hold = Holdability::Plain,
-                   Scrolling scrolling = Scrolling::Any) -> Cursor;
+                   Scrolling scrolling = Scrolling::Any, std::string_view text_search_config = {}) -> Cursor;
   auto open_cursor(std::string_view sql, const ResultCheck& check, const std::vector<Value>& params,
-                   Holdability hold = Holdability::Plain, Scrolling scrolling = Scrolling::Any) -> Cursor;
+                   Holdability hold = Holdability::Plain, Scrolling scrolling = Scrolling::Any,
+                   std::string_view text_search_config = {}) -> Cursor;
   // Writes every statement's writes as one batch: Committed. After a failed
   // statement it writes nothing and returns RolledBack. Throws
   // SerializationFailure on a conflict and ExecError on an engine error,
@@ -1283,7 +1292,8 @@ private:
                   WindowRows* window = nullptr, RowWindow range = {}, const CursorState* positioned = nullptr) -> Rows;
   // `reads`, when given, is set to what the plan reads, null for a DDL.
   auto refit_locked(const Target& t, std::shared_ptr<const PortalReads>* reads = nullptr) -> StatementRecord;
-  auto open_locked(const Target& t, const std::vector<Value>& params, Holdability hold, Scrolling scrolling) -> Cursor;
+  auto open_locked(const Target& t, const std::vector<Value>& params, Holdability hold, Scrolling scrolling,
+                   std::string_view text_search_config) -> Cursor;
   auto call_locked(const QualifiedName& procedure, const std::vector<Value>& args, const ExecutionOptions& opts,
                    bool share) -> Rows;
   // Runs `body` as one statement: a SerializationFailure ends the
@@ -1647,8 +1657,8 @@ private:
   // The same on a hold cursor's own view, in a context of the pool.
   auto run_held(const CursorState& cursor, RowWindow range, WindowRows& out, const ExecutionOptions& opts) -> Rows;
   [[nodiscard]] auto clock_now() const -> std::int64_t { return clock_(); }
-  [[nodiscard]] auto reading(std::int64_t now_us, std::string_view user) const -> Reading {
-    return {now_us, user, name_};
+  [[nodiscard]] auto reading(std::int64_t now_us, std::string_view user, std::string_view text_search_config) const -> Reading {
+    return {now_us, user, text_search_config, name_};
   }
   // Throws ParamError for parameters the plan does not take, and ExecError
   // for a value its parameter's SQL type refuses (BC_C_RANGE for one outside
@@ -3014,6 +3024,12 @@ auto Database::array_param(const Compiled& c, std::size_t i) -> bool {
   return i < c.params.size() && c.params[i].type.kind == SqlKind::TextArray;
 }
 
+// A value's text its type does not read.
+[[noreturn]] static void throw_text_error(const TextError& e) {
+  throw ExecError(e.what(), BC_E_DATA, known_sqlstate(e.sqlstate()).value_or(kInvalidTextRepresentation).packed(),
+                  std::string{e.detail()}, "", std::string{e.context()});
+}
+
 // A text array's parameter, any array_in text, as the array_out text the
 // plan reads. Its elements' lengths are the row builder's to check.
 auto Database::array_text(std::size_t i, const Bytes& text) -> Bytes {
@@ -3021,8 +3037,7 @@ auto Database::array_text(std::size_t i, const Bytes& text) -> Bytes {
   try {
     v = from_text(std::string_view{reinterpret_cast<const char*>(text.data()), text.size()}, SqlType{SqlKind::TextArray}, true);
   } catch (const TextError& e) {
-    throw ExecError(e.what(), BC_E_DATA, known_sqlstate(e.sqlstate()).value_or(kInvalidTextRepresentation).packed(),
-                    std::string{e.detail()}, "", std::string{e.context()});
+    throw_text_error(e);
   }
   if (auto why = out_of_range(SqlType{SqlKind::TextArray}, v)) {
     throw ExecError(*why + " for parameter $" + std::to_string(i + 1), BC_E_CONSTRAINT, ConstraintDetail{BC_C_RANGE, 0}.encode());
@@ -3049,14 +3064,33 @@ namespace {
   throw ExecError(f.message, BC_E_DATA, f.state.packed(), f.detail, f.hint);
 }
 
-// A tsvector's or a tsquery's text, read as PostgreSQL reads it when it
-// binds: its error comes whether or not a row reaches it. The plan reads it
-// again.
+// default_text_search_config as a plan reads it (ClockSlot::Kind::SearchConfig).
+auto search_config_value(const Reading& r) -> Value {
+  if (r.text_search_config.empty()) return static_cast<std::int64_t>(tsearch::default_config());
+  auto config = tsearch::config_of(r.text_search_config);
+  if (!config) throw_search_failure(config.error());
+  return static_cast<std::int64_t>(*config);
+}
+
+// What a text search reads, read as PostgreSQL reads it when it binds, a
+// tsvector's or a tsquery's text, a configuration's name and ts_rank's
+// weights: its error comes whether or not a row reaches it. The plan reads
+// it again.
 void check_search_text(const ParamInfo& p, std::string_view text) {
   constexpr auto simple = tsearch::Config::Simple;  // read from no document
   auto checked = [](const std::expected<std::string, tsearch::Failure>& r) {
     if (!r) throw_search_failure(r.error());
   };
+  if (p.role == ParamInfo::Role::Config) {
+    if (auto config = tsearch::config_of(text); !config) throw_search_failure(config.error());
+  }
+  if (p.role == ParamInfo::Role::Weights) {
+    try {
+      (void)weights_in(text);
+    } catch (const TextError& e) {
+      throw_text_error(e);
+    }
+  }
   if (p.type.kind == SqlKind::TsVector) checked(tsearch::vector(tsearch::VectorFrom::Text, simple, text, tsearch::Form::Value));
   if (p.type.kind == SqlKind::TsQuery) checked(tsearch::query(tsearch::QueryFrom::Text, simple, text, tsearch::Form::Value));
 }
@@ -3102,7 +3136,7 @@ void Database::check_params(const Compiled& c, const std::vector<Value>& params)
   // (docs/jsonb_design.md, *Path arguments*). The plan reads it again.
   for (std::size_t i = 0; i < params.size() && i < c.params.size(); ++i) {
     const auto* text = std::get_if<Bytes>(&params[i]);
-    if (!c.params[i].path || text == nullptr) continue;
+    if (c.params[i].role != ParamInfo::Role::Path || text == nullptr) continue;
     std::vector<std::byte> path;
     std::span<std::byte> out;
     auto r = jsonb::parse_path({reinterpret_cast<const char*>(text->data()), text->size()}, jsonb::vector_out(path), out);
@@ -3126,6 +3160,7 @@ static auto clock_value(const bound::ClockSlot& k, const Reading& r) -> Value {
     case bound::ClockSlot::Kind::Catalog: return text(r.database);
     case bound::ClockSlot::Kind::Schema: return text("public");  // the one schema, until schemas exist
     case bound::ClockSlot::Kind::Snapshot: return Value{};  // the runtime's (bc_params::snapshot_slots)
+    case bound::ClockSlot::Kind::SearchConfig: return search_config_value(r);
     case bound::ClockSlot::Kind::Date:
     case bound::ClockSlot::Kind::Time:
     case bound::ClockSlot::Kind::TimeTz:
@@ -3223,7 +3258,7 @@ auto Database::run_auto(bc_ctx* cx, const std::function<std::shared_ptr<const Co
   auto c = plan();
   add_notices(c->plan->notices);
   check_params(*c, params);
-  bp = plan_params(*c, params, reading(now_us, opts.user));
+  bp = plan_params(*c, params, reading(now_us, opts.user, opts.text_search_config));
   bc_ctx_set_isolation(cx, runtime_isolation(opts.isolation));
   bc_ctx_set_foreign_keys(cx, opts.check_foreign_keys);
   bc_ctx_set_result_formats(cx, opts.result_formats);
@@ -3238,7 +3273,7 @@ auto Database::run_auto(bc_ctx* cx, const std::function<std::shared_ptr<const Co
     (void)search.take_notices();  // the first plan's
     add_notices(c->plan->notices);
     check_params(*c, params);
-    bp = plan_params(*c, params, reading(now_us, opts.user));
+    bp = plan_params(*c, params, reading(now_us, opts.user, opts.text_search_config));
     r = bc_execute(cx, c->code->fn(), &c->ref, &bp, budget, sync_commits_, kMaxRetries);
   }
   if (r == BC_CONFLICT) {
@@ -3441,6 +3476,7 @@ void Database::build_procedure(CompiledProcedure& p, const Procedure& def, const
     c->param_table = st.param_table;
     c->params = st.params;
     c->fixed = st.fixed;
+    c->clocks = st.clocks;
     c->views = st.views;
     c->plan = std::make_unique<GeneratedPlan>(st.plan);
     link(*c, false);
@@ -3475,6 +3511,7 @@ auto Database::run_procedure(const CompiledProcedure& p, const Procedure& def, c
     px.slots.values[i] = args[i];
   }
   px.slots.values.insert(px.slots.values.end(), gen.constants.begin(), gen.constants.end());
+  for (auto slot : gen.search_configs) px.slots.values.at(slot) = search_config_value(reading({}, {}, opts.text_search_config));
   auto budget = budget_for(opts);
   auto* frame = acquire_context();
   struct Release {
@@ -3503,7 +3540,7 @@ auto Database::run_procedure(const CompiledProcedure& p, const Procedure& def, c
     for (auto v : gen.stmts[k].param_vars) params.push_back(px.slots.values.at(v));
     add_notices(c.plan->notices);
     check_params(c, params);
-    bp = plan_params(c, params, reading(h.started_us, h.user));
+    bp = plan_params(c, params, reading(h.started_us, h.user, opts.text_search_config));
     bc_ctx_begin_txn(sx, h.txn, &bp, budget);
     bc_ctx_set_foreign_keys(sx, opts.check_foreign_keys);
     bc_ctx_set_result_formats(sx, {});  // its rows are the body's
@@ -3936,12 +3973,12 @@ auto Transaction::run_locked(const Target& t, const std::vector<Value>& params, 
     if (h_->read_only) refuse_writes_read_only(*parse);
     auto plan = plan_for(t, parse);
     const auto& c = plan.get();
+    const auto now = db_->reading(h_->started_us, h_->user, opts.text_search_config);
     if (positioned != nullptr) {
-      return db_->run_txn(h_->cx, c, with_cursor_key(c, *positioned, params), h_->txn, db_->reading(h_->started_us, h_->user), opts, window,
-                          range);
+      return db_->run_txn(h_->cx, c, with_cursor_key(c, *positioned, params), h_->txn, now, opts, window, range);
     }
     if (c.key_params != 0) throw ParamError("WHERE CURRENT OF needs a cursor: use execute_current_of");
-    return db_->run_txn(h_->cx, c, params, h_->txn, db_->reading(h_->started_us, h_->user), opts, window, range);
+    return db_->run_txn(h_->cx, c, params, h_->txn, now, opts, window, range);
   });
 }
 
@@ -4172,7 +4209,7 @@ auto Transaction::create_table_as(const Target& t, const ast::CreateTableAs& cta
   Database::check_params(c, params);
   ddl.columns = ctas_columns(ctas, c.columns, c.column_types);
   if (ctas.with_data) {
-    auto rows = db_->run_txn(h.cx, c, params, h.txn, db_->reading(h.started_us, h.user), opts);
+    auto rows = db_->run_txn(h.cx, c, params, h.txn, db_->reading(h.started_us, h.user, opts.text_search_config), opts);
     out.notices = std::move(rows.notices);
     ddl.rows.reserve(rows.rows.size());
     for (auto& r : rows.rows) ddl.rows.push_back(ctas_row(ddl.columns, std::move(r)));
@@ -4362,17 +4399,17 @@ auto Transaction::execute_window(std::string_view sql, const ResultCheck& check,
 }
 
 auto Transaction::open_cursor(const Statement& stmt, const std::vector<Value>& params, Holdability hold,
-                              Scrolling scrolling) -> Cursor {
+                              Scrolling scrolling, std::string_view text_search_config) -> Cursor {
   if (!h_) throw std::logic_error("the transaction has ended");
   std::shared_lock<std::shared_mutex> lock{life_->mu};
   check_usable();
   if (stmt.owner_ != db_) throw std::logic_error("the statement was prepared on another database");
   if (stmt.is_ddl() || stmt.command() != Command::Select) throw std::invalid_argument("a cursor needs a SELECT");
-  return open_locked(Target{stmt.sql_, &stmt}, params, hold, scrolling);
+  return open_locked(Target{stmt.sql_, &stmt}, params, hold, scrolling, text_search_config);
 }
 
 auto Transaction::open_cursor(std::string_view sql, const ResultCheck& check, const std::vector<Value>& params,
-                              Holdability hold, Scrolling scrolling) -> Cursor {
+                              Holdability hold, Scrolling scrolling, std::string_view text_search_config) -> Cursor {
   if (!h_) throw std::logic_error("the transaction has ended");
   std::shared_lock<std::shared_mutex> lock{life_->mu};
   check_usable();
@@ -4387,11 +4424,11 @@ auto Transaction::open_cursor(std::string_view sql, const ResultCheck& check, co
   if ((cached != nullptr && cached->is_ddl()) || command != Command::Select) {
     throw std::invalid_argument("a cursor needs a SELECT");
   }
-  return open_locked(t, params, hold, scrolling);
+  return open_locked(t, params, hold, scrolling, text_search_config);
 }
 
-auto Transaction::open_locked(const Target& t, const std::vector<Value>& params, Holdability hold, Scrolling scrolling)
-    -> Cursor {
+auto Transaction::open_locked(const Target& t, const std::vector<Value>& params, Holdability hold, Scrolling scrolling,
+                              std::string_view text_search_config) -> Cursor {
   return as_statement([&] {
     if (h_->read_only) refuse_writes_read_only(*parse_of(t));
     // In the transaction's list before it pins anything: whatever fails
@@ -4431,7 +4468,7 @@ auto Transaction::open_locked(const Target& t, const std::vector<Value>& params,
     add_notices(c.plan->notices);
     Database::check_params(c, params);
     state->notices = take_notices(search);
-    state->values = Database::plan_params(c, params, db_->reading(h_->started_us, h_->user));
+    state->values = Database::plan_params(c, params, db_->reading(h_->started_us, h_->user, text_search_config));
     state->compiled = plan;
     auto fail_from_txn = [&] {
       std::string message;
@@ -5037,7 +5074,7 @@ auto Database::alternatives_for_testing(std::string_view sql, const std::vector<
     link(c);
     auto* cx = acquire_context();
     try {
-      auto bp = plan_params(c, params, reading(clock_now(), {}));
+      auto bp = plan_params(c, params, reading(clock_now(), {}, {}));
       auto r = bc_execute(cx, c.code->fn(), &c.ref, &bp, budget_, sync_commits_, kMaxRetries);
       if (r == BC_CONFLICT) throw ExecError::conflicted("conflict: a guard failed on every attempt");
       if (r == BC_FAILED) throw_context_error(cx);

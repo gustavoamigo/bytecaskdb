@@ -18,8 +18,10 @@ module;
 #include <cstddef>
 #include <cstdint>
 #include <functional>
+#include <initializer_list>
 #include <memory>
 #include <optional>
+#include <ranges>
 #include <span>
 #include <stdexcept>
 #include <string>
@@ -1170,26 +1172,58 @@ private:
     for (const auto& a : e.args) value(a);
   }
 
-  // A text search function or @@: its operands as codegen prints them, and
-  // a configuration this build has.
+  // A text search function or operator: its operands as codegen prints them,
+  // and a configuration this build has, or one an operand gives.
   void search_value(const Expr& e) const {
     using S = Expr::Search;
-    auto n = e.args.size();
-    auto is = [&](std::size_t i, PhysType t) { return n > i && e.args[i].phys() == t; };
-    const auto configured =
-        std::in_range<std::uint8_t>(e.constant) && !tsearch::config_name(static_cast<tsearch::Config>(e.constant)).empty();
-    auto of_text = [&](PhysType result) { return n == 1 && is(0, PhysType::Bytes) && e.phys() == result && configured; };
+    using P = PhysType;
+    const auto n = e.args.size();
+    // The function's operands, `optional` of the last ones left out or not.
+    auto takes = [&](std::initializer_list<P> operands, P result, std::size_t optional = 0) {
+      if (n > operands.size() || n + optional < operands.size() || e.phys() != result) return false;
+      return std::ranges::equal(e.args, operands | std::views::take(n), {}, &Expr::phys);
+    };
+    // One that reads a configuration: a number of this build's, or its last operand.
+    auto reads = [&](std::vector<P> operands, P result, std::size_t optional = 0) {
+      if (e.constant == 0) {
+        if (n == 0 || e.args.back().phys() != P::I64) return false;
+        operands.resize(std::min(operands.size(), n - 1));
+        operands.push_back(P::I64);
+      } else if (!std::in_range<std::uint8_t>(e.constant) || tsearch::config_name(static_cast<tsearch::Config>(e.constant)).empty()) {
+        return false;
+      }
+      return n <= operands.size() && n + optional >= operands.size() && e.phys() == result &&
+             std::ranges::equal(e.args, operands | std::views::take(n), {}, &Expr::phys);
+    };
     auto ok = false;
     switch (e.search) {
-      case S::ToTsvector: ok = of_text(PhysType::TsVector); break;
+      case S::ToTsvector: ok = reads({P::Bytes}, P::TsVector); break;
+      case S::JsonbToTsvector: ok = reads({P::Jsonb}, P::TsVector); break;
       case S::ToTsquery:
       case S::PlaintoTsquery:
       case S::PhrasetoTsquery:
-      case S::WebsearchToTsquery: ok = of_text(PhysType::TsQuery); break;
-      case S::Match:
-        ok = n == 2 && (is(0, PhysType::TsVector) || is(0, PhysType::Bytes)) && (is(1, PhysType::TsQuery) || is(1, PhysType::Bytes)) &&
-             e.phys() == PhysType::Bool && configured;
+      case S::WebsearchToTsquery: ok = reads({P::Bytes}, P::TsQuery); break;
+      case S::Headline: ok = reads({P::Bytes, P::TsQuery, P::Bytes}, P::Bytes, 1); break;
+      case S::Config: ok = takes({P::Bytes}, P::I64); break;
+      case S::Match: {
+        // A text in place of either, in the configuration the last operand gives.
+        auto side = [&](std::size_t i, P value) { return e.args[i].phys() == value || (n == 3 && e.args[i].phys() == P::Bytes); };
+        ok = (n == 2 || (n == 3 && e.args[2].phys() == P::I64)) && side(0, P::TsVector) && side(1, P::TsQuery) && e.phys() == P::Bool;
         break;
+      }
+      case S::Strip: ok = takes({P::TsVector}, P::TsVector); break;
+      case S::Length: ok = takes({P::TsVector}, P::I64); break;
+      case S::SetWeight: ok = takes({P::TsVector, P::Bytes}, P::TsVector); break;
+      case S::SetWeightOf: ok = takes({P::TsVector, P::Bytes, P::TextArray}, P::TsVector); break;
+      case S::Concat: ok = takes({P::TsVector, P::TsVector}, P::TsVector); break;
+      case S::NumNode: ok = takes({P::TsQuery}, P::I64); break;
+      case S::QueryTree: ok = takes({P::TsQuery}, P::Bytes); break;
+      case S::And:
+      case S::Or: ok = takes({P::TsQuery, P::TsQuery}, P::TsQuery); break;
+      case S::Not: ok = takes({P::TsQuery}, P::TsQuery); break;
+      case S::Phrase: ok = takes({P::TsQuery, P::TsQuery, P::I64}, P::TsQuery); break;
+      case S::Rank:
+      case S::RankCd: ok = takes({P::TsVector, P::TsQuery, P::I64, P::Bytes}, P::F64, 1); break;
     }
     if (!ok) broken("a text search function of other operands than its own, or of no known configuration");
   }

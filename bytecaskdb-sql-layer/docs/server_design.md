@@ -487,7 +487,8 @@ exposes as calls, not as statements.
 
 ### Run-time parameters
 
-The session keeps `session_replication_role` (below) and six more of
+The session keeps `session_replication_role` and
+`default_text_search_config` (both below) and six more of
 PostgreSQL's parameters, as PostgreSQL 17 does
 (`transaction_design.md`, *Choosing the level*): `transaction_isolation`,
 `transaction_read_only` and `transaction_deferrable`, the open block's
@@ -509,7 +510,8 @@ column by its lower-case name.
   `0`); anything else is `22023` `parameter "…" requires a Boolean
   value`. Two values are `22023` "SET … takes only one argument".
 - **The defaults.** `SET [SESSION] name {= | TO} value`, `SET name TO
-  DEFAULT`, `RESET name`, `RESET ALL` (which resets the three) and `SET
+  DEFAULT`, `RESET name`, `RESET ALL` (which resets the three, and the two
+  parameters below) and `SET
   SESSION CHARACTERISTICS AS TRANSACTION modes` (each mode its default)
   set them. They are transactional, as PostgreSQL's parameters are: a
   `SET` inside a block changes later blocks only; `ROLLBACK`, the
@@ -538,20 +540,26 @@ column by its lower-case name.
   off, so no foreign key is checked and no `CASCADE` runs, as PostgreSQL
   skips its key triggers (`foreign_keys_design.md`). PostgreSQL lets only
   a superuser set it; every session here is the superuser (#653).
-- **`SHOW`** of the seven returns one text row named by the parameter, the
+- **`default_text_search_config`** is the configuration a text search that
+  names none reads (`text_search_design.md`): `pg_catalog.english`, what
+  `initdb` picks for an English locale, until `SET` gives another of the 29.
+  It is transactional as the defaults are, `SET LOCAL` and `RESET ALL`
+  included, and `SHOW` gives the name with its schema. A value that names no
+  configuration is 22023. Each statement runs with it as
+  `ExecutionOptions::text_search_config`, and a cursor keeps the one it was
+  declared under.
+- **`SHOW`** of the eight returns one text row named by the parameter, the
   tag `SHOW`; over the extended protocol `Describe` gives its
   `RowDescription`. In a block the three modes are the block's; outside one,
   the defaults. `SHOW client_encoding` returns the session's encoding.
 - **`SHOW` of the server's fixed settings.** Clients check the server
-  before they use it: Mattermost's `store.New` reads `server_version_num`
-  and `default_text_search_config`. These are read-only here, and `SHOW`
+  before they use it: Mattermost's `store.New` reads `server_version_num`.
+  These are read-only here, and `SHOW`
   returns what PostgreSQL 17 would for a server set up as this one is:
   `server_version` `17.0`, `server_version_num` `170000`, `server_encoding`
   `UTF8`, `DateStyle` `ISO, MDY`, `IntervalStyle` `postgres`, `TimeZone`
   `UTC`, `integer_datetimes` `on`, `standard_conforming_strings` `on`,
-  `max_identifier_length` `63`, `default_text_search_config`
-  `pg_catalog.english` (what `initdb` picks for an English locale, and
-  what a text search without a configuration uses), `extra_float_digits`
+  `max_identifier_length` `63`, `extra_float_digits`
   (the session's, 1 unless startup asked for 2 or 3), `application_name`
   and `is_superuser` (`off`, as `ParameterStatus` reports it). The column is
   named by the parameter's own spelling, as PostgreSQL names it:
@@ -1024,6 +1032,10 @@ decodes the bytes:
   format*).
 - **`tsvector` or `tsquery`**, or none for a parameter of one:
   `tsvectorrecv`'s and `tsqueryrecv`'s form.
+- **`real[]`**, or none for `ts_rank`'s weights: `array_recv`'s form.
+- **`"char"`**, or none for `setweight`'s weight: `charrecv`'s one byte.
+- **`regconfig`**, or none for a configuration: 0A000. Its bytes are an OID,
+  which the layer's configurations do not have.
 - **Any other OID**: 0A000.
 
 The client's type and the layer's are then reconciled as PostgreSQL 17
@@ -1036,8 +1048,8 @@ coerces it:
   `float4` 6 (`0.1::float4` is 0.1, not 0.100000001); a `float4` into
   `float8` widens exactly; a `numeric` into an integer rounds half away
   from zero, and its NaN or an infinity is 0A000.
-- a string into `tsvector` or `tsquery`: its text, as the cast in the
-  statement reads it;
+- a string into `tsvector`, `tsquery`, `regconfig` or `real[]`: its text, as
+  the cast in the statement reads it;
 - another pair is refused, as PostgreSQL's coercion is: 42804 (`text`
   into an integer, `jsonb` or `bytea`, a number into `boolean`), or 0A000
   where PostgreSQL would take it by an I/O cast only in an assignment (a

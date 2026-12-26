@@ -1,6 +1,7 @@
 # Text search
 
-Status: **stage 2 of 7 built**: searches over a table scan. The design was
+Status: **stage 3 of 7 built**: searches over a table scan, ranked and
+shown, in a configuration named as they run. The design was
 approved by the owner on 2026-12-25 (#933), then widened at their request
 from Mattermost's searches to PostgreSQL applications in general; the index
 is as approved. *Stages* says which PR builds what.
@@ -69,18 +70,27 @@ ORDER BY CreateAt DESC LIMIT 100
 | Highlighting | `ts_headline` of `text`, with its options | 3 |
 | Building a `tsvector` | `setweight`, `tsvector \|\| tsvector`, `strip`, `length`, `to_tsvector(jsonb)` | 3 |
 | Building a `tsquery` | `&&`, `\|\|`, `!!`, `<->`, `tsquery_phrase`, `numnode`, `querytree` | 3 |
-| The configuration at run time | from a parameter, from a column (`lang::regconfig`), or from `default_text_search_config`, which `SET` can then change | 3 |
-| A query in `FROM` | `FROM t, to_tsquery(…) query`, for a function whose arguments read no table | 3 |
+| The configuration at run time | from a parameter, from a column (`lang::regconfig`), or from `default_text_search_config`, which `SET` changes | 3 |
+| A query in `FROM` | `FROM t, to_tsquery(…) query`: any function of one value, whose arguments may read the items before it (`frontend_design.md`, *A function in FROM*) | 3 |
 | Stored | columns of both types, `=`, `<>`, `DISTINCT`, `GROUP BY` and set operations of them, and generated columns (*Values and stored columns*) | 4 |
 
-- The form without a configuration uses `default_text_search_config`:
-  `pg_catalog.english`, and read-only until PR 3 (`server_design.md`), when
-  the setting becomes part of the plan cache's key: a plan holds the
-  configuration it was compiled with.
-- Until PR 3 a configuration is a constant or the statement is 0A000.
+- **The form without a configuration** reads `default_text_search_config` as
+  it runs: a server session's setting (`server_design.md`), or
+  `ExecutionOptions::text_search_config`; `pg_catalog.english` unless set.
+  A plan takes it as it takes the time, as a hidden parameter each run fills,
+  so one plan serves every setting. PostgreSQL calls these forms stable, not
+  immutable, and takes no index of one.
+- **A configuration that is not a constant** is read as `regconfig`'s input
+  reads a name: a parameter's as the statement begins, whether or not a row
+  needs it, and a column's at each row that calls the function.
 - A configuration PostgreSQL does not install is 42704, as there.
+- **Constants are folded.** A call whose arguments are all constants, its
+  configuration too, is computed as the statement is compiled.
+- **Ranks** are `REAL`s, computed in single precision by PostgreSQL's code.
 - The errors are PostgreSQL's: 42601 for a malformed `tsquery`, 22023 for a
-  phrase distance over 16,384, 54000 for a query or a word past its size
+  phrase distance over 16,384, a weight that is none, a rank's weight past 1
+  or an unknown headline option, 2202E for fewer than four weights, 54000 for
+  a query or a word past its size
   limits or a document over 1 MB of lexemes. Its NOTICEs (a
   query of only stop words, a word too long to be indexed) are the
   statement's: `Rows::notices`, and a cursor's `describe` and `fetch`.
@@ -123,14 +133,23 @@ a change to the index.
 | Triggers, `tsvector_update_trigger` among them | The layer has none. A generated column does it |
 | `USING gist`; `USING gin` over several columns, `jsonb`, `text[]` or trigrams (`pg_trgm`) | Other kinds of index. The layout has room for the last three and for several columns (*Later needs*) |
 | `ORDER BY`, `<` and the like of the two types | PostgreSQL's order of them means nothing to a reader |
+| `ts_rank`'s weights from a column | An array of `REAL` is no type of the layer. A constant or a parameter gives them |
 | `ts_rewrite`, `ts_stat`, `ts_delete`, `ts_filter`, `unnest(tsvector)`, `array_to_tsvector`, `tsvector_to_array`, `jsonb_to_tsvector`, `ts_headline(jsonb)`, `@>` of queries | Rare, and `ts_rewrite` and `ts_stat` run a query given as text |
 | `ts_debug`, `ts_parse`, `ts_lexize`, `ts_token_type` | For testing a configuration, and there is none to write |
 | A column of type `regconfig` | A `text` column cast to it does, but not in an index, as in PostgreSQL |
 
 ## The analyzer: PostgreSQL's own code
 
-The analyzer is the code that turns text into lexemes. It is PostgreSQL
-17's C files, compiled unmodified:
+The analyzer is the code that turns text into lexemes, and what ranks and
+shows them. It is PostgreSQL 17's C files, compiled as they are but for four
+places, because PostgreSQL runs one session in a process, and the layer many
+(`xmake.lua`, which fails where a file no longer has one of them):
+
+- a static scratch array of `tsrank.c` is each thread's own;
+- one loop of `ts_rank` and one of `ts_headline`, which PostgreSQL finishes
+  whatever its timeout is, can be stopped (*Cancellation* below);
+- a query of over 1 MB whose stop words are dropped is 54000. PostgreSQL
+  writes past the end of a buffer there, and one of its processes ends.
 
 | Files | What |
 |---|---|
@@ -149,8 +168,9 @@ The analyzer is the code that turns text into lexemes. It is PostgreSQL
   drops a 2,047-byte word that 17.12 keeps. CI's image is `postgres:17.12`,
   and the two are raised together.
 - **The runtime is libpg_query's.** It already carries `palloc`, `ereport`
-  and most encoding functions. `tsearch/`, about 800 lines of C of ours,
-  supplies the rest: calling one function from another, `text` values, the
+  and most encoding functions. `tsearch/`, about 1,200 lines of C of ours,
+  supplies the rest: calling one function from another, `text` values,
+  arrays, the
   binary forms' reads and writes, character classes, and the dictionaries and
   configurations, which PostgreSQL reads from its catalog, as constant tables
   and functions.
@@ -165,14 +185,21 @@ The analyzer is the code that turns text into lexemes. It is PostgreSQL
   too: 16,000 characters of repeated `a_` take about 2 s. It asks for
   interrupts as it goes (`CHECK_FOR_INTERRUPTS`), which libpg_query
   ignores; ours asks the running statement whether it was cancelled or its
-  time is up. A constant is analyzed as its statement is compiled, so
-  compiling ends the same way.
+  time is up. So does every allocation. Two loops do neither, and take
+  seconds: `ts_rank` over a query of many prefixes, and `ts_headline` given a
+  `MaxFragments` of millions. A line in each asks too. A constant is analyzed
+  as its statement is compiled, so compiling ends the same way.
 - **Memory.** What the analyzer allocates counts towards the statement's
   budget while it runs: at the default 64 MB, about 4 MB of text in one
-  document.
+  document. `ts_rank_cd` takes 32 KB for each word and operator of its query,
+  so one of about 1,000 words is past it.
 - **A query is not parsed at every row.** A plan keeps the last few texts it
   made a query from, so `to_tsquery('english', $1)` is parsed once. A
-  document is analyzed at each row.
+  document is analyzed at each row, and at each place of the statement that
+  calls `to_tsvector` for it. A search that ranks what it finds analyzes the
+  rows it finds once more for the rank, as PostgreSQL does, and once more to
+  sort by it where there is no `LIMIT`. A stored column (stage 4) is analyzed
+  once, as it is written.
 
 The library was compared with PostgreSQL 17.12 on 178,000 inputs, 86,000 of
 them over the 29 configurations, with no difference.
@@ -558,19 +585,26 @@ Values and queries:
   parentheses, and its input refuses more than 32 of them in a row. Here such
   a query is 22023 or 54000, the error that input gives, so every value has a
   text that reads back.
-- A document past the statement's memory budget is 54000 (*Memory*).
+- A document past the statement's memory budget is 54000 (*Memory*), and so
+  is a `ts_rank_cd` of a query of about 1,000 words.
 - A NOTICE that many rows raise is given once, the first 64 KB of different
   ones are given, and a failed statement gives none.
-- A call whose arguments are all constants is computed as the statement is
-  compiled, so its error or NOTICE comes though no row reaches it. PostgreSQL
-  computes one without a configuration, and `text @@ text`, as it runs. It
-  also leaves out what constants decide wherever it stands, as in
+- A call whose arguments are all constants, its configuration too, is
+  computed as the statement is compiled, here as there. PostgreSQL leaves out
+  what constants decide wherever it stands, as in
   `true OR body @@ to_tsquery('english', 'fox &')`; the layer does only in a
   select list's constant `AND` or `OR`, and in a constant `CASE` or `COALESCE`
   of `@@` or of the two types.
 - A prepared statement gives such a NOTICE at each execution, and a procedure
   gives those of its body's own expressions at each `CALL`, reached or not.
   PostgreSQL's cached plan gives them once.
+- A call without a configuration, and `text @@ text`, is computed when a row
+  needs it, so its malformed search text is no error over an empty table.
+  PostgreSQL computes one in a `WHERE` as it plans, to estimate its rows.
+- A cursor reads the configuration its session has as it is declared.
+  PostgreSQL's reads the one at each `FETCH`.
+- `ts_rank`'s weights as an array of two dimensions are 0A000, where
+  PostgreSQL's error is 2202E.
 - A search text that is a parameter is read when a row first needs it, so a
   malformed one is no error where none does, as in PostgreSQL's generic plan.
   Its custom plan reads it as the statement is planned.
@@ -578,7 +612,11 @@ Values and queries:
   search function or `@@`: PostgreSQL searches its strings.
 - A parameter the client declares as a `tsvector` or a `tsquery` is 0A000
   where the statement reads another type: PostgreSQL would choose the operator
-  by the declared type, and the layer does not.
+  by the declared type, and the layer does not. One declared as `text` beside
+  a `tsvector` and `||` is a `tsvector` here, and a text there.
+- A parameter used as a configuration and again as a text is the text the
+  client gave: `$1::text` is `pg_catalog.simple`, where PostgreSQL prints
+  `simple`.
 - A binary `tsvector` with a position of 0 is 42601, which PostgreSQL stores
   and then prints as text it refuses. One with a lexeme written twice, which
   no output function writes, has the two merged.
@@ -586,8 +624,12 @@ Values and queries:
   carries, is made from its text again until PR 4. PostgreSQL's text leaves
   out the parentheses of `a | (b | c)`, so its binary form is then that of
   `(a | b) | c`. It matches the same rows.
-- A configuration qualified by the database's name, or given by its OID, is
-  0A000.
+- A configuration qualified by the database's name, or given by its OID, as
+  a binary parameter of `regconfig` is, is 0A000. So are
+  `get_current_ts_config()` and a `regconfig` that is no argument of a search
+  function (`SELECT 'english'::regconfig`).
+- `length(text, encoding)` and a cast of a string to `"char"` that is no
+  weight of `setweight` are 42883.
 - A text search in a partial index's `WHERE` is 0A000: the index would hold
   rows chosen by an analyzer whose version nothing records.
 
@@ -604,7 +646,8 @@ The index:
   function of *Types, functions and operators*, in each of the 29
   configurations, with a PostgreSQL 17.12 whose database is `C.UTF-8`.
   Functional cases are recorded from it, the statements of *What applications
-  use* among them. Fuzz targets cover the document and query parsers.
+  use* among them. Fuzz targets cover the document and query parsers, and
+  the functions over what they make.
 - **Generated columns:** after random inserts, updates and an `ADD COLUMN`,
   each equals its expression over its row.
 - **The index against its rows:** random writes, folds cut short at every
@@ -641,7 +684,8 @@ The index:
 | Change | Row | Stage |
 |---|---|---|
 | Added | `to_tsvector`, the `tsquery` functions and `@@` give PostgreSQL 17's results and errors in a `C.UTF-8` database | 2 |
-| Widened | The same of ranking, headlines and the functions that build a `tsvector` or a `tsquery` | 3 |
+| Widened | The same of ranking, headlines and the functions that build a `tsvector` or a `tsquery`, and of a configuration named as the statement runs | 3 |
+| Added | A function in `FROM` is a value beside each row, as PostgreSQL's | 3 |
 | Added | A generated column holds its expression over its row, whatever statement wrote the row | 4 |
 | Added | A statement returns the same rows with a search index as without it, in a transaction that wrote some of them too | 5 |
 | Added | A search index adds no write conflict: keeping one never fails a transaction | 5 |

@@ -212,6 +212,107 @@ TEST_CASE("tsearch: @@ of weights, prefixes, phrases and NOT is PostgreSQL 17's"
   }
 }
 
+TEST_CASE("tsearch: the functions and operators over both types are PostgreSQL 17's", "[sql][tsearch]") {
+  using enum ts::Function;
+  using Args = ts::Arguments;
+  auto vector = [](std::string_view text) { return ts::vector(VectorFrom::Text, ts::Config::Simple, text, Form::Value).value(); };
+  auto query = [](std::string_view text) { return ts::query(QueryFrom::Text, ts::Config::Simple, text, Form::Value).value(); };
+  auto as_vector = [](ts::Function f, const Args& args) {
+    return ts::vector(VectorFrom::Value, ts::Config::Simple, ts::call(f, args).value().data, Form::Text).value();
+  };
+  auto as_query = [](ts::Function f, const Args& args) {
+    return ts::query(QueryFrom::Value, ts::Config::Simple, ts::call(f, args).value().data, Form::Text).value();
+  };
+  const auto doc = vector("big:2A bigger cat:1,5B dog:3");
+  CHECK(as_vector(Strip, {.first = doc}) == "'big' 'bigger' 'cat' 'dog'");
+  CHECK(ts::call(Length, {.first = doc}).value().number == 4);
+  CHECK(as_vector(SetWeight, {.first = doc, .weight = 'C'}) == "'big':2C 'bigger' 'cat':1C,5C 'dog':3C");
+  CHECK(as_vector(SetWeight, {.first = doc, .weight = 'd'}) == "'big':2 'bigger' 'cat':1,5 'dog':3");
+  const std::vector<std::string_view> words{"dog", "cow", "cat"};
+  CHECK(as_vector(SetWeightOf, {.first = doc, .strings = words, .weight = 'A'}) == "'big':2A 'bigger' 'cat':1A,5A 'dog':3A");
+  CHECK(as_vector(Concat, {.first = doc, .second = vector("cat:1A cow")}) == "'big':2A 'bigger' 'cat':1,5B,6A 'cow' 'dog':3");
+  const std::vector<std::string_view> strings{"The fat cats", "", "sat on dogs"};
+  CHECK(as_vector(OfStrings, {.strings = strings, .config = config("english")}) == "'cat':3 'dog':7 'fat':2 'sat':5");
+
+  const auto a = query("a | b"), b = query("!c");
+  CHECK(as_query(And, {.first = a, .second = b}) == "( 'a' | 'b' ) & !'c'");
+  CHECK(as_query(Or, {.first = a, .second = query("")}) == "'a' | 'b'");
+  CHECK(as_query(Not, {.first = a}) == "!( 'a' | 'b' )");
+  CHECK(as_query(Phrase, {.first = a, .second = query("d"), .number = 1}) == "( 'a' | 'b' ) <-> 'd'");
+  CHECK(as_query(Phrase, {.first = a, .second = query("d"), .number = 16384}) == "( 'a' | 'b' ) <16384> 'd'");
+  CHECK(ts::call(NumNode, {.first = query("(a & !b) | c")}).value().number == 6);
+  CHECK(ts::call(QueryTree, {.first = query("a & !b")}).value().data == "'a'");
+  CHECK(ts::call(QueryTree, {.first = query("!b")}).value().data == "T");
+  CHECK(ts::call(QueryTree, {.first = query("")}).value().data.empty());
+
+  const auto cat = query("cat & dog");
+  CHECK(ts::call(Rank, {.first = doc, .second = cat}).value().rank == 0.2760977F);
+  CHECK(ts::call(Rank, {.first = doc, .second = cat, .number = 3}).value().rank == 0.021361835F);
+  CHECK(ts::call(RankCd, {.first = doc, .second = cat}).value().rank == 0.13F);
+  CHECK(ts::call(RankCd, {.first = doc, .second = cat, .weights = {.values = {0.5F, 0.5F, 0.5F, 0.5F}}}).value().rank == 0.5F);
+
+  constexpr std::string_view kText = "The fat cats sat on the mat with other cats";
+  CHECK(ts::call(Headline, {.first = query("cat"), .text = kText, .config = config("english")}).value().data ==
+        "The fat <b>cats</b> sat on the mat with other <b>cats</b>");
+  CHECK(ts::call(Headline, {.first = query("cat"), .text = kText, .options = "StartSel=<<, StopSel=>>, MaxWords=4, MinWords=2",
+                            .config = config("english")}).value().data == "other <<cats>>");
+}
+
+TEST_CASE("tsearch: a function's error is PostgreSQL's", "[sql][tsearch]") {
+  using enum ts::Function;
+  using Args = ts::Arguments;
+  const auto doc = ts::vector(VectorFrom::Text, ts::Config::Simple, "a:1", Form::Value).value();
+  const auto word = ts::query(QueryFrom::Text, ts::Config::Simple, "a", Form::Value).value();
+  auto failure = [](ts::Function f, const Args& args) -> std::pair<std::string, std::string> {
+    auto r = ts::call(f, args);
+    REQUIRE_FALSE(r.has_value());
+    CHECK(r.error().why == Why::Error);
+    return {std::string{r.error().state.view()}, r.error().message};
+  };
+  using Error = std::pair<std::string, std::string>;
+  CHECK(failure(SetWeight, {.first = doc, .weight = 'x'}) == Error{"22023", "unrecognized weight: \"x\""});
+  for (auto distance : {-1, 16385}) {
+    CHECK(failure(Phrase, {.first = word, .second = word, .number = distance}) ==
+          Error{"22023", "distance in phrase operator must be an integer value between zero and 16384 inclusive"});
+  }
+  auto rank = [&](ts::Weights weights) { return failure(Rank, {.first = doc, .second = word, .weights = std::move(weights)}); };
+  CHECK(rank({.values = {0.1F, 0.2F, 0.4F}}) == Error{"2202E", "array of weight is too short"});
+  CHECK(rank({.values = {0.1F, 0.2F, 0.4F, 1.5F}}) == Error{"22023", "weight out of range"});
+  CHECK(rank({.values = {0.1F, 0.2F, 0.4F, 1.0F}, .nulls = true}) == Error{"22004", "array of weight must not contain nulls"});
+  CHECK(rank({.dimensions = 2}) == Error{"2202E", "array of weight must be one-dimensional"});
+  auto headline = [&](std::string_view options) {
+    return failure(Headline, {.first = word, .text = "a", .options = options, .config = ts::Config::Simple});
+  };
+  CHECK(headline("foo=1") == Error{"22023", "unrecognized headline parameter: \"foo\""});
+  CHECK(headline("MinWords=9, MaxWords=2") == Error{"22023", "MinWords must be less than MaxWords"});
+  CHECK(headline("MaxWords") == Error{"42601", "invalid parameter list format: \"MaxWords\""});
+}
+
+TEST_CASE("tsearch: a configuration's name is read as PostgreSQL's regconfig input reads it", "[sql][tsearch]") {
+  auto is = [](std::string_view text) { return ts::config_of(text); };
+  for (const auto* name : {"english", "ENGLISH", "pg_catalog.english", "  pg_catalog . English ", "\"english\"", "pg_catalog.\"english\""}) {
+    INFO(name);
+    CHECK(is(name) == config("english"));
+  }
+  struct Case {
+    const char *name, *state, *message;
+  };
+  for (const auto& c : {Case{"klingon", "42704", "text search configuration \"klingon\" does not exist"},
+                        Case{"\"English\"", "42704", "text search configuration \"English\" does not exist"},
+                        Case{"public.english", "42704", "text search configuration \"public.english\" does not exist"},
+                        Case{"", "42602", "invalid name syntax"}, Case{"a b", "42602", "invalid name syntax"}}) {
+    INFO(c.name);
+    auto r = is(c.name);
+    REQUIRE_FALSE(r.has_value());
+    CHECK(r.error().state.view() == c.state);
+    CHECK(r.error().message == c.message);
+  }
+  CHECK(ts::weight_of("A") == 'A');
+  CHECK(ts::weight_of("Bcd") == 'B');
+  CHECK(ts::weight_of("") == '\0');
+  CHECK(ts::weight_of("\\103") == 'C');
+}
+
 TEST_CASE("tsearch: an error is PostgreSQL's, a value with its SQLSTATE", "[sql][tsearch]") {
   auto failure = [](const std::expected<std::string, ts::Failure>& r) -> std::pair<std::string, std::string> {
     REQUIRE_FALSE(r.has_value());
@@ -271,10 +372,56 @@ TEST_CASE("tsearch: a query whose text could not be read back is an error where 
       CHECK(ts::query(QueryFrom::Text, kSimple, *text, Form::Value).value_or("") == *made);
     }
   }
+  // One an operator makes of others, too.
+  const auto deepest = ts::query(QueryFrom::Text, kSimple, std::string(32, '!') + "a", Form::Value).value();
+  const auto shallow = ts::query(QueryFrom::Text, kSimple, "b", Form::Value).value();
+  CHECK(ts::call(ts::Function::And, {.first = deepest, .second = shallow}).has_value());
+  for (const auto& deeper : {ts::call(ts::Function::Not, {.first = deepest}),
+                             ts::call(ts::Function::And, {.first = shallow, .second = deepest}),
+                             ts::call(ts::Function::Or, {.first = shallow, .second = deepest}),
+                             ts::call(ts::Function::Phrase, {.first = shallow, .second = deepest, .number = 1})}) {
+    REQUIRE_FALSE(deeper.has_value());
+    CHECK(deeper.error().state.view() == "54000");
+  }
   // An operator right of its own kind waits for nothing: its text has no parentheses.
   std::string right, flat;
   for (int n = 0; n < 40; ++n) (right += "a & (", flat += "'a' & ");
   CHECK(ts::query(QueryFrom::Text, kSimple, right + "b" + std::string(40, ')'), Form::Text).value_or("") == flat + "'b'");
+}
+
+// The words joined by `op`, whose tree is as low as it can be: a sanitizer's
+// frames leave no room for a level each.
+static auto joined(std::span<const std::string> words, std::string_view op) -> std::string {
+  if (words.size() == 1) return words[0];
+  const auto half = words.size() / 2;
+  return "(" + joined(words.first(half), op) + std::string{op} + joined(words.subspan(half), op) + ")";
+}
+
+TEST_CASE("tsearch: a query too large for its operands' offsets is an error, its stop words dropped or not", "[sql][tsearch]") {
+  // An operand's text starts within the first megabyte of a query's texts,
+  // which hold them as written: the last one's does here. Laid out again
+  // without a stop word they are in the order of the operands, the first
+  // word's last, and that one starts a byte past the megabyte.
+  constexpr std::size_t kMost = std::size_t{1} << 20;
+  std::vector<std::string> many;
+  std::size_t taken = 0;
+  for (int n = 0; taken + 2000 < kMost; ++n) {
+    many.push_back("w" + std::to_string(100'000 + n) + std::string(1993, 'x'));
+    taken += many.back().size() + 1;
+  }
+  many.emplace_back(kMost - taken - 1, 'y');
+  const auto words = " & " + joined(many, " & ");
+  const auto english = config("english");
+  auto whole = ts::query(QueryFrom::To, english, "foxes" + words, Form::Text);
+  REQUIRE(whole.has_value());
+  CHECK(whole->starts_with("'fox' & 'w100000x"));
+  CHECK(whole->ends_with("yy'"));
+  for (auto form : {Form::Value, Form::Text}) {
+    auto cleaned = ts::query(QueryFrom::To, english, "foxes & the" + words, form);
+    REQUIRE_FALSE(cleaned.has_value());
+    CHECK(cleaned.error().state.view() == "54000");
+    CHECK(cleaned.error().message == "tsquery is too large");
+  }
 }
 
 TEST_CASE("tsearch: a query nested past its thread's stack is an error, whatever the stack's size", "[sql][tsearch]") {
