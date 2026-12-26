@@ -26,6 +26,7 @@ export module bytecask.sql.ast;
 
 export import bytecask.sql.sqlstate;
 export import bytecask.sql.names;
+import bytecask.sql.stack;
 
 export namespace bytecask::sql::ast {
 
@@ -93,6 +94,16 @@ private:
   bool at_analysis_{false};
   std::shared_ptr<const Notes> notes_;
 };
+
+// PostgreSQL's 54001, for a statement nested too deeply for the stack of the
+// thread it is given on, or too long for it.
+[[nodiscard]] auto too_complex() -> SqlError;
+
+// Throws too_complex when the thread's stack is all but used. Each function
+// that recurses once per level of a statement or its plan calls it first,
+// however small its frame: a walk called at each level of another one starts
+// where that one has used the stack.
+void check_stack();
 
 // A statement the layer does not support where it was given, the API's
 // FeatureNotSupported (api/database.cppm): SQLSTATE 0A000. Here, below the
@@ -215,8 +226,9 @@ struct Compare {
   std::string arg_of;
 };
 
-// A copy of e, which owns its operands: what BETWEEN and IN repeat.
+// A copy of e, which owns its operands.
 [[nodiscard]] auto clone(const Expr& e) -> Expr {
+  check_stack();
   Expr out{e.kind, e.column, e.param, nullptr, nullptr, e.pos};
   if (e.lhs) out.lhs = std::make_unique<Expr>(clone(*e.lhs));
   if (e.rhs) out.rhs = std::make_unique<Expr>(clone(*e.rhs));
@@ -240,6 +252,42 @@ struct Compare {
   return out;
 }
 
+// The expressions a statement repeats: IN its left side for each value, a
+// query over a view the view's item in each reference to it. A short text can
+// ask for any number of them, k + k + … IN (1, 2, …) or a few views each
+// naming an item of the one below it twice, and all of them exist before the
+// plan's text is there to be measured (Writer::kMostText). So a parse and a
+// bind each have a Repeats on their stack, which counts them for its thread
+// from there on.
+class Repeats {
+public:
+  // About what makes a plan's text too long: with it, a gigabyte in all.
+  static constexpr std::size_t kMost = std::size_t{1} << 19;
+
+  Repeats() noexcept;
+  ~Repeats();
+  Repeats(const Repeats&) = delete;
+  Repeats& operator=(const Repeats&) = delete;
+  Repeats(Repeats&&) = delete;
+  Repeats& operator=(Repeats&&) = delete;
+
+private:
+  friend void count_repeated(const Expr& e);
+  Repeats* outer_;
+  std::size_t nodes_{0};
+};
+
+// Counts e as repeated once more, and throws SqlError 54001 past
+// Repeats::kMost. A column or a constant alone counts nothing: it is no more
+// than what the text has beside it.
+void count_repeated(const Expr& e);
+
+// A copy of e where the statement repeats it.
+[[nodiscard]] auto repeated(const Expr& e) -> Expr {
+  count_repeated(e);
+  return clone(e);
+}
+
 // An ORDER BY key: an expression of the FROM columns, a column reference
 // the most common one. An output name or a position of a plain SELECT's
 // select item is that item's expression, as the parser resolves it.
@@ -253,10 +301,14 @@ struct OrderItem {
   // NULLS FIRST (true) or NULLS LAST (false); nullopt for PostgreSQL's
   // default, last under ASC and first under DESC.
   std::optional<bool> nulls_first;
+  // `expr` is an unqualified name a plain SELECT's ORDER BY reads: a select
+  // item's output name, else an input column's, as the catalog tells (the
+  // binder's place_order_names).
+  bool unplaced{false};
 };
 
 [[nodiscard]] auto clone(const OrderItem& o) -> OrderItem {
-  return {clone(o.expr), o.position, o.desc, o.pos, o.nulls_first};
+  return {clone(o.expr), o.position, o.desc, o.pos, o.nulls_first, o.unplaced};
 }
 
 [[nodiscard]] auto clone(const std::vector<OrderItem>& order_by) -> std::vector<OrderItem> {
@@ -267,15 +319,18 @@ struct OrderItem {
 
 // Whether two expressions are written alike, as PostgreSQL's equal() finds
 // two select items or an ORDER BY key and a select item one: their kinds,
-// names, constants and operands; never their positions or AS names. A
-// subquery is the same one only as the same parse. Two column references
+// names, constants and operands, a subquery's too (same_select); never their
+// positions or AS names. Two column references
 // are alike where `same_column` says: by default as written; the binder's
 // GROUP BY matching passes one that compares the columns they resolve to,
 // so `lower(t.b)` is `lower(b)`. A literal is alike only one of its class
 // and text: `1` and `1.0`, `1.0` and `1.00`, `'1'` and `1` differ, and an
 // integer's text is its value's (the parser prints it), so `01` is `1`.
+[[nodiscard]] auto same_select(const Select& a, const Select& b) -> bool;
+
 template <typename SameColumn>
 [[nodiscard]] auto same_expr(const Expr& a, const Expr& b, const SameColumn& same_column) -> bool {
+  check_stack();
   if (a.kind == Expr::Kind::Column && b.kind == Expr::Kind::Column) return same_column(a, b);
   auto alike = [&](const Expr& x, const Expr& y) { return same_expr(x, y, same_column); };
   auto both = [&](const std::unique_ptr<Expr>& x, const std::unique_ptr<Expr>& y) {
@@ -284,7 +339,8 @@ template <typename SameColumn>
   return a.kind == b.kind && a.column == b.column && a.param == b.param && a.table == b.table && a.schema == b.schema &&
          a.constant == b.constant && a.fn == b.fn && a.distinct == b.distinct && a.order == b.order && a.star == b.star && a.negated == b.negated &&
          a.literal.kind == b.literal.kind && a.literal.text == b.literal.text && a.literal.b == b.literal.b &&
-         a.cmp == b.cmp && a.cast_type == b.cast_type && a.cast_schema == b.cast_schema && a.cast_typmods == b.cast_typmods && a.subquery == b.subquery &&
+         a.cmp == b.cmp && a.cast_type == b.cast_type && a.cast_schema == b.cast_schema && a.cast_typmods == b.cast_typmods && a.exists == b.exists &&
+         (a.subquery == b.subquery || (a.subquery && b.subquery && same_select(*a.subquery, *b.subquery))) &&
          a.func == b.func && both(a.lhs, b.lhs) && both(a.rhs, b.rhs) &&
          std::ranges::equal(a.args, b.args, alike);
 }
@@ -548,6 +604,10 @@ struct Select {
   // appends the table's primary key to the result as hidden trailing columns
   // when the query is a simple scan of one table, and adds nothing otherwise.
   bool row_key{false};
+  // The binder has given each output name its ORDER BY and GROUP BY read its
+  // item (names_resolved): a name still there is a column's, and is not
+  // looked up again.
+  bool names_placed{false};
   // A set operation: this query is `set->left` combined with `set->right`,
   // and has no select list or FROM of its own; its order_by and limit apply
   // to the combined rows. A parenthesised arm keeps its own.
@@ -566,6 +626,7 @@ struct SetOperation {
 // A copy of c and of s, which own their operands. A subquery is shared:
 // it is never changed once parsed.
 [[nodiscard]] auto clone(const Compare& c) -> Compare {
+  check_stack();
   Compare out{c.op, clone(c.lhs), clone(c.rhs), c.pos};
   out.on = c.on;
   out.on_from = c.on_from;
@@ -601,8 +662,122 @@ struct SetOperation {
   for (const auto& c : s.having) out.having.push_back(clone(c));
   out.distinct = s.distinct;
   out.row_key = s.row_key;
+  out.names_placed = s.names_placed;
   out.set = s.set;  // never changed once parsed: shared
   return out;
+}
+
+// Whether two queries are written alike, as same_expr compares expressions:
+// `t.k` is not `k` here. For subqueries, so what only a statement has
+// (LIMIT's spelling, a cursor's row key) is not compared.
+[[nodiscard]] auto same_compare(const Compare& a, const Compare& b) -> bool {
+  check_stack();
+  return a.kind == b.kind && a.op == b.op && a.on == b.on && a.on_from == b.on_from && a.escape == b.escape &&
+         a.escape_param == b.escape_param && a.fold == b.fold && a.quantified == b.quantified && a.all == b.all && a.ne == b.ne &&
+         a.truth == b.truth && same_expr(a.lhs, b.lhs) && same_expr(a.rhs, b.rhs) && std::ranges::equal(a.args, b.args, same_compare) &&
+         (a.subquery == b.subquery || (a.subquery && b.subquery && same_select(*a.subquery, *b.subquery)));
+}
+
+auto same_select(const Select& a, const Select& b) -> bool {
+  check_stack();
+  auto exprs = [](const Expr& x, const Expr& y) { return x.alias == y.alias && same_expr(x, y); };
+  auto items = [](const FromItem& x, const FromItem& y) {
+    return x.table == y.table && x.alias == y.alias && x.column_aliases == y.column_aliases && x.kind == y.kind && x.join_from == y.join_from &&
+           x.using_columns == y.using_columns && x.natural == y.natural && x.using_alias == y.using_alias && x.derived == y.derived &&
+           x.ordinality == y.ordinality && (x.unnest == y.unnest || (x.unnest && y.unnest && same_expr(*x.unnest, *y.unnest)));
+  };
+  auto keys = [](const OrderItem& x, const OrderItem& y) {
+    return x.position == y.position && x.desc == y.desc && x.nulls_first == y.nulls_first && x.unplaced == y.unplaced && same_expr(x.expr, y.expr);
+  };
+  if ((a.set == nullptr) != (b.set == nullptr)) return false;
+  if (a.set && !(a.set->kind == b.set->kind && a.set->all == b.set->all && same_select(a.set->left, b.set->left) &&
+                 same_select(a.set->right, b.set->right))) {
+    return false;
+  }
+  return a.distinct == b.distinct && a.limit == b.limit && a.offset == b.offset && a.for_update == b.for_update &&
+         std::ranges::equal(a.targets, b.targets, exprs) && std::ranges::equal(a.from, b.from, items) &&
+         std::ranges::equal(a.where, b.where, same_compare) && std::ranges::equal(a.group_by, b.group_by, exprs) &&
+         std::ranges::equal(a.having, b.having, same_compare) && std::ranges::equal(a.order_by, b.order_by, keys);
+}
+
+// The name of PostgreSQL's function `fn`, as a message and a result column
+// have it.
+[[nodiscard]] constexpr auto function_name(Expr::Fn fn) -> std::string_view {
+  switch (fn) {
+    case Expr::Fn::Count: return "count";
+    case Expr::Fn::Sum: return "sum";
+    case Expr::Fn::Min: return "min";
+    case Expr::Fn::Max: return "max";
+    case Expr::Fn::Avg: return "avg";
+    case Expr::Fn::ArrayAgg: return "array_agg";
+  }
+  std::unreachable();
+}
+
+// The output name PostgreSQL 17 gives an expression (its FigureColname) and
+// how strongly: 2 for a column, a function, COALESCE, NULLIF, a clock or a
+// scalar subquery, named by its own column; 1 for the type of a cast and
+// "case"; 0 for ?column?, an operator's, a constant's or a parameter's. A
+// cast takes its operand's name, and a CASE its ELSE's, when that is a 2.
+// The name is "" where only the catalog has it: (SELECT * …)'s. Without
+// `subqueries` a scalar subquery gives none (View::earlier_items).
+[[nodiscard]] auto figure_colname(const Expr& e, bool subqueries = true) -> std::pair<std::string, int>;
+
+// A select item's output name: its AS name, else figure_colname's.
+[[nodiscard]] auto output_name(const Expr& e) -> std::string {
+  return e.alias.empty() ? figure_colname(e).first : e.alias;
+}
+
+auto figure_colname(const Expr& e, bool subqueries) -> std::pair<std::string, int> {
+  check_stack();
+  using K = Expr::Kind;
+  switch (e.kind) {
+    case K::Column: return {e.column, 2};
+    case K::Func:
+      if (e.func == "subscript") return figure_colname(e.args[0], subqueries);
+      // An operator's name is of symbols; x op ANY (array) is one too.
+      if (e.func == "any" || e.func == "all" || e.func.find_first_of("abcdefghijklmnopqrstuvwxyz") != 0) break;
+      return {e.func, 2};
+    case K::Coalesce: return {"coalesce", 2};
+    case K::NullIf: return {"nullif", 2};
+    case K::Clock: return {e.column.empty() ? e.func : e.column, 2};
+    case K::Aggregate: return {std::string{function_name(e.fn)}, 2};
+    case K::Case:
+      if (e.rhs) {
+        if (auto r = figure_colname(*e.rhs, subqueries); r.second > 1) return r;
+      }
+      return {"case", 1};
+    case K::Cast: {
+      if (auto r = figure_colname(*e.rhs, subqueries); r.second > 1) return r;
+      auto type = std::string_view{e.cast_type};
+      if (type.ends_with("[]")) type.remove_suffix(2);  // an array's is its element's
+      return {std::string{type}, 1};
+    }
+    case K::Subquery: {
+      if (!subqueries) break;
+      if (e.exists) return {"exists", 2};
+      const auto* q = e.subquery.get();
+      while (q->set) q = &q->set->left;
+      return {q->targets.empty() || q->targets[0].kind == K::Star ? "" : output_name(q->targets[0]), 2};
+    }
+    case K::Param:
+    case K::Const:
+    case K::Literal:
+    case K::Add:
+    case K::Sub:
+    case K::Mul:
+    case K::Div:
+    case K::Star:
+    case K::Plus:
+    case K::Neg:
+    case K::Compare:
+    case K::IsNull:
+    case K::Not:
+    case K::And:
+    case K::Or:
+    case K::Default: break;
+  }
+  return {"?column?", 0};
 }
 
 // Calls `f` with each Expr and Compare `s` itself is written with, for a
@@ -891,6 +1066,46 @@ struct Call {
 namespace bytecask::sql::ast {
 
 SqlError::~SqlError() = default;
+
+auto too_complex() -> SqlError {
+  return SqlError{"stack depth limit exceeded", -1, kStatementTooComplex}.with_notes(
+      "", "Simplify or split the statement: it is nested too deeply, or is too long, for the thread's stack.");
+}
+
+void check_stack() {
+  if (stack_left() == 0) throw too_complex();
+}
+
+namespace {
+
+// TLS: scratch — the count of the parse or the bind running on this thread,
+// which takes it back when it ends.
+thread_local Repeats* repeats = nullptr;
+
+auto nodes_in(const Expr& e) -> std::size_t {
+  check_stack();
+  std::size_t nodes = 1;
+  if (e.lhs) nodes += nodes_in(*e.lhs);
+  if (e.rhs) nodes += nodes_in(*e.rhs);
+  for (const auto& a : e.args) nodes += nodes_in(a);
+  return nodes;
+}
+
+}  // namespace
+
+Repeats::Repeats() noexcept : outer_{std::exchange(repeats, this)} {}
+
+Repeats::~Repeats() { repeats = outer_; }
+
+void count_repeated(const Expr& e) {
+  if (repeats == nullptr) return;
+  repeats->nodes_ += nodes_in(e) - 1;
+  if (repeats->nodes_ <= Repeats::kMost) return;
+  throw SqlError{"the statement repeats more than " + std::to_string(Repeats::kMost) + " expressions", e.pos, kStatementTooComplex}
+      .with_notes("", "Simplify or split the statement: IN repeats its left side for each value, and a view its expression for "
+                      "each reference to the column.");
+}
+
 FeatureNotSupported::~FeatureNotSupported() = default;
 QualifiedTypeName::~QualifiedTypeName() = default;
 

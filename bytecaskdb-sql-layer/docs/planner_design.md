@@ -1176,7 +1176,7 @@ NULL equals NULL, and the key goes to a `bc_agg` as its group key:
 | Operation | Streams | Holds |
 |---|---|---|
 | `UNION ALL` | both arms, left first, to the parent | nothing |
-| `UNION [DISTINCT]` | both arms through one aggregate: a row is returned the first time its group is seen | the keys of the rows returned |
+| `UNION [DISTINCT]` | both arms through one aggregate: a row is returned the first time its group is seen. A `UNION`, `ALL` or not, that is an arm of it needs none of its own, as in PostgreSQL | the keys of the rows returned |
 | `EXCEPT [DISTINCT]` | the right arm into the aggregate, then the left: returned if its group holds no right row, once | the keys of the right rows, then of the left |
 | `EXCEPT ALL` | the same: slot 0 counts the right rows, slot 1 the left rows they cancelled; a left row cancels one while slot 1 < slot 0, else it is returned | as above |
 | `INTERSECT [DISTINCT]` | the left arm into the aggregate, then the right: returned if its group holds a left row, once | the keys of the left rows, then of the right |
@@ -1315,7 +1315,8 @@ subquery's value is one, hidden), `Add`, `Sub`, `Mul`, `Div`, `Compare`,
   the sink as any column does.
 - **`CASE` and `COALESCE`.** `Case` holds WHEN, THEN, … and an ELSE if
   there is one; `Coalesce` its arguments. A simple `CASE` and `NULLIF` are
-  built by the binder from `Compare` and `Case`, so `eval` has two cases.
+  built by the binder from `Compare` and `Case`, under a `Let` of the value
+  they test (*Statements too deep for the stack*).
   Each is a result local (`v<i>`, `n<i>`, NULL until a branch gives a value) and each
   branch is evaluated inside an `if`, as `AND` is: a WHEN only while no
   earlier one was true, its THEN only when its WHEN is (a NULL condition is
@@ -2389,6 +2390,107 @@ so past the budget it is 54000, as `CONTRACT.md:311` lists.
   and `->>`, per group and over no rows. `tests/proof/oracle.py` gains the
   cast pairs. The keyless machine draws casts in filters, where both
   sides scan.
+
+## Statements too deep for the stack
+
+The parser, the binder, the search, codegen, TinyCC and libpg_query each
+recurse once per level of a statement, and a plan keeps every value it
+computes in one C frame. So a statement deep or long enough uses up the
+stack of the thread it is given on, whose size is the caller's: 8 MiB for a
+Linux main thread, less where a client sets it.
+
+**It is refused, 54001 `stack depth limit exceeded`**, PostgreSQL's
+SQLSTATE and message, with a HINT of its own (PostgreSQL's names
+`max_stack_depth`, a setting the layer has none of). There is no fixed
+number of levels: the limit is the stack, so a thread with a larger one
+takes a deeper statement. Past some 10,000 levels libpg_query's grammar
+refuses the text first, with PostgreSQL's 42601 `memory exhausted`.
+
+`stack_left()` (`sql/stack.cppm`) says what a thread's stack has left, less
+a reserve for the calls below a check: 512 KiB, as PostgreSQL keeps, or an
+eighth of a stack smaller than 4 MiB, but never less than 64 KiB. The
+longest chain of calls below a check takes some 42 KB in a debug build, so a
+thread with a stack of 64 KiB or less is refused every statement. A thread's
+bounds are asked for once. For the main thread glibc reads them from
+`/proc`, which fails while the process is out of file descriptors: until it
+answers, `stack_left()` takes the thread to have 1 MiB below the first call,
+and asks again at each one.
+
+It cannot tell in two cases. On a stack that is not the thread's own, a
+coroutine's, it says there is no limit. And a program that lowers its own
+`RLIMIT_STACK` once its main thread has run a statement is still measured by
+the old one.
+
+Four kinds of code use the stack, and each has its check:
+
+- **The layer's own walks.** `ast::check_stack()` throws when nothing is
+  left. Every function that recurses once per level of a statement, or of
+  its logical or physical plan, calls it first, however small its frame: a
+  walk called at each level of another one starts where that one has used
+  the stack. A logical expression is copied and compared by recursion too,
+  so its base, `EachLevel`, checks there. Destructors check nothing: one
+  takes less stack than the walk that built the value. Only a parsed
+  statement is freed by another thread than the one that built it: the cache
+  keeps it, for a DDL to bind again, until `close()`. `kept()`
+  (`api/database.cppm`) notes the stack its parse took, and a thread with
+  less left than that has another thread free it.
+- **libpg_query and protobuf-c**, which write and read the parse tree by
+  recursion that checks no limit. The nesting is counted before each is
+  called: `nodes_nested` (`sql/parser.cppm`) gives the most the text's
+  tokens can make, `messages_nested` what the packed tree has, and
+  `blocks_in` (`sql/plpgsql.cppm`) the most blocks a procedure's body can
+  hold. Each count times the stack one level takes, measured and rounded
+  up, must fit. The counts are upper bounds, so a statement that would just
+  fit can be refused. What nests in nothing is not counted: comments, the
+  operands of one list, parentheses straight inside others, and each element
+  of `CREATE SCHEMA`, a statement of its own. A chain of `AND`, or of `OR`,
+  is one node around its operands, however long.
+- **TinyCC's parser**, which recurses per bracket of the plan's text.
+  `TccPlan::build` counts the brackets, and codegen refuses a block deeper
+  than that before it prints the rest (`Writer::open`).
+- **The plan's frame**, which grows with the statement's length, not its
+  depth. Each row of `VALUES` takes 48 bytes in a plain `INSERT`, and 128 to
+  640 in one with `ON CONFLICT DO UPDATE` or `RETURNING`, by its columns: on
+  an 8 MiB stack, about 160,000 plain rows, or 12,000 to 60,000 of the
+  others. TinyCC does not say what a function takes, so
+  its package is built with one function more, `tcc_frame_bytes()`
+  (`xmake.lua` has the patch, and the package's build fails if the patch no
+  longer applies). `TccPlan::fn()` compares that with the stack of the
+  thread about to call the plan: a cached plan may run on another thread
+  than the one that compiled it.
+
+**A plan's text is at most 128 MiB** (`Writer::kMostText`), 54001 past it:
+it takes up to eight times its size in memory until it is compiled. A short
+statement can ask for any amount, since a `LEFT JOIN` prints what reads its
+rows twice, once for a match and once for the row without one: 20 of them
+would be a gigabyte. Only one that looks the joined table up by its whole
+primary key prints it once; a `UNIQUE` column's does not.
+
+**A statement repeats at most 524,288 expressions** (`ast::Repeats`), 54001
+past it. The text's limit is checked while the plan is printed, after the
+trees it is printed from exist, and a short statement can ask for any amount
+of those too: `IN` copies its left side into the comparison with each value,
+and a query over a view copies the view's item for each reference to it, so
+ten views that each name an item of the one below twice copy the first
+1,024 times. The parser and the binder count those copies before they make
+them. A column or a constant alone counts nothing.
+
+The tests (`tests/stack_depth_test.cpp`) run each recursive shape of
+statement on small stacks at depths around the one where it stops running.
+A walk without its check kills the test binary.
+
+**A value tested several times is computed once.** `NULLIF(x, y)` reads `x`
+in its comparison and as its result, and `CASE x WHEN …` once per `WHEN`.
+PostgreSQL evaluates `x` once. The logical tree has `Let`, a value and a
+body, and `Local`, the value of the nearest `Let` around it: the binder
+binds `x` once and builds `Let(x, CASE WHEN Local = y THEN NULL ELSE Local
+END)`. Codegen holds the value in a C local. So `NULLIF(random(1, 3), 2)`
+is never 2, and nested `NULLIF`s take work in proportion to their depth,
+not 2 to its power. A tested column, parameter or constant needs no `Let`:
+reading it again gives the same value. An enum expression cast to text, a
+`CASE` over its labels, is bound the same way. Nor does a value no `Local` reads,
+each `WHEN` folded to NULL: it is not evaluated, as PostgreSQL drops such a
+`WHEN`.
 
 ## Memory
 

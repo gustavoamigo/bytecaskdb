@@ -42,6 +42,7 @@ export module bytecask.sql.codegen;
 export import bytecask.sql.binder;
 export import bytecask.sql.search;
 import bytecask.sql.rewrite;
+import bytecask.sql.stack;
 import bytecask.sql.text;
 
 export namespace bytecask::sql {
@@ -232,17 +233,32 @@ auto comment_line(std::string_view s) -> std::string {
   return out + "\n";
 }
 
+// The spaces before a line `depth` blocks down: no more past the 64th, or the
+// text of a deep plan would be mostly these.
+auto indent(std::size_t depth) -> std::string { return std::string(2 * std::min<std::size_t>(depth, 64), ' '); }
+
 // Writes the body line by line, and records which constants it used and
 // which objects and columns it read or set.
 class Writer {
 public:
+  // A plan's text takes up to eight times its size in memory until it is
+  // compiled. An INSERT's that is this long has a frame of some 8 MiB, what a
+  // thread's stack holds by default.
+  static constexpr std::size_t kMostText = std::size_t{128} << 20;
+
   explicit Writer(const physical::Plan& p, std::string sub_prefix = "sub") : p_{p}, sub_prefix_{std::move(sub_prefix)} {}
 
   // The name of the plan's subquery function `i`.
   [[nodiscard]] auto sub(std::size_t i) const -> std::string { return sub_prefix_ + std::to_string(i); }
 
-  void line(const std::string& s) { body_ += std::string(2 * depth_, ' ') + s + "\n"; }
+  void line(const std::string& s) {
+    room_for(s.size());
+    body_ += indent(depth_) + s + "\n";
+  }
+  // Throws too_complex at a block deeper than TinyCC could parse, so before
+  // the rest is printed.
   void open(const std::string& s) {
+    if (depth_ > stack_left() / kBracketStack) throw ast::too_complex();
     line(s.empty() ? "{" : s + " {");
     ++depth_;
   }
@@ -328,7 +344,8 @@ public:
     std::string_view text = inner.body_;
     while (!text.empty()) {
       auto end = text.find('\n');
-      body_ += std::string(2 * (depth_ - 1), ' ');
+      room_for(end);
+      body_ += indent(depth_ - 1);
       body_ += text.substr(0, end + 1);
       text.remove_prefix(end + 1);
     }
@@ -342,6 +359,15 @@ public:
   }
 
 private:
+  // Refuses text past kMostText. A short statement can ask for any amount:
+  // each LEFT JOIN prints what reads its rows twice, but for one that looks
+  // the joined table up by its whole primary key.
+  void room_for(std::size_t more) const {
+    if (body_.size() + more <= kMostText) return;
+    throw ast::SqlError{"the statement's plan would be more than " + std::to_string(kMostText >> 20) + " MiB of code", -1, kStatementTooComplex}
+        .with_notes("", "Simplify or split the statement.");
+  }
+
   // The table whose rows a table of the plan reads: its own, or, for an
   // instance of it (Table::source), the table it is an instance of. Any other
   // object is itself.
@@ -606,19 +632,23 @@ public:
   // reads, or whose set its InSet does.
   auto correlated_in(const Expr& c) const -> std::vector<std::size_t> {
     const auto& subs = w_.p().subs;
-    std::vector<std::size_t> out;
+    std::vector<bool> found(subs.size());
     std::function<void(const Expr&)> walk = [&](const Expr& e) {
+      ast::check_stack();
       for (std::size_t i = 0; i < subs.size(); ++i) {
-        if (subs[i].args.empty() || std::ranges::contains(out, i)) continue;
+        if (subs[i].args.empty() || found[i]) continue;
         auto set = e.kind == Expr::Kind::InSet && std::cmp_equal(e.constant, i);
         auto first = subs[i].param;
         auto read = e.kind == Expr::Kind::Param && e.param >= first && e.param < first + logical::Subquery::params(subs[i].kind);
-        if (set || read) out.push_back(i);
+        found[i] = set || read;
       }
       for (const auto& a : e.args) walk(a);
     };
     walk(c);
-    std::ranges::sort(out);
+    std::vector<std::size_t> out;
+    for (std::size_t i = 0; i < found.size(); ++i) {
+      if (found[i]) out.push_back(i);
+    }
     return out;
   }
 
@@ -867,6 +897,7 @@ private:
   // true when all are and false when one is, OR the mirror. Each node is
   // printed once, in one of the two, and short-circuits.
   auto truth(const Expr& e, bool want) -> std::string {
+    ast::check_stack();
     switch (e.kind) {
       case Expr::Kind::Not: return truth(e.args[0], !want);
       case Expr::Kind::And:
@@ -924,6 +955,8 @@ private:
       case Expr::Kind::ArrayAny:
       case Expr::Kind::ArrayFn:
       case Expr::Kind::GroupKey:
+      case Expr::Kind::Let:
+      case Expr::Kind::Local:
       case Expr::Kind::Mod:
       case Expr::Kind::Neg:
       case Expr::Kind::Abs:
@@ -977,6 +1010,8 @@ private:
       case Expr::Kind::ArrayAny:
       case Expr::Kind::ArrayFn:
       case Expr::Kind::GroupKey:
+      case Expr::Kind::Let:
+      case Expr::Kind::Local:
       case Expr::Kind::Mod:
       case Expr::Kind::Neg:
       case Expr::Kind::Abs:
@@ -1144,6 +1179,7 @@ private:
   // under its filters and sort, or a hash join's build side, or a join whose
   // outer side a hash join is; null for a NULL split.
   static auto counted_scan(const physical::Node& n, const physical::Scan& counted) -> const physical::Scan* {
+    ast::check_stack();
     if (const auto* sc = std::get_if<physical::Scan>(&n.op)) return sc->table == counted.table ? sc : nullptr;
     if (const auto* f = std::get_if<physical::Filter>(&n.op)) return counted_scan(*f->input, counted);
     if (const auto* o = std::get_if<physical::Sort>(&n.op)) return counted_scan(*o->input, counted);
@@ -1262,6 +1298,7 @@ private:
   // first: its one table, or each of a group's, inner nested loops of each
   // other.
   static auto inner_tables(const physical::Node& n) -> std::vector<std::uint32_t> {
+    ast::check_stack();
     const auto* j = std::get_if<physical::NestedLoop>(&n.op);
     if (j == nullptr) return {inner_table(n)};
     auto out = inner_tables(*j->outer);
@@ -1734,6 +1771,7 @@ private:
   // an int64_t at the scale of its type, operands brought to a common scale
   // by a power of ten the binder has kept within 18 digits.
   auto eval(const Expr& e) -> Val {
+    ast::check_stack();
     switch (e.kind) {
       case Expr::Kind::Column: return {e.col.nullable ? col_null(e.col) : "", read_col(e.col), e.col.type};
       case Expr::Kind::Param: return {param_null(e.param), param(e.phys(), e.param), e.phys()};
@@ -1800,6 +1838,14 @@ private:
                        "bc_sub_has_" + key_suffix(col.type) + "(cx, " + std::to_string(e.constant) + ", " + x.value + ")",
                        PhysType::Bool);
       }
+      case Expr::Kind::Let: {
+        auto x = eval(e.args[0]);
+        lets_.push_back(held(x));
+        auto body = eval(e.args[1]);
+        lets_.pop_back();
+        return body;
+      }
+      case Expr::Kind::Local: return lets_.back();
       case Expr::Kind::Aggregate:
       case Expr::Kind::GroupKey: break;  // the group in hand's (group_value)
     }
@@ -1877,6 +1923,8 @@ private:
       case Expr::Kind::ArrayAny:
       case Expr::Kind::ArrayFn:
       case Expr::Kind::GroupKey:
+      case Expr::Kind::Let:
+      case Expr::Kind::Local:
       case Expr::Kind::Random:
       case Expr::Kind::Mod:
       case Expr::Kind::Neg:
@@ -2517,6 +2565,12 @@ private:
     w_.line("v" + id + " = " + value + ";");
     w_.close();
     return {"n" + id, "v" + id, type};
+  }
+
+  // A value held in a local, to be read any number of times. A handle's local
+  // is declared with no zero (declared).
+  auto held(const Val& v) -> Val {
+    return guarded(c_type(v.type), is_handle(v.type) ? "" : zero(v.type), v.null, v.value, v.type);
   }
 
   // A comparison as a value: NULL if an operand is. Numbers meet at the
@@ -3823,6 +3877,7 @@ private:
   std::string range_object_{"0"};  // the object a range error eval prints names: SET's table, else none
   std::string base_limit_;       // an arm's: the statement's LIMIT, which every loop of the arm also stops at
   int open_{0};                  // an arm's: the `if` blocks its misses opened
+  std::vector<Val> lets_;        // the values of the Lets whose bodies the expression being printed is in
   int exprs_{0};                 // the locals the expressions over columns printed: v<i>, n<i>, d<i>
   std::string* hit_{nullptr};    // a one-row aggregate: a miss joins this condition instead
   int choices_{0};               // the choice points printed: each counts into count<i>, over lo<i> and hi<i>
@@ -3977,10 +4032,15 @@ private:
     w.line("bc_emit_end(cx);");
   }
 
+  // A sink inside another, which it names and does not copy: a chain of
+  // set operations nests one in the next, and the outer one's frame is on the
+  // stack until the arms inside it are printed.
+  using Outer = std::reference_wrapper<const Sink>;
+
   // The arm's values in locals, a NULL one's value the type's zero: what
   // the rest reads more than once, and where it is not NULL.
-  Sink held(Sink next) {
-    return [this, into = std::move(next)](Writer& w, const Row& row) {
+  Sink held(Outer into) {
+    return [this, into](Writer& w, const Row& row) {
       Row out;
       for (const auto& v : row) {
         auto n = fresh("n");
@@ -3996,11 +4056,11 @@ private:
 
   // The arm's rows as the operation's columns: an integer type meeting a
   // floating one is converted to it.
-  Sink converted(const std::vector<SqlType>& from_types, const std::vector<SqlType>& to_types, Sink next) {
+  Sink converted(const std::vector<SqlType>& from_types, const std::vector<SqlType>& to_types, Outer into) {
     auto same = true;
     for (std::size_t i = 0; i < to_types.size(); ++i) same = same && phys_type(from_types[i]) == phys_type(to_types[i]);
-    if (same) return next;
-    return [this, from = from_types, to = to_types, into = std::move(next)](Writer& w, const Row& row) {
+    if (same) return into;
+    return [this, from = from_types, to = to_types, into](Writer& w, const Row& row) {
       Row out = row;
       for (std::size_t i = 0; i < to.size(); ++i) {
         if (phys_type(from[i]) == phys_type(to[i])) continue;
@@ -4046,6 +4106,7 @@ private:
 
   // The rows of `side` are the node's, streamed after the held side's.
   void stream(const physical::SetPlan& n, const Sink& sink, bool direct) {
+    ast::check_stack();
     if (n.select) {
       leaf(n, sink, direct);
       return;
@@ -4062,21 +4123,20 @@ private:
     auto agg = fresh("u");
     w_.line("bc_agg " + agg + " = bc_agg_open(cx, 2);");
     if (n.kind == Kind::Union) {
-      Sink once = [this, agg, sink](Writer& w, const Row& row) {
+      Sink once = [this, agg, &sink](Writer& w, const Row& row) {
         auto g = group(w, agg, row);
         w.open("if (bc_agg_null(cx, " + g + ", 0))");
         w.line(add_one(g, 0));
         sink(w, row);
         w.close();
       };
-      side(*n.left, once, direct);
-      side(*n.right, once, direct);
+      union_arms(n, once, direct);
       return;
     }
     // EXCEPT returns the left arm's rows the right's did not use up;
     // INTERSECT the right arm's that the left's did not.
     auto except = n.kind == Kind::Except;
-    Sink match = [this, agg, sink, except, all = n.all](Writer& w, const Row& row) {
+    Sink match = [this, agg, &sink, except, all = n.all](Writer& w, const Row& row) {
       auto g = group(w, agg, row);
       if (all) {
         w.open("if (" + slot_i64(g, 1) + " < " + slot_i64(g, 0) + ")");
@@ -4102,6 +4162,21 @@ private:
     const auto& probed = except ? *n.left : *n.right;
     side(held_side, hold_rows(agg), false);
     side(probed, match, direct);
+  }
+
+  // The rows of the arms of n, a UNION, and of each UNION that is one of
+  // them: `sink` drops the rows it has seen, so theirs need not (PostgreSQL's
+  // plan_union_children).
+  void union_arms(const physical::SetPlan& n, const Sink& sink, bool direct) {
+    ast::check_stack();
+    for (const auto* s : {n.left.get(), n.right.get()}) {
+      auto into = converted(s->types, n.types, sink);
+      if (!s->select && s->kind == logical::SetOp::Kind::Union) {
+        union_arms(*s, into, direct);
+      } else {
+        stream(*s, into, direct);
+      }
+    }
   }
 
   // The arm as a block of its own, its rows held in locals and converted by
@@ -4133,6 +4208,7 @@ void print_body(Writer& w, const physical::Plan& p) {
 // The inner side of a nested loop: a scan or point lookup under filters, a
 // pure function of the outer row.
 auto resumable_inner(const physical::Node& n) -> bool {
+  ast::check_stack();
   if (const auto* f = std::get_if<physical::Filter>(&n.op)) return resumable_inner(*f->input);
   return std::holds_alternative<physical::Scan>(n.op) || std::holds_alternative<physical::PointGet>(n.op);
 }
@@ -4251,6 +4327,7 @@ auto set_root(const logical::Node& n) -> std::optional<SetRoot> {
 auto set_tree(const logical::Node& n, const Catalog& cat, const RowCounts& counts, std::uint64_t memory_bytes,
               const std::vector<PhysType>& param_types, const std::vector<std::uint32_t>& never_null,
               physical::Plan& into) -> std::shared_ptr<const physical::SetPlan> {
+  ast::check_stack();
   auto out = std::make_shared<physical::SetPlan>();
   if (const auto* s = std::get_if<logical::SetOp>(&n.op)) {
     out->kind = s->kind;
@@ -4379,6 +4456,7 @@ private:
   }
 
   void stmts(const proc::Body& body) {
+    ast::check_stack();
     for (const auto& s : body) std::visit([&](const auto& x) { stmt(x); }, s.v);
   }
 

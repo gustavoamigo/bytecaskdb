@@ -129,3 +129,24 @@
   teardown:
     - DROP TABLE pk_e
     - DROP TYPE mood
+
+- name: the text of an enum expression evaluates it once a row
+  features: [pg:enum]
+  setup:
+    - CREATE TYPE en_mood AS ENUM ('sad', 'ok', 'happy')
+    - CREATE TABLE en_m (id INTEGER PRIMARY KEY, a en_mood, b en_mood, c en_mood)
+    - INSERT INTO en_m VALUES (1, 'sad', 'ok', 'happy')
+    - CREATE TABLE en_d (d INTEGER PRIMARY KEY)
+    - INSERT INTO en_d VALUES (0), (1), (2), (3), (4), (5), (6), (7), (8), (9)
+    - CREATE TABLE en_t (id INTEGER PRIMARY KEY, x TEXT)
+    - INSERT INTO en_t SELECT x.d * 100 + y.d * 10 + z.d, (CASE random(1, 3) WHEN 1 THEN en_m.a WHEN 2 THEN en_m.b ELSE en_m.c END)::text FROM en_m, en_d x, en_d y, en_d z
+  steps:
+    - sql: SELECT count(*), count(x) FROM en_t
+      expected: [[1000, 1000]]
+    - sql: SELECT id, (CASE id WHEN 1 THEN a ELSE b END)::text || '!' FROM en_m
+      expected: [[1, sad!]]
+  teardown:
+    - DROP TABLE en_t
+    - DROP TABLE en_d
+    - DROP TABLE en_m
+    - DROP TYPE en_mood

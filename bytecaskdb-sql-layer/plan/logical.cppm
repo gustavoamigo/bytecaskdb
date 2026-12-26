@@ -16,6 +16,7 @@
 // columns*).
 
 module;
+#include <algorithm>
 #include <cstddef>
 #include <cstdint>
 #include <limits>
@@ -60,6 +61,24 @@ struct KeyOrder {
   friend auto operator==(const KeyOrder&, const KeyOrder&) -> bool = default;
 };
 
+// What is copied and compared by recursion, one call for each level of an
+// expression: each call checks the stack first, as every walk does.
+struct EachLevel {
+  EachLevel() = default;
+  EachLevel(const EachLevel&) { ast::check_stack(); }
+  EachLevel(EachLevel&&) noexcept = default;
+  auto operator=(const EachLevel&) -> EachLevel& {
+    ast::check_stack();
+    return *this;
+  }
+  auto operator=(EachLevel&&) noexcept -> EachLevel& = default;
+  ~EachLevel() = default;
+  friend auto operator==(const EachLevel&, const EachLevel&) -> bool {
+    ast::check_stack();
+    return true;
+  }
+};
+
 // A typed expression. Its SQL type is the binder's, by types_design.md's
 // rules: a comparison's is BOOLEAN, an aggregate's PostgreSQL's result type.
 // Truth and InSet are an uncorrelated subquery's (Subquery, below): a
@@ -76,9 +95,9 @@ struct KeyOrder {
 // below it, which the evaluator brings up. Concat, Substr, TextFn and Extract, built
 // at run time, are values of a select list (and of a procedure's
 // expressions) only.
-struct Expr {
+struct Expr : EachLevel {
   enum class Kind { Column, Param, Const, Add, Sub, Mul, Div, Compare, Aggregate, And, Or, Not, IsNull, Like, Truth, InSet, Case, Coalesce,
-                    Concat, Substr, Random, Mod, Neg, Abs, TextFn, Extract, Cast, Jsonb, Array, ArrayAny, ArrayFn, GroupKey };
+                    Concat, Substr, Random, Mod, Neg, Abs, TextFn, Extract, Cast, Jsonb, Array, ArrayAny, ArrayFn, GroupKey, Let, Local };
   enum class Fn { Count, Sum, Min, Max, Avg, ArrayAgg };
   // TextFn's function: PostgreSQL's of the same name, over UTF-8 text.
   enum class Text { Upper, Lower, CharLength, OctetLength, Btrim, Ltrim, Rtrim, Position };
@@ -144,7 +163,9 @@ struct Expr {
                                 // text[], `constant` the operator, an ast::ValueCompare, BOOLEAN; ArrayFn:
                                 // the function's arguments in PostgreSQL's order, Join's and Split's
                                 // null_string always given, a NULL one for none;
-                                // GroupKey: none
+                                // GroupKey: none; Let: a value and a body, the expression's own value,
+                                // each Local of which is the value, computed once; Local: none, the
+                                // value of the nearest Let whose body it is in
 
   [[nodiscard]] auto phys() const -> PhysType { return phys_type(type); }
 
@@ -193,6 +214,23 @@ struct Expr {
   return e;
 }
 
+// `body`, whose Locals are `x`, evaluated once however many there are.
+[[nodiscard]] auto let(Expr x, Expr body) -> Expr {
+  auto e = expr(Expr::Kind::Let, body.type);
+  e.args.push_back(std::move(x));
+  e.args.push_back(std::move(body));
+  return e;
+}
+
+// Whether e, the body of a Let, reads its value: a Local that is not in the
+// body of another Let within e.
+[[nodiscard]] auto reads_local(const Expr& e) -> bool {
+  ast::check_stack();
+  if (e.kind == Expr::Kind::Local) return true;
+  if (e.kind == Expr::Kind::Let) return reads_local(e.args[0]);
+  return std::ranges::any_of(e.args, reads_local);
+}
+
 [[nodiscard]] auto binary(Expr::Kind kind, Expr lhs, Expr rhs, SqlType type) -> Expr {
   auto e = expr(kind, type);
   e.args.push_back(std::move(lhs));
@@ -222,6 +260,7 @@ struct Expr {
 
 // Every column the expression reads, in the order it reads them.
 void columns_of(const Expr& e, std::vector<ColumnRef>& out) {
+  ast::check_stack();
   if (e.kind == Expr::Kind::Column) {
     out.push_back(e.col);
     return;

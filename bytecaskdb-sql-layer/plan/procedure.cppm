@@ -103,6 +103,7 @@ private:
   // The frame: a table of no catalog whose columns are the variables.
   void frame(const pl::Function& fn) {
     frame_.id = Table::kInstanceBase - 1;
+    frame_.name = p_.name;  // what a variable may be qualified by
     for (std::uint32_t i = 0; i < fn.vars.size(); ++i) {
       const auto& v = fn.vars[i];
       SqlType t;
@@ -167,6 +168,7 @@ private:
   }
 
   auto stmts(const pl::Body& body) -> proc::Body {
+    ast::check_stack();
     proc::Body out;
     for (const auto& s : body) out.push_back(std::visit([&](const auto& x) { return stmt(x); }, s.v));
     return out;

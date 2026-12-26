@@ -5,7 +5,8 @@
 // into a tree (docs/procedures_design.md, *Compilation pipeline*). Only what
 // that output holds: objects, arrays, strings with escapes, numbers as
 // text, true, false and null. A reader for a trusted producer, not a
-// validator: anything it does not read is std::runtime_error.
+// validator: anything it does not read is std::runtime_error, and a tree
+// nested too deeply for the thread's stack is 54001.
 
 module;
 
@@ -20,6 +21,8 @@ module;
 #include <vector>
 
 export module bytecask.sql.json;
+
+import bytecask.sql.ast;
 
 export namespace bytecask::sql::json {
 
@@ -73,6 +76,7 @@ public:
   explicit Reader(std::string_view s) : s_{s} {}
 
   auto value() -> Value {
+    ast::check_stack();
     space();
     if (i_ >= s_.size()) fail("unexpected end");
     auto c = s_[i_];

@@ -157,17 +157,21 @@ CREATE [OR REPLACE] PROCEDURE text
 **A name that is both a variable and a column is refused**, as under
 PostgreSQL's default `plpgsql.variable_conflict = error`: SQLSTATE 42702.
 The columns checked are those in scope where the name is read
-(`VariableRewriter::names_column`): of the query's `FROM` items and of those
-of the queries around it, under the names an alias gives them (`t AS x (a,
-b)`), or of the table an `UPDATE` or `DELETE` writes. An `INSERT`'s `VALUES`
-cannot name its target's columns, so `INSERT INTO t VALUES (id, v)` with
-variables `id` and `v` runs, as in PostgreSQL. Qualifying the column
-(`t.col`) resolves it.
+(`VariableRewriter::of_from`): of the query's `FROM` items, or in an `ON`
+those of its own join, and of the queries around it, under the names an
+alias gives them (`t AS x (a, b)`), or of the table an `UPDATE` or `DELETE`
+writes. The name of such an item is one too, its whole row in PostgreSQL. An
+`INSERT`'s `VALUES` cannot name its target's columns, so `INSERT INTO t
+VALUES (id, v)` with variables `id` and `v` runs, as in PostgreSQL.
+Qualifying the column (`t.col`) or the variable, by its procedure's name
+(`p.col`), resolves it.
 
 An `ORDER BY` that is one name reads it as PostgreSQL does, as a column the
-query returns first (a `*`'s and a set operation's included), so `FOR id, v
-IN SELECT * FROM t ORDER BY id` runs with variables of those names; a
-`GROUP BY` name no input column has, too. Any other name in either clause is
+query returns first (a `*`'s, a set operation's and an unnamed item's, `max`
+of `max(score)`, included), so `FOR id, v IN SELECT * FROM t ORDER BY id`
+runs with variables of those names; a `GROUP BY` name no input column has,
+too. `names_resolved` puts each such column in the name's place before the
+variables are replaced. Any other name in either clause is
 a variable or a column as above. A key that is a variable alone orders
 nothing, whatever its type.
 

@@ -1288,7 +1288,7 @@ TEST_CASE("catalog: a view's record and name entry must agree at load, and a dam
   }
   with([&](DB& db) {
     auto later = record;
-    later[0] = std::byte{3};
+    later[0] = std::byte{4};
     db.put({}, view_record_key(v_id), later);
   });
   {
@@ -1937,7 +1937,7 @@ TEST_CASE("schemas: a schema is a record, a name entry and an ACL record, and it
     CHECK(db.contains_key({}, type_name_key({s, "d"})));
     CHECK(db.contains_key({}, procedure_name_key({s, "p"})));
     // Every record and ACL this build writes is of its new format.
-    for (auto [sub, format] : {std::pair{0x02, 8}, {0x04, 2}, {0x05, 2}, {0x0A, 2}, {0x0C, 2}, {0x09, 2}, {0x0D, 1}}) {
+    for (auto [sub, format] : {std::pair{0x02, 8}, {0x04, 3}, {0x05, 2}, {0x0A, 2}, {0x0C, 2}, {0x09, 2}, {0x0D, 1}}) {
       auto prefix = Bytes{std::byte{kNsCatalog}, std::byte(sub)};
       for (const auto& e : db.iter_from({}, prefix)) {
         if (e.key.size() < prefix.size() || !std::ranges::equal(e.key.first(prefix.size()), prefix)) break;
@@ -2134,11 +2134,18 @@ TEST_CASE("schemas: a record of an earlier format reads as an object of public",
   auto t7 = parse_table(earlier(serialize_table(t), 4, 7));
   CHECK(t7.schema == kPublicSchema);
   CHECK(t7.name == t.name);
-  View v{3, "v", "CREATE VIEW v AS SELECT 1 AS a", {}, {"a"}, 5, 0, {}, false};
+  View v{3, "v", "CREATE VIEW v AS SELECT 1 AS a", {}, {"a"}, 5, 0, {}, false, false};
   auto v1 = parse_view(earlier(serialize_view(v), 4 + 1 + 2, 1));
   CHECK(v1.schema == kPublicSchema);
   CHECK(v1.public_names);
+  CHECK(v1.earlier_items);
+  auto v2 = parse_view(earlier(serialize_view(v), 0, 2));
+  CHECK(v2.schema == 5);
+  CHECK_FALSE(v2.public_names);
+  CHECK(v2.earlier_items);
   CHECK_FALSE(parse_view(serialize_view(v)).public_names);
+  CHECK_FALSE(parse_view(serialize_view(v)).earlier_items);
+  CHECK_THROWS_AS(parse_view(earlier(serialize_view(v), 0, 4)), std::runtime_error);
   Procedure p{4, "p", "CREATE PROCEDURE p() LANGUAGE plpgsql AS $$BEGIN END$$", {}, 5};
   CHECK(parse_procedure(earlier(serialize_procedure(p), 4, 1)).schema == kPublicSchema);
   CHECK(parse_procedure(serialize_procedure(p)).schema == 5);
