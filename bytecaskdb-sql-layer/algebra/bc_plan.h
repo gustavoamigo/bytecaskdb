@@ -1,7 +1,7 @@
 /* SPDX-License-Identifier: MIT
    Copyright (c) 2026 Gustavo Amigo
 
-   bc_plan.h — the plan API of docs/plan_api_design.md (revision 34). A plan is
+   bc_plan.h — the plan API of docs/plan_api_design.md (revision 35). A plan is
    a function in a restricted subset of C that calls these functions and
    nothing else. Declarations are the document's, verbatim; bc_db, bc_catalog
    and bc_params are opaque here and built by the runtime
@@ -191,8 +191,9 @@ typedef struct {
    its array sort key (bc_key_tarr). Read with bc_col_tarr, set with bc_row_set_tarr or
    bc_row_set_param, emitted as its array_out text. */
 /* BC_T_TSVECTOR, BC_T_TSQUERY: a tsvector, a bc_tsv, and a tsquery, a bc_tsq;
-   a result's or a subquery's, never a column's nor a key's part, emitted as
-   its text (tsvectorout's, tsqueryout's). */
+   never a key's part. Read with bc_col_tsv and bc_col_tsq, set with
+   bc_row_set_tsv, bc_row_set_tsq or bc_row_set_param, emitted as its text
+   (tsvectorout's, tsqueryout's). Equal values are equal bytes. */
 enum bc_type {
   BC_T_I64 = 1, BC_T_F64 = 2, BC_T_BOOL = 3, BC_T_BYTES = 4, BC_T_NUM = 5, BC_T_JSONB = 6, BC_T_TEXT_ARRAY = 7,
   BC_T_TSVECTOR = 8, BC_T_TSQUERY = 9
@@ -348,7 +349,8 @@ bc_jsonb bc_param_jsonb(bc_ctx *, uint32_t i);   /* parameter i's text, parsed a
                                                     BC_E_DATA (22P02, 22P05, 22003, 54001, 22021) */
 bc_tarr  bc_param_tarr(bc_ctx *, uint32_t i);    /* parameter i, an array_out text (the caller reads any other form) */
 bc_tsv   bc_param_tsv(bc_ctx *, uint32_t i);     /* parameter i's text, read as bc_tsv_in and bc_tsq_in read it, once */
-bc_tsq   bc_param_tsq(bc_ctx *, uint32_t i);     /* per execution; its errors are theirs, and it gives no NOTICE */
+bc_tsq   bc_param_tsq(bc_ctx *, uint32_t i);     /* per execution; its errors are theirs, and it gives no NOTICE. A
+                                                    subquery's or a bc_sub_arg_*'s: the value it was set to */
 
 void     bc_emit_begin(bc_ctx *);                     /* a row of the plan's result layout */
 void     bc_emit_i64(bc_ctx *, int64_t);
@@ -579,11 +581,18 @@ bc_tarr  bc_tarr_split(bc_ctx *, bc_view s, bool separator_null, bc_view separat
    bc_tsv_of    to_tsvector(config, text).
    bc_tsq_of    to_tsquery and its kin, by `from`.
    bc_tsv_in    text read as tsvectorin reads it; bc_tsq_in, as tsqueryin.
-                `carried`: the text of a value a plan made before, so with no
-                NOTICE.
                 A query's text is parsed once while it stays the same: the
                 last few a statement read are kept.
    bc_tsv_text  its text, as tsvectorout writes it; bc_tsq_text, tsqueryout.
+   bc_tsv_bytes, bc_tsq_bytes
+                the bytes of the value, a view of the same lifetime, for a
+                structure that holds it; bc_tsv_of_bytes and bc_tsq_of_bytes
+                make the value of them again, of the same lifetime too
+                (BC_E_HANDLE for bytes that are none).
+   bc_tsv_cmp, bc_tsq_cmp
+                0 for equal values, and an order that means nothing in SQL.
+                PostgreSQL's = of two tsqueries ignores the weights and the
+                prefix mark of a word; this one tells them apart.
    bc_ts_match  tsvector @@ tsquery.
    bc_ts_config      the number of the configuration a text names, as
                      regconfigin reads it: 42704 for none.
@@ -610,9 +619,15 @@ enum bc_ts_query { BC_TS_TO = 1, BC_TS_PLAIN = 2, BC_TS_PHRASE = 3, BC_TS_WEB = 
 bc_tsv   bc_tsv_of(bc_ctx *, uint32_t config, bc_view text);
 bc_tsq   bc_tsq_of(bc_ctx *, uint32_t from, uint32_t config, bc_view text);
 bc_tsv   bc_tsv_in(bc_ctx *, bc_view text);
-bc_tsq   bc_tsq_in(bc_ctx *, bc_view text, bool carried);
+bc_tsq   bc_tsq_in(bc_ctx *, bc_view text);
 bc_view  bc_tsv_text(bc_ctx *, bc_tsv);
 bc_view  bc_tsq_text(bc_ctx *, bc_tsq);
+bc_view  bc_tsv_bytes(bc_ctx *, bc_tsv);
+bc_view  bc_tsq_bytes(bc_ctx *, bc_tsq);
+bc_tsv   bc_tsv_of_bytes(bc_ctx *, bc_view bytes);
+bc_tsq   bc_tsq_of_bytes(bc_ctx *, bc_view bytes);
+int      bc_tsv_cmp(bc_ctx *, bc_tsv a, bc_tsv b);
+int      bc_tsq_cmp(bc_ctx *, bc_tsq a, bc_tsq b);
 bool     bc_ts_match(bc_ctx *, bc_tsv, bc_tsq);
 enum bc_ts_join { BC_TS_AND = 1, BC_TS_OR = 2, BC_TS_FOLLOWED = 3 };
 uint32_t bc_ts_config(bc_ctx *, bc_view name);
@@ -764,6 +779,8 @@ void     bc_sort_key_bool(bc_ctx *, bc_sort_key, bool, uint32_t dir, uint32_t nu
 void     bc_sort_key_bytes(bc_ctx *, bc_sort_key, bc_view, uint32_t dir, uint32_t nulls);
 void     bc_sort_key_jsonb(bc_ctx *, bc_sort_key, bc_jsonb, uint32_t dir, uint32_t nulls);  /* its jsonb sort key: never decodes */
 void     bc_sort_key_tarr(bc_ctx *, bc_sort_key, bc_tarr, uint32_t dir, uint32_t nulls);  /* its array sort key: never decodes */
+void     bc_sort_key_tsv(bc_ctx *, bc_sort_key, bc_tsv, uint32_t dir, uint32_t nulls);  /* equal values, equal parts: bc_tsv_cmp's order */
+void     bc_sort_key_tsq(bc_ctx *, bc_sort_key, bc_tsq, uint32_t dir, uint32_t nulls);
 void     bc_sort_key_null(bc_ctx *, bc_sort_key, uint32_t dir, uint32_t nulls);
 void     bc_sort_key_col(bc_ctx *, bc_sort_key, bc_view row, uint32_t col, uint32_t dir, uint32_t nulls);  /* NULL included */
 bc_view  bc_sort_key_end(bc_ctx *, bc_sort_key);
@@ -822,6 +839,9 @@ bc_jsonb bc_col_jsonb(bc_ctx *, bc_view row, uint32_t col);  /* a jsonb column's
                                                                 (BC_E_CORRUPT otherwise): a sub-view, same lifetime
                                                                 as row */
 bc_tarr  bc_col_tarr(bc_ctx *, bc_view row, uint32_t col);   /* an array column's value; same lifetime as row */
+bc_tsv   bc_col_tsv(bc_ctx *, bc_view row, uint32_t col);    /* a tsvector column's value, its bytes checked */
+bc_tsq   bc_col_tsq(bc_ctx *, bc_view row, uint32_t col);    /* (BC_E_CORRUPT otherwise), and a tsquery's; same
+                                                                lifetime as row */
 bc_view  bc_col_key(bc_ctx *, bc_view row, uint32_t col);    /* the value as a mem-comparable key part, NULL
                                                                 included: equal values give equal bytes. A
                                                                 group key, with no key ceiling; same lifetime
@@ -841,6 +861,12 @@ void     bc_row_set_jsonb(bc_ctx *, bc_row, uint32_t col, bc_jsonb);    /* after
                                                                             (BC_E_CORRUPT), its format byte and node */
 void     bc_row_set_tarr(bc_ctx *, bc_row, uint32_t col, bc_tarr);      /* an element past a varchar(n)[]'s n is
                                                                             BC_C_RANGE, as bc_row_set_param's is */
+void     bc_row_set_tsv(bc_ctx *, bc_row, uint32_t col, bc_tsv);
+void     bc_row_set_tsq(bc_ctx *, bc_row, uint32_t col, bc_tsq);
+bc_view  bc_row_peek(bc_ctx *, bc_row);              /* the row as set so far, to compute a generated column from:
+                                                       a column its value, its default or NULL, NOT NULL not
+                                                       checked. A copy, which a later set does not change and
+                                                       no write takes (BC_E_HANDLE); lives as a row read does */
 bc_view  bc_row_end(bc_ctx *, bc_row);
 bc_view  bc_pin(bc_ctx *, bc_view);                 /* a copy that lives until reset */
 bc_view  bc_null_row(bc_ctx *, uint32_t table);     /* a row of the table's layout, every column NULL: an outer
@@ -866,7 +892,7 @@ void bc_sub_arg_bool(bc_ctx *, uint32_t i, bool);
 void bc_sub_arg_bytes(bc_ctx *, uint32_t i, bc_view);  /* copied */
 void bc_sub_arg_jsonb(bc_ctx *, uint32_t i, bc_jsonb);  /* as its text, which bc_param_jsonb reads back */
 void bc_sub_arg_tarr(bc_ctx *, uint32_t i, bc_tarr);  /* copied */
-void bc_sub_arg_tsv(bc_ctx *, uint32_t i, bc_tsv);  /* as its text, which bc_param_tsv and bc_param_tsq read back */
+void bc_sub_arg_tsv(bc_ctx *, uint32_t i, bc_tsv);  /* copied */
 void bc_sub_arg_tsq(bc_ctx *, uint32_t i, bc_tsq);
 bool bc_sub_has_i64(bc_ctx *, uint32_t sub, int64_t);   /* whether the BC_SUB_SET holds the value */
 bool bc_sub_has_f64(bc_ctx *, uint32_t sub, double);    /* -0.0 is 0.0, and NaN is one value, as PostgreSQL's = */
@@ -874,6 +900,8 @@ bool bc_sub_has_bool(bc_ctx *, uint32_t sub, bool);
 bool bc_sub_has_bytes(bc_ctx *, uint32_t sub, bc_view);
 bool bc_sub_has_jsonb(bc_ctx *, uint32_t sub, bc_jsonb);  /* by jsonb equality (1 = 1.0); a BC_SUB_SET of BC_T_JSONB */
 bool bc_sub_has_tarr(bc_ctx *, uint32_t sub, bc_tarr);  /* a BC_SUB_SET of BC_T_TEXT_ARRAY */
+bool bc_sub_has_tsv(bc_ctx *, uint32_t sub, bc_tsv);    /* a BC_SUB_SET of BC_T_TSVECTOR */
+bool bc_sub_has_tsq(bc_ctx *, uint32_t sub, bc_tsq);    /* a BC_SUB_SET of BC_T_TSQUERY */
 
 /* Ephemeral structures */
 bc_sorter bc_sorter_open(bc_ctx *, int64_t keep);        /* keep the first `keep` in sort order; 0 = all */
@@ -918,8 +946,9 @@ bool      bc_agg_null(bc_ctx *, bc_group, uint32_t slot);   /* no value folded i
    whether the predicate of the table's k-th partial index, in index order, is true of the row (0
    for a table with none). A row has an entry only in a partial index it is in; a bit past the
    table's partial indexes is BC_E_HANDLE. A plan that writes a table names each of its partial
-   indexes among the objects it reads, so one the plan does not know makes it incompatible. A
-   delete removes the row's entry from every index. */
+   indexes among the objects it reads, and each of its generated columns among the columns, a
+   delete's plan too, so one the plan does not know makes it incompatible. A delete removes the
+   row's entry from every index. */
 void bc_insert(bc_ctx *, uint32_t table, bc_view row, uint64_t partial_in);
 /* INSERT … ON CONFLICT DO NOTHING: the row, inserted as bc_insert inserts it, unless its key under
    `arbiter` is taken, when nothing is written and it returns false. `arbiter` is the table (its

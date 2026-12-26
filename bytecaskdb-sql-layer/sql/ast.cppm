@@ -64,6 +64,12 @@ public:
   SqlError& operator=(const SqlError&) = default;
   ~SqlError() override;  // out of line: anchors the vtable (-Wweak-vtables)
   [[nodiscard]] auto pos() const noexcept -> std::int32_t { return pos_; }
+  // The same error at another position: one met in a text the statement holds.
+  [[nodiscard]] auto at(std::int32_t pos) const -> SqlError {
+    auto out = *this;
+    out.pos_ = pos;
+    return out;
+  }
   [[nodiscard]] auto sqlstate() const noexcept -> std::string_view { return sqlstate_.view(); }
   // Whether PostgreSQL raises it as it analyses the statement, before it
   // looks for a table the statement creates or plans the statement: an
@@ -330,6 +336,13 @@ struct CheckAst {
   std::string column;
 };
 
+// GENERATED ALWAYS AS (…) STORED: the text of its expression, and where that
+// starts in the statement.
+struct GeneratedAst {
+  std::string text;
+  std::int32_t pos{-1};
+};
+
 struct ColumnDefAst {
   std::string name;
   std::string type;                    // libpg_query's last type name: int8, varchar, numeric, …
@@ -357,6 +370,7 @@ struct ColumnDefAst {
   std::vector<std::int32_t> default_cast_typmods;
   std::string default_cast_schema;
   std::string pk_name{};  // its PRIMARY KEY's, "" if unnamed
+  std::optional<GeneratedAst> generated{};
 };
 
 // A type qualified by a user schema, raised where the type is read and

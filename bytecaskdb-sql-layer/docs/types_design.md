@@ -37,7 +37,7 @@ qualified by `pg_catalog.`; the parser refuses any other qualifier
 | `TIME WITH TIME ZONE`, `TIMETZ` (precision 6) | `i64` | A `TIME` and its UTC offset, packed so that integer order is PostgreSQL's `timetz_cmp`, tag `SqlKind::TimeTz` (18) (*TIME WITH TIME ZONE*). |
 | An enum (`CREATE TYPE … AS ENUM`) | `i64` | Its label's position in the type, from 0, in 4 bytes in a row and in a key, tag `SqlKind::Enum` (20); the SqlType's `length` is the type's id (*Enums*). |
 | `jsonb` | `jsonb` (`PhysType::Jsonb`, a `bc_jsonb` in a plan) | The value in its binary layout (`jsonb_design.md`, *Binary layout of a jsonb value*): the format byte 0xF8, then one node, in a row's variable region. Tag `SqlKind::Jsonb` (19). Never a key part (*jsonb*). |
-| `tsvector`, `tsquery` | `PhysType::TsVector`, `TsQuery` (a `bc_tsv`, a `bc_tsq` in a plan) | Not stored yet: the types of an expression, a parameter and a result (`text_search_design.md`, *Values and stored columns*). Tags `SqlKind::TsVector` and `TsQuery`. A column of one is 0A000. |
+| `tsvector`, `tsquery` | `PhysType::TsVector`, `TsQuery` (a `bc_tsv`, a `bc_tsq` in a plan) | The bytes PostgreSQL stores for the type, without its length header, in a row's variable region (`text_search_design.md`, *Values and stored columns*). Equal values are equal bytes. Tags `SqlKind::TsVector` and `TsQuery`. Never a key part. |
 
 `AVG` of an integer or `DECIMAL` is a `NUMERIC` of no declared precision
 too, carried in a result row as its text, since its digits can pass 64

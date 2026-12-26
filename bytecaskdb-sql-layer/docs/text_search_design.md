@@ -1,7 +1,8 @@
 # Text search
 
-Status: **stage 3 of 7 built**: searches over a table scan, ranked and
-shown, in a configuration named as they run. The design was
+Status: **stage 4 of 7 built**: searches over a table scan, ranked and
+shown, in a configuration named as they run, of documents made as they are
+read or stored in a column. The design was
 approved by the owner on 2026-12-25 (#933), then widened at their request
 from Mattermost's searches to PostgreSQL applications in general; the index
 is as approved. *Stages* says which PR builds what.
@@ -72,7 +73,7 @@ ORDER BY CreateAt DESC LIMIT 100
 | Building a `tsquery` | `&&`, `\|\|`, `!!`, `<->`, `tsquery_phrase`, `numnode`, `querytree` | 3 |
 | The configuration at run time | from a parameter, from a column (`lang::regconfig`), or from `default_text_search_config`, which `SET` changes | 3 |
 | A query in `FROM` | `FROM t, to_tsquery(…) query`: any function of one value, whose arguments may read the items before it (`frontend_design.md`, *A function in FROM*) | 3 |
-| Stored | columns of both types, `=`, `<>`, `DISTINCT`, `GROUP BY` and set operations of them, and generated columns (*Values and stored columns*) | 4 |
+| Stored | columns of both types, `=`, `<>`, `IN`, `DISTINCT`, `GROUP BY`, joins and set operations of them, and generated columns (*Values and stored columns*) | 4 |
 
 - **The form without a configuration** reads `default_text_search_config` as
   it runs: a server session's setting (`server_design.md`), or
@@ -101,26 +102,32 @@ ORDER BY CreateAt DESC LIMIT 100
   header, in a plan and in a row alike. `@@` and `ts_rank` read them
   where they lie, and PostgreSQL keeps the format from one release to the
   next. They are a little-endian host's; the analyzer does not compile on
-  another. Outside a plan, as a constant, a parameter or a result, a value is
-  its output function's text, whatever form the client sent. A result column
+  another. Bytes read back from a file are checked first (`pg_ts_is_vector`,
+  `pg_ts_is_query`): PostgreSQL's code trusts them, so a damaged row is an
+  error before it is read.
+- **Outside a plan** a value is a text. A result is its output function's. A
+  constant or a parameter is held as one that always reads back to the same
+  value (`PG_TS_EXACT`), whatever form the client sent: PostgreSQL's text of
+  a `tsquery` leaves out the parentheses of `a | (b | c)`. A result column
   the client reads in binary is its send function's bytes instead, made from
   the value while the statement runs, within its memory, its deadline and its
   cancel (`ExecutionOptions::result_formats`).
 - **A column** of either type takes a value of that type, a literal or a
-  parameter. It can't be a key, `UNIQUE` or a part of an ordinary index.
-  Equal values have equal bytes, so a `SELECT DISTINCT` of a whole row works.
-- **Generated columns** are new to the layer: `GENERATED ALWAYS AS (expr)
-  STORED`, for a column of any type and any expression PostgreSQL calls
-  immutable. It is computed with the row, after the defaults and before the
-  `CHECK`s, by the statement's own plan. A value given for one is 428C9; an
-  expression that is not immutable, or reads another generated column, is
-  42P17.
-- **`ADD COLUMN` of a generated column** computes it for every row in the
-  DDL's batch, within the 1 GiB limit of a backfill (`catalog_design.md`,
-  *Backfill is one batch*).
+  parameter, and a `DEFAULT`. It can't be a key, `UNIQUE` or a part of an
+  ordinary index.
+- **Equal values have equal bytes,** so `=`, a hash and a sort that groups
+  read the bytes alone. For a `tsvector` that is PostgreSQL's equality. Its
+  equality of `tsquery` values leaves out each word's weights and prefix
+  mark (*Differences from PostgreSQL*).
+- **Generated columns** (`catalog_design.md`, *Generated columns*):
+  `GENERATED ALWAYS AS (expr) STORED`, for a column of any type and any
+  expression PostgreSQL calls immutable. A search must name its
+  configuration: the forms without one are stable, so 42P17.
 - **Lexemes in a column stay as written.** A new analyzer version does not
-  change them, as an upgrade of PostgreSQL does not. An index on the column
-  holds what the column holds, so the two agree.
+  change them, as an upgrade of PostgreSQL does not. A generated column's
+  row takes the new words when a statement next writes a column its
+  expression reads. An index on the column holds what the column holds, so
+  the two agree.
 
 ### Refused
 
@@ -132,7 +139,9 @@ a change to the index.
 | `CREATE TEXT SEARCH …`: own configurations, dictionaries (synonyms, thesaurus, Ispell) and parsers; `unaccent` | They read files on the server or are extensions, and the lexemes of an index would then depend on them |
 | Triggers, `tsvector_update_trigger` among them | The layer has none. A generated column does it |
 | `USING gist`; `USING gin` over several columns, `jsonb`, `text[]` or trigrams (`pg_trgm`) | Other kinds of index. The layout has room for the last three and for several columns (*Later needs*) |
-| `ORDER BY`, `<` and the like of the two types | PostgreSQL's order of them means nothing to a reader |
+| `ORDER BY`, `<` and the like of the two types | PostgreSQL's order of them means nothing to a reader. `MIN` and `MAX` are 42883, as there |
+| A key, `UNIQUE` or an ordinary index of a column of them | For the same reason |
+| A domain over either type, a procedure's argument or variable of one, an array of them (`array_agg`) | Not built |
 | `ts_rank`'s weights from a column | An array of `REAL` is no type of the layer. A constant or a parameter gives them |
 | `ts_rewrite`, `ts_stat`, `ts_delete`, `ts_filter`, `unnest(tsvector)`, `array_to_tsvector`, `tsvector_to_array`, `jsonb_to_tsvector`, `ts_headline(jsonb)`, `@>` of queries | Rare, and `ts_rewrite` and `ts_stat` run a query given as text |
 | `ts_debug`, `ts_parse`, `ts_lexize`, `ts_token_type` | For testing a configuration, and there is none to write |
@@ -571,10 +580,9 @@ Values and queries:
   joined by `&`, is 54001 where PostgreSQL's default of 2 MB still takes it.
 - PostgreSQL adds up the distances around a stop word it drops, so
   `to_tsquery('english', 'cat <9000> the <9000> dog')` is `'cat' <18000>
-  'dog'`, a text its own input refuses. It prints a `!` of a `!` without
-  parentheses, and its input refuses more than 32 of them in a row. Here such
-  a query is 22023 or 54000, the error that input gives, so every value has a
-  text that reads back.
+  'dog'`, a text its own input refuses. Here such a query is 22023, the error
+  that input gives, so that every value has a text that reads back: a
+  constant and a parameter are held as one.
 - A document past the statement's memory budget is 54000 (*Memory*).
 - A NOTICE that many rows raise is given once, the first 64 KB of different
   ones are given, and a failed statement gives none.
@@ -605,10 +613,11 @@ Values and queries:
 - A binary `tsvector` with a position of 0 is 42601, which PostgreSQL stores
   and then prints as text it refuses. One with a lexeme written twice, which
   no output function writes, has the two merged.
-- A `tsquery` that is a constant or a parameter, or that a sort or a subquery
-  carries, is made from its text again until PR 4. PostgreSQL's text leaves
-  out the parentheses of `a | (b | c)`, so its binary form is then that of
-  `(a | b) | c`. It matches the same rows.
+- Two `tsquery` values are equal where they are the same query. PostgreSQL's
+  equality is that of their words and operators: to it `a:A`, `a:*` and `a`
+  are equal, though they match different documents. It shows in `=`, `<>`,
+  `IN`, `NULLIF`, `CASE x WHEN`, `DISTINCT`, `COUNT(DISTINCT)`, `GROUP BY`,
+  joins and set operations.
 - A configuration qualified by the database's name, or given by its OID, is
   0A000.
 - A text search in a partial index's `WHERE` is 0A000: the index would hold

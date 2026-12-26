@@ -733,6 +733,40 @@ def test_text_search_values_on_the_wire(server):
     assert states(c.until_ready()) == ["0A000"]
 
 
+def test_stored_text_search_values_on_the_wire(server):
+    """Columns of the two types, and one generated: described by their OIDs,
+    written from a parameter of either format, and read back in both as they
+    were written."""
+    c = connect(server)
+    q(c, "CREATE TABLE ts (k INTEGER PRIMARY KEY, body TEXT, v tsvector, s tsquery, g tsvector GENERATED ALWAYS AS (to_tsvector('english', body)) STORED)")
+    c.send(parse("INSERT INTO ts (k, body, v, s) VALUES ($1, $2, $3, $4)", name="put"), describe("S", "put"), SYNC)
+    assert struct.unpack("!hiiii", c.until_ready()[1][1]) == (4, 23, 25, 3614, 3615)
+    vector, search = bytes.fromhex("0000000261000001c00162000000"), bytes.fromhex("0000000502030203010000630001000062000100006100")
+    rows = [("1", "fat cats", "b a:1A", "a & !b"), ("2", None, None, None)]
+    for row in rows:
+        c.send(bind(list(row), statement="put"), execute(), SYNC)
+        assert states(c.until_ready()) == []
+    c.send(bind(["3", "", vector, search], formats=[0, 0, 1, 1], statement="put"), execute(), SYNC)
+    assert states(c.until_ready()) == []
+    c.send(bind(["4", "", vector[:-2], search], formats=[0, 0, 1, 1], statement="put"), execute(), SYNC)
+    assert states(c.until_ready()) == ["08P01"]
+    c.send(parse("SELECT v, s, g FROM ts ORDER BY k"), bind([]), describe("P"), execute(), SYNC)
+    out = c.until_ready()
+    assert row_description(next(b for t, b in out if t == b"T")) == [("v", 3614), ("s", 3615), ("g", 3614)]
+    assert data(out) == [["'a':1A 'b'", "'a' & !'b'", "'cat':2 'fat':1"], [None, None, None], ["'a':1A 'b'", "'a' | 'b' | 'c'", ""]]
+    c.send(parse("SELECT v, s, g FROM ts ORDER BY k"), bind([], results=[1]), execute(), SYNC)
+    got = raw_columns(c.until_ready())
+    # a | (b | c), as the client sent it: its binary form is stored, not its text.
+    assert got[1:] == [[None, None, None], [vector, search, struct.pack("!i", 0)]]
+    assert got[0][0] == vector and got[0][2] == struct.pack("!i", 2) + b"cat\0" + struct.pack("!HH", 1, 2) + b"fat\0" + struct.pack("!HH", 1, 1)
+    # What a client reads is what it may write.
+    c.send(bind(["5", "x", got[0][0], got[0][1]], formats=[0, 0, 1, 1], statement="put"), execute(), SYNC)
+    assert states(c.until_ready()) == []
+    c.send(parse("SELECT a.k FROM ts a JOIN ts b ON a.v = b.v AND a.s = b.s WHERE b.k = 1 ORDER BY a.k"), bind([]), execute(), SYNC)
+    assert data(c.until_ready()) == [["1"], ["5"]]
+    assert states(q(c, "UPDATE ts SET g = 'x'")) == ["428C9"]
+
+
 def real_array(*items) -> bytes:
     """array_send's form of a float4[]; None is a NULL."""
     out = struct.pack("!iiiii", 1, int(None in items), 700, len(items), 1)

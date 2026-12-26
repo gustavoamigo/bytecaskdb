@@ -170,8 +170,9 @@ constexpr std::uint32_t kScanFlagMask = BC_SCAN_REVERSE | BC_SCAN_PREFIX;
 
 // What a view is, beyond its bytes: a row read from the engine (a stored
 // row, the only kind bc_update and bc_delete take as the old one), a row a
-// builder made, or neither.
-enum class RowKind : std::uint8_t { None, Stored, Built };
+// builder made, one to read alone, whose NOT NULL columns nobody checked
+// (bc_row_peek, bc_null_row), or none of them.
+enum class RowKind : std::uint8_t { None, Stored, Built, Draft };
 
 // What a view's bytes are: bytes to any call that takes a bc_view, or the
 // inside of a value with a handle type of its own, which its calls alone read.
@@ -1419,6 +1420,7 @@ struct bc_ctx {
     std::optional<Datum> value;
     std::uint64_t gen{0};
     std::uint64_t held{0};
+    PhysType type{PhysType::Bytes};  // of a text search value's bytes, which are not its text
   };
   std::vector<SubParam> sub_params;  // sized once, to the caller's parameters
   // bc_param_jsonb's: each parameter's text parsed once per execution, a
@@ -1432,7 +1434,6 @@ struct bc_ctx {
   struct SearchQuery {
     bytecask::sql::tsearch::QueryFrom from;
     bytecask::sql::tsearch::Config config;
-    bool carried;
     Bytes text;
     Bytes value;
     [[nodiscard]] auto bytes() const noexcept -> std::uint64_t { return text.size() + value.size(); }
@@ -2910,12 +2911,12 @@ auto sort_value_max_bytes(PhysType type, std::size_t len) -> std::uint64_t {
     case PhysType::I64:
     case PhysType::F64: return 8;
     case PhysType::Bool: return 1;
-    case PhysType::Bytes: return 2 * std::uint64_t{len} + 2;
+    case PhysType::Bytes:
+    case PhysType::TsVector:
+    case PhysType::TsQuery: return 2 * std::uint64_t{len} + 2;
     case PhysType::Num: throw std::logic_error("a sort key part that is a NUMERIC");
     case PhysType::Jsonb: return std::uint64_t{len} + 1;  // len: the node's (jsonb::sort_key_bound)
     case PhysType::TextArray: return bytecask::sql::text_array_sort_key_bound(len);  // len: its text's
-    case PhysType::TsVector:
-    case PhysType::TsQuery: throw std::logic_error("a sort key part that is a text search value");
   }
   return 0;
 }
@@ -2973,12 +2974,12 @@ void key_put_column(bc_ctx* cx, Bytes& out, const bytecask::sql::ColumnRead& v, 
     case PhysType::I64: key_put_wide_i64(out, v.i64(), part); break;
     case PhysType::F64: bytecask::sql::key_put_f64(out, v.f64(), part); break;
     case PhysType::Bool: bytecask::sql::key_put_bool(out, v.boolean(), part); break;
-    case PhysType::Bytes: bytecask::sql::key_put_bytes(out, v.bytes, part); break;
+    case PhysType::Bytes:
+    case PhysType::TsVector:
+    case PhysType::TsQuery: bytecask::sql::key_put_bytes(out, v.bytes, part); break;
     case PhysType::Num: throw std::logic_error("a sort or group key part that is a NUMERIC");
     case PhysType::Jsonb: throw std::logic_error("a sort or group key part that is a jsonb");
     case PhysType::TextArray: (void)put_tarr_key(cx, v.bytes, out, part); break;
-    case PhysType::TsVector:
-    case PhysType::TsQuery: throw std::logic_error("a sort or group key part that is a text search value");
   }
 }
 
@@ -3268,6 +3269,12 @@ auto key_slots(bc_ctx* cx, const Table& t) -> const KeySlots& {
         return incompatible("table " + t->name + " has partial index " + ix.name + ", which the plan does not evaluate");
       }
     }
+    // And computes its generated columns, naming each, a DELETE's plan too.
+    for (const auto& c : t->columns) {
+      if (!c.generated.empty() && std::ranges::none_of(cols, [&](const auto& x) { return x.table == id && x.col == c.id; })) {
+        return incompatible("table " + t->name + " has generated column " + c.name + ", which the plan does not compute");
+      }
+    }
   }
   if (!e.result_layout || !std::ranges::equal(codes, e.result_codes)) {
     // Built aside and committed by moves, which cannot throw: a failure
@@ -3457,6 +3464,10 @@ auto write_row(bc_ctx* cx, const Table& t, bc_view row, bool stored) -> std::opt
   if (!r) return std::nullopt;
   if (stored && r->kind != RowKind::Stored) {
     cx->fail(BC_E_HANDLE, "the old row must be a row read in this execution");
+    return std::nullopt;
+  }
+  if (r->kind == RowKind::Draft) {
+    cx->fail(BC_E_HANDLE, "a row being built, or of NULLs, is no row to write");
     return std::nullopt;
   }
   if (r->table != t.id) {
@@ -3869,7 +3880,7 @@ void bc_ctx_begin_frame(bc_ctx* cx, const bc_params* params, bc_budget budget) {
 
 namespace {
 
-[[nodiscard]] auto set_sub_param(bc_ctx* cx, std::uint32_t i, Datum d) -> bool;
+[[nodiscard]] auto set_sub_param(bc_ctx* cx, std::uint32_t i, Datum d, PhysType type) -> bool;
 
 // pg_current_snapshot() as PostgreSQL's pg_snapshot text, xmin:xmax:xip: the
 // engine's commit sequence stands for the transaction id, xmax one past the
@@ -3880,7 +3891,7 @@ void set_snapshot_params(bc_ctx* cx, const bytecask::Snapshot& snap) {
     auto xmax = std::to_string(snap.sequence() + 1);
     auto text = xmax + ":" + xmax + ":";
     auto bytes = std::as_bytes(std::span{text});
-    if (!set_sub_param(cx, i, Bytes(bytes.begin(), bytes.end()))) return;
+    if (!set_sub_param(cx, i, Bytes(bytes.begin(), bytes.end()), PhysType::Bytes)) return;
   }
 }
 
@@ -5136,6 +5147,13 @@ auto search_bytes(bc_ctx* cx, Arena& into, Make&& make) -> std::optional<BytesVi
 // Whether a subquery or bc_sub_arg_* set parameter i, not the caller.
 auto is_sub_param(const bc_ctx* cx, std::uint32_t i) -> bool { return i < cx->sub_params.size() && cx->sub_params[i].value; }
 
+// The owner and step a view of parameter i carries: a parameter a subquery or
+// bc_sub_arg_* set can be set again, and a view goes stale with the value it read.
+auto param_owner(const bc_ctx* cx, std::uint32_t i) -> std::pair<std::uint32_t, std::uint64_t> {
+  if (is_sub_param(cx, i)) return {kParamOwner | i, cx->sub_params[i].gen};
+  return {kNoCursor, 0};
+}
+
 // The value `make` gives, the step's.
 template <typename H, typename Make>
 auto step_value(bc_ctx* cx, Make&& make) -> H {
@@ -5143,15 +5161,25 @@ auto step_value(bc_ctx* cx, Make&& make) -> H {
   return value ? cx->make_value<H>(value->data(), value->size()) : H{};
 }
 
-// The value of parameter i, `make`'s: the caller's, made once per execution
-// and kept until reset. One a subquery or bc_sub_arg_* set can be set again.
+// The value of parameter i: a subquery's or a bc_sub_arg_*'s as it was set,
+// which can be set again; the caller's text through `make`, once per
+// execution, and kept until reset.
 template <typename H, typename Make>
-auto param_value(bc_ctx* cx, std::uint32_t i, Make&& make) -> H {
-  if (is_sub_param(cx, i)) return step_value<H>(cx, make);
+auto param_value(bc_ctx* cx, std::uint32_t i, PhysType type, Make&& make) -> H {
+  const auto* v = cx->param_as<Bytes>(i, "text");
+  if (v == nullptr) return {};
+  if (is_sub_param(cx, i)) {
+    if (cx->sub_params[i].type != type) {
+      cx->fail(BC_E_HANDLE, "parameter $" + std::to_string(i + 1) + " is not " + type_name(type));
+      return {};
+    }
+    auto [owner, step] = param_owner(cx, i);
+    return cx->make_value<H>(v->data(), v->size(), owner, step);
+  }
   if (cx->search_params.size() <= i) cx->search_params.resize(cx->params->values.size());
   auto& kept = cx->search_params[i];
   if (kept.g == 0) {
-    auto value = search_bytes(cx, cx->pins, make);
+    auto value = search_bytes(cx, cx->pins, make(BytesView{*v}));
     if (!value) return {};
     kept = cx->pinned_view(*value, ValueHandle<H>::kTag);
   }
@@ -5168,15 +5196,27 @@ auto tsquery_of_text(tsearch::QueryFrom from, tsearch::Config config, BytesView 
   return [=](tsearch::Limits limits) { return tsearch::query(from, config, text_of(text), tsearch::Form::Value, limits); };
 }
 
+auto tsvector_param(bc_ctx* cx, std::uint32_t i) -> bc_tsv {
+  return param_value<bc_tsv>(cx, i, PhysType::TsVector, tsvector_of_text);
+}
+
+// Its text was read before, as the statement's constant or its parameter: a
+// notice of reading it was given then.
+auto tsquery_param(bc_ctx* cx, std::uint32_t i) -> bc_tsq {
+  const tsearch::Scope quiet{{}};
+  return param_value<bc_tsq>(cx, i, PhysType::TsQuery, [](BytesView text) {
+    return tsquery_of_text(tsearch::QueryFrom::Text, tsearch::Config::Simple, text);
+  });
+}
+
 // The query a text makes, the step's: a copy of the one kept from the same
-// text, or a new one, which is kept if it is small. `carried`: the text of a
-// value made before, whose notices were given then.
-auto tsquery_from(bc_ctx* cx, tsearch::QueryFrom from, tsearch::Config config, BytesView text, bool carried) -> bc_tsq {
+// text, or a new one, which is kept if it is small.
+auto tsquery_from(bc_ctx* cx, tsearch::QueryFrom from, tsearch::Config config, BytesView text) -> bc_tsq {
   constexpr std::size_t kMaxKept = 8;
   constexpr std::size_t kMaxKeptBytes = std::size_t{64} << 10;
   auto& kept = cx->search_queries;
   auto known = std::ranges::find_if(kept, [&](const auto& k) {
-    return k.from == from && k.config == config && k.carried == carried && std::ranges::equal(k.text, text);
+    return k.from == from && k.config == config && std::ranges::equal(k.text, text);
   });
   if (known != kept.end()) {
     std::rotate(kept.begin(), known, known + 1);  // the last used first
@@ -5184,12 +5224,10 @@ auto tsquery_from(bc_ctx* cx, tsearch::QueryFrom from, tsearch::Config config, B
     const auto* p = cx->arena_copy(cx->arena, value);
     return p == nullptr ? bc_tsq{} : cx->make_value<bc_tsq>(p, value.size());
   }
-  std::optional<tsearch::Scope> quiet;
-  if (carried) quiet.emplace(tsearch::Limits{});
   auto value = search_bytes(cx, cx->arena, tsquery_of_text(from, config, text));
   if (!value) return {};
   if (text.size() + value->size() <= kMaxKeptBytes) {
-    bc_ctx::SearchQuery made{from, config, carried, Bytes{text.begin(), text.end()}, Bytes{value->begin(), value->end()}};
+    bc_ctx::SearchQuery made{from, config, Bytes{text.begin(), text.end()}, Bytes{value->begin(), value->end()}};
     kept.reserve(kMaxKept);
     if (!cx->take(made.bytes())) return {};
     if (kept.size() == kMaxKept) {
@@ -5225,20 +5263,40 @@ auto search_call_text(bc_ctx* cx, tsearch::Function function, const tsearch::Arg
   return made ? cx->arena_view(std::as_bytes(std::span{made->data})) : bc_view{};
 }
 
-// A value in the form asked for, the step's.
-auto search_form(bc_ctx* cx, bc_tsv v, tsearch::Form form) -> std::optional<BytesView> {
-  auto value = cx->resolve_value(v);
-  if (!value) return std::nullopt;
+// A tsvector's or a tsquery's value in another form, the step's.
+auto search_form(bc_ctx* cx, PhysType type, BytesView value, tsearch::Form form) -> std::optional<BytesView> {
+  constexpr auto kSimple = tsearch::Config::Simple;
   return search_bytes(cx, cx->arena, [&](tsearch::Limits limits) {
-    return tsearch::vector(tsearch::VectorFrom::Value, tsearch::Config::Simple, text_of(*value), form, limits);
+    return type == PhysType::TsVector ? tsearch::vector(tsearch::VectorFrom::Value, kSimple, text_of(value), form, limits)
+                                      : tsearch::query(tsearch::QueryFrom::Value, kSimple, text_of(value), form, limits);
   });
 }
-auto search_form(bc_ctx* cx, bc_tsq q, tsearch::Form form) -> std::optional<BytesView> {
-  auto value = cx->resolve_value(q);
-  if (!value) return std::nullopt;
-  return search_bytes(cx, cx->arena, [&](tsearch::Limits limits) {
-    return tsearch::query(tsearch::QueryFrom::Value, tsearch::Config::Simple, text_of(*value), form, limits);
-  });
+
+// Its text, as a view.
+template <typename H>
+auto search_text(bc_ctx* cx, PhysType type, H v) -> bc_view {
+  auto value = cx->resolve_value(v);
+  auto text = value ? search_form(cx, type, *value, tsearch::Form::Text) : std::nullopt;
+  return text ? cx->make_view(text->data(), text->size()) : bc_view{};
+}
+
+// Whether bytes a call did not make are a tsvector's or a tsquery's value;
+// false, too, once the statement has failed.
+auto is_search_value(bc_ctx* cx, PhysType type, BytesView bytes) -> bool {
+  if (!cx->ok()) return false;
+  if (type == PhysType::TsVector) return tsearch::is_vector(text_of(bytes));
+  SearchMemory memory{cx};
+  auto is = tsearch::is_query(text_of(bytes), memory.limits());
+  if (!is) fail_search(cx, is.error());
+  return is.value_or(false);
+}
+
+// A text search column's value: BC_E_CORRUPT for bytes that are none, which
+// PostgreSQL's code would read past.
+auto stored_search_value(bc_ctx* cx, PhysType type, std::uint32_t col, BytesView bytes) -> bool {
+  if (is_search_value(cx, type, bytes)) return true;
+  if (cx->ok()) cx->fail(BC_E_CORRUPT, "a stored value of column " + std::to_string(col) + " is not " + type_name(type));
+  return false;
 }
 
 // A failed jsonb call's error. A refused charge has set it (BC_E_LIMIT).
@@ -5451,17 +5509,6 @@ bool bc_param_bool(bc_ctx* cx, uint32_t i) {
   return {};
 }
 
-extern "C++" {
-namespace {
-// The owner and step a view of parameter i carries: a parameter a subquery or
-// bc_sub_arg_* set can be set again, and a view goes stale with the value it read.
-auto param_owner(const bc_ctx* cx, std::uint32_t i) -> std::pair<std::uint32_t, std::uint64_t> {
-  if (i < cx->sub_params.size() && cx->sub_params[i].value) return {kParamOwner | i, cx->sub_params[i].gen};
-  return {kNoCursor, 0};
-}
-}  // namespace
-}  // extern "C++"
-
 bc_view bc_param_bytes(bc_ctx* cx, uint32_t i) {
   BC_GUARD_BEGIN
   const auto* v = cx->param_as<Bytes>(i, "bytes");
@@ -5499,21 +5546,14 @@ bc_jsonb bc_param_jsonb(bc_ctx* cx, uint32_t i) {
 
 bc_tsv bc_param_tsv(bc_ctx* cx, uint32_t i) {
   BC_GUARD_BEGIN
-  const auto* v = cx->param_as<Bytes>(i, "a tsvector's text");
-  return v == nullptr ? bc_tsv{} : param_value<bc_tsv>(cx, i, tsvector_of_text(*v));
+  return tsvector_param(cx, i);
   BC_GUARD_END(cx)
   return {};
 }
 
 bc_tsq bc_param_tsq(bc_ctx* cx, uint32_t i) {
   BC_GUARD_BEGIN
-  const auto* v = cx->param_as<Bytes>(i, "a tsquery's text");
-  if (v == nullptr) return {};
-  // Its text was read before, as the statement's constant, its parameter or
-  // a subquery's value: a notice of reading it was given then.
-  if (is_sub_param(cx, i)) return tsquery_from(cx, tsearch::QueryFrom::Text, tsearch::Config::Simple, *v, true);
-  const tsearch::Scope quiet{{}};
-  return param_value<bc_tsq>(cx, i, tsquery_of_text(tsearch::QueryFrom::Text, tsearch::Config::Simple, *v));
+  return tsquery_param(cx, i);
   BC_GUARD_END(cx)
   return {};
 }
@@ -5572,15 +5612,20 @@ auto emit_slot(bc_ctx* cx, std::optional<PhysType> type) -> bool {
 
 void emit_bytes(bc_ctx* cx, BytesView b) { (void)cx->emit->set_bytes(cx->emit_col++, b); }
 
-// The value as the next column: in the form the caller asked for, a
-// subquery's as the text bc_param_tsv and bc_param_tsq read back.
+// A text search value as the next column: a subquery's as it is, a result's
+// in the form the caller asked for.
+void emit_search_value(bc_ctx* cx, PhysType type, BytesView value) {
+  if (cx->sub) return emit_bytes(cx, value);
+  const auto& formats = cx->result_formats;
+  const auto at = formats.size() == 1 ? 0 : cx->emit_col;
+  const auto binary = at < formats.size() && formats[at] == 1;
+  if (auto b = search_form(cx, type, value, binary ? tsearch::Form::Binary : tsearch::Form::Text)) emit_bytes(cx, *b);
+}
+
 template <typename H>
 void emit_search(bc_ctx* cx, H v, PhysType type) {
   if (!emit_slot(cx, type)) return;
-  const auto& formats = cx->result_formats;
-  const auto at = formats.size() == 1 ? 0 : cx->emit_col;
-  const auto binary = !cx->sub && at < formats.size() && formats[at] == 1;
-  if (auto b = search_form(cx, v, binary ? tsearch::Form::Binary : tsearch::Form::Text)) emit_bytes(cx, *b);
+  if (auto value = cx->resolve_value(v)) emit_search_value(cx, type, *value);
 }
 
 void emit_value(bc_ctx* cx, std::int64_t v) { (void)cx->emit->set_i64(cx->emit_col++, v); }
@@ -5754,7 +5799,9 @@ void end_sub_row(bc_ctx* cx) {
       case PhysType::F64: v = r.f64(); break;
       case PhysType::Bool: v = r.boolean(); break;
       case PhysType::Bytes:
-      case PhysType::Num: v = Bytes(r.bytes.begin(), r.bytes.end()); break;
+      case PhysType::Num:
+      case PhysType::TsVector:
+      case PhysType::TsQuery: v = Bytes(r.bytes.begin(), r.bytes.end()); break;
       case PhysType::Jsonb: {
         // Its text, read back by bc_param_jsonb; a set holds its sort key
         // instead, so equal values are one, and bounds are ordered by it.
@@ -5782,15 +5829,6 @@ void end_sub_row(bc_ctx* cx) {
         v = std::move(key);
         break;
       }
-      case PhysType::TsVector:
-      case PhysType::TsQuery:
-        // Its text, read back by bc_param_tsv and bc_param_tsq.
-        if (s.kind == BC_SUB_SET || s.kind == BC_SUB_BOUNDS) {
-          cx->fail(BC_L_PLAN, "a set of text search values, which have no equality");
-          return;
-        }
-        v = Bytes(r.bytes.begin(), r.bytes.end());
-        break;
     }
   }
   fold_sub_value(cx, std::move(v));
@@ -5836,13 +5874,14 @@ auto caller_null(const bc_ctx* cx, std::uint32_t i, std::uint32_t n) -> bool {
 // Sets parameter i, one the caller passed as NULL, for the rest of the plan
 // to read: its bytes charged, and a new generation, so a view of the old
 // value is stale. False, and the error, past the budget.
-[[nodiscard]] auto set_sub_param(bc_ctx* cx, std::uint32_t i, Datum d) -> bool {
+[[nodiscard]] auto set_sub_param(bc_ctx* cx, std::uint32_t i, Datum d, PhysType type) -> bool {
   if (cx->sub_params.empty()) cx->sub_params.resize(cx->params->values.size());
   auto& p = cx->sub_params[i];
   const auto* b = std::get_if<Bytes>(&d);
   if (!cx->rehold(p.held, b == nullptr ? 0 : b->size())) return false;
   p.value = std::move(d);
   p.gen = cx->next_gen();
+  p.type = type;
   return true;
 }
 
@@ -5955,7 +5994,7 @@ void bc_sub_end(bc_ctx* cx) {
   truncate_held(cx, cx->aggs, s.aggs);
   truncate_held(cx, cx->sorters, s.sorters);
   truncate_held(cx, cx->hashes, s.hashes);
-  auto set = [&](std::uint32_t i, Datum d) { return set_sub_param(cx, s.param + i, std::move(d)); };
+  auto set = [&](std::uint32_t i, Datum d) { return set_sub_param(cx, s.param + i, std::move(d), s.type); };
   auto flag = [&] { return s.saw_null ? Datum{} : Datum{false}; };
   switch (s.kind) {
     case BC_SUB_VALUE: (void)set(0, std::move(s.value)); break;
@@ -6030,14 +6069,26 @@ extern "C++" {
 namespace {
 // An argument of a subquery's next run: parameter i, which the caller must
 // have passed as NULL, so a plan never overwrites a value it was given.
-void sub_arg(bc_ctx* cx, std::uint32_t i, Datum d) {
+void sub_arg(bc_ctx* cx, std::uint32_t i, Datum d, PhysType type = PhysType::Bytes) {
   if (!cx->ok()) return;
   if (!caller_null(cx, i, 1)) {
     cx->fail(BC_E_HANDLE, "bc_sub_arg: parameter $" + std::to_string(i + 1) +
                               " is past the given ones or one the caller gave");
     return;
   }
-  (void)set_sub_param(cx, i, std::move(d));
+  (void)set_sub_param(cx, i, std::move(d), type);
+}
+
+template <typename H>
+void sub_arg_search(bc_ctx* cx, std::uint32_t i, H v, PhysType type) {
+  if (auto value = cx->resolve_value(v)) sub_arg(cx, i, Datum{Bytes(value->begin(), value->end())}, type);
+}
+
+// Whether the set of a BC_SUB_SET holds a text search value: its bytes.
+template <typename H>
+auto sub_has_search(bc_ctx* cx, std::uint32_t sub, H v) -> bool {
+  auto value = cx->resolve_value(v);
+  return value && sub_has(cx, sub, Datum{Bytes(value->begin(), value->end())});
 }
 }  // namespace
 }  // extern "C++"
@@ -6085,16 +6136,28 @@ void bc_sub_arg_tarr(bc_ctx* cx, uint32_t i, bc_tarr a) {
 
 void bc_sub_arg_tsv(bc_ctx* cx, uint32_t i, bc_tsv v) {
   BC_GUARD_BEGIN
-  auto text = search_form(cx, v, tsearch::Form::Text);
-  if (text) sub_arg(cx, i, Datum{Bytes(text->begin(), text->end())});
+  sub_arg_search(cx, i, v, PhysType::TsVector);
   BC_GUARD_END(cx)
 }
 
 void bc_sub_arg_tsq(bc_ctx* cx, uint32_t i, bc_tsq v) {
   BC_GUARD_BEGIN
-  auto text = search_form(cx, v, tsearch::Form::Text);
-  if (text) sub_arg(cx, i, Datum{Bytes(text->begin(), text->end())});
+  sub_arg_search(cx, i, v, PhysType::TsQuery);
   BC_GUARD_END(cx)
+}
+
+bool bc_sub_has_tsv(bc_ctx* cx, uint32_t sub, bc_tsv v) {
+  BC_GUARD_BEGIN
+  return sub_has_search(cx, sub, v);
+  BC_GUARD_END(cx)
+  return {};
+}
+
+bool bc_sub_has_tsq(bc_ctx* cx, uint32_t sub, bc_tsq v) {
+  BC_GUARD_BEGIN
+  return sub_has_search(cx, sub, v);
+  BC_GUARD_END(cx)
+  return {};
 }
 
 // Set as its text, which bc_param_jsonb parses back, as a jsonb parameter
@@ -6207,7 +6270,9 @@ void bc_emit_col(bc_ctx* cx, bc_view row, uint32_t col) {
     case PhysType::Num:
     case PhysType::TextArray: return emit_value(cx, v->bytes);
     case PhysType::TsVector:
-    case PhysType::TsQuery: throw std::logic_error("a column that is a text search value");
+    case PhysType::TsQuery:
+      if (stored_search_value(cx, rc->slot->type, col, v->bytes)) emit_search_value(cx, rc->slot->type, v->bytes);
+      return;
     case PhysType::Jsonb: {
       auto node = jsonb::node_of(v->bytes);
       if (!node) {
@@ -7611,7 +7676,7 @@ bc_tsq bc_tsq_of(bc_ctx* cx, uint32_t from, uint32_t config, bc_view text) {
   auto t = cx->resolve(text);
   auto c = search_config(cx, config);
   if (!t || !c) return {};
-  return tsquery_from(cx, *function, *c, *t, false);
+  return tsquery_from(cx, *function, *c, *t);
   BC_GUARD_END(cx)
   return {};
 }
@@ -7624,26 +7689,101 @@ bc_tsv bc_tsv_in(bc_ctx* cx, bc_view text) {
   return {};
 }
 
-bc_tsq bc_tsq_in(bc_ctx* cx, bc_view text, bool carried) {
+bc_tsq bc_tsq_in(bc_ctx* cx, bc_view text) {
   BC_GUARD_BEGIN
   auto t = cx->resolve(text);
-  return t ? tsquery_from(cx, tsearch::QueryFrom::Text, tsearch::Config::Simple, *t, carried) : bc_tsq{};
+  return t ? tsquery_from(cx, tsearch::QueryFrom::Text, tsearch::Config::Simple, *t) : bc_tsq{};
   BC_GUARD_END(cx)
   return {};
 }
 
 bc_view bc_tsv_text(bc_ctx* cx, bc_tsv v) {
   BC_GUARD_BEGIN
-  auto text = search_form(cx, v, tsearch::Form::Text);
-  return text ? cx->make_view(text->data(), text->size()) : bc_view{};
+  return search_text(cx, PhysType::TsVector, v);
   BC_GUARD_END(cx)
   return {};
 }
 
 bc_view bc_tsq_text(bc_ctx* cx, bc_tsq q) {
   BC_GUARD_BEGIN
-  auto text = search_form(cx, q, tsearch::Form::Text);
-  return text ? cx->make_view(text->data(), text->size()) : bc_view{};
+  return search_text(cx, PhysType::TsQuery, q);
+  BC_GUARD_END(cx)
+  return {};
+}
+
+extern "C++" {
+namespace {
+// A value's bytes, a view of the same memory, and back.
+template <typename H>
+auto bytes_of_value(bc_ctx* cx, H v) -> bc_view {
+  auto value = cx->resolve_value(v);
+  if (!value) return {};
+  auto [owner, step] = cx->owner(bc_view{v.i, v.g});
+  return cx->make_view(value->data(), value->size(), owner, step);
+}
+
+template <typename H>
+auto value_of_bytes(bc_ctx* cx, bc_view bytes, PhysType type) -> H {
+  auto b = cx->resolve(bytes);
+  if (!b) return {};
+  if (!is_search_value(cx, type, *b)) {
+    if (cx->ok()) cx->fail(BC_E_HANDLE, "bytes that are not " + std::string{type_name(type)});
+    return {};
+  }
+  auto [owner, step] = cx->owner(bytes);
+  return cx->make_value<H>(b->data(), b->size(), owner, step);
+}
+
+template <typename H>
+auto compare_values(bc_ctx* cx, H a, H b) -> int {
+  if (!cx->ok()) return 0;
+  auto x = cx->resolve_value(a);
+  auto y = cx->resolve_value(b);
+  if (!x || !y) return 0;
+  const auto order = bytes_cmp(*x, *y);
+  return std::is_lt(order) ? -1 : std::is_gt(order) ? 1 : 0;
+}
+}  // namespace
+}  // extern "C++"
+
+bc_view bc_tsv_bytes(bc_ctx* cx, bc_tsv v) {
+  BC_GUARD_BEGIN
+  return bytes_of_value(cx, v);
+  BC_GUARD_END(cx)
+  return {};
+}
+
+bc_view bc_tsq_bytes(bc_ctx* cx, bc_tsq q) {
+  BC_GUARD_BEGIN
+  return bytes_of_value(cx, q);
+  BC_GUARD_END(cx)
+  return {};
+}
+
+bc_tsv bc_tsv_of_bytes(bc_ctx* cx, bc_view bytes) {
+  BC_GUARD_BEGIN
+  return value_of_bytes<bc_tsv>(cx, bytes, PhysType::TsVector);
+  BC_GUARD_END(cx)
+  return {};
+}
+
+bc_tsq bc_tsq_of_bytes(bc_ctx* cx, bc_view bytes) {
+  BC_GUARD_BEGIN
+  return value_of_bytes<bc_tsq>(cx, bytes, PhysType::TsQuery);
+  BC_GUARD_END(cx)
+  return {};
+}
+
+int bc_tsv_cmp(bc_ctx* cx, bc_tsv a, bc_tsv b) {
+  BC_GUARD_BEGIN
+  return compare_values(cx, a, b);
+  BC_GUARD_END(cx)
+  return {};
+}
+
+int bc_tsq_cmp(bc_ctx* cx, bc_tsq a, bc_tsq b) {
+  BC_GUARD_BEGIN
+  return compare_values(cx, a, b);
   BC_GUARD_END(cx)
   return {};
 }
@@ -8450,6 +8590,31 @@ void bc_sort_key_tarr(bc_ctx* cx, bc_sort_key k, bc_tarr a, uint32_t dir, uint32
   BC_GUARD_END(cx)
 }
 
+extern "C++" {
+namespace {
+template <typename H>
+void sort_key_search(bc_ctx* cx, bc_sort_key k, H v, PhysType type, std::uint32_t dir, std::uint32_t nulls) {
+  if (!cx->ok()) return;
+  auto value = cx->resolve_value(v);
+  if (!value) return;
+  add_sort_key_part(cx, k, dir, nulls, type, value->size(),
+                    [&](Bytes& out, KeyPart part) { bytecask::sql::key_put_bytes(out, *value, part); });
+}
+}  // namespace
+}  // extern "C++"
+
+void bc_sort_key_tsv(bc_ctx* cx, bc_sort_key k, bc_tsv v, uint32_t dir, uint32_t nulls) {
+  BC_GUARD_BEGIN
+  sort_key_search(cx, k, v, PhysType::TsVector, dir, nulls);
+  BC_GUARD_END(cx)
+}
+
+void bc_sort_key_tsq(bc_ctx* cx, bc_sort_key k, bc_tsq v, uint32_t dir, uint32_t nulls) {
+  BC_GUARD_BEGIN
+  sort_key_search(cx, k, v, PhysType::TsQuery, dir, nulls);
+  BC_GUARD_END(cx)
+}
+
 void bc_sort_key_null(bc_ctx* cx, bc_sort_key k, uint32_t dir, uint32_t nulls) {
   BC_GUARD_BEGIN
   add_sort_key_part(cx, k, dir, nulls, std::nullopt, 0, [](Bytes&, KeyPart) {});
@@ -9017,6 +9182,34 @@ bc_tarr bc_col_tarr(bc_ctx* cx, bc_view row, uint32_t col) {
   return {};
 }
 
+extern "C++" {
+namespace {
+template <typename H>
+auto search_column(bc_ctx* cx, bc_view row, std::uint32_t col, PhysType type) -> H {
+  auto rc = row_col(cx, row, col, type);
+  if (!rc) return {};
+  auto v = read_column(cx, *rc);
+  if (!v || v->state == bytecask::sql::ColumnState::Absent || !stored_search_value(cx, type, col, v->bytes)) return {};
+  auto [cursor, step] = cx->owner(row);
+  return cx->make_value<H>(v->bytes.data(), v->bytes.size(), cursor, step);
+}
+}  // namespace
+}  // extern "C++"
+
+bc_tsv bc_col_tsv(bc_ctx* cx, bc_view row, uint32_t col) {
+  BC_GUARD_BEGIN
+  return search_column<bc_tsv>(cx, row, col, PhysType::TsVector);
+  BC_GUARD_END(cx)
+  return {};
+}
+
+bc_tsq bc_col_tsq(bc_ctx* cx, bc_view row, uint32_t col) {
+  BC_GUARD_BEGIN
+  return search_column<bc_tsq>(cx, row, col, PhysType::TsQuery);
+  BC_GUARD_END(cx)
+  return {};
+}
+
 bc_view bc_col_key(bc_ctx* cx, bc_view row, uint32_t col) {
   BC_GUARD_BEGIN
   auto rc = row_col(cx, row, col, std::nullopt);
@@ -9252,6 +9445,30 @@ void bc_row_set_tarr(bc_ctx* cx, bc_row r, uint32_t col, bc_tarr a) {
   BC_GUARD_END(cx)
 }
 
+extern "C++" {
+namespace {
+template <typename H>
+void row_set_search(bc_ctx* cx, bc_row r, std::uint32_t col, H v, PhysType type) {
+  auto value = cx->resolve_value(v);
+  if (!value) return;
+  auto at = set_target(cx, r, col, type);
+  if (at && !at->builder->writer.set_bytes(col, *value)) cx->fail(BC_L_ROW, "column is not in the row's layout");
+}
+}  // namespace
+}  // extern "C++"
+
+void bc_row_set_tsv(bc_ctx* cx, bc_row r, uint32_t col, bc_tsv v) {
+  BC_GUARD_BEGIN
+  row_set_search(cx, r, col, v, PhysType::TsVector);
+  BC_GUARD_END(cx)
+}
+
+void bc_row_set_tsq(bc_ctx* cx, bc_row r, uint32_t col, bc_tsq v) {
+  BC_GUARD_BEGIN
+  row_set_search(cx, r, col, v, PhysType::TsQuery);
+  BC_GUARD_END(cx)
+}
+
 void bc_row_set_null(bc_ctx* cx, bc_row r, uint32_t col) {
   BC_GUARD_BEGIN
   // A NOT NULL column is refused at bc_row_end, after every value of the
@@ -9284,6 +9501,14 @@ void bc_row_set_param(bc_ctx* cx, bc_row r, uint32_t col, uint32_t i) {
     set_tarr(cx, *at, col, *text);
     return;
   }
+  if (std::holds_alternative<Bytes>(*d) && at->slot->type == PhysType::TsVector) {
+    row_set_search(cx, r, col, tsvector_param(cx, i), PhysType::TsVector);
+    return;
+  }
+  if (std::holds_alternative<Bytes>(*d) && at->slot->type == PhysType::TsQuery) {
+    row_set_search(cx, r, col, tsquery_param(cx, i), PhysType::TsQuery);
+    return;
+  }
   if (!in_range(cx, *at, col, *d)) return;
   if (!bytecask::sql::set_datum(at->builder->writer, col, *d)) cx->fail(BC_L_ROW, "column is not in the row's layout");
   BC_GUARD_END(cx)
@@ -9313,6 +9538,20 @@ bc_view bc_row_end(bc_ctx* cx, bc_row r) {
   return {};
 }
 
+bc_view bc_row_peek(bc_ctx* cx, bc_row r) {
+  BC_GUARD_BEGIN
+  const auto* b = row_builder(cx, r);
+  if (b == nullptr) return {};
+  Bytes row;
+  if (!b->writer.finish(row)) {
+    cx->fail(BC_E_LIMIT, "row over the engine's value limit");
+    return {};
+  }
+  return cx->arena_view(row, b->table, RowKind::Draft);
+  BC_GUARD_END(cx)
+  return {};
+}
+
 bc_view bc_null_row(bc_ctx* cx, uint32_t table) {
   BC_GUARD_BEGIN
   const auto* t = cx->table(table);
@@ -9325,7 +9564,7 @@ bc_view bc_null_row(bc_ctx* cx, uint32_t table) {
     cx->fail(BC_E_LIMIT, "row over the engine's value limit");
     return {};
   }
-  return cx->arena_view(row, table, RowKind::Built);
+  return cx->arena_view(row, table, RowKind::Draft);
   BC_GUARD_END(cx)
   return {};
 }
@@ -11015,7 +11254,7 @@ auto clipped(std::string text) -> std::string {
 // The row's values as PostgreSQL's DETAIL writes a failing row: each column
 // a statement can name, in the table's order, as its text output clipped,
 // NULL as null.
-auto failing_row(const Table& t, BytesView row) -> std::optional<std::string> {
+auto failing_row(bc_ctx* cx, const Table& t, BytesView row) -> std::optional<std::string> {
   std::string out = "Failing row contains (";
   auto first = true;
   for (const auto& c : t.columns) {
@@ -11038,7 +11277,23 @@ auto failing_row(const Table& t, BytesView row) -> std::optional<std::string> {
       case PhysType::Num:
       case PhysType::TextArray: d = Bytes(v.bytes.begin(), v.bytes.end()); break;
       case PhysType::TsVector:
-      case PhysType::TsQuery: throw std::logic_error("a column that is a text search value");
+      case PhysType::TsQuery: {
+        // Its text, as a result writes it; "?" where the statement's memory or
+        // its time is up, and for a damaged value, which an UPDATE of another
+        // column copies as it is.
+        SearchMemory memory{cx};
+        const auto value = text_of(v.bytes);
+        const auto vector = slot->type == PhysType::TsVector;
+        if (!(vector ? tsearch::is_vector(value) : tsearch::is_query(value, memory.limits()).value_or(false))) {
+          out += "?";
+          continue;
+        }
+        constexpr auto kSimple = tsearch::Config::Simple;
+        auto text = vector ? tsearch::vector(tsearch::VectorFrom::Value, kSimple, value, tsearch::Form::Text, memory.limits())
+                           : tsearch::query(tsearch::QueryFrom::Value, kSimple, value, tsearch::Form::Text, memory.limits());
+        out += clipped(text.value_or("?"));
+        continue;
+      }
       case PhysType::Jsonb: {
         // Its text, as a result writes it; a value that does not decode is shown as such.
         std::string text;
@@ -11067,7 +11322,7 @@ void bc_raise_row(bc_ctx* cx, uint32_t constraint, uint32_t object_id, uint32_t 
   if (t == nullptr) return;
   auto bytes = write_row(cx, *t, row, false);
   if (!bytes) return;
-  auto note = failing_row(*t, *bytes);
+  auto note = failing_row(cx, *t, *bytes);
   if (!note) {
     cx->fail(BC_E_CORRUPT, "malformed row in table " + t->name);
     return;

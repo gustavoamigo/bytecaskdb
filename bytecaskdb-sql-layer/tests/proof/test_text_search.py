@@ -4,7 +4,8 @@
 of the 29 configurations over documents in its language, and random documents
 and queries, with to_tsvector, the four query functions, the casts, @@, the
 functions and operators over both types, ranks and headlines, the
-configuration of a row and of the session, and a function in FROM.
+configuration of a row and of the session, a function in FROM, and columns
+of both types, written and compared.
 Values are compared as text, errors by SQLSTATE.
 
 PostgreSQL classifies characters by its database's locale, so the oracle is a
@@ -287,6 +288,50 @@ def test_a_function_in_from_agrees_with_postgresql(sides):
         note(repr((shape, f, query)))
         sides.search(shape.replace("{q}", f"{f}('english', $1)"), (query,))
         sides.search(shape.replace("{q}", f"{f}({quoted(query)})"))
+
+    agree()
+
+
+def test_random_writes_of_stored_search_values_agree_with_postgresql(sides):
+    """Columns of both types and one generated from a text, under random
+    writes; and what compares their values. A tsquery that compares holds no
+    weight or prefix, which PostgreSQL's = does not read
+    (docs/text_search_design.md, *Differences from PostgreSQL*)."""
+    sides.both("CREATE TABLE d (id INTEGER PRIMARY KEY, body TEXT, v tsvector, q tsquery, p tsquery NOT NULL DEFAULT 'none', "
+               "w tsvector GENERATED ALWAYS AS (to_tsvector('english', coalesce(body, ''))) STORED)")
+    ids = st.integers(1, 15)
+    plain = st.lists(words, min_size=1, max_size=3).map(lambda ws: " & ".join(f"'{w}'" for w in ws))
+    writes = st.one_of(
+        st.tuples(st.just("INSERT INTO d VALUES ({}, $1, $2, $3, $4) ON CONFLICT (id) DO UPDATE SET body = EXCLUDED.body, v = EXCLUDED.v, "
+                          "q = EXCLUDED.q, p = EXCLUDED.p"), ids, st.none() | documents, st.none() | vectors, st.none() | queries, plain),
+        st.tuples(st.just("INSERT INTO d (id, body, v) VALUES ({}, $1, setweight(to_tsvector('simple', $1), 'B')) ON CONFLICT DO NOTHING"), ids, documents),
+        st.tuples(st.sampled_from([
+            "UPDATE d SET v = v || w WHERE id = {} AND length(v) < 60",
+            "UPDATE d SET v = w, p = p || 'x'::tsquery WHERE id > {} AND numnode(p) < 9",
+            "UPDATE d SET q = !! q, v = strip(v) WHERE id = {}",
+            "UPDATE d SET body = body || ' cats' WHERE id = {} AND length(body) < 200",
+            "UPDATE d SET v = NULL WHERE v = w AND id < {}",
+            "INSERT INTO d (id, body, v, q) SELECT id + 100, body, w, p FROM d WHERE id <= {} AND w IS NOT NULL ON CONFLICT DO NOTHING",
+            "DELETE FROM d WHERE id = {}"]), ids))
+
+    def unordered(sql):
+        layer, pg = sides.layer(sql), o.run_pg(sides.pg.conn, sql)
+        assert (layer.error, sorted(map(repr, layer.rows))) == (pg.error, sorted(map(repr, pg.rows))), f"{sql}: the layer {layer.detail}"
+
+    @given(batch=st.lists(writes, min_size=1, max_size=5), search=queries, vector=vectors)
+    def agree(batch, search, vector):
+        for sql, k, *params in batch:
+            sides.both(sql.format(k), tuple(params), types=(o.TEXT,) * len(params))
+        sides.search("SELECT * FROM d ORDER BY id")
+        sides.search("SELECT id FROM d WHERE v @@ $1::tsquery OR w @@ q ORDER BY id", (search,))
+        sides.search("SELECT id, ts_rank(w, p), numnode(q) FROM d WHERE v = $1::tsvector OR v <> w ORDER BY id", (vector,))
+        sides.search("SELECT v, count(*), min(id), count(DISTINCT p) FROM d GROUP BY v ORDER BY min(id)")
+        sides.search("SELECT count(DISTINCT v), count(DISTINCT w), count(DISTINCT p), count(q) FROM d")
+        sides.search("SELECT a.id, b.id FROM d a JOIN d b ON a.v = b.w AND a.id <> b.id ORDER BY 1, 2")
+        sides.search("SELECT id, nullif(v, w), CASE p WHEN 'none' THEN id END, coalesce(v, w) FROM d WHERE p IN ('none', '''fat''') ORDER BY id")
+        for sql in ("SELECT DISTINCT v FROM d", "SELECT DISTINCT p, w IS NULL FROM d", "SELECT v FROM d UNION SELECT w FROM d",
+                    "SELECT v FROM d INTERSECT SELECT w FROM d", "SELECT w FROM d EXCEPT ALL SELECT v FROM d"):
+            unordered(sql)
 
     agree()
 

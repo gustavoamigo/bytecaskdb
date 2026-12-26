@@ -79,7 +79,7 @@ BINDER_STATES = frozenset(
 # the jsonb accessors' and casts', and stage 4's operators' and functions'
 # (22004 for a NULL path element or jsonb_set_lax's raise_exception;
 # docs/jsonb_design.md). PostgreSQL's are compared with them.
-DATA_STATES = frozenset({"22P02", "22P05", "22021", "22023", "2202E", "22004", "54000", "54001", "54023"})
+DATA_STATES = frozenset({"22P02", "22P05", "22021", "22023", "2202E", "22004", "22012", "54000", "54001", "54023"})
 
 
 def layer_only(state: str, sql: str) -> bool:
@@ -362,12 +362,13 @@ def run_layer(db, sql: str, params=()) -> Outcome:
     except bytecask_sql.ExecError as e:
         # A constraint violation is an outcome to compare, and so is a SQL
         # error a plan raises as PostgreSQL's executor does: a scalar
-        # subquery of more than one row, a LIKE pattern ending in its escape.
+        # subquery of more than one row, a LIKE pattern ending in its escape,
+        # an integer's overflow, a division by zero.
         # A data error (BC_E_DATA: text jsonb_in does not read) is one too.
         # Any other failure of a plan that ran (corrupt, I/O, a handle, a
         # layout, a limit, memory, a conflict) is the layer failing: the test
         # fails on it.
-        if e.constraint is None and (e.sqlstate in (SQLSTATE["cardinality"], "22025") or e.code == BC_E_DATA):
+        if e.constraint is None and (e.sqlstate in (SQLSTATE["cardinality"], "22025", "22003", "22012") or e.code == BC_E_DATA):
             return Outcome(error=error_kind(e.sqlstate, sql), detail=str(e), sqlstate=e.sqlstate)
         if e.constraint is None:
             raise

@@ -428,6 +428,8 @@ auto float_text(double d, bool float4, SqlType target) -> std::string {
     case Family::TextArray:
     case Family::TsVector:
     case Family::TsQuery:
+    case Family::RealArray:
+    case Family::Config:
     case Family::Other: break;
   }
   return text_of(d, target.kind == SqlKind::Double ? SqlKind::Double : SqlKind::Real);
@@ -580,9 +582,9 @@ auto from_binary(std::string_view bytes, const ParamInfo& p, std::int32_t client
       return from_text(bytes, p);  // textrecv's bytes
     // tsvectorrecv and tsqueryrecv; their configuration reads documents only.
     case Family::TsVector:
-      return search_value(tsearch::vector(tsearch::VectorFrom::Binary, tsearch::Config::Simple, bytes, tsearch::Form::Text));
+      return search_value(tsearch::vector(tsearch::VectorFrom::Binary, tsearch::Config::Simple, bytes, tsearch::Form::Exact));
     case Family::TsQuery:
-      return search_value(tsearch::query(tsearch::QueryFrom::Binary, tsearch::Config::Simple, bytes, tsearch::Form::Text));
+      return search_value(tsearch::query(tsearch::QueryFrom::Binary, tsearch::Config::Simple, bytes, tsearch::Form::Exact));
     case Family::Bool:
     case Family::Integer:
     case Family::Float:

@@ -79,8 +79,17 @@ kind the transformer doesn't take is refused with its position.
   evaluates over the table's columns and constants (*Expressions over
   columns*); `NO INHERIT`, `NOT VALID`, `DEFERRABLE` and `ADD COLUMN …
   CHECK` are refused.
+  `GENERATED ALWAYS AS (…) STORED` makes a column that holds an expression
+  over its row's other columns, computed by every statement that writes the
+  row; `ADD COLUMN` takes one, and computes it for every row
+  (`catalog_design.md`, *Generated columns*).
 - `INSERT … VALUES` of one row or several, with or without a column list,
-  of parameters, constants and `DEFAULT`. The rows are one statement: each
+  of parameters, constants, `DEFAULT` and any value expression over them
+  that `SET` takes, which is assigned to its column as a `SET` value is
+  (*Expressions in UPDATE … SET*). One over a column is PostgreSQL's 42703
+  or 42P01, as `VALUES` has no row; an aggregate is 42803 ("aggregate
+  functions are not allowed in VALUES"); a subquery is refused (42601, not
+  yet). The rows are one statement: each
   is written in order, as an `INSERT` of it alone would be (its keys,
   `UNIQUE` and `CHECK` tested against the rows before it too), and a row
   that fails writes none of them. Rows of different lengths are 42601, as
@@ -151,15 +160,16 @@ kind the transformer doesn't take is refused with its position.
   qualified by the table's name is the holder's, bound as `UPDATE`'s `SET`
   binds (any value expression, a constant, a parameter, `DEFAULT`; its
   items stored in column order); `excluded.col` is the value the row proposed for
-  `col`, its parameter, or `col`'s default where the row leaves it out. An
+  `col`, its parameter, or `col`'s default where the row leaves it out, or,
+  where the row computes it or `col` is a generated column, what the row
+  built for the insert holds. An
   unqualified column is 42702 ("column reference … is ambiguous"), an
   unknown `excluded` column 42703 ("column excluded.x does not exist"), an
   unknown target 42703 ("column … of relation … does not exist"), a column
-  set twice 42601. `excluded.col` is assigned to a column of its type or of
-  another integer type (the row builder checks the range); a type
-  PostgreSQL does not assign from is 42804 ("column … is of type … but
-  expression is of type …"), another is refused (42601, not yet), and so is
-  `excluded` inside an expression (`excluded.v + 1`). The updated row is
+  set twice 42601. `excluded.col` is assigned to its column as any column's
+  value is in `SET`: a type PostgreSQL does not assign from is 42804
+  ("column … is of type … but expression is of type …"). `excluded` inside
+  an expression (`excluded.v + 1`) is refused (42601, not yet). The updated row is
   checked as `UPDATE` checks it: `CHECK` again (23514), a primary key moved
   onto another row's (23505), and a moved key leaves its old key free, so a
   later row of the statement with that key is inserted. A row the statement
@@ -1335,7 +1345,7 @@ errors stay: a comparison with another type 42883, a set operation with
 another type 42804, `MIN` and `MAX` 42883. Not built with them: `GREATEST`
 and `LEAST` (42601, as for every type).
 
-**Text search** (`text_search_design.md`, stages 2 and 3).
+**Text search** (`text_search_design.md`, stages 2 to 4).
 `to_tsvector([config,] text | jsonb)`, `to_tsquery`, `plainto_tsquery`,
 `phraseto_tsquery` and `websearch_to_tsquery` (also `pg_catalog.`-qualified),
 `@@`, and casts of a string to and from `tsvector` and `tsquery`; `ts_rank`
@@ -1371,13 +1381,19 @@ there does (`true OR 1/0 = id`).
   of no form 42602. A call without one takes the session's, by a slot of the
   statement as the time's are (`ClockSlot::Kind::SearchConfig`), in a
   procedure too.
-- Refused (0A000): a column of either type, `ORDER BY`, `GROUP BY`,
-  `DISTINCT` and comparisons of them, `@@` with `ANY` or `ALL`, tsquery's
-  `@>` and `<@`, `unnest` of a `tsvector`, the
+- **Columns** of either type take what an `INSERT` or a `SET` gives any
+  other: a value of the type, a literal, a `$n`, a `DEFAULT`. `=`, `<>`,
+  `IN`, `NULLIF`, `CASE x WHEN`, `DISTINCT`, `GROUP BY`, joins and set
+  operations tell two values apart by their bytes.
+- Refused (0A000): `ORDER BY`, `<` and the like of either type, a key,
+  `UNIQUE` or an index of one, a domain over one, a procedure's argument or
+  variable of one, `array_agg` and `to_jsonb` of one, `@@` with `ANY` or
+  `ALL`, tsquery's `@>` and `<@`, `unnest` of a `tsvector`, the
   functions the design leaves out, weights of a rank that are neither a
   constant nor a `$n`, `USING gin` and `USING gist`, an index of a
   `to_tsvector`, a text search in a partial index's predicate (one of
-  constants included), and `CREATE TEXT SEARCH`.
+  constants included), and `CREATE TEXT SEARCH`. `MIN` and `MAX` are 42883,
+  as in PostgreSQL.
 
 **NAME.** `NAME` declares a column of PostgreSQL's identifier type
 (`types_design.md`, *NAME*): text of at most 63 bytes, a longer value cut
@@ -1470,9 +1486,8 @@ That includes:
   `name` (0A000, *NUMERIC without a precision*);
   text in a date or time form the layer's input does not read, which
   PostgreSQL reads (`'today'`), is 22007 (*Known differences*); a cast of a
-  parameter to `DECIMAL`, `VARCHAR(n)` or `CHAR(n)`, to a type another use
-  of it does not give it, or, in `VALUES`, to other than its column's
-  type; a cast parameter inside an expression in `HAVING`, or in an
+  parameter to `DECIMAL`, `VARCHAR(n)` or `CHAR(n)`, or to a type another
+  use of it does not give it; a cast parameter inside an expression in `HAVING`, or in an
   aggregated select list; a numeric literal of more than 18 digits, a string literal in arithmetic (two string literals under one operator are
   PostgreSQL's 42725, operator is not unique), unary `-` or `abs`
   of a parameter, and a constant beside an aggregate;
@@ -3147,7 +3162,7 @@ error raised. NOT NULL is checked when the row is complete, as today.
 | `EXCLUDED.c` inside an expression of `ON CONFLICT DO UPDATE SET` | 42601, as today (`conflict_update`, :8004) | open question 13 |
 | `GREATEST`, `LEAST` | 42601, as everywhere today | open question 12 |
 | An aggregate | 42803 `aggregate functions are not allowed in UPDATE`, PG 17's message | PG refuses it |
-| `INSERT … VALUES` of a column expression | 42601 `INSERT values must be parameters or constants`, as today (`binder.cppm:8343-8346`) | `VALUES` has no row; the widened `value()` must keep this guard |
+| `INSERT … VALUES` of an expression over a column | 42703 or 42P01, as PG 17 | `VALUES` has no row. One over none is taken since #933; S1 kept every expression refused |
 | A `$n` the `SET` types twice where PG 17 runs it: a cast or an operator first, then a bare `$n` into a column of another type (`SET b = $1::int, a = $1::smallint`, `SET b = $1 + 1, a = $1`), or a bare `$n` beside a `WHERE` or `RETURNING` use of another type (`SET a = $1 WHERE b = $1`) | 42601 `parameter $1 is …`, as before S1 | the layer gives a `$n` one type; PG types it by its first use and casts the later ones (as built, below) |
 | A `$n` beside a `DECIMAL(p, s)` column with more fractional digits than `s` (`SET d = d + $1` of `0.005`) | 22P02 `value "0.005" has more fractional digits than its column's scale of 2`, as before S1 | the layer reads such a `$n` at the column's scale; PG 17 types it `numeric` and rounds the result (`12.35`) |
 
@@ -3203,8 +3218,8 @@ DECIMAL literal that would rescale past 18 digits refused at bind.
   22003 `numeric field overflow`, at bind, as `literal()` raised it;
   elsewhere it stays 42601.
 - **INSERT VALUES** of anything but a constant, a parameter, `DEFAULT` or
-  the clock is 42601 `INSERT values must be parameters or constants`
-  before it is bound, so the general path never sees a VALUES item.
+  the clock was 42601 before it was bound until #933, which gives a VALUES
+  item the general path, with no column to read (`Binder::Assigned`).
 - **The arithmetic operator's 42883** names an untyped operand `unknown`
   and carries PostgreSQL's HINT, in a select list and a `SET` alike
   (`SET b = b - $1` of a bytea is `operator does not exist: bytea -
@@ -3797,7 +3812,9 @@ search refuses*).
 - **Golden plans.**
   - Statements are compiled against the schema fixture plus
     `tests/golden/schema.sql`, and each statement's text and plan are
-    checked in as `tests/golden/<statement>.sql` and `.c`.
+    checked in as `tests/golden/<statement>.sql` and `.c`. A directory in it
+    is another schema and its statements: `generated/` is a table with
+    generated columns.
   - A test recompiles each one, fails on any difference, and compiles each
     plan with TinyCC.
   - A change to the code generator regenerates them with

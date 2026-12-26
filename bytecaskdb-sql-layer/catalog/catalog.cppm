@@ -59,6 +59,7 @@ export import bytecask.sql.sqlstate;
 export import bytecask.sql.names;
 export import bytecask.sql.row_codec;
 import bytecask.sql.jsonb;
+import bytecask.sql.tsearch;
 
 export namespace bytecask::sql {
 
@@ -362,6 +363,15 @@ struct ClockDefault {
   return false;
 }
 
+// A DEFAULT of a column of type t outside a row: a jsonb's canonical text, a
+// tsvector's or a tsquery's text that reads back to it, any other's value as
+// it is. The column's record holds it so, and never the layout those types'
+// values are stored in (docs/jsonb_design.md, *One form for a jsonb value at
+// each boundary*); a statement's parameter is it too.
+[[nodiscard]] auto default_as_text(SqlType t, const Datum& value) -> Datum;
+// The value that text is of; nullopt for a text that is none.
+[[nodiscard]] auto default_of_text(SqlType t, const Datum& text) -> std::optional<Datum>;
+
 struct Column {
   std::uint32_t id;  // permanent; never reused
   std::string name;
@@ -374,6 +384,10 @@ struct Column {
   // to it, and no statement names, sets or returns it.
   bool hidden{false};
   std::optional<ClockDefault> clock_default;  // default_value is then NULL
+  // GENERATED ALWAYS AS (…) STORED: its expression as written, "" for any
+  // other column. Each statement that writes a row binds it over the row
+  // (docs/catalog_design.md, *Generated columns*).
+  std::string generated;
 };
 
 // An index part: a column, or lower() of a TEXT or VARCHAR column, whose
@@ -489,6 +503,8 @@ struct Table {
   // The hidden row id, the primary key of a table declared without one, or
   // nullptr.
   [[nodiscard]] auto row_id() const -> const Column*;
+  // Whether a column is generated (Column::generated).
+  [[nodiscard]] auto has_generated() const -> bool;
 };
 
 // A foreign key as its parent sees it: the child table, the key, and how a
@@ -663,7 +679,8 @@ struct ColumnSpec {
   SqlType sql;
   bool nullable{true};
   Datum default_value{};
-  std::optional<ClockDefault> clock_default;
+  std::optional<ClockDefault> clock_default{};
+  std::string generated{};  // Column::generated
 };
 
 struct IndexColumnSpec {
@@ -746,6 +763,8 @@ struct DropIndexDdl {
   QualifiedName name;
   bool if_exists{false};
 };
+// A generated column's values are the caller's to write, in the transaction
+// of this DDL: the catalog has no expression to run, only its text.
 struct AddColumnDdl {
   QualifiedName table;
   ColumnSpec column;
@@ -936,12 +955,15 @@ public:
   // they are refused, so no row or key of theirs is decoded as this one.
   // 8: format 7, then the table's schema (docs/catalog_design.md, *Schema
   // catalog record and name entry keys*). A format-7 record still reads, as
-  // a table of public; this build writes format 8 or 9.
+  // a table of public; this build writes format 8, 9 or 10.
   // 9: format 8 of a table whose primary key or an index has an array part,
   // written for such a table alone: an earlier build that knows an array
   // column writes its key part as bytes, and refuses the format.
+  // 10: a table with a generated column, whatever its keys: each column entry
+  // ends with its expression. An earlier build would leave the column NULL.
   static constexpr std::uint16_t kRecordFormat = 8;
   static constexpr std::uint16_t kArrayKeyRecordFormat = 9;
+  static constexpr std::uint16_t kGeneratedRecordFormat = 10;
   static constexpr std::uint16_t kPublicRecordFormat = 7;
 
   // The constants a plan on this table needs, named from ids alone so that
@@ -1644,22 +1666,36 @@ auto reserve_ids(std::uint64_t& next_id, std::uint32_t n) -> std::uint32_t {
   return static_cast<std::uint32_t>(first);
 }
 
-// A jsonb column's default, as the catalog holds it in memory: a stored
-// value (its format byte and node) that passes the full check. Any other
-// column's: true.
-auto jsonb_default_valid(SqlType t, const Datum& d) -> bool {
+// Whether a type's values are stored in a layout of its own, which a DEFAULT
+// is held in and its record is not: a jsonb's (its format byte and node), a
+// tsvector's and a tsquery's.
+auto own_layout(SqlType t) -> bool {
+  return t.kind == SqlKind::Jsonb || t.kind == SqlKind::TsVector || t.kind == SqlKind::TsQuery;
+}
+
+auto chars(BytesView b) -> std::string_view { return {reinterpret_cast<const char*>(b.data()), b.size()}; }
+
+// Whether the bytes of a default of such a type are one of its values; true
+// for any other's.
+auto encoded_default_valid(SqlType t, const Datum& d) -> bool {
   const auto* b = std::get_if<Bytes>(&d);
-  return t.kind != SqlKind::Jsonb || b == nullptr || jsonb::check_value(*b, {}).ok();
+  if (b == nullptr) return true;
+  if (t.kind == SqlKind::Jsonb) return jsonb::check_value(*b, {}).ok();
+  if (t.kind == SqlKind::TsVector) return tsearch::is_vector(chars(*b));
+  return t.kind != SqlKind::TsQuery || tsearch::is_query(chars(*b)).value_or(false);
 }
 
 void check_column_spec(const ColumnSpec& c) {
   if (!sql_type_valid(c.sql)) throw DdlRefused("column " + c.name + " has an invalid type");
-  if (!datum_fits(c.default_value, phys_type(c.sql)) || !jsonb_default_valid(c.sql, c.default_value)) {
+  if (!datum_fits(c.default_value, phys_type(c.sql)) || !encoded_default_valid(c.sql, c.default_value)) {
     throw DdlRefused("default of column " + c.name + " is not of its type", kDatatypeMismatch);
   }
   if (c.clock_default && (!clock_assignable(c.clock_default->fn, c.sql.kind) || c.clock_default->precision > 6 ||
                           !std::holds_alternative<std::monostate>(c.default_value))) {
     throw DdlRefused("default of column " + c.name + " is not of its type", kDatatypeMismatch);
+  }
+  if (!c.generated.empty() && (c.clock_default || !std::holds_alternative<std::monostate>(c.default_value))) {
+    throw DdlRefused("generated column " + c.name + " has a default");
   }
 }
 
@@ -1753,6 +1789,48 @@ auto set_datum(RowWriter& w, std::uint32_t col_id, const Datum& d) -> bool {
 }
 
 
+auto default_as_text(SqlType t, const Datum& value) -> Datum {
+  const auto* b = std::get_if<Bytes>(&value);
+  if (!own_layout(t) || b == nullptr) return value;
+  std::string text;
+  if (t.kind == SqlKind::Jsonb) {
+    if (!jsonb::value_text(*b, text).ok()) throw std::logic_error("a jsonb default that does not decode");
+  } else {
+    constexpr auto kSimple = tsearch::Config::Simple;
+    auto made = t.kind == SqlKind::TsVector ? tsearch::vector(tsearch::VectorFrom::Value, kSimple, chars(*b), tsearch::Form::Exact)
+                                            : tsearch::query(tsearch::QueryFrom::Value, kSimple, chars(*b), tsearch::Form::Exact);
+    if (!made) throw std::runtime_error("the text of a " + sql_type_name(t) + " default: " + made.error().message);
+    text = std::move(*made);
+  }
+  auto bytes = std::as_bytes(std::span{text});
+  return Bytes(bytes.begin(), bytes.end());
+}
+
+auto default_of_text(SqlType t, const Datum& text) -> std::optional<Datum> {
+  const auto* b = std::get_if<Bytes>(&text);
+  if (!own_layout(t) || b == nullptr) return text;
+  Bytes value;
+  if (t.kind == SqlKind::Jsonb) {
+    if (!jsonb::parse_value(chars(*b), value).ok()) return std::nullopt;
+    return value;
+  }
+  // With no statement's bounds, and its NOTICEs dropped: the text was read
+  // before, and the catalog may load while a statement runs.
+  constexpr auto kSimple = tsearch::Config::Simple;
+  const tsearch::Limits none;
+  const tsearch::Scope quiet{none};
+  auto made = t.kind == SqlKind::TsVector ? tsearch::vector(tsearch::VectorFrom::Text, kSimple, chars(*b), tsearch::Form::Value, none)
+                                          : tsearch::query(tsearch::QueryFrom::Text, kSimple, chars(*b), tsearch::Form::Value, none);
+  if (!made) {
+    if (made.error().why == tsearch::Failure::Why::Memory) throw std::bad_alloc{};
+    // Not the text's fault, but this thread's: its stack is too small for it.
+    if (made.error().state.view() == kStatementTooComplex.view()) throw std::runtime_error{made.error().message};
+    return std::nullopt;
+  }
+  auto bytes = std::as_bytes(std::span{*made});
+  return Bytes(bytes.begin(), bytes.end());
+}
+
 auto sql_type_valid(SqlType t) -> bool {
   switch (t.kind) {
     case SqlKind::Varchar:
@@ -1780,9 +1858,8 @@ auto sql_type_valid(SqlType t) -> bool {
     // Its type's id; whether that names an enum type is the catalog's check.
     case SqlKind::Enum: return t.length != 0 && t.precision == 0 && t.scale == 0;
     case SqlKind::TextArray: return t.precision == 0 && t.scale == 0;
-    // No column, domain or argument is one.
     case SqlKind::TsVector:
-    case SqlKind::TsQuery: return false;
+    case SqlKind::TsQuery: return t.length == 0 && t.precision == 0 && t.scale == 0;
   }
   return false;  // a kind no build knows
 }
@@ -2153,6 +2230,10 @@ void refuse_key_type(const Column& c) {
     throw DdlRefused("jsonb column \"" + c.name + "\" as a primary key, unique or index column is not supported yet",
                      kFeatureNotSupported);
   }
+  if (c.sql.kind == SqlKind::TsVector || c.sql.kind == SqlKind::TsQuery) {
+    throw DdlRefused(sql_type_name(c.sql) + " column \"" + c.name + "\" as a primary key, unique or index column is not supported yet",
+                     kFeatureNotSupported);
+  }
 }
 
 void write_layout(RecordWriter& w, std::uint32_t layout_id, const RowLayout& l) {
@@ -2201,33 +2282,15 @@ auto read_layout(RecordReader& r, const Table& t) -> std::pair<std::uint32_t, Ro
 
 namespace {
 
-// A column's default as its record holds it: a jsonb's is its canonical text,
-// so the record never holds the binary layout (docs/jsonb_design.md, *One
-// form for a jsonb value at each boundary*).
-auto stored_default(const Column& c) -> Datum {
-  const auto* b = std::get_if<Bytes>(&c.default_value);
-  if (c.sql.kind != SqlKind::Jsonb || b == nullptr) return c.default_value;
-  std::string text;
-  if (auto r = jsonb::value_text(*b, text); !r.ok()) {
-    throw std::logic_error("default of jsonb column " + c.name + " does not decode: " + r.corrupt);
+// A default read from its record. Text that is no value of the column's
+// type, or not the one its value is written as, is a damaged catalog.
+auto loaded_default(const Column& c) -> Datum {
+  if (!own_layout(c.sql)) return c.default_value;
+  auto value = default_of_text(c.sql, c.default_value);
+  if (!value || default_as_text(c.sql, *value) != c.default_value) {
+    corrupt("default of " + sql_type_name(c.sql) + " column " + c.name + " is not such a value's canonical text");
   }
-  auto t = std::as_bytes(std::span{text.data(), text.size()});
-  return Bytes(t.begin(), t.end());
-}
-
-// A jsonb default read from its record: its canonical text, parsed into the
-// value the rows use. Text that does not parse, or is not canonical, is a
-// damaged catalog.
-auto loaded_jsonb_default(const Datum& d, const std::string& column) -> Datum {
-  const auto* b = std::get_if<Bytes>(&d);
-  if (b == nullptr) return d;
-  std::string_view text{reinterpret_cast<const char*>(b->data()), b->size()};
-  Bytes value;
-  std::string again;
-  if (!jsonb::parse_value(text, value).ok() || !jsonb::value_text(value, again).ok() || again != text) {
-    corrupt("default of jsonb column " + column + " is not a jsonb value's canonical text");
-  }
-  return value;
+  return *std::move(value);
 }
 
 }  // namespace
@@ -2245,11 +2308,18 @@ auto has_array_key(const Table& t) -> bool {
          });
 }
 
+// The format this build writes `t` in: the oldest that can say what it holds.
+auto table_record_format(const Table& t) -> std::uint16_t {
+  if (t.has_generated()) return Catalog::kGeneratedRecordFormat;
+  return has_array_key(t) ? Catalog::kArrayKeyRecordFormat : Catalog::kRecordFormat;
+}
+
 }  // namespace
 
 auto serialize_table(const Table& t) -> Bytes {
   RecordWriter w;
-  w.u16(has_array_key(t) ? Catalog::kArrayKeyRecordFormat : Catalog::kRecordFormat);
+  const auto format = table_record_format(t);
+  w.u16(format);
   w.u32(t.id);
   w.str(t.name);
   w.u32(t.version);
@@ -2264,12 +2334,14 @@ auto serialize_table(const Table& t) -> Bytes {
       e.u8(c.sql.precision);
       e.u8(c.sql.scale);
       e.u8(c.nullable ? 1 : 0);
-      write_datum(e, stored_default(c));
+      write_datum(e, default_as_text(c.sql, c.default_value));
       e.u8(c.hidden ? 1 : 0);
+      if (format == Catalog::kGeneratedRecordFormat) e.u8(c.clock_default ? 1 : 0);
       if (c.clock_default) {
         e.u8(static_cast<std::uint8_t>(c.clock_default->fn));
         e.u8(c.clock_default->precision);
       }
+      if (format == Catalog::kGeneratedRecordFormat) e.blob(std::as_bytes(std::span{c.generated}));
     });
   }
   w.u16(t.pk_col_ids.size());
@@ -2658,7 +2730,7 @@ auto parse_procedure(BytesView in) -> Procedure {
 auto parse_table(BytesView in) -> Table {
   RecordReader r{in};
   auto format = r.u16();
-  if (format != Catalog::kRecordFormat && format != Catalog::kPublicRecordFormat && format != Catalog::kArrayKeyRecordFormat) {
+  if (format < Catalog::kPublicRecordFormat || format > Catalog::kGeneratedRecordFormat) {
     throw std::runtime_error(
         "catalog record format " + std::to_string(format) + " is not " + std::to_string(Catalog::kRecordFormat) +
         (format < Catalog::kPublicRecordFormat
@@ -2684,14 +2756,28 @@ auto parse_table(BytesView in) -> Table {
     auto nullable = e.u8();
     c.default_value = read_datum(e);
     auto hidden = e.u8();
-    // A clock default's function and precision trail the entry, written only for one.
-    if (!e.at_end()) {
+    // A clock default's function and precision trail the entry, written only
+    // for one: a format with more after them says whether there is one.
+    auto clock = !e.at_end();
+    if (format == Catalog::kGeneratedRecordFormat) {
+      auto flag = e.u8();
+      if (flag > 1) corrupt("column " + c.name + " of table " + t.name + " has a bad clock default flag");
+      clock = flag == 1;
+    }
+    if (clock) {
       auto fn = e.u8();
       auto precision = e.u8();
       if (fn < 1 || fn > ClockDefault::kLastFn || precision > 6 || !std::holds_alternative<std::monostate>(c.default_value)) {
         corrupt("column " + c.name + " of table " + t.name + " has a bad clock default");
       }
       c.clock_default = ClockDefault{static_cast<ClockDefault::Fn>(fn), precision};
+    }
+    if (format == Catalog::kGeneratedRecordFormat) {
+      auto text = e.blob();
+      c.generated.assign(reinterpret_cast<const char*>(text.data()), text.size());
+      if (!c.generated.empty() && (hidden != 0 || c.clock_default || !std::holds_alternative<std::monostate>(c.default_value))) {
+        corrupt("generated column " + c.name + " of table " + t.name + " is a row id or has a default");
+      }
     }
     e.expect_end("column entry of table " + t.name);
     if (!sql_type_valid(c.sql)) corrupt("column " + c.name + " of table " + t.name + " has an invalid type");
@@ -2701,7 +2787,7 @@ auto parse_table(BytesView in) -> Table {
     c.nullable = nullable == 1;
     c.hidden = hidden == 1;
     if (!datum_fits(c.default_value, c.type)) corrupt("default of column " + c.name + " is not of its type");
-    if (c.sql.kind == SqlKind::Jsonb) c.default_value = loaded_jsonb_default(c.default_value, c.name);
+    c.default_value = loaded_default(c);
     if (c.clock_default && !clock_assignable(c.clock_default->fn, c.sql.kind)) {
       corrupt("clock default of column " + c.name + " is not of its type");
     }
@@ -2809,8 +2895,8 @@ auto parse_table(BytesView in) -> Table {
   if (t.pk_col_ids.empty() || !std::ranges::all_of(t.pk_col_ids, known) || !std::ranges::all_of(t.indexes, index_ok)) {
     corrupt("record of table " + t.name + " names a key column it does not have");
   }
-  if (has_array_key(t) != (format == Catalog::kArrayKeyRecordFormat)) {
-    corrupt("record of table " + t.name + " is of format " + std::to_string(format) + ", which is not its keys'");
+  if (table_record_format(t) != (format == Catalog::kPublicRecordFormat ? Catalog::kRecordFormat : format)) {
+    corrupt("record of table " + t.name + " is of format " + std::to_string(format) + ", which is not its keys' and columns'");
   }
   if (std::ranges::any_of(t.pk_col_ids, [&](std::uint32_t id) { return t.column(id)->nullable; })) {
     corrupt("table " + t.name + " has a nullable primary key column");
@@ -2854,6 +2940,10 @@ auto Table::row_id() const -> const Column* {
   if (pk_col_ids.size() != 1) return nullptr;
   const auto* c = column(pk_col_ids[0]);
   return c != nullptr && c->hidden ? c : nullptr;
+}
+
+auto Table::has_generated() const -> bool {
+  return std::ranges::any_of(columns, [](const Column& c) { return !c.generated.empty(); });
 }
 
 namespace {
@@ -3260,7 +3350,7 @@ auto Catalog::estimated_bytes() const noexcept -> std::uint64_t {
   auto out = kEstimateBase;
   for (const auto& [id, t] : tables_) {
     out += kEstimateTable + t.name.size();
-    for (const auto& c : t.columns) out += kEstimateColumn + c.name.size();
+    for (const auto& c : t.columns) out += kEstimateColumn + c.name.size() + c.generated.size();
     for (const auto& ix : t.indexes) out += kEstimateIndex + ix.name.size();
     for (const auto& ch : t.checks) out += kEstimateObject + ch.name.size() + ch.expr.size();
     for (const auto& fk : t.foreign_keys) out += kEstimateObject + fk.name.size();
@@ -3345,7 +3435,9 @@ auto system_tables() -> const std::map<std::uint32_t, Table>& {
                               {"data_type", text},
                               {"character_maximum_length", number},
                               {"numeric_precision", number},
-                              {"numeric_scale", number}}));
+                              {"numeric_scale", number},
+                              {"is_generated", text},
+                              {"generation_expression", text}}));
     return out;
   }();
 #pragma clang diagnostic pop
@@ -3941,6 +4033,7 @@ auto Catalog::next_version(const Ddl& ddl, const RowSource& rows, std::vector<Dd
       auto in_pk = std::ranges::any_of(ct->pk, [&](const std::string& p) { return std::string{p} == cname; });
       Column c{t.next_col_id++, cname, spec.sql, phys_type(spec.sql), spec.nullable && !in_pk, spec.default_value};
       c.clock_default = spec.clock_default;
+      c.generated = spec.generated;
       defs.emplace_back(c.id, c.sql, c.nullable);
       t.columns.push_back(std::move(c));
     }
@@ -4639,10 +4732,12 @@ auto Catalog::next_version(const Ddl& ddl, const RowSource& rows, std::vector<Dd
     throw DdlRefused("column \"" + cname + "\" of relation \"" + t.name + "\" already exists", kDuplicateColumn);
   }
   auto has_default = !std::holds_alternative<std::monostate>(ac.column.default_value);
-  if (!ac.column.nullable && !has_default) {
+  auto generated = !ac.column.generated.empty();
+  if (!ac.column.nullable && !has_default && !generated) {
     throw DdlRefused("column \"" + cname + "\" is NOT NULL and has no default for the existing rows", kNotNullViolation);
   }
   Column c{t.next_col_id, cname, ac.column.sql, phys_type(ac.column.sql), ac.column.nullable, ac.column.default_value};
+  c.generated = ac.column.generated;
   auto old_layout = t.layout;
   if (!append_columns(t.layout, std::vector<ColumnDef>{{c.id, c.sql, c.nullable}})) {
     throw std::length_error("table \"" + t.name + "\" has no room in its row layout for another column (needs REBUILD)");
@@ -4670,6 +4765,13 @@ auto Catalog::next_version(const Ddl& ddl, const RowSource& rows, std::vector<Dd
       budget.charge(key.size() + out.size());
       put_op(ops, DdlOp::Kind::Put, Bytes(key.begin(), key.end()), std::move(out));
     });
+    guard_rows(ops, t.id);
+  }
+  if (generated) {
+    // Each existing row is written by an UPDATE of the same transaction, which
+    // computes the column (AddColumnDdl). The guard is there for a table with no
+    // rows too: one inserted meanwhile would keep a NULL.
+    backfill = true;
     guard_rows(ops, t.id);
   }
   next->put_table(std::move(t));
@@ -4756,6 +4858,9 @@ auto LiveCatalog::pin() const -> Pinned {
 }
 
 auto LiveCatalog::prepare(const Ddl& ddl) -> Prepared {
+  if (const auto* ac = std::get_if<AddColumnDdl>(&ddl); ac != nullptr && !ac->column.generated.empty()) {
+    throw std::logic_error("a generated column is added in a transaction, which writes its values");
+  }
   // pin() pairs the snapshot with the catalog version it holds, reloading
   // when another catalog on the database moved it: a DDL never builds on a
   // stale version, which would hand out its ids again.

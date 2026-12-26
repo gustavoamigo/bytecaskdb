@@ -731,7 +731,7 @@ This section applies the two standing rules: do what PostgreSQL does, and never 
 
 Every statement in the `Ddl` variant runs inside a transaction:
 
-- CREATE / DROP TABLE, CREATE / DROP INDEX, ALTER TABLE … ADD COLUMN;
+- CREATE / DROP TABLE, CREATE / DROP INDEX, ALTER TABLE … ADD COLUMN, whose generated column is computed by an `UPDATE` of the same statement (`catalog_design.md`, *Generated columns*);
 - CREATE / DROP VIEW, CREATE / DROP PROCEDURE, CREATE / DROP ROLE, GRANT / REVOKE;
 - CREATE DOMAIN, CREATE TYPE, DROP TYPE, CREATE / DROP SEQUENCE;
 - CREATE TABLE AS (stage 4).

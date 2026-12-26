@@ -118,9 +118,8 @@ Slices (`a[1:2]`), a second subscript, `array_position` with a start, a
 subscript of a jsonb, and a `CHAR(n)` or `NAME` element beside a
 `varchar[]` or before a `text[]` are 0A000. `array_dims`, `array_ndims`,
 `array_lower`, `array_upper`, `array_positions` and `trim_array` are not
-built. An array function is not folded, so it is no `DEFAULT` and no value
-of an `INSERT … VALUES`; an `UPDATE`'s `SET` and an `INSERT … SELECT` take
-one.
+built. An array function is not folded, so it is no `DEFAULT`; an
+`INSERT`'s value, an `UPDATE`'s `SET` and a generated column take one.
 
 **`unnest(arr)`** gives one row per element, NULL elements included, none
 for `'{}'` or NULL; `WITH ORDINALITY` adds the position. Built here: in

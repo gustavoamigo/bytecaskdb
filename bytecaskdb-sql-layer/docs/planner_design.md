@@ -116,8 +116,10 @@ errors it raises.
 - Every `WHERE` conjunct, a join's `ON` among them, is in one `Filter`
   above the tables, in the order written. Pushdown moves it.
 - `UPDATE` and `DELETE` are over `Filter? → Get`; `INSERT … VALUES` is
-  rows of parameters, and `INSERT … SELECT` an `InsertFrom` over its
-  query's `SELECT` (*INSERT … SELECT*).
+  rows of values that read no column, and `INSERT … SELECT` an `InsertFrom`
+  over its query's `SELECT` (*INSERT … SELECT*). A write of a table with
+  generated columns holds each one it computes, as an expression over the
+  row it writes (`catalog_design.md`, *Generated columns*).
 - A `Sort` key takes `NULLS FIRST` or `NULLS LAST` as written, else
   PostgreSQL's default for its direction: `ASC NULLS LAST`, `DESC NULLS
   FIRST`. A key is a column, or in a query that is not aggregated an

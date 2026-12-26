@@ -294,6 +294,11 @@ struct DateUnit {
 enum class CastKind : std::uint8_t { None, Relabel, Function, InOut };
 [[nodiscard]] auto cast_kind(SqlType from, SqlType to) -> CastKind;
 
+// Whether the cast cast_kind has for the pair calls a function PostgreSQL 17
+// has as STABLE: the text of a date, a timestamp, an enum or an array, and
+// what a text means as one, are the session's settings' or the catalog's to say.
+[[nodiscard]] auto cast_mutable(SqlKind from, SqlKind to) -> bool;
+
 // A cast PostgreSQL has that the layer does not take yet, and why: to or
 // from NUMERIC of no precision (but jsonb to it, and it to a string type,
 // its text); to VARCHAR(n) or CHAR(n), which cut and pad; a float to a
@@ -1299,9 +1304,9 @@ auto from_text(std::string_view text, SqlType t, bool assigned_only) -> Datum {
     case SqlKind::Enum: return enum_position(text, t);
     // Its array_out text; compared, varchar(n)[] is an array of any elements.
     case SqlKind::TextArray: return text_bytes(text_array_in(text, assigned_only ? t.length : 0));
-    // The text tsvectorout or tsqueryout writes.
-    case SqlKind::TsVector: return search_value(tsearch::vector(tsearch::VectorFrom::Text, {}, text, tsearch::Form::Text));
-    case SqlKind::TsQuery: return search_value(tsearch::query(tsearch::QueryFrom::Text, {}, text, tsearch::Form::Text));
+    // A text that reads back to it.
+    case SqlKind::TsVector: return search_value(tsearch::vector(tsearch::VectorFrom::Text, {}, text, tsearch::Form::Exact));
+    case SqlKind::TsQuery: return search_value(tsearch::query(tsearch::QueryFrom::Text, {}, text, tsearch::Form::Exact));
   }
   return text_bytes(text);
 }
@@ -1766,6 +1771,16 @@ auto cast_kind(SqlType from, SqlType to) -> CastKind {
   return CastKind::None;
 }
 
+auto cast_mutable(SqlKind from, SqlKind to) -> bool {
+  using K = SqlKind;
+  if (from == to) return false;
+  auto by_session = [](K k) { return k == K::Date || is_instant(k) || k == K::Enum || k == K::TextArray; };
+  if (is_string_kind(to)) return !is_string_kind(from) && by_session(from);
+  // time_in and timetz_in are STABLE, time_out and timetz_out are not.
+  if (is_string_kind(from)) return by_session(to) || to == K::Time || to == K::TimeTz;
+  return from == K::TimestampTz || to == K::TimestampTz || (from == K::Time && to == K::TimeTz);
+}
+
 auto cast_refusal(SqlType from, SqlType to) -> CastRefusal {
   using K = SqlKind;
   auto kind = cast_kind(from, to);
@@ -1821,6 +1836,11 @@ auto cast_to_text(const Datum& v, SqlType from, SqlType to) -> std::string {
     out = to_text(v, from);
     if (from.kind == SqlKind::Char) {
       while (!out.empty() && out.back() == ' ') out.pop_back();
+    }
+    // PostgreSQL's text of the query whose exact text the value is.
+    if (from.kind == SqlKind::TsQuery) {
+      const tsearch::Scope quiet{tsearch::Scope::limits()};  // the text's notices were given as it was read
+      out = to_text(search_value(tsearch::query(tsearch::QueryFrom::Text, {}, out, tsearch::Form::Text)), SqlType{SqlKind::Text});
     }
   }
   if (to.kind == SqlKind::Name) {

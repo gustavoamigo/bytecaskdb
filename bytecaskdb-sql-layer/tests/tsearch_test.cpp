@@ -190,12 +190,7 @@ TEST_CASE("tsearch: a value's text and binary forms are PostgreSQL 17's, and rea
     CHECK(*text == c.text);
     CHECK(hex(*binary) == c.binary);
     CHECK(ts::query(QueryFrom::Text, kSimple, *text, Form::Value).value_or("") == *value);
-    // tsqueryrecv keeps its words in another order than tsqueryin, so the
-    // values may differ where the queries don't.
-    auto received = ts::query(QueryFrom::Binary, kSimple, *binary, Form::Value);
-    REQUIRE(received.has_value());
-    CHECK(ts::query(QueryFrom::Value, kSimple, *received, Form::Text).value_or("") == c.text);
-    CHECK(ts::query(QueryFrom::Value, kSimple, *received, Form::Binary).value_or("") == *binary);
+    CHECK(ts::query(QueryFrom::Binary, kSimple, *binary, Form::Value).value_or("") == *value);
   }
 }
 
@@ -344,49 +339,111 @@ TEST_CASE("tsearch: an error is PostgreSQL's, a value with its SQLSTATE", "[sql]
   }
 }
 
-TEST_CASE("tsearch: a query whose text could not be read back is an error where it is made", "[sql][tsearch]") {
-  // tsqueryin takes no more than 32 operators waiting for their operand,
-  // and tsqueryout writes no parentheses around a NOT's NOT.
+TEST_CASE("tsearch: a query's exact text reads back to it, where PostgreSQL's text does not", "[sql][tsearch]") {
   constexpr auto kSimple = ts::Config::Simple;
-  struct Around {
-    std::string_view before, after;
-    std::size_t deepest;  // the most NOTs PostgreSQL reads back
+  auto value = [](std::string_view text) { return ts::query(QueryFrom::Text, kSimple, text, Form::Value).value(); };
+  auto as = [](std::string_view query, Form form) { return ts::query(QueryFrom::Value, kSimple, query, form).value(); };
+  struct Case {
+    std::string_view in, text, exact;
   };
-  for (const auto& [before, after, deepest] : {Around{"", "", 32}, {"x | ", "", 31}, {"x & ", "", 31}, {"x <-> ", "", 31},
-                                               {"x | y & z <-> ", "", 29}, {"x | (", ") & y", 31}, {"(", ") | x", 32}, {"x & (y | ", ")", 31},
-                                               {"x <-> (", " <-> y)", 32}}) {
-    for (std::size_t n = 25; n < 40; ++n) {
-      INFO(before << n << " NOTs" << after);
-      std::string nested{before};
-      for (std::size_t i = 0; i < n; ++i) nested += "!(";
-      ((nested += 'a') += std::string(n, ')')) += after;
-      auto made = ts::query(QueryFrom::Text, kSimple, nested, Form::Value);
-      CHECK(made.has_value() == (n <= deepest));
-      if (!made) {
-        CHECK(made.error().state.view() == "54000");
-        CHECK(made.error().message == "tsquery is too complex");
-        continue;
+  for (const auto& c : {Case{"a", "'a'", "'a'"}, Case{"", "", ""}, Case{"a | b | c", "'a' | 'b' | 'c'", "'a' | 'b' | 'c'"},
+                        Case{"a | (b | c)", "'a' | 'b' | 'c'", "'a' | ('b' | 'c')"},
+                        Case{"(a & (b & c)) & d", "'a' & 'b' & 'c' & 'd'", "'a' & ('b' & 'c') & 'd'"},
+                        Case{"a <-> (b <2> c)", "'a' <-> ( 'b' <2> 'c' )", "'a' <1> ('b' <2> 'c')"},
+                        Case{"a | b & !c <-> d", "'a' | 'b' & !'c' <-> 'd'", "'a' | 'b' & !'c' <1> 'd'"},
+                        Case{"!(a | b) & (c | !(d & e))", "!( 'a' | 'b' ) & ( 'c' | !( 'd' & 'e' ) )", "!('a' | 'b') & ('c' | !('d' & 'e'))"},
+                        Case{"!(!(a:*AB)) & 'it''s \\\\'", "!!'a':*AB & 'it''s \\\\'", "!!'a':*AB & 'it''s \\\\'"}}) {
+    INFO(c.in);
+    const auto query = value(c.in);
+    CHECK(as(query, Form::Text) == c.text);
+    CHECK(as(query, Form::Exact) == c.exact);
+    CHECK(value(c.exact) == query);
+    // PostgreSQL's binary form of it holds the shape, too.
+    CHECK(ts::query(QueryFrom::Binary, kSimple, as(query, Form::Binary), Form::Value).value() == query);
+  }
+  CHECK(value("a | (b | c)") != value("a | b | c"));
+  // tsqueryin takes no more than 32 operators that wait for their operand.
+  auto nested = [&](std::size_t nots) {
+    std::string text;
+    for (std::size_t i = 0; i < nots; ++i) text += "!(";
+    return value(text + "a" + std::string(nots, ')'));
+  };
+  auto deep = ts::call(ts::Function::Not, {.first = nested(500)}).value().data;
+  CHECK(deep == nested(501));
+  CHECK(as(deep, Form::Exact).starts_with(std::string(32, '!') + "(" + std::string(32, '!') + "("));
+  CHECK(value(as(deep, Form::Exact)) == deep);
+  // And its exact text nests no deeper than one it was read from.
+  std::string mixed = "a";
+  for (int i = 0; i < 150; ++i) mixed = std::string(29, '!') + "(a | " + mixed + ")";
+  CHECK(value(as(value(mixed), Form::Exact)) == value(mixed));
+  // Nor does an operator right of its own kind, whose parentheses alone show it.
+  std::string right;
+  for (int i = 0; i < 40; ++i) right += "a & (";
+  right += "b" + std::string(40, ')');
+  CHECK(value(as(value(right), Form::Exact)) == value(right));
+  CHECK(as(deep, Form::Text) == std::string(501, '!') + "'a'");
+  CHECK_FALSE(ts::query(QueryFrom::Text, kSimple, as(deep, Form::Text), Form::Value).has_value());
+  // A tsvector's exact text is PostgreSQL's.
+  CHECK(ts::vector(VectorFrom::Text, kSimple, "b a:1A", Form::Exact).value() == "'a':1A 'b'");
+}
+
+TEST_CASE("tsearch: equal values are equal bytes, whatever made them", "[sql][tsearch]") {
+  constexpr auto kSimple = ts::Config::Simple;
+  using enum ts::Function;
+  auto vector = [](std::string_view text) { return ts::vector(VectorFrom::Text, kSimple, text, Form::Value).value(); };
+  auto query = [](std::string_view text) { return ts::query(QueryFrom::Text, kSimple, text, Form::Value).value(); };
+  // Words in the order they were sent, one of them twice.
+  using namespace std::string_view_literals;
+  CHECK(ts::vector(VectorFrom::Binary, kSimple, "\0\0\0\2b\0\0\1\0\1a\0\0\0"sv, Form::Value) == vector("a b:1"));
+  CHECK(ts::vector(VectorFrom::Binary, kSimple, "\0\0\0\2b\0\0\1\0\1b\0\0\1\0\2"sv, Form::Value) == vector("b:1,2"));
+  CHECK(ts::vector(VectorFrom::Document, kSimple, "b abc", Form::Value) == vector("abc:2 b:1"));
+  CHECK(ts::call(Concat, {.first = vector("a:1"), .second = vector("b:1")}).value().data == vector("a:1 b:2"));
+  CHECK(ts::call(Strip, {.first = vector("abc:2 b:1")}).value().data == vector("b abc"));
+  CHECK(vector("a:1") != vector("a:1A"));
+  // tsqueryin keeps the words from left to right, tsqueryrecv as they are sent.
+  CHECK(ts::query(QueryFrom::Plain, kSimple, "a b c", Form::Value) == query("a & b & c"));
+  CHECK(ts::call(And, {.first = query("a"), .second = query("b")}).value().data == query("a & b"));
+  CHECK(ts::call(Not, {.first = query("a | b")}).value().data == query("!(a | b)"));
+  CHECK(ts::call(Phrase, {.first = query("a"), .second = query("b"), .number = 2}).value().data == query("a <2> b"));
+  CHECK(query("a:*") != query("a"));
+  CHECK(query("a:A") != query("a"));
+}
+
+TEST_CASE("tsearch: bytes that are no value are told from one that is", "[sql][tsearch]") {
+  constexpr auto kSimple = ts::Config::Simple;
+  auto is_query = [](std::string_view bytes) { return ts::is_query(bytes).value(); };
+  const auto vector = ts::vector(VectorFrom::Text, kSimple, "abc:1,2A b 'dd':3", Form::Value).value();
+  const auto query = ts::query(QueryFrom::Text, kSimple, "(a & !b:*) | c <2> dd", Form::Value).value();
+  CHECK(ts::is_vector(vector));
+  CHECK(is_query(query));
+  CHECK_FALSE(ts::is_vector(query));
+  CHECK_FALSE(is_query(vector));
+  CHECK_FALSE(ts::is_vector(""));
+  CHECK_FALSE(is_query(""));
+  // Every cut of one, and one with a byte more.
+  for (std::size_t n = 0; n < vector.size(); ++n) CHECK_FALSE(ts::is_vector(std::string_view{vector}.substr(0, n)));
+  for (std::size_t n = 0; n < query.size(); ++n) CHECK_FALSE(is_query(std::string_view{query}.substr(0, n)));
+  CHECK_FALSE(ts::is_vector(vector + '\0'));
+  CHECK_FALSE(is_query(query + '\0'));
+  // Any byte changed: no value, or another that every function can read.
+  auto refused = 0;
+  for (std::size_t at = 0; at < vector.size() + query.size(); ++at) {
+    for (int bit = 0; bit < 8; ++bit) {
+      const auto flip = static_cast<char>(1 << bit);
+      if (at < vector.size()) {
+        auto changed = vector;
+        changed[at] = static_cast<char>(changed[at] ^ flip);
+        CHECK((!ts::is_vector(changed) || ts::matches(changed, query).has_value()));
+        refused += ts::is_vector(changed) ? 0 : 1;
+      } else {
+        auto changed = query;
+        changed[at - vector.size()] = static_cast<char>(changed[at - vector.size()] ^ flip);
+        CHECK((!is_query(changed) || ts::matches(vector, changed).has_value()));
+        refused += is_query(changed) ? 0 : 1;
       }
-      auto text = ts::query(QueryFrom::Value, kSimple, *made, Form::Text);
-      REQUIRE(text.has_value());
-      CHECK(ts::query(QueryFrom::Text, kSimple, *text, Form::Value).value_or("") == *made);
     }
   }
-  // One an operator makes of others, too.
-  const auto deepest = ts::query(QueryFrom::Text, kSimple, std::string(32, '!') + "a", Form::Value).value();
-  const auto shallow = ts::query(QueryFrom::Text, kSimple, "b", Form::Value).value();
-  CHECK(ts::call(ts::Function::And, {.first = deepest, .second = shallow}).has_value());
-  for (const auto& deeper : {ts::call(ts::Function::Not, {.first = deepest}),
-                             ts::call(ts::Function::And, {.first = shallow, .second = deepest}),
-                             ts::call(ts::Function::Or, {.first = shallow, .second = deepest}),
-                             ts::call(ts::Function::Phrase, {.first = shallow, .second = deepest, .number = 1})}) {
-    REQUIRE_FALSE(deeper.has_value());
-    CHECK(deeper.error().state.view() == "54000");
-  }
-  // An operator right of its own kind waits for nothing: its text has no parentheses.
-  std::string right, flat;
-  for (int n = 0; n < 40; ++n) (right += "a & (", flat += "'a' & ");
-  CHECK(ts::query(QueryFrom::Text, kSimple, right + "b" + std::string(40, ')'), Form::Text).value_or("") == flat + "'b'");
+  CHECK(refused > 500);
 }
 
 TEST_CASE("tsearch: a query nested past its thread's stack is an error, whatever the stack's size", "[sql][tsearch]") {

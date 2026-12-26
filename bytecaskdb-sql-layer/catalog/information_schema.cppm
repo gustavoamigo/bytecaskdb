@@ -27,7 +27,6 @@ export module bytecask.sql.information_schema;
 
 export import bytecask.sql.catalog;
 import bytecask.sql.text;
-import bytecask.sql.jsonb;
 
 export namespace bytecask::sql {
 
@@ -152,11 +151,8 @@ auto default_text(const Catalog& cat, const Column& c) -> std::optional<std::str
     auto r = c.sql.kind == SqlKind::Real ? std::to_chars(buf, buf + sizeof buf, static_cast<float>(*d))
                                          : std::to_chars(buf, buf + sizeof buf, *d);
     text.assign(buf, r.ptr);
-  } else if (c.sql.kind == SqlKind::Jsonb) {
-    const auto& b = std::get<Bytes>(c.default_value);
-    if (!jsonb::value_text(jsonb::ByteView{b.data(), b.size()}, text).ok()) return std::nullopt;
   } else {
-    text = cast_to_text(c.default_value, c.sql, SqlType{SqlKind::Text});
+    text = cast_to_text(default_as_text(c.sql, c.default_value), c.sql, SqlType{SqlKind::Text});
   }
   auto quoted = [&] {
     std::string q = "'";
@@ -350,7 +346,8 @@ auto system_rows(const Catalog& cat, std::uint32_t id, std::string_view database
       auto not_null = !c.nullable;
       rows.add({db, r.schema, r.name, c.name, ++position, dflt ? Cell{*dflt} : Cell{}, std::string{not_null ? "NO" : "YES"},
                 std::string{data_type(c.sql)}, opt(character_maximum_length(c.sql)), opt(numeric_precision(c.sql)),
-                opt(numeric_scale(c.sql))});
+                opt(numeric_scale(c.sql)), std::string{c.generated.empty() ? "NEVER" : "ALWAYS"},
+                c.generated.empty() ? Cell{} : Cell{c.generated}});
     }
   }
   return rows.take();

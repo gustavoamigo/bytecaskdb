@@ -209,15 +209,16 @@ TEST_CASE("embedded API: a search value asked for in binary is the value's own f
   constexpr auto kRow = "SELECT id, to_tsquery('simple', $1) FROM d WHERE id < 3";
   CHECK(db->execute(kRow, param, binary).rows == Values{{i(1), search}, {i(2), search}});
   CHECK(db->execute("INSERT INTO d VALUES (9, 'x', 'y') RETURNING id, to_tsquery('simple', $1)", param, binary).rows == Values{{i(9), search}});
-  // A value with no binary form a client could send back is refused before
-  // the write is committed.
-  const std::vector<Value> deep{bytes([] {
-    std::string s;
-    for (int n = 0; n < 33; ++n) s += "!(";
-    return s + "a" + std::string(33, ')');
-  }())};
-  CHECK(state_of([&] { (void)db->execute("INSERT INTO d VALUES (10, 'x', 'y') RETURNING to_tsquery('simple', $1)", deep, binary); }) == "54000");
+  // A value with no form a client could send back is refused before the
+  // write is committed.
+  const std::vector<Value> far{bytes("cat <9000> the <9000> dog")};
+  CHECK(state_of([&] { (void)db->execute("INSERT INTO d VALUES (10, 'x', 'y') RETURNING to_tsquery('english', $1)", far, binary); }) == "22023");
   CHECK(db->execute("SELECT count(*) FROM d WHERE id = 10").rows == Values{{i(0)}});
+  // A constant's shape is kept, folded or cast.
+  CHECK(db->execute("SELECT 'a | (b | c)'::tsquery, to_tsquery('simple', 'a | (b | c)'), 'a'::tsquery || 'b | c'::tsquery", {}, binary).rows ==
+        Values{{search, search, search}});
+  CHECK(db->execute("SELECT ('a | (b | c)'::tsquery)::text, 'a' || ('b <2> c'::tsquery)::text").rows ==
+        Values{{search_text, bytes("a'b' <2> 'c'")}});
   // A subquery's value is the statement's, not the client's.
   CHECK(db->execute("SELECT 'c'::tsvector @@ (SELECT 'a | (b | c)'::tsquery), (SELECT 'a:1A b'::tsvector)", {}, binary).rows ==
         Values{{true, vector}});
@@ -582,8 +583,22 @@ TEST_CASE("embedded API: what a text search is refused in, until its stage lands
   sql_test::TempDir dir{"api_tsearch_refused"};
   auto db = documents(dir);
   auto state = [&](std::string_view sql) { return state_of([&] { (void)db->execute(std::string{sql}); }); };
-  CHECK(state("CREATE TABLE v (id INTEGER PRIMARY KEY, v tsvector)") == "0A000");
-  CHECK(state("CREATE TABLE v AS SELECT id, to_tsvector('english', doc) AS v FROM d") == "0A000");
+  // A column of either type is no key and has no order.
+  CHECK(state("CREATE TABLE v (id INTEGER PRIMARY KEY, v tsvector, q tsquery)") == "ran");
+  for (auto key : {"v tsvector PRIMARY KEY", "id INTEGER PRIMARY KEY, q tsquery UNIQUE", "id INTEGER PRIMARY KEY, v tsvector, UNIQUE (id, v)"}) {
+    INFO(key);
+    CHECK(state("CREATE TABLE k (" + std::string{key} + ")") == "0A000");
+  }
+  CHECK(state("CREATE INDEX v_v ON v (v)") == "0A000");
+  CHECK(state("CREATE INDEX v_q ON v (id, q)") == "0A000");
+  for (auto ordered : {"SELECT id FROM v WHERE v < 'a'", "SELECT v >= 'a' FROM v", "SELECT id FROM v WHERE q BETWEEN 'a' AND 'b'",
+                       "SELECT 'a'::tsvector > 'b'", "SELECT id FROM v WHERE v <= ANY (SELECT v FROM v)", "SELECT id FROM v ORDER BY v",
+                       "SELECT q FROM v UNION SELECT q FROM v ORDER BY 1", "SELECT array_agg(id::text ORDER BY v) FROM v",
+                       "SELECT v FROM v GROUP BY v HAVING v > 'a'"}) {
+    INFO(ordered);
+    CHECK(state(ordered) == "0A000");
+  }
+  CHECK(state("SELECT min(v) FROM v") == "42883");
   // An index of a search, or of the rows one keeps, a constant's included,
   // of a table without rows too, where a predicate is otherwise taken.
   CHECK(state("CREATE TABLE empty (id INTEGER PRIMARY KEY, doc TEXT, q TEXT)") == "ran");
@@ -608,7 +623,7 @@ TEST_CASE("embedded API: what a text search is refused in, until its stage lands
   CHECK(state("SELECT * FROM unnest('a b'::tsvector)") == "0A000");
   CHECK(state("SELECT unnest('a b'::tsvector)") == "0A000");
   CHECK(state("CREATE TEXT SEARCH CONFIGURATION mine (COPY = pg_catalog.english)") == "0A000");
-  CHECK(state("SELECT DISTINCT to_tsvector('english', doc) FROM d") == "0A000");
+  CHECK(state("SELECT DISTINCT to_tsvector('english', doc) FROM d") == "ran");
   CHECK(state("SELECT id FROM d ORDER BY to_tsvector('english', doc)") == "0A000");
   CHECK(state("SELECT to_tsvector('klingon', doc) FROM d") == "42704");
   // In a CHECK the predicate is evaluated per write, so it is taken.

@@ -1,6 +1,9 @@
 # Plan API: a physical algebra for generated plans
 
-Status: **built**, revision 34 (revision 34 with text search's ranks,
+Status: **built**, revision 35 (revision 35 with columns of `tsvector` and
+`tsquery`, their equality and sort keys (*Text search in the plan API*
+below), and `bc_row_peek`, for generated columns (*Generated columns*
+below); revision 34 with text search's ranks,
 headlines, query operators and `bc_ts_config` (*Text search in the plan API*
 below); revision 33 with text search, `bc_tsv` and
 `bc_tsq` and their calls (*Text search in the plan API* below), and
@@ -214,7 +217,9 @@ purpose.
 
 **A row view knows its table.** A view returned by `bc_get` on a row key or
 by `bc_scan_row` is a *stored* row of that key's table; a view returned by
-`bc_row_end` is a *built* row of the builder's table. The column decoders
+`bc_row_end` is a *built* row of the builder's table; and one returned by
+`bc_row_peek` or `bc_null_row` is a *draft*, which is read as the others are
+and which no write takes. The column decoders
 read only row views, and only columns of the view's table;
 `bc_update` and `bc_delete` take only a stored row as the old one, so the
 index entries they remove are the ones the snapshot holds. Any other view
@@ -865,9 +870,11 @@ bool    bc_sub_has_tarr(bc_ctx *, uint32_t sub, bc_tarr);
 A `tsvector` is a `bc_tsv` and a `tsquery` a `bc_tsq`, each a handle of its
 own over the bytes PostgreSQL stores for the type (`text_search_design.md`,
 *Values and stored columns*): a handle of another kind given where one is
-taken is `BC_E_HANDLE`. A value lives as long as the step it was made in.
-Outside the plan it is text: a parameter's, a result's, a subquery's value
-and argument.
+taken is `BC_E_HANDLE`. A value lives as long as the step it was made in, or
+as the row or the subquery's result it was read from. Outside the plan it is
+text, a parameter's and a result's. Inside it stays the value: in a row, a
+sorter, a hash table, an aggregate, and a subquery's value and argument, so
+none is parsed again.
 
 ```c
 bc_tsv  bc_param_tsv(bc_ctx *, uint32_t i);
@@ -875,9 +882,23 @@ bc_tsq  bc_param_tsq(bc_ctx *, uint32_t i);
 bc_tsv  bc_tsv_of(bc_ctx *, uint32_t config, bc_view text);
 bc_tsq  bc_tsq_of(bc_ctx *, uint32_t from, uint32_t config, bc_view text);
 bc_tsv  bc_tsv_in(bc_ctx *, bc_view text);
-bc_tsq  bc_tsq_in(bc_ctx *, bc_view text, bool carried);
+bc_tsq  bc_tsq_in(bc_ctx *, bc_view text);
 bc_view bc_tsv_text(bc_ctx *, bc_tsv);
 bc_view bc_tsq_text(bc_ctx *, bc_tsq);
+bc_view bc_tsv_bytes(bc_ctx *, bc_tsv);
+bc_view bc_tsq_bytes(bc_ctx *, bc_tsq);
+bc_tsv  bc_tsv_of_bytes(bc_ctx *, bc_view bytes);
+bc_tsq  bc_tsq_of_bytes(bc_ctx *, bc_view bytes);
+int     bc_tsv_cmp(bc_ctx *, bc_tsv a, bc_tsv b);
+int     bc_tsq_cmp(bc_ctx *, bc_tsq a, bc_tsq b);
+void    bc_sort_key_tsv(bc_ctx *, bc_sort_key, bc_tsv, uint32_t dir, uint32_t nulls);
+void    bc_sort_key_tsq(bc_ctx *, bc_sort_key, bc_tsq, uint32_t dir, uint32_t nulls);
+bc_tsv  bc_col_tsv(bc_ctx *, bc_view row, uint32_t col);
+bc_tsq  bc_col_tsq(bc_ctx *, bc_view row, uint32_t col);
+void    bc_row_set_tsv(bc_ctx *, bc_row, uint32_t col, bc_tsv);
+void    bc_row_set_tsq(bc_ctx *, bc_row, uint32_t col, bc_tsq);
+bool    bc_sub_has_tsv(bc_ctx *, uint32_t sub, bc_tsv);
+bool    bc_sub_has_tsq(bc_ctx *, uint32_t sub, bc_tsq);
 bool    bc_ts_match(bc_ctx *, bc_tsv, bc_tsq);
 void    bc_emit_tsv(bc_ctx *, bc_tsv);
 void    bc_emit_tsq(bc_ctx *, bc_tsq);
@@ -904,10 +925,17 @@ bc_view bc_ts_headline(bc_ctx *, uint32_t config, bc_view text, bc_tsq, bool has
 | `bc_ts_config` | The number of the configuration a text names, read as `regconfigin` reads it: 42704 for none. |
 | `bc_tsv_of_jsonb` | `to_tsvector(config, jsonb)`: of the strings it holds, in jsonb's order, a position apart. |
 | `bc_tsq_of` | `to_tsquery` and its kin, by `from` (`enum bc_ts_query`). |
-| `bc_tsv_in`, `bc_tsq_in` | Text read as `tsvectorin` and `tsqueryin` read it. `carried`: the text of a value the plan made before and carried through a sorter or a subquery, so read with no NOTICE. |
+| `bc_tsv_in`, `bc_tsq_in` | Text read as `tsvectorin` and `tsqueryin` read it. |
 | `bc_tsv_text`, `bc_tsq_text` | Its text, as `tsvectorout` and `tsqueryout` write it. |
+| `bc_col_tsv`, `bc_col_tsq` | A column's value where it lies in the row, its bytes checked at each read: `BC_E_CORRUPT` for any PostgreSQL's code could not walk. |
+| `bc_row_set_tsv`, `bc_row_set_tsq` | Sets a column to the value. `bc_row_set_param` sets one from a parameter's text. |
+| `bc_tsv_bytes`, `bc_tsq_bytes` | The value's bytes, as a view of its lifetime, for a structure that holds bytes. |
+| `bc_tsv_of_bytes`, `bc_tsq_of_bytes` | The value of such bytes, of the view's lifetime; `BC_E_HANDLE` for bytes that are none. |
+| `bc_tsv_cmp`, `bc_tsq_cmp` | 0 for equal values, whose bytes are equal, and otherwise an order the SQL never shows. PostgreSQL's `=` of two `tsquery` values ignores a word's weights and prefix mark; this tells them apart (`text_search_design.md`, *Differences from PostgreSQL*). |
+| `bc_sort_key_tsv`, `bc_sort_key_tsq` | A sort key's part: equal values, equal parts, in the order of `bc_tsv_cmp`. What `DISTINCT`, `GROUP BY` and set operations key on. |
+| `bc_sub_has_tsv`, `bc_sub_has_tsq` | Membership of a `BC_SUB_SET` of the type. |
 | `bc_ts_match` | `tsvector @@ tsquery`. |
-| `bc_emit_tsv`, `bc_emit_tsq` | The value as the next result column: its text, or `tsvectorsend`'s or `tsquerysend`'s bytes in a column the caller reads in binary (`bc_ctx_set_result_formats`). A subquery's is its text. |
+| `bc_emit_tsv`, `bc_emit_tsq` | The value as the next result column: its text, or `tsvectorsend`'s or `tsquerysend`'s bytes in a column the caller reads in binary (`bc_ctx_set_result_formats`). A subquery's is the value itself. |
 | `bc_tsv_strip`, `bc_tsv_length`, `bc_tsv_concat` | `strip`, `length` and `||`. |
 | `bc_tsv_setweight`, `bc_tsv_setweight_of` | `setweight`, of every lexeme or of an array's. The weight is the view's first byte; none of `A` to `D` is 22023. |
 | `bc_tsq_nodes`, `bc_tsq_tree` | `numnode` and `querytree`. |
@@ -925,8 +953,8 @@ bc_view bc_ts_headline(bc_ctx *, uint32_t config, bc_view text, bc_tsq, bool has
   statement's. What a call allocates counts towards the statement's memory
   while it runs, and it ends when the statement is cancelled or its time is
   up (`BC_E_BUDGET`).
-- The types have no equality yet: a set or the bounds of either is
-  `BC_L_PLAN`.
+- The bounds of a set of either type are `BC_L_PLAN`: SQL has no order of
+  them here.
 
 ## Function reference
 
@@ -1313,6 +1341,7 @@ void     bc_row_set_bool(bc_ctx *, bc_row, uint32_t col, bool);
 void     bc_row_set_bytes(bc_ctx *, bc_row, uint32_t col, bc_view);  /* a NUMERIC column: text read as numeric_in */
 void     bc_row_set_null(bc_ctx *, bc_row, uint32_t col);
 void     bc_row_set_param(bc_ctx *, bc_row, uint32_t col, uint32_t i);   /* parameter i, NULL included */
+bc_view  bc_row_peek(bc_ctx *, bc_row);              /* the row as set so far, to compute a generated column from */
 bc_view  bc_row_end(bc_ctx *, bc_row);
 bc_view  bc_pin(bc_ctx *, bc_view);                 /* a copy that lives until reset */
 bc_view  bc_null_row(bc_ctx *, uint32_t table);     /* a row of the table's layout, every column NULL: an outer
@@ -1330,9 +1359,10 @@ bc_view  bc_null_row(bc_ctx *, uint32_t table);     /* a row of the table's layo
 | `bc_row_from` | Starts a row of `table` as a copy of `old`, a row of that table and of its current layout generation (otherwise as for the writes below: `BC_L_ROW`, `BC_L_RETIRED` or `BC_E_CORRUPT`; a `REBUILD`, #503, widens this to any generation). The `UPDATE` pattern: copy, set the assigned columns, end. |
 | `bc_row_set_*`, `bc_row_set_null` | Sets column `col`, which must be of the builder's table. Setting twice keeps the last value. A value outside the column's declared type is `BC_E_CONSTRAINT` with `BC_C_RANGE` and the table's id, and sets nothing: a SMALLINT or INTEGER out of range, a REAL that overflows or underflows float, a TEXT or VARCHAR that is not UTF-8 or holds a NUL, a VARCHAR(n) of more than n code points, a DECIMAL(p, s) of more than p digits, a DATE, TIMESTAMP or TIME outside PostgreSQL's range for it (a TIME from 00:00 to 24:00). A NULL for a NOT NULL column is set, and refused by `bc_row_end`. |
 | `bc_row_set_param` | Sets column `col` to parameter `i`: its value, or null when it is NULL. One call where a nullable column took an `if` and two sets. A parameter whose type is not the column's is `BC_E_HANDLE`; one outside the column's declared type is `BC_C_RANGE`, as above. |
+| `bc_row_peek` | A copy of the row as it stands, a draft row of the builder's table: a column that was set has its value, any other its default or NULL, and NOT NULL is not checked. A later set does not change it, so a plan reads every generated column's operands from one. Charged, the step's; no write takes it (`BC_E_HANDLE`). A row over the engine's value limit is `BC_E_LIMIT`. |
 | `bc_row_end` | Finalizes the row and returns its view, a built row of the builder's table. The row is held with its builder, the step's, and charged to the memory budget; a write copies it into the write set, and it is released with its step. A NOT NULL column that is null, set so or never set and with no default, is `BC_E_CONSTRAINT` with `BC_C_NOT_NULL` and the table's id: checked here, after every value set passed its range check, so a row holding both is `BC_C_RANGE`, as PostgreSQL reports it. A row over the engine's value limit is `BC_E_LIMIT`. |
 | `bc_pin` | Copies a view, charged, so it outlives its step and its cursor and lives until reset, keeping what it is: a pinned row is still a row of its table. The compiler emits it where a plan keeps a step's bytes across the next. |
-| `bc_null_row` | A row of the table, every column NULL, a key column and a NOT NULL one too: what an outer join's inner side reads where it matches no row. Charged, it lives until reset; no write takes it, as `bc_row_end` checks its NOT NULL columns. A table the schema ref does not declare is `BC_E_HANDLE`, as any read of one. |
+| `bc_null_row` | A row of the table, every column NULL, a key column and a NOT NULL one too: what an outer join's inner side reads where it matches no row. Charged, it lives until reset; no write takes it (`BC_E_HANDLE`). A table the schema ref does not declare is `BC_E_HANDLE`, as any read of one. |
 
 ### Ephemeral structures
 
@@ -1517,6 +1547,21 @@ never evaluates its predicate. An index of every row needs no such rule,
 since the runtime derives its entries alone (test: "plan writes: a partial
 index holds the rows its mask says and checks uniqueness among them alone").
 Revision 27.
+
+#### Generated columns
+
+A generated column (`catalog_design.md`, *Generated columns*) holds an
+expression over its row, and only a plan can evaluate one. The plan sets the
+row's other columns, reads the operands from `bc_row_peek`, and sets each
+generated column as it sets any other; `bc_row_end` then checks NOT NULL.
+
+So a plan that writes a table names each of the table's generated columns
+among its columns (`bc_schema_ref::cols`), and `bc_ctx_run` refuses one that
+does not as incompatible (`BC_E_LAYOUT`, `BC_L_INCOMPATIBLE`): it was
+compiled before the column and would leave it NULL. A `DELETE`'s plan names
+them too, for one rule (test: "plan writes: a table's generated columns are
+named by the plan that writes it, and computed from a copy of the row").
+Revision 35.
 
 Raw `bc_put` and `bc_del` are gone from the language. The plan's keyspace
 holds rows and index entries, and both are written only through the calls

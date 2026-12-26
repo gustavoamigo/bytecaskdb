@@ -109,7 +109,12 @@ format 9 is 8 for a table that has an array in its primary key or in an
 index (`arrays_design.md`): the build before array keys knew the column
 type but wrote its key part as text, so the format, not the type, keeps it
 out. A record of format 8 with such a key, or of 9 without one, is corrupt.
-A table record is written as 9 or 8, whichever its keys are. Formats 1 to
+Format 10 is for a table with a generated column, whatever its keys: each
+column's entry ends with a `u8` that says whether a clock default is there
+and a blob, its generation expression, empty for an ordinary column. The
+build before generated columns would leave one NULL, so the format keeps it
+out. A record is written in the oldest format that can say what its table
+holds, and one of any other is corrupt. Formats 1 to
 6 laid every fixed column and integer key part out as 8 bytes under a
 12-byte row header; a build refuses them ("written by an earlier SQL-layer
 build, whose row and key formats this build does not read"), so a database
@@ -263,10 +268,12 @@ not NULL. A unique one checks uniqueness among those rows alone.
 - **The predicate.** It binds as a `WHERE` of the table: a column the table
   lacks is 42703, a value that is not BOOLEAN 42804. As PostgreSQL requires,
   it reads only the row: a subquery is 0A000 "cannot use subquery in index
-  predicate", and a clock reading (`LOCALTIMESTAMP`, `CURRENT_DATE`, …) or
-  `random()` is 42P17 "functions in index predicate must be marked
-  IMMUTABLE", since its value would differ between the write that adds an
-  entry and the one that removes it. A text search is 0A000, since an index
+  predicate", and a call PostgreSQL does not mark immutable is 42P17
+  "functions in index predicate must be marked IMMUTABLE", since its value
+  could differ between the write that adds an entry and the one that removes
+  it: the clock, a session function, `random()`, and those that read a
+  setting, as a comparison of a `DATE` with a `TIMESTAMPTZ` does
+  (*Generated columns* has the rule). A text search is 0A000, since an index
   can't say which release's analyzer chose its rows (`text_search_design.md`).
   A parameter is 42P02.
 - **What it is not.** A partial unique index is no key a `FOREIGN KEY` may
@@ -456,6 +463,91 @@ unique within a table and never collide with a relation.
 - **Not built:** `ALTER TABLE ADD CONSTRAINT`, `ADD COLUMN … CHECK`,
   `NO INHERIT`, `NOT VALID` and `DEFERRABLE`.
 
+## Generated columns
+
+`col type GENERATED ALWAYS AS (expr) STORED`, in `CREATE TABLE` and in
+`ALTER TABLE … ADD COLUMN` (#933). The column holds its expression over its
+row, whatever statement wrote the row.
+
+- **The text is the definition,** as a CHECK constraint's is
+  (`Column::generated`): the expression as written between the parentheses,
+  from its first token to its last. Each `INSERT` and `UPDATE` binds it
+  again, and the plan holds the result. `information_schema.columns` shows it
+  as `generation_expression`, with `is_generated` `ALWAYS`.
+- **What it may read** is PostgreSQL's rule: the row's other ordinary
+  columns. The column itself or another generated one is 42P17, a parameter
+  42P02, a subquery 0A000, an aggregate 42803. Its value is assigned to the
+  column as an `INSERT`'s is. A second generation clause, a `DEFAULT` beside
+  one, and `VIRTUAL`, which is PostgreSQL 18's, are 42601.
+- **What it may call** is what PostgreSQL marks immutable; the rest is 42P17
+  "generation expression is not immutable". `Binder::calls_mutable` walks the
+  bound expression for the clock, the session functions, `random()`, and the
+  functions that are stable in PostgreSQL (`logical::is_stable`,
+  `cast_mutable`, `compare_mutable`): a search in the session's configuration,
+  `to_jsonb`, `array_to_string`, a timestamp with a time zone read as a date
+  or as text. A call of constants alone is gone from the bound expression, so
+  what folding one met is noted as it is folded (`MutableScope`).
+- **Text search is taken.** A new analyzer version may make other words of
+  the same text. A row keeps those it was written with until a statement
+  writes a column the expression reads, as in PostgreSQL after an upgrade.
+- **An enum type** is named by the expression only where a column of the table
+  is of it, else 0A000: the text would outlive the type. A CHECK constraint
+  and an index predicate have the same rule.
+- **No statement gives it a value.** One named by `INSERT` or `SET` takes
+  `DEFAULT` alone, and so does its place in an `INSERT` without a column
+  list; anything else is 428C9.
+- **Computed by the plan.** With the row's other columns set, defaults and
+  the row id among them, the plan takes a copy of the row as it stands
+  (`bc_row_peek`), evaluates each expression over it and sets each column.
+  Only then are `NOT NULL`, the CHECK constraints, the unique keys and the
+  foreign keys tested, over the row with its generated columns, and index
+  entries made of them. Nothing else tells one from an ordinary column: it
+  can be a key's part, `UNIQUE`, indexed, referenced or a foreign key.
+- **An `UPDATE`** computes those that read a column it sets, and `INSERT …
+  ON CONFLICT DO UPDATE` those that read a column its `SET` sets; the others
+  keep their value. `EXCLUDED.col` of a generated column is the one computed
+  for the row proposed.
+- **The cost** is the evaluation, and one more copy of each written row in
+  the statement's memory.
+
+**`ADD COLUMN` of one is two steps.** The catalog has only the text, so it
+adds the column to the table's record and leaves the rows. The API then runs
+an `UPDATE` that sets the column alone, in the same transaction, through a
+plan like any other (`Transaction::fill_generated`). In autocommit the two
+are a transaction of their own (`Database::ddl_in_steps`), run again on a
+fresh snapshot when it conflicts, up to three times in all. So the column is
+there with every row's value, or not at all:
+
+- a row whose expression fails, or whose value the column does not take,
+  fails the statement;
+- a write that commits to the table meanwhile is a conflict, an empty table's
+  first row among them: the DDL guards the table's rows as a backfill does;
+- a plan compiled before the column is refused as incompatible by the
+  runtime (*Compatibility*), so none leaves it NULL.
+
+What the statement may hold is what a backfill may, 1 GiB, or the
+transaction's `max_bytes`. A row of 100 bytes takes about 950 while its
+column is computed, so about 1.1 million of those fit; past the bound it is
+54000 and nothing is changed.
+
+**Differences from PostgreSQL 17,** each a refusal of what it takes unless
+noted:
+
+- `EXCLUDED` in an expression (`frontend_design.md`, *ON CONFLICT*) and
+  `ALTER COLUMN … SET` or `DROP EXPRESSION` are not built.
+- What an immutable expression may hold beside a column is judged as written:
+  `CASE WHEN true THEN i ELSE random(1, 2) END` is 42P17, where PostgreSQL
+  drops the dead branch first. `array_to_string` with a NULL separator is
+  42P17.
+- A constant the column does not take (`100000` for a `SMALLINT`) is refused
+  by the `CREATE TABLE`; PostgreSQL's first `INSERT` is.
+- `generation_expression` is the text as written; PostgreSQL prints the
+  expression it parsed.
+- An `INSERT` that gives a value and also holds a constant expression that
+  fails reports the constant's error before 428C9.
+- A reference to the whole row is 42703, PostgreSQL's 42P17, and one to a
+  system column 42703, its 42P10.
+
 ## Roles and privileges
 
 What #653's first step stores. The format is little-endian, as the other
@@ -613,7 +705,8 @@ of the catalog, and the two system relations (`VIEW`, schema
 those tables and of the system relations, by `ordinal_position`, with
 `column_default`, `is_nullable` (`NO` for `NOT NULL` and primary key
 columns), `data_type`, `character_maximum_length`, `numeric_precision` and
-`numeric_scale` as PostgreSQL 17 gives them. Every session is the superuser
+`numeric_scale` as PostgreSQL 17 gives them, `is_generated`, and
+`generation_expression` (*Generated columns*). Every session is the superuser
 (#653), so every row is shown, as PostgreSQL shows a superuser.
 
 **Writes and DDL.** They are views to every statement that would change
@@ -657,7 +750,9 @@ against the pinned version on every execution (`docs/plan_api_design.md`,
 
 So adding a column leaves a plan compatible: no plan names the new column,
 and rows that plans compiled before it write get its default from
-`bc_row_begin`. Adding an index does too: a write plan compiled before it
+`bc_row_begin`. A generated column is the exception, as a partial index is:
+the plan computes it, so a plan names every one of the table it writes and
+is incompatible without (*Generated columns*). Adding an index does too: a write plan compiled before it
 maintains it. Dropping an index invalidates the plans that scan it.
 Dropping a table invalidates every plan on it. An incompatible plan is
 `BC_E_LAYOUT` and does not run.
@@ -728,7 +823,7 @@ disk and in memory, as it was.
 | `DROP VIEW` | View record and name entry deleted. |
 | `CREATE PROCEDURE` | Procedure record, procedure name entry (`ensure_absent`), counters. One id. `OR REPLACE` of a procedure of the same arguments puts its record again, under its id. |
 | `DROP PROCEDURE` | Procedure record and procedure name entry deleted. |
-| `ALTER TABLE … ADD COLUMN` | Record with the column appended at the next id and the next position of its region; the current generation's offsets do not move. With a default, every existing row rewritten with it, and `ensure_range_unchanged` over the rows. |
+| `ALTER TABLE … ADD COLUMN` | Record with the column appended at the next id and the next position of its region; the current generation's offsets do not move. With a default, every existing row rewritten with it, and `ensure_range_unchanged` over the rows. A generated column's values are a second step of the same transaction (*Generated columns*). |
 
 `IF EXISTS` on the drops and `IF NOT EXISTS` on `CREATE TABLE`; nothing
 else. Either, when it applies, writes nothing and publishes no version:
@@ -1807,7 +1902,7 @@ As built, with what the code made different:
   raises the first `misplaced` in written order, then binds and steps each
   element against the transaction's catalog of the moment, with
   `check_in_use`. Autocommit (`Database::execute`, by text or prepared)
-  runs it through `Database::schema_with_elements`: a transaction begun
+  runs it through `Database::ddl_in_steps`: a transaction begun
   with the session's user and the default options, the statement as its
   one step, then its commit, outside the call's lock (the transaction's
   calls take it). Its commit's 40001 is the caller's, as designed.

@@ -8,9 +8,10 @@
 // PostgreSQL's own code: its results are copied out before its memory goes,
 // and its errors come back as values.
 //
-// A tsvector or a tsquery is, outside a plan, the text its output function
-// writes (SqlKind::TsVector, SqlKind::TsQuery). Inside one it is its value:
-// the bytes PostgreSQL stores for it (Form::Value).
+// A tsvector or a tsquery is, outside a plan, a text of it (SqlKind::TsVector,
+// SqlKind::TsQuery): Form::Exact on its way into a plan, its output function's
+// in a result. Inside a plan and in a row it is its value: the bytes
+// PostgreSQL stores for it (Form::Value), which are equal for equal values.
 
 module;
 #include <algorithm>
@@ -53,8 +54,10 @@ struct Failure;
 [[nodiscard]] auto config_of(std::string_view text) -> std::expected<Config, Failure>;
 
 // The forms a tsvector or a tsquery is given and taken in: its text, its
-// binary form on the wire (tsvectorsend, tsquerysend), or its value.
-enum class Form : std::uint8_t { Text = PG_TS_TEXT, Binary = PG_TS_BINARY, Value = PG_TS_VALUE };
+// binary form on the wire (tsvectorsend, tsquerysend), or its value. Exact is
+// given alone: a text that, unlike PostgreSQL's of a tsquery, always reads
+// back to the same value.
+enum class Form : std::uint8_t { Text = PG_TS_TEXT, Binary = PG_TS_BINARY, Value = PG_TS_VALUE, Exact = PG_TS_EXACT };
 
 // What a tsvector is made from: one of its forms, or a document, through
 // to_tsvector, which alone reads the configuration.
@@ -148,6 +151,11 @@ private:
     -> std::expected<std::string, Failure>;
 [[nodiscard]] auto query(QueryFrom from, Config config, std::string_view data, Form as, Limits limits = Scope::limits())
     -> std::expected<std::string, Failure>;
+
+// Whether bytes that may be any, a file's, are a value one of these functions
+// gives.
+[[nodiscard]] auto is_vector(std::string_view data) noexcept -> bool;
+[[nodiscard]] auto is_query(std::string_view data, Limits limits = Scope::limits()) -> std::expected<bool, Failure>;
 
 // PostgreSQL's functions and operators over the two types; what each reads
 // of Arguments, and gives in Result, is beside pg_ts_function in
@@ -430,6 +438,13 @@ auto query(QueryFrom from, Config config, std::string_view data, Form as, Limits
                                   static_cast<pg_ts_form>(as));
              },
              as_string);
+}
+
+auto is_vector(std::string_view data) noexcept -> bool { return pg_ts_is_vector(data.data(), data.size()); }
+
+auto is_query(std::string_view data, Limits limits) -> std::expected<bool, Failure> {
+  return run(limits, [&](pg_ts_limits l) { return pg_ts_is_query(l, data.data(), data.size()); },
+             [](const pg_ts_result& r) { return r.matches; });
 }
 
 auto matches(std::string_view vector, std::string_view query, Limits limits) -> std::expected<bool, Failure> {

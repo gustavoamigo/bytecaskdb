@@ -28,9 +28,14 @@ const char* pg_ts_config_name(int config);
 
 // The forms a tsvector or a tsquery is given and taken in: its output and
 // input syntax, its binary form, and its value, the bytes PostgreSQL stores
-// for it after the length header, in the host's byte order. A value is one
-// an earlier call gave, and is not checked.
-enum pg_ts_form { PG_TS_TEXT, PG_TS_BINARY, PG_TS_VALUE };
+// for it after the length header, in the host's byte order. Equal values are
+// equal bytes. A value is one an earlier call gave, and is not checked
+// (pg_ts_is_vector and pg_ts_is_query check bytes read back from a file).
+//
+// PG_TS_EXACT is given alone, and read as PG_TS_TEXT: a text that reads back
+// to the same value. The output syntax of a tsquery is not one: it leaves out
+// the parentheses of a | (b | c).
+enum pg_ts_form { PG_TS_TEXT, PG_TS_BINARY, PG_TS_VALUE, PG_TS_EXACT };
 
 // What a tsvector is made from: one of its forms, or a document, through
 // to_tsvector.
@@ -131,7 +136,7 @@ struct pg_ts_result {
   int interrupt;
   const char* data;  // the value, in the form asked for
   size_t size;
-  bool matches;      // pg_ts_match's
+  bool matches;      // pg_ts_match's and pg_ts_is_query's
   int number;
   float rank;
   char sqlstate[6];
@@ -149,6 +154,11 @@ struct pg_ts_result pg_ts_vector(struct pg_ts_limits limits, enum pg_ts_vector_s
                                  size_t size, enum pg_ts_form as);
 struct pg_ts_result pg_ts_query(struct pg_ts_limits limits, enum pg_ts_query_source from, int config, const char* data,
                                 size_t size, enum pg_ts_form as);
+
+// Whether any bytes are a value one of these calls gives: what a function
+// taking a value relies on. Bytes from a file may not be.
+bool pg_ts_is_vector(const char* data, size_t size);
+struct pg_ts_result pg_ts_is_query(struct pg_ts_limits limits, const char* data, size_t size);  // `matches`
 
 // `tsvector @@ tsquery`, of two values.
 struct pg_ts_result pg_ts_match(struct pg_ts_limits limits, const char* vector, size_t vector_size, const char* query,

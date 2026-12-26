@@ -190,10 +190,9 @@ auto suffix(PhysType t) -> std::string {
 }
 
 // The suffix of a sort key's or a set's call for a value of type t: a
-// NUMERIC and a text search value are carried and emitted, never ordered,
-// compared or deduplicated;
-// a jsonb is by its jsonb sort key (bc_sort_key_jsonb, bc_sub_has_jsonb), an
-// array by its array sort key.
+// NUMERIC is carried and emitted, never ordered, compared or deduplicated; a
+// jsonb is by its jsonb sort key (bc_sort_key_jsonb, bc_sub_has_jsonb), an
+// array by its array sort key, a text search value by its bytes.
 auto key_suffix(PhysType t) -> std::string {
   if (!sortable(t)) throw std::logic_error{"physical plan: a " + suffix(t) + " in a sort key or a set"};
   return suffix(t);
@@ -274,7 +273,7 @@ public:
     return table ? tbl(id) : idx(id);
   }
   auto col(const ColumnRef& c) -> std::string {
-    cols_.emplace(storage(c.table), c.col, c.type);
+    names(c);
     return use("COL_" + std::to_string(c.table) + "_" + std::to_string(c.col));
   }
   // The position of a column in an index's key, for the key-part decoders.
@@ -284,7 +283,9 @@ public:
   // A table or index the plan reads.
   void reads(std::uint32_t id) { reads_.insert(storage(id)); }
   [[nodiscard]] auto objects_read() const -> std::vector<std::uint32_t> { return {reads_.begin(), reads_.end()}; }
-  // Every column the plan reads or sets, with its type.
+  // A column the plan names, though it may print nothing that uses it.
+  void names(const ColumnRef& c) { cols_.emplace(storage(c.table), c.col, c.type); }
+  // Every column the plan reads, sets or names, with its type.
   [[nodiscard]] auto columns_used() const -> std::vector<ColumnDep> {
     std::vector<ColumnDep> out;
     for (const auto& [table, id, type] : cols_) out.push_back({table, id, type});
@@ -414,15 +415,24 @@ auto is_handle(PhysType t) -> bool {
   return t == PhysType::Jsonb || t == PhysType::TextArray || t == PhysType::TsVector || t == PhysType::TsQuery;
 }
 
-// A handle's value `v` as its text, a bc_view, which a structure or a
-// sorter's row holds, and the value read back from it: the same value.
+// A handle's value `v` as its text, a bc_view, and the value a text is read as.
 auto handle_text(PhysType t, const std::string& v) -> std::string {
   return "bc_" + suffix(t) + "_text(cx, " + v + ")";
 }
-// `carried`: the text a plan wrote of a value, read back.
-auto handle_of_text(PhysType t, const std::string& text, bool carried) -> std::string {
-  const std::string_view rest = t == PhysType::TextArray ? ", 0)" : t != PhysType::TsQuery ? ")" : carried ? ", 1)" : ", 0)";
-  return "bc_" + suffix(t) + "_in(cx, " + text + std::string{rest};
+auto handle_of_text(PhysType t, const std::string& text) -> std::string {
+  return "bc_" + suffix(t) + "_in(cx, " + text + (t == PhysType::TextArray ? ", 0)" : ")");
+}
+
+// A handle's value `v` as the bc_view a structure or a sorter's row holds,
+// and the same value read back from it: a jsonb's or an array's is its text,
+// a text search value's its bytes.
+auto held_handle(PhysType t, const std::string& v) -> std::string {
+  const auto search = t == PhysType::TsVector || t == PhysType::TsQuery;
+  return search ? "bc_" + suffix(t) + "_bytes(cx, " + v + ")" : handle_text(t, v);
+}
+auto handle_of_held(PhysType t, const std::string& held) -> std::string {
+  const auto search = t == PhysType::TsVector || t == PhysType::TsQuery;
+  return search ? "bc_" + suffix(t) + "_of_bytes(cx, " + held + ")" : handle_of_text(t, held);
 }
 
 // A local of type t named `name`, declared at its zero: a
@@ -539,7 +549,8 @@ auto op_text(Op op) -> std::string {
 // a float in PostgreSQL's float8 order (-0.0 equal to 0.0, NaN equal to NaN
 // and above every other value), an integer beside one cast to double as
 // PostgreSQL casts it to float8, a jsonb or an array by its sort key
-// (bc_jsonb_cmp, bc_tarr_cmp), the rest as C compares them.
+// (bc_jsonb_cmp, bc_tarr_cmp), a text search value by its bytes, the rest as
+// C compares them.
 auto compare_text(SqlType at, SqlType bt, Op op, const std::string& a, const std::string& b) -> std::string {
   auto x = phys_type(at);
   auto y = phys_type(bt);
@@ -550,8 +561,8 @@ auto compare_text(SqlType at, SqlType bt, Op op, const std::string& a, const std
   switch (x) {
     case PhysType::Bytes: return "bc_bytes_cmp(cx, " + a + ", " + b + ") " + op_text(op) + " 0";
     case PhysType::Num: throw std::logic_error{"physical plan: a comparison of a NUMERIC"};
-    case PhysType::TsVector:
-    case PhysType::TsQuery: throw std::logic_error{"physical plan: a comparison of a text search value"};
+    case PhysType::TsVector: return "bc_tsv_cmp(cx, " + a + ", " + b + ") " + op_text(op) + " 0";
+    case PhysType::TsQuery: return "bc_tsq_cmp(cx, " + a + ", " + b + ") " + op_text(op) + " 0";
     case PhysType::Jsonb: return "bc_jsonb_cmp(cx, " + a + ", " + b + ") " + op_text(op) + " 0";
     case PhysType::TextArray: return "bc_tarr_cmp(cx, " + a + ", " + b + ") " + op_text(op) + " 0";
     case PhysType::F64:
@@ -2486,7 +2497,7 @@ private:
     }
     // A tsvector's or a tsquery's text in and out.
     if (to.kind == K::TsVector || to.kind == K::TsQuery) {
-      return guarded(c_type(e.phys()), "", v.null, handle_of_text(e.phys(), v.value, false), e.phys());
+      return guarded(c_type(e.phys()), "", v.null, handle_of_text(e.phys(), v.value), e.phys());
     }
     if (from.kind == K::TsVector || from.kind == K::TsQuery) {
       auto text = handle_text(phys_type(from), v.value);
@@ -2994,9 +3005,9 @@ private:
                                                                                             : "bc_agg_i64"} +
                    at;
       if (e.phys() == PhysType::Bool) value = "(" + value + " != 0)";
-      // A jsonb's or an array's key is held as its first row's text, read
-      // back: that value, a jsonb's scale kept (fold_into_structure).
-      if (is_handle(e.phys())) value = handle_of_text(e.phys(), value, true);
+      // A handle's is its first row's value, a jsonb's scale kept
+      // (fold_into_structure).
+      if (is_handle(e.phys())) value = handle_of_held(e.phys(), value);
       return {"bc_agg_null" + at, value};
     }
     if (e.kind == Expr::Kind::Column) {
@@ -3207,7 +3218,7 @@ private:
         const auto& v = exprs[j];
         auto handle = is_handle(v.type);
         auto fold = v.type == PhysType::F64 ? "bc_agg_min_f64" : v.type == PhysType::Bytes || handle ? "bc_agg_min_bytes" : "bc_agg_min_i64";
-        auto value = handle ? handle_text(v.type, v.value) : v.value;
+        auto value = handle ? held_handle(v.type, v.value) : v.value;
         auto put = std::string{fold} + "(cx, " + gg + ", " + std::to_string(g.layout.expr_slot[j]) + ", " + value + ");";
         w_.line(v.null.empty() ? put : "if (" + is_not(v.null) + ") " + put);
       }
@@ -3691,15 +3702,12 @@ private:
   // The row `row` of `table`'s membership in its partial indexes, as a
   // write passes it (bc_insert's `partial_in`): a variable whose bit k is
   // whether the k-th's predicate is true, not false or NULL; "0" for a table
-  // with none. The plan names each such index among what it reads, so one
-  // created after it makes it incompatible (docs/plan_api_design.md,
-  // *Partial indexes*).
+  // with none.
   auto membership(std::uint32_t table, const std::vector<logical::PartialIndex>& partial, const std::string& row) -> std::string {
     if (partial.empty()) return "0";
     auto outer = std::exchange(rows_, std::vector<Binding>{{table, row}});
     std::string mask;
     for (std::size_t k = 0; k < partial.size(); ++k) {
-      w_.reads(partial[k].index);
       auto v = eval(partial[k].predicate);
       auto truth = v.null.empty() ? "(" + v.value + ")" : "(!(" + v.null + ") && (" + v.value + "))";
       mask += (k == 0 ? "" : " | ") + std::string{"("} + truth + " ? UINT64_C(1) << " + std::to_string(k) + " : 0)";
@@ -3720,13 +3728,29 @@ private:
     w_.line(call + row + (old_in.empty() ? "" : ", " + old_in) + ", " + in + ");");
   }
 
+  // Sets the generated columns `list` of the row `r`, whose other columns are
+  // set, each from its expression over them as they will be stored: a value
+  // cut to its column's type, not the one the statement gave. `copied`: `r`
+  // began as a copy of a stored row, whose values of the columns are taken out
+  // first, so what is read of `r` is never larger than what is written.
+  void generate(const logical::Generated& list, bool copied) {
+    if (list.empty()) return;
+    if (copied) {
+      for (const auto& [col, e] : list) w_.line("bc_row_set_null(cx, r, " + w_.col(col) + ");");
+    }
+    w_.line("bc_view pr = bc_row_peek(cx, r);");
+    for (const auto& [col, e] : list) set(col, e, "pr");
+  }
+
   // Inserts the row `r` and gives its RETURNING row; with ON CONFLICT DO
   // NOTHING's arbiter, only when the row is written, counting it in
   // `count`. NOT NULL (bc_row_end) and CHECK are tested first, as
-  // PostgreSQL tests them before the arbiter; their error is sticky, and
+  // PostgreSQL tests them before the arbiter, after its generated columns are
+  // computed; their error is sticky, and
   // bc_insert_on_conflict then writes nothing. With DO UPDATE's `update`,
   // the row that holds the key is read (bc_insert_or_existing) and updated
-  // in its place as an UPDATE updates it, its CHECK tested again, and its
+  // in its place as an UPDATE updates it, from that row and, `excluded`,
+  // from the row proposed; its CHECK is tested again, and its
   // RETURNING row is the row as updated; each row proposed is counted.
   //
   // A check option's conjuncts (`view_checks`, never with an arbiter) are
@@ -3736,9 +3760,11 @@ private:
   // with its view's id and the row.
   void insert_row(std::uint32_t table, const std::vector<Expr>& checks, const std::vector<logical::ViewCheck>& view_checks,
                   const std::vector<Expr>& returning, std::optional<std::uint32_t> arbiter, const std::string& count,
-                  const std::vector<logical::PartialIndex>& partial,
-                  const std::vector<std::pair<ColumnRef, Expr>>* update = nullptr) {
+                  const std::vector<logical::PartialIndex>& partial, const logical::Generated& generated,
+                  const std::vector<std::pair<ColumnRef, Expr>>* update = nullptr, const std::vector<std::pair<ColumnRef, Expr>>& excluded = {},
+                  const logical::Generated& update_generated = {}) {
     if (arbiter && !view_checks.empty()) throw std::logic_error{"physical plan: a check option on an insert with an arbiter"};
+    generate(generated, false);
     if (!arbiter) {
       write_checked(table, checks, "bc_insert(cx, " + w_.tbl(table) + ", ", !returning.empty() || !view_checks.empty(), partial);
       if (!view_checks.empty()) {
@@ -3755,7 +3781,7 @@ private:
       if (!count.empty()) w_.line("++" + count + ";");
       return;
     }
-    auto row = checked_row(table, checks, !returning.empty() || !partial.empty());
+    auto row = checked_row(table, checks, !returning.empty() || !partial.empty() || !excluded.empty());
     auto in = membership(table, partial, row);
     auto by = *arbiter == logical::kAnyArbiter ? std::string{"BC_ARBITER_ANY"} : w_.obj(*arbiter);
     if (update == nullptr) {
@@ -3772,9 +3798,14 @@ private:
     w_.otherwise();
     // An inner block: its `r` and `nr` are the updated row's.
     w_.line("bc_row r = bc_row_from(cx, " + w_.tbl(table) + ", old);");
-    auto outer = std::exchange(rows_, std::vector<Binding>{{table, "old"}});
-    for (const auto& [col, e] : *update) set(col, e);
-    rows_ = std::move(outer);
+    // In the order of the columns, as an UPDATE's.
+    auto proposed = excluded.begin();
+    for (const auto& [col, e] : *update) {
+      for (; proposed != excluded.end() && proposed->first.col < col.col; ++proposed) set(proposed->first, proposed->second, "nr");
+      set(col, e, "old");
+    }
+    for (; proposed != excluded.end(); ++proposed) set(proposed->first, proposed->second, "nr");
+    generate(update_generated, true);
     auto old_in = membership(table, partial, "old");
     write_checked(table, checks, "bc_update(cx, " + w_.tbl(table) + ", old, ", !returning.empty(), partial, old_in);
     returned(table, "nr", returning);
@@ -3795,11 +3826,9 @@ private:
     for (std::size_t i = 0; i < s.rows.size(); ++i) {
       if (blocks) w_.open("");
       w_.line("bc_row r = bc_row_begin(cx, " + w_.tbl(s.table) + ");");
-      for (const auto& [col, e] : s.rows[i]) {
-        w_.line("bc_row_set_param(cx, r, " + w_.col(col) + ", " + std::to_string(e.param) + ");");
-      }
-      insert_row(s.table, s.checks, s.view_checks, s.returning, s.arbiter, count, s.partial,
-                 s.update.empty() ? nullptr : &s.update[i]);
+      for (const auto& [col, e] : s.rows[i]) set(col, e, "");  // which reads no row
+      insert_row(s.table, s.checks, s.view_checks, s.returning, s.arbiter, count, s.partial, s.generated,
+                 s.update.empty() ? nullptr : &s.update[i], s.excluded, s.update_generated);
       if (blocks) w_.close();
     }
     w_.line("bc_emit_count(cx, " + (s.arbiter ? count : std::to_string(s.rows.size())) + ");");
@@ -3819,7 +3848,7 @@ private:
       for (const auto& [col, e] : s.fixed) {
         w.line("bc_row_set_param(cx, r, " + w.col(col) + ", " + std::to_string(e.param) + ");");
       }
-      insert_row(s.table, s.checks, s.view_checks, s.returning, s.arbiter, count, s.partial);
+      insert_row(s.table, s.checks, s.view_checks, s.returning, s.arbiter, count, s.partial, s.generated);
       w.close();
     };
     sink_ = &sink;
@@ -3856,7 +3885,8 @@ private:
   void produce(const physical::Update& s, const Consume&) {
     write_rows(s.table, *s.input, [&] {
       w_.line("bc_row r = bc_row_from(cx, " + w_.tbl(s.table) + ", old);");
-      for (const auto& [col, e] : s.set) set(col, e);
+      for (const auto& [col, e] : s.set) set(col, e, "old");
+      generate(s.generated, true);
       // The runtime moves the index entries whose keys or membership changed.
       auto old_in = membership(s.table, s.partial, "old");
       write_checked(s.table, s.checks, "bc_update(cx, " + w_.tbl(s.table) + ", old, ", !s.returning.empty(), s.partial,
@@ -3867,7 +3897,6 @@ private:
 
   void produce(const physical::Delete& s, const Consume&) {
     write_rows(s.table, *s.input, [&] {
-      for (auto ix : s.partial) w_.reads(ix);
       w_.line("bc_delete(cx, " + w_.tbl(s.table) + ", old);");
       returned(s.table, "old", s.returning);
     });
@@ -3887,16 +3916,17 @@ private:
     rows_ = std::move(outer);
   }
 
-  // SET col = e, from the row as read (`old`): a parameter as given, NULL
+  // Column `col` of the row `r` from e, over the row `from`: SET's, from the
+  // row as read (`old`), or a generated column's. A parameter as given, NULL
   // included; any other value evaluated and stored (store). A range error
   // its arithmetic or casts raise names the updated table, as the row
   // builder's does.
-  void set(const ColumnRef& col, const Expr& e) {
+  void set(const ColumnRef& col, const Expr& e, const std::string& from) {
     if (e.kind == Expr::Kind::Param) {
       w_.line("bc_row_set_param(cx, r, " + w_.col(col) + ", " + std::to_string(e.param) + ");");
       return;
     }
-    auto rows = std::exchange(rows_, std::vector<Binding>{{col.table, "old"}});
+    auto rows = std::exchange(rows_, std::vector<Binding>{{col.table, from}});
     auto object = std::exchange(range_object_, w_.tbl(col.table));
     auto v = eval(e);
     range_object_ = std::move(object);
@@ -3933,7 +3963,7 @@ private:
   bool loop_{false};             // inside a loop: a miss is `continue`
   std::string limit_;            // a LIMIT's condition, n < its count, or empty
   const Sink* sink_{nullptr};    // an arm of a set operation: where its result rows go
-  std::string range_object_{"0"};  // the object a range error eval prints names: SET's table, else none
+  std::string range_object_{"0"};  // the object a range error eval prints names: set's table, else none
   std::string base_limit_;       // an arm's: the statement's LIMIT, which every loop of the arm also stops at
   int open_{0};                  // an arm's: the `if` blocks its misses opened
   int exprs_{0};                 // the locals the expressions over columns printed: v<i>, n<i>, d<i>
@@ -4019,9 +4049,9 @@ private:
       const auto at = std::to_string(part++);
       w_.line("bool " + n + " = bc_sort_key_part_null(cx, " + held + ", " + at + ");");
       w_.line(declared(type, x));
-      // A jsonb or an array rides as its text and is read back: the same value.
+      // A handle rides as what holds it and is read back: the same value.
       if (is_handle(type)) {
-        w_.line("if (!" + n + ") " + x + " = " + handle_of_text(type, "bc_sort_key_part_bytes(cx, " + held + ", " + at + ")", true) + ";");
+        w_.line("if (!" + n + ") " + x + " = " + handle_of_held(type, "bc_sort_key_part_bytes(cx, " + held + ", " + at + ")") + ";");
       } else {
         w_.line("if (!" + n + ") " + x + " = bc_sort_key_part_" + carry_suffix(type) + "(cx, " + held + ", " + at + ");");
       }
@@ -4060,7 +4090,7 @@ private:
     w.line("bc_sort_key " + d + " = bc_sort_key_begin(cx);");
     for (const auto& v : row) {
       if (is_handle(v.type)) {
-        part(d, Val{v.null, handle_text(v.type, v.value), PhysType::Bytes}, "BC_SORT_ASC, BC_SORT_NULLS_LAST", "bytes");
+        part(d, Val{v.null, held_handle(v.type, v.value), PhysType::Bytes}, "BC_SORT_ASC, BC_SORT_NULLS_LAST", "bytes");
       } else {
         part(d, v, "BC_SORT_ASC, BC_SORT_NULLS_LAST", carry_suffix(v.type));
       }
@@ -4295,6 +4325,8 @@ auto print_plan(physical::Plan& p, const std::vector<PhysType>& param_types, std
     subs += "\nstatic void " + w.sub(i) + "(bc_ctx *cx) {\n" + sw.body() + "}\n";
   }
   print_body(w, p);
+  for (auto ix : p.maintained.partial) w.reads(ix);
+  for (const auto& c : p.maintained.generated) w.names(c);
   if (p.set) {
     out.returns_rows = true;
   } else {
