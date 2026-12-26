@@ -1463,6 +1463,9 @@ public:
   // transaction's catalog is pinned, before the statement is bound at it.
   // Set it while no transaction runs.
   void after_txn_pin_for_testing(std::function<void()> hook) { after_txn_pin_ = std::move(hook); }
+  // Test only: called in each autocommit statement once its plan is taken,
+  // before the run pins a catalog. Set it while no statement runs.
+  void after_auto_plan_for_testing(std::function<void()> hook) { after_auto_plan_ = std::move(hook); }
   // Test only: called in vacuum with the options it gives the engine, before
   // it does. Set it while no vacuum runs.
   void before_vacuum_for_testing(std::function<void(const VacuumOptions&)> hook) { before_vacuum_ = std::move(hook); }
@@ -1598,7 +1601,7 @@ private:
   auto run_procedure(const CompiledProcedure& p, const Procedure& def, const std::vector<Value>& args, TxnHandle& h,
                      const ExecutionOptions& opts) -> Rows;
   // Runs a DML plan autocommit on `cx`, retried on a conflict. `plan` gives
-  // the plan to run, again after a DDL that raced the run (the runtime's
+  // the plan to run, again after each DDL that raced the run (the runtime's
   // check of the plan against the catalog it pinned).
   // `opts` is the call's deadline and cancel flag (budget_for).
   auto run_auto(bc_ctx* cx, const std::function<std::shared_ptr<const Compiled>()>& plan,
@@ -1608,6 +1611,7 @@ private:
   // `window` runs it windowed and records where it stopped.
   auto run_txn(bc_ctx* cx, const Compiled& c, const std::vector<Value>& params, bc_txn* txn, const Reading& r,
                const ExecutionOptions& opts, WindowRows* window = nullptr, RowWindow range = {}) -> Rows;
+  static void check_interrupted(const ExecutionOptions& opts);
   // The statement budget with a call's deadline and cancel flag.
   [[nodiscard]] auto budget_for(const ExecutionOptions& opts) const noexcept -> bc_budget;
   // A window of a cursor's rows, run on its pinned plan, parameters and
@@ -1696,6 +1700,7 @@ private:
   std::atomic<bool> conflict_every_commit_{false};
   std::shared_ptr<const std::function<void(bc_ctx*)>> before_commit_;  // guarded by contexts_mu_
   std::function<void()> after_txn_pin_;
+  std::function<void()> after_auto_plan_;
   std::function<void(const VacuumOptions&)> before_vacuum_;
 #endif
 };
@@ -3115,6 +3120,17 @@ auto Database::plan_params(const Compiled& c, const std::vector<Value>& params, 
   return bp;
 }
 
+// The call's deadline and cancel flag between two runs of its statement: the
+// runtime reads them only as a plan runs. Fails as it does.
+void Database::check_interrupted(const ExecutionOptions& opts) {
+  if (opts.cancel != nullptr && opts.cancel->cancelled()) {
+    throw ExecError("canceling statement due to user request", BC_E_BUDGET);
+  }
+  if (opts.deadline != std::chrono::steady_clock::time_point{} && std::chrono::steady_clock::now() > opts.deadline) {
+    throw ExecError("canceling statement due to statement timeout", BC_E_BUDGET);
+  }
+}
+
 auto Database::budget_for(const ExecutionOptions& opts) const noexcept -> bc_budget {
   bc_budget b = budget_;
   // Counted from the steady clock's epoch, as the runtime reads it; 0 is none.
@@ -3131,22 +3147,28 @@ auto Database::run_auto(bc_ctx* cx, const std::function<std::shared_ptr<const Co
   bc_params bp;
   auto budget = budget_for(opts);
   refuse_serializable_on_follower(opts.isolation, *db_);
-  auto c = plan();
-  check_params(*c, params);
-  bp = plan_params(*c, params, reading(now_us, opts.user));
   bc_ctx_set_isolation(cx, runtime_isolation(opts.isolation));
   bc_ctx_set_foreign_keys(cx, opts.check_foreign_keys);
-  auto r = bc_execute(cx, c->code->fn(), &c->ref, &bp, budget, sync_commits_, kMaxRetries);
-  // bc_ctx_run checks the plan against the catalog it pinned. A DDL that
-  // raced the run since the plan was taken makes a plan it changed
-  // incompatible (BC_E_LAYOUT with BC_L_INCOMPATIBLE): the plan is taken
-  // again, bound at the new catalog, and run once more.
-  if (r == BC_FAILED && bc_error(cx) == BC_E_LAYOUT && bc_error_detail(cx) == BC_L_INCOMPATIBLE) {
-    bc_ctx_reset(cx);
+  std::shared_ptr<const Compiled> c;
+  int r = BC_FAILED;
+  while (true) {
     c = plan();
     check_params(*c, params);
     bp = plan_params(*c, params, reading(now_us, opts.user));
+#ifdef BYTECASK_SQL_TESTING
+    if (after_auto_plan_) after_auto_plan_();
+#endif
     r = bc_execute(cx, c->code->fn(), &c->ref, &bp, budget, sync_commits_, kMaxRetries);
+    // bc_ctx_run checks the plan against the catalog it pinned. A DDL that
+    // raced the run since the plan was taken makes a plan it changed
+    // incompatible (BC_E_LAYOUT with BC_L_INCOMPATIBLE): the plan is taken
+    // again, bound at the new catalog. Another DDL may race that one, so
+    // there is no fixed number of turns: each is owed to a DDL that
+    // committed. With none, the plan is wrong, and the error stands.
+    const auto stale = r == BC_FAILED && bc_error(cx) == BC_E_LAYOUT && bc_error_detail(cx) == BC_L_INCOMPATIBLE;
+    if (!stale || live_->current()->version() == c->plan->catalog_version) break;
+    bc_ctx_reset(cx);
+    check_interrupted(opts);
   }
   if (r == BC_CONFLICT) {
     // At Serializable, PostgreSQL's words for the last attempt's conflict.

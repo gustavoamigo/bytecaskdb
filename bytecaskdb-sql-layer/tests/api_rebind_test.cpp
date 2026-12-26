@@ -10,7 +10,10 @@
 // pinned at v1; B is another session's DDL, published as v2.
 
 #include <catch2/catch_test_macros.hpp>
+#include <catch2/generators/catch_generators.hpp>
 
+#include <chrono>
+#include <cstddef>
 #include <cstdint>
 #include <exception>
 #include <functional>
@@ -469,6 +472,70 @@ TEST_CASE("rebind: T starts after B; a DDL racing T's first statement re-pins it
     CHECK(t.commit() == CommitOutcome::Committed);
   }
   db->after_txn_pin_for_testing({});
+}
+
+TEST_CASE("rebind: an autocommit statement is bound again after each DDL that races it, however many do", "[sql][api][rebind]") {
+  sql_test::TempDir dir{"rebind_auto_race"};
+  auto db = Database::open(dir.path());
+  auto turns = 0;
+  // Each of `ddl` commits as one turn of the statement is about to pin.
+  auto racing = [&](std::vector<std::vector<std::string>> ddl) {
+    turns = 0;
+    db->after_auto_plan_for_testing([&db, &turns, ddl = std::move(ddl), busy = false]() mutable {
+      if (std::exchange(busy, true)) return;  // a statement of the hook's own
+      if (const auto turn = static_cast<std::size_t>(turns++); turn < ddl.size()) {
+        for (const auto& s : ddl[turn]) (void)db->execute(s);
+      }
+      busy = false;
+    });
+  };
+  (void)db->execute("CREATE TABLE t (id INTEGER PRIMARY KEY, a INTEGER, b INTEGER)");
+  std::string rows;
+  for (auto k = 1; k <= 200; ++k) {
+    rows += (k == 1 ? "(" : ", (") + std::to_string(k) + ", " + std::to_string(k % 50) + ", " + std::to_string(k % 5) + ")";
+  }
+  (void)db->execute("INSERT INTO t VALUES " + rows);
+  // Two indexes the plan could use, dropped one after the other.
+  const auto* sql = "SELECT count(*) FROM t WHERE a = 3 AND b = 3";
+  const std::vector<std::string> indexes{"CREATE INDEX ta ON t (a)", "CREATE INDEX tb ON t (b)"};
+  const auto& held = db->prepare(sql);
+  auto given = db->refit(sql, ResultCheck::none());
+  const auto run = GENERATE(0, 1, 2);
+  for (const auto& s : indexes) (void)db->execute(s);
+  racing({{"DROP INDEX ta"}, {"DROP INDEX tb"}});
+  auto out = run == 0 ? db->execute(sql) : run == 1 ? db->execute(held, {}) : db->execute(sql, ResultCheck::given(given), {});
+  CHECK(out.rows == Grid{{i(4)}});
+  CHECK(turns == 3);
+  // A table dropped and created again at every turn of a write and of a
+  // CREATE TABLE AS, more often than a conflict is retried.
+  const std::vector<std::string> again{"DROP TABLE t", "CREATE TABLE t (id INTEGER PRIMARY KEY, a INTEGER, b INTEGER)",
+                                       "INSERT INTO t VALUES (1, 3, 3), (2, 4, 4)"};
+  racing({again, again, again, again, again, again});
+  CHECK(db->execute("UPDATE t SET b = b + 1 WHERE a = 3").affected == 1);
+  CHECK(turns == 7);
+  racing({again, again, again, again, again, again});
+  (void)db->execute("CREATE TABLE copied AS SELECT id, b FROM t");
+  CHECK(turns == 7);
+  racing({});
+  CHECK(db->execute("SELECT id, b FROM copied ORDER BY id").rows == Grid{{i(1), i(3)}, {i(2), i(4)}});
+  // What the DDL leaves no longer binds: the binder's error.
+  racing({again, {"DROP TABLE t"}});
+  CHECK(state([&] { (void)db->execute("SELECT b FROM t"); }) == "42P01");
+  CHECK(turns == 2);
+  // The call's cancel and deadline end the turns.
+  racing({});
+  for (std::size_t k = 1; k < again.size(); ++k) (void)db->execute(again[k]);
+  CancelFlag flag;
+  racing({again, again, again});
+  flag.cancel();
+  CHECK(state([&] { (void)db->execute("SELECT b FROM t", {}, {.cancel = &flag}); }) == "57014");
+  CHECK(turns == 1);
+  racing({again, again, again});
+  CHECK(state([&] {
+          (void)db->execute("SELECT b FROM t", {}, {.deadline = std::chrono::steady_clock::now() - std::chrono::seconds{1}});
+        }) == "57014");
+  CHECK(turns == 1);
+  db->after_auto_plan_for_testing({});
 }
 
 TEST_CASE("rebind: CALL in T runs the procedure as T's catalog has it", "[sql][api][rebind][txn][procedure]") {
