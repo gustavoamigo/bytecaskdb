@@ -3031,6 +3031,7 @@ private:
         for (const auto& o : ordered) sorted.sort_by.push_back(*o.column());
         sorted.above = columns;
         for (const auto& a : aggs) logical::columns_of(a, sorted.above);
+        for (const auto& e : exprs) logical::columns_of(e, sorted.above);
         avoiding_ordered = without_hash(sorted, structured, sink_of(true, false), &rows_sort);
       }
     }

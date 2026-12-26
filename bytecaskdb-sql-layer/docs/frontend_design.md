@@ -915,6 +915,33 @@ EXISTS] name`:
   `USING` or `NATURAL` on a merged view, an outer join of a merged view
   with a `WHERE`, two views of one table (a table joined with itself), and
   a grouped view joined with another view.
+- **On the side an outer join NULL-extends**, a merged view's column is NULL
+  in a row the join has no row of the view for, whatever its item would give
+  over a row of NULLs. An item that is a column, or casts and arithmetic of
+  columns and literals alone (`null_with_its_row`), is NULL there and raises
+  no error; any other becomes `CASE WHEN key IS NOT NULL THEN item END`
+  (`ViewExpander::null_extended`), `key` the first column of the table's
+  primary key, its hidden row id where it declares none: a row the join gives
+  has one. PostgreSQL's `PlaceHolderVar` does the same. Every clause reads it
+  so but the `ON`, which reads the view's rows before any is NULL-extended.
+- **That `CASE` is the item, not a `CASE`, where types are decided**
+  (`ast::Expr::null_extended`): it has the item's type, its modifier
+  included. An untyped literal is a text there, as a view's column is, and
+  is read as a `CHAR(n)` or a `NAME` only where a branch of a `CASE` or
+  `COALESCE` that PostgreSQL types first is one (`branches`).
+- **Where the item is a constant, what is over it is worked out for each of
+  the two rows**, the one with the view's row and the one without: an
+  operator, a cast or a function over such constants and others becomes
+  `CASE WHEN key IS NOT NULL THEN <it, of the constants> ELSE <it, of NULLs
+  of their types> END` (`by_row`; a comparison of a `WHERE`,
+  `compare_by_row`), the `ELSE` left out where it is NULL. So each side is
+  bound as constants are: `v.one + 1 < t.f` of a `DOUBLE PRECISION` `f` is
+  `1 + 1 < t.f`, where a value of `INTEGER` beside it is refused, and `10 /
+  COALESCE(v.rate, 1)` has the scale of a quotient of constants. A column or
+  a `$n` may be the other operand: neither raises an error, so computing it
+  on one side only is not seen. Where the constants of a side raise an error
+  (`100 / v.zero`), nothing is folded and the row computes it, if it comes to
+  it.
 - **Over a grouped view** (`GROUP BY`, `HAVING` or an aggregate) a query
   selects its columns, orders by its group columns, and its `WHERE` keeps
   groups: it becomes the view's `HAVING`. It may group again by exactly the

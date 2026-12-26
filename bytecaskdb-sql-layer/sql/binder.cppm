@@ -942,22 +942,26 @@ auto is_array_call(const ast::Expr& e, const Leaf& leaf) -> bool {
          std::ranges::any_of(e.args, [&](const ast::Expr& a) { return written_array(a, leaf); });
 }
 
-auto is_constant(const ast::Expr& e) -> bool {
+// Whether e is a constant expression once each `leaf` in it is one.
+template <typename Leaf>
+auto constant_but_for(const ast::Expr& e, const Leaf& leaf) -> bool {
   ast::check_stack();
   using K = ast::Expr::Kind;
+  auto constant = [&](const ast::Expr& x) { return constant_but_for(x, leaf); };
+  if (leaf(e)) return true;
   switch (e.kind) {
     case K::Const:
     case K::Literal: return true;
     case K::Plus:
-    case K::Neg: return is_constant(*e.rhs);
+    case K::Neg: return constant(*e.rhs);
     case K::Add:
     case K::Sub:
     case K::Mul:
     case K::Div:
-    case K::Compare: return is_constant(*e.lhs) && is_constant(*e.rhs);
+    case K::Compare: return constant(*e.lhs) && constant(*e.rhs);
     case K::Cast:
-    case K::IsNull: return is_constant(*e.rhs);
-    case K::NullIf: return is_constant(*e.lhs) && is_constant(*e.rhs);
+    case K::IsNull: return constant(*e.rhs);
+    case K::NullIf: return constant(*e.lhs) && constant(*e.rhs);
     case K::Coalesce:
     case K::Not:
     case K::And:
@@ -966,18 +970,23 @@ auto is_constant(const ast::Expr& e) -> bool {
     // unnest gives rows, not a value. Nor is x op ANY (array), or another array call: bound over its constants, as of any values.
     // Whether it is one is asked last: that walks a chain of || once more, at each of its operators.
     case K::Func:
-      return e.func != "random" && e.func != "unnest" && !is_array_any(e) && std::ranges::all_of(e.args, is_constant) &&
+      return e.func != "random" && e.func != "unnest" && !is_array_any(e) && std::ranges::all_of(e.args, constant) &&
              !is_array_call(e, [](const ast::Expr&) { return false; });
     case K::Case:
-      return (!e.lhs || is_constant(*e.lhs)) && (!e.rhs || is_constant(*e.rhs)) && std::ranges::all_of(e.args, is_constant);
+      return (!e.lhs || constant(*e.lhs)) && (!e.rhs || constant(*e.rhs)) && std::ranges::all_of(e.args, constant);
     case K::Column:
     case K::Param:
     case K::Aggregate:
     case K::Star:
     case K::Clock:
+    case K::Default:
     case K::Subquery: return false;
   }
   return false;
+}
+
+auto is_constant(const ast::Expr& e) -> bool {
+  return constant_but_for(e, [](const ast::Expr&) { return false; });
 }
 
 // An integer or numeric constant as a numeric: its scaled value and scale.
@@ -4063,6 +4072,7 @@ public:
       if (null) null_consts_.push_back(out.param);
       return out;
     }
+    if (auto cases = by_row(e)) return null_extended_value(*cases, resolve);
     switch (e.kind) {
       case K::Column: {
         auto [t, c] = resolve(e);
@@ -4102,6 +4112,8 @@ public:
         return typed_param(*e.rhs, cast_type(e), Use::Operand);
       }
       case K::Case:
+        if (e.null_extended) return null_extended_value(e, resolve);
+        [[fallthrough]];
       case K::Coalesce:
       case K::NullIf: return conditional_value(e, resolve);
       case K::Func: return function_value(e, resolve);
@@ -4109,6 +4121,156 @@ public:
       case K::Literal: break;  // constants, above
     }
     throw SqlError{"expression not supported", e.pos};
+  }
+
+  // A view's item where its row is there, else NULL: of the item's type, its
+  // modifier and all, as PostgreSQL's null-extended column is. Or what an
+  // operator over such constants gives in each row (by_row). `as`: the type
+  // of an untyped literal, a text without it.
+  auto null_extended_value(const ast::Expr& e, const Resolve& resolve, std::optional<SqlType> as = {}) -> logical::Expr {
+    std::vector<logical::Expr> args;
+    args.push_back(value(e.args[0], resolve));
+    args.push_back(value(e.args[1], resolve, as ? std::optional{Peer{*as, nullptr, nullptr, Use::Operand}} : std::nullopt));
+    auto type = args[1].type;
+    if (e.rhs) {
+      args.push_back(value(*e.rhs, resolve));
+      // One expression over a constant and over a NULL of its type: of two
+      // types where it is numeric, at two scales.
+      if (args[2].type != type) type = union_type({type, args[2].type}, "CASE", e.pos);
+      if (type.kind == SqlKind::Decimal) rescalable(args[1], args[2], decimal_scale(type), e.pos);
+    }
+    auto out = logical::expr(logical::Expr::Kind::Case, type);
+    out.args = std::move(args);
+    return out;
+  }
+
+  // Whether e is a view's constant, NULL where an outer join has no row of
+  // the view.
+  static auto null_extended_constant(const ast::Expr& e) -> bool {
+    return e.kind == ast::Expr::Kind::Case && e.null_extended && is_constant(e.args[1]);
+  }
+
+  // The condition that a view's row is there, for the first of the
+  // null-extended constants e is made of, beside other constants; null where
+  // e has none, or has anything else in it.
+  static auto row_of(const ast::Expr& e) -> const ast::Expr* {
+    const ast::Expr* there = nullptr;
+    const auto constant = constant_but_for(e, [&](const ast::Expr& x) {
+      if (!null_extended_constant(x)) return false;
+      if (there == nullptr) there = &x.args[0];
+      return true;
+    });
+    return constant ? there : nullptr;
+  }
+
+  // The same of an operator over lhs and rhs. A column, a parameter or a
+  // constant beside such an operand is no matter: none raises an error.
+  static auto row_of(const ast::Expr& lhs, const ast::Expr& rhs) -> const ast::Expr* {
+    using K = ast::Expr::Kind;
+    const ast::Expr* there = nullptr;
+    for (const auto* x : {&lhs, &rhs}) {
+      if (x->kind == K::Column || x->kind == K::Param || is_constant(*x)) continue;
+      const auto* row = row_of(*x);
+      if (row == nullptr) return nullptr;
+      if (there == nullptr) there = row;
+    }
+    return there;
+  }
+
+  // e with each constant of the view whose row `there` tells of as it is
+  // where the row is there, or, `present` false, is not: a NULL of its type.
+  static auto in_row(const ast::Expr& e, const ast::Expr& there, bool present) -> ast::Expr {
+    auto out = ast::clone(e);
+    put_row(out, there, present);
+    return out;
+  }
+  static void put_row(ast::Expr& e, const ast::Expr& there, bool present) {
+    ast::check_stack();
+    if (null_extended_constant(e)) {
+      if (!ast::same_expr(e.args[0], there)) return;
+      auto item = the_constant(e);
+      e = present ? std::move(item) : null_of(std::move(item));
+      return;
+    }
+    if (e.lhs) put_row(*e.lhs, there, present);
+    if (e.rhs) put_row(*e.rhs, there, present);
+    for (auto& a : e.args) put_row(a, there, present);
+  }
+
+  // An expression over null-extended constants, as the CASE of what it is
+  // where the view's row is there and where it is not: of constants each, so
+  // what reads a constant (a comparison of two types, a numeric's scale, a
+  // function computed only as the statement is bound) reads it still. Beside
+  // them an operator may have a column or a parameter. None for any other
+  // expression; where a constant of either raises an error, which PostgreSQL
+  // raises only if it comes to such a row; and for arithmetic of a column
+  // that is not NULL where the row is not there, computed as of any values,
+  // at one scale.
+  static auto by_row(const ast::Expr& e) -> std::optional<ast::Expr> {
+    using K = ast::Expr::Kind;
+    const auto binary = e.kind == K::Compare || e.kind == K::Add || e.kind == K::Sub || e.kind == K::Mul || e.kind == K::Div;
+    const auto choice = e.kind == K::Case || e.kind == K::Coalesce || e.kind == K::NullIf;
+    if (e.null_extended || (!binary && !choice && e.kind != K::Plus && e.kind != K::Neg && e.kind != K::Cast && e.kind != K::Func)) {
+      return std::nullopt;
+    }
+    const auto* there = binary ? row_of(*e.lhs, *e.rhs) : row_of(e);
+    if (there == nullptr) return std::nullopt;
+    ast::Expr out{K::Case, {}, 0, nullptr, nullptr, e.pos};
+    out.null_extended = true;
+    out.args.push_back(ast::clone(*there));
+    out.args.push_back(in_row(e, *there, true));
+    auto absent = in_row(e, *there, false);
+    if (!folds(out.args[1]) || !folds(absent)) return std::nullopt;
+    if (null_operand(absent)) return out;
+    if (e.kind != K::Compare && row_of(e) == nullptr) return std::nullopt;
+    out.rhs = std::make_unique<ast::Expr>(std::move(absent));
+    return out;
+  }
+
+  // Whether no constant in e raises an error.
+  static auto folds(const ast::Expr& e) -> bool {
+    ast::check_stack();
+    if (!is_constant(e)) return (!e.lhs || folds(*e.lhs)) && (!e.rhs || folds(*e.rhs)) && std::ranges::all_of(e.args, folds);
+    try {
+      (void)fold(e);
+      return true;
+    } catch (const SqlError&) {
+      return false;
+    }
+  }
+
+  // Whether by_row's e is NULL: a constant that is, or a comparison or
+  // arithmetic of one.
+  static auto null_operand(const ast::Expr& e) -> bool {
+    using K = ast::Expr::Kind;
+    auto null = [](const ast::Expr& x) { return is_constant(x) && is_null(fold(x)); };
+    if (is_constant(e)) return null(e);
+    const auto strict = e.kind == K::Compare || e.kind == K::Add || e.kind == K::Sub || e.kind == K::Mul || e.kind == K::Div;
+    return strict && (null(*e.lhs) || null(*e.rhs));
+  }
+
+  // A null-extended constant's constant; an untyped literal is a text once it
+  // is a view's column.
+  static auto the_constant(const ast::Expr& e) -> ast::Expr {
+    auto item = ast::clone(e.args[1]);
+    return fold(item).unknown ? as_text(std::move(item)) : std::move(item);
+  }
+
+  static auto as_text(ast::Expr e) -> ast::Expr {
+    ast::Expr out{ast::Expr::Kind::Cast, {}, 0, nullptr, nullptr, e.pos};
+    out.cast_type = "text";
+    out.rhs = std::make_unique<ast::Expr>(std::move(e));
+    return out;
+  }
+
+  // CASE WHEN false THEN e END, of the constant e.
+  static auto null_of(ast::Expr e) -> ast::Expr {
+    using K = ast::Expr::Kind;
+    ast::Expr out{K::Case, {}, 0, nullptr, nullptr, e.pos};
+    auto& never = out.args.emplace_back(ast::Expr{K::Literal, {}, 0, nullptr, nullptr, e.pos});
+    never.literal.kind = ast::Literal::Kind::Bool;
+    out.args.push_back(std::move(e));
+    return out;
   }
 
   // $n of type `as`, the type its place gives it (a cast, a function's
@@ -4681,7 +4843,9 @@ public:
     // included. Here too: x is bound once, and what reads it is a Local of
     // its value, unless x is a column or a parameter, which is itself.
     const auto* tested = e.kind == K::Coalesce ? nullptr : e.lhs.get();
-    if (tested == nullptr || is_constant(*tested) || tested->kind == K::Param) return branches(e, resolve, false);
+    if (tested == nullptr || is_constant(*tested) || tested->kind == K::Param || row_of(*tested) != nullptr) {
+      return branches(e, resolve, false);
+    }
     auto x = value(*tested, resolve);
     auto itself = read_freely(x);
     // Dropped however the branches' binding ends: a folding error it throws
@@ -4746,25 +4910,40 @@ public:
       std::optional<logical::Expr> bound;
     };
     std::vector<Part> parts(results.size());
+    std::vector<std::optional<SqlType>> types(results.size());
+    std::vector<std::size_t> texts;  // a view's untyped literals, its columns of type text
     std::optional<Peer> peer;
-    std::vector<SqlType> known;
     for (std::size_t i = 0; i < results.size(); ++i) {
       const auto& r = *results[i];
       if (is_constant(r)) {
         parts[i].constant = fold(r);
-        if (!parts[i].constant->unknown) known.push_back(parts[i].constant->type);
+        if (!parts[i].constant->unknown) types[i] = parts[i].constant->type;
+      } else if (null_extended_constant(r) && fold(r.args[1]).unknown) {
+        texts.push_back(i);
+        types[i] = SqlType{SqlKind::Text};
       } else if (r.kind != K::Param) {
         parts[i].bound = value(r, resolve);
-        known.push_back(parts[i].bound->type);
+        types[i] = parts[i].bound->type;
         if (r.kind == K::Column && !peer) {
           auto [t, c] = resolve(r);
           peer = Peer{c->sql, t, c, Use::Operand};
         }
       }
     }
-    // PostgreSQL types a CASE by its ELSE first.
-    if (e.kind == K::Case && e.rhs && (parts.back().bound || (parts.back().constant && !parts.back().constant->unknown))) {
-      std::ranges::rotate(known, known.end() - 1);
+    // PostgreSQL types a CASE by its ELSE first, and casts a text beside a
+    // CHAR(n) or a NAME that comes first to its type: a view's untyped literal
+    // is read as one.
+    if (e.kind == K::Case && e.rhs) std::ranges::rotate(types, types.end() - 1);
+    const auto front = std::ranges::find_if(types, [](const auto& t) { return t.has_value(); });
+    std::optional<SqlType> cast;
+    if (front != types.end() && ((*front)->kind == SqlKind::Char || (*front)->kind == SqlKind::Name)) cast = *front;
+    for (const auto i : texts) {
+      parts[i].bound = null_extended_value(*results[i], resolve, cast);
+      if (cast) types[e.kind == K::Case && e.rhs ? (i + 1) % types.size() : i].reset();
+    }
+    std::vector<SqlType> known;
+    for (const auto& t : types) {
+      if (t) known.push_back(*t);
     }
     if (std::ranges::any_of(results, [](const ast::Expr* r) { return r->kind == K::Param; })) {
       if (!peer) not_yet("a parameter in " + what + " with no column among its results to give it a type", e.pos);
@@ -4877,6 +5056,18 @@ public:
       for (auto m = v == nullptr ? std::int64_t{0} : *v; m != 0; m /= 10) ++digits;
       return digits;
     }
+    // One of its results, each brought to its scale.
+    if (x.kind == logical::Expr::Kind::Case || x.kind == logical::Expr::Kind::Coalesce) {
+      ast::check_stack();
+      auto digits = 0;
+      for (std::size_t i = 0; i < x.args.size(); ++i) {
+        const auto condition = x.kind == logical::Expr::Kind::Case && i % 2 == 0 && i + 1 < x.args.size();
+        if (condition) continue;
+        const auto& r = x.args[i];
+        digits = std::max(digits, digits_of(r) + decimal_scale(x.type) - decimal_scale(r.type));
+      }
+      return digits;
+    }
     switch (x.type.kind) {
       case SqlKind::SmallInt: return 5;
       case SqlKind::Integer: return 10;
@@ -4918,8 +5109,9 @@ public:
     }
   }
 
-  // Whether x is a jsonb value: a column of jsonb, a cast to jsonb, or ->
-  // or #> (whose own binding refuses a left operand that is no jsonb).
+  // Whether x is a jsonb value: a column of jsonb, a cast to jsonb, -> or #>
+  // (whose own binding refuses a left operand that is no jsonb), or a CASE,
+  // COALESCE or NULLIF of one.
   auto jsonb_operand(const ast::Expr& x, const Resolve& resolve) -> bool {
     ast::check_stack();
     using K = ast::Expr::Kind;
@@ -4931,6 +5123,13 @@ public:
         if (x.func == "||") return std::ranges::any_of(x.args, [&](const ast::Expr& a) { return jsonb_operand(a, resolve); });
         return x.func == "->" || x.func == "#>" || x.func == "#-" ||
                (is_jsonb_function4(x.func) && x.func != "jsonb_pretty" && x.func != "jsonb_extract_path_text");
+      case K::NullIf: return jsonb_operand(*x.lhs, resolve);
+      case K::Coalesce: return std::ranges::any_of(x.args, [&](const ast::Expr& a) { return jsonb_operand(a, resolve); });
+      case K::Case:
+        for (std::size_t i = 1; i < x.args.size(); i += 2) {
+          if (jsonb_operand(x.args[i], resolve)) return true;
+        }
+        return x.rhs && jsonb_operand(*x.rhs, resolve);
       case K::Const:
       case K::Literal:
       case K::Plus:
@@ -4940,12 +5139,9 @@ public:
       case K::Div:
       case K::Compare:
       case K::IsNull:
-      case K::NullIf:
-      case K::Coalesce:
       case K::Not:
       case K::And:
       case K::Or:
-      case K::Case:
       case K::Param:
       case K::Aggregate:
       case K::Star:
@@ -5906,7 +6102,7 @@ public:
     std::optional<std::pair<std::uint32_t, const Column*>> found;
     for (std::uint32_t side = 0; side < rels.size(); ++side) {
       if (!e.table.empty() && e.table != rels[side]->name) continue;
-      const auto* c = rels[side]->column(e.column);
+      const auto* c = e.column.empty() ? rels[side]->column(rels[side]->pk_col_ids.at(0)) : rels[side]->column(e.column);
       if (c == nullptr) continue;
       if (found) throw SqlError{"column reference \"" + e.column + "\" is ambiguous", e.pos, kAmbiguousColumn};
       found = {side, c};
@@ -6783,6 +6979,28 @@ public:
     return compare_values(w.lhs, w.rhs, w.op, written_op(w, w.op), w.pos, resolve);
   }
 
+  // A comparison over null-extended constants, as by_row says it of a value.
+  // None for any other.
+  auto compare_by_row(const ast::Compare& w, const Resolve& resolve) -> std::optional<logical::Expr> {
+    const auto* there = row_of(w.lhs, w.rhs);
+    if (there == nullptr) return std::nullopt;
+    auto in = [&](bool present) {
+      auto out = ast::clone(w);
+      put_row(out.lhs, *there, present);
+      put_row(out.rhs, *there, present);
+      return out;
+    };
+    const auto present = in(true);
+    const auto absent = in(false);
+    if (!folds(present.lhs) || !folds(present.rhs) || !folds(absent.lhs) || !folds(absent.rhs)) return std::nullopt;
+    auto null = [](const ast::Expr& x) { return is_constant(x) && is_null(fold(x)); };
+    auto out = logical::expr(logical::Expr::Kind::Case, SqlType{SqlKind::Boolean});
+    out.args.push_back(value(*there, resolve));
+    out.args.push_back(compare(present, resolve, false));
+    if (!null(absent.lhs) && !null(absent.rhs)) out.args.push_back(compare(absent, resolve, false));
+    return out;
+  }
+
   static auto value_compare_of(ast::Compare::Op op) -> ast::ValueCompare {
     switch (op) {
       case ast::Compare::Op::Eq: return ast::ValueCompare::Eq;
@@ -6801,6 +7019,7 @@ public:
   // conjunct of the clause only (`top`). Every other comparison, a shape
   // below refusing it, is the select list's (compared_values).
   auto compare(const ast::Compare& w, const Resolve& resolve, bool top) -> logical::Expr {
+    if (auto cases = compare_by_row(w, resolve)) return std::move(*cases);
     const auto* col = &w.lhs;
     const auto* rhs = &w.rhs;
     auto op = w.op;
@@ -9936,7 +10155,9 @@ private:
     for (const auto& c : view.where) where.push_back(ast::clone(c));
     for (auto& c : s.where) where.push_back(std::move(c));
     s.where = std::move(where);
-    if (s.order_by.empty() && !s.distinct) s.order_by = ast::clone(view.order_by);
+    // Its ORDER BY orders rows, which a query that groups or aggregates them
+    // does not return.
+    if (s.order_by.empty() && !again) s.order_by = ast::clone(view.order_by);
   }
 
   // Whether the query groups by a column of the view that is an expression
@@ -10026,24 +10247,88 @@ private:
     return e.kind == ast::Expr::Kind::Star ? e.alias : ast::output_name(e);
   }
 
-  // The query's clauses, each view column replaced by its item. A select-list
-  // column keeps its view name; a grouping column may become an expression,
-  // a key like any other (#904 stage G1).
-  void apply(ast::Select& s, const ColumnSwap& swap) {
+  // The query's clauses, each view column replaced by its item, an ON's by
+  // `swap_on`. A select-list column keeps its view name; a grouping column may
+  // become an expression, a key like any other (#904 stage G1).
+  void apply(ast::Select& s, const ColumnSwap& swap) { apply(s, swap, swap); }
+  void apply(ast::Select& s, const ColumnSwap& swap, const ColumnSwap& swap_on) {
     for (auto& e : s.targets) {
       auto name = kept_name(e);
       swap_columns(e, swap);
       e.alias = std::move(name);
     }
-    for (auto& c : s.where) swap_columns(c, swap);
+    for (auto& c : s.where) swap_columns(c, c.on != 0 ? swap_on : swap);
     for (auto& c : s.having) swap_columns(c, swap);
     for (auto& g : s.group_by) swap_columns(g, swap);
     for (auto& o : s.order_by) swap_columns(o.expr, swap);
   }
 
+  // Whether `e`, a view's column over one table, is NULL in a row of NULLs of
+  // that table, computed there or not: a column of it, or strict operators
+  // over one and nothing else, which could raise an error where PostgreSQL
+  // computes nothing (x + 10 / coalesce(y, 0)).
+  static auto null_with_its_row(const ast::Expr& e) -> bool {
+    auto column = false;
+    return strict_over_columns(e, column) && column;
+  }
+  // Sets `column` where e reads one.
+  static auto strict_over_columns(const ast::Expr& e, bool& column) -> bool {
+    ast::check_stack();
+    using K = ast::Expr::Kind;
+    switch (e.kind) {
+      case K::Column: column = true; return true;
+      case K::Const:
+      case K::Literal: return true;
+      case K::Cast:
+      case K::Plus:
+      case K::Neg: return strict_over_columns(*e.rhs, column);
+      case K::Add:
+      case K::Sub:
+      case K::Mul:
+      case K::Div: {
+        const auto left = strict_over_columns(*e.lhs, column);
+        return strict_over_columns(*e.rhs, column) && left;
+      }
+      case K::Param:
+      case K::Star:
+      case K::Compare:
+      case K::IsNull:
+      case K::Not:
+      case K::And:
+      case K::Or:
+      case K::Aggregate:
+      case K::Subquery:
+      case K::Case:
+      case K::Coalesce:
+      case K::NullIf:
+      case K::Func:
+      case K::Clock:
+      case K::Default: return false;
+    }
+    return false;
+  }
+
+  // CASE WHEN <the key of `table`> IS NOT NULL THEN e END: `e` in a row an
+  // outer join gives from `table`, NULL in one it NULL-extends.
+  static auto null_extended(ast::Expr e, const std::string& table) -> ast::Expr {
+    auto pos = e.pos;
+    ast::Expr matched{ast::Expr::Kind::IsNull, "", 0, nullptr, nullptr, pos};
+    matched.negated = true;
+    matched.rhs = std::make_unique<ast::Expr>(ast::Expr{ast::Expr::Kind::Column, "", 0, nullptr, nullptr, pos});
+    matched.rhs->table = table;
+    ast::Expr out{ast::Expr::Kind::Case, "", 0, nullptr, nullptr, pos};
+    out.null_extended = true;
+    out.args.push_back(std::move(matched));
+    out.args.push_back(std::move(e));
+    return out;
+  }
+
   // FROM view JOIN table, a table JOIN view, or two views, inner or outer:
   // each view a single table's plain SELECT, replaced by its table, its
   // columns by its items qualified with it, its WHERE added to the query's.
+  // Above an outer join, a column of a side it NULL-extends is NULL in such a
+  // row, whatever its item would give (COALESCE, a constant); an ON reads the
+  // rows before that.
   // A grouped view joined with a table is kept as a derived relation
   // (ast::FromItem::derived), its query whole, its columns named by it: the
   // binder reads its groups as a table's rows, USING and NATURAL included.
@@ -10052,6 +10337,7 @@ private:
     const ViewBody* view{nullptr};
     const Table* table{nullptr};
     bool derived{false};
+    bool null_extended{false};  // by the join, where it matches nothing
   };
   void merge_two(ast::Select& s, const View* left, const View* right) {
     const auto& join = s.from[1];
@@ -10063,6 +10349,8 @@ private:
       }
     }
     auto outer = join.kind != ast::JoinKind::Inner;
+    sides[0].null_extended = join.kind == ast::JoinKind::Right || join.kind == ast::JoinKind::Full;
+    sides[1].null_extended = join.kind == ast::JoinKind::Left || join.kind == ast::JoinKind::Full;
     for (auto& side : sides) {
       if (side.view == nullptr) continue;
       const auto& v = side.view->select;
@@ -10105,9 +10393,13 @@ private:
       }
       return hit;
     };
-    auto swap = [&](ast::Expr& ref) -> std::optional<ast::Expr> {
+    // The item in place of a view's column: `above` the join, or in its ON.
+    auto item_of = [&](ast::Expr& ref, bool above) -> std::optional<ast::Expr> {
       auto i = side_of(ref);
-      if (i < 0) return std::nullopt;
+      if (i < 0 && !ref.table.empty()) {
+        throw SqlError{"missing FROM-clause entry for table \"" + ref.table + "\"", ref.pos, kUndefinedTable};
+      }
+      if (i < 0) throw SqlError{"column \"" + ref.column + "\" does not exist", ref.pos, kUndefinedColumn};
       const auto& side = sides[i];
       if (side.view == nullptr) {
         ref.table = side.name;
@@ -10118,9 +10410,13 @@ private:
         throw SqlError{"column \"" + ref.column + "\" does not exist", ref.pos, kUndefinedColumn};
       }
       auto item = ast::repeated(side.view->select.targets[static_cast<std::size_t>(at - side.view->names.begin())]);
-      qualify(item, side.view->select.from[0].table.name);
+      const auto& table = side.view->select.from[0].table.name;
+      qualify(item, table);
+      if (above && side.null_extended && !null_with_its_row(item)) item = null_extended(std::move(item), table);
       return item;
     };
+    auto swap = [&](ast::Expr& ref) { return item_of(ref, true); };
+    auto swap_on = [&](ast::Expr& ref) { return item_of(ref, false); };
     std::vector<ast::Expr> targets;
     for (auto& e : s.targets) {
       if (e.kind != ast::Expr::Kind::Star) {
@@ -10143,7 +10439,7 @@ private:
       }
     }
     s.targets = std::move(targets);
-    apply(s, swap);
+    apply(s, swap, swap_on);
     for (const auto& side : sides) {
       if (!merged_view(side)) continue;
       for (const auto& c : side.view->select.where) {

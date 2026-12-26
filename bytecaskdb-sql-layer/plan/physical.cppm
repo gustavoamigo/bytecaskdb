@@ -1641,8 +1641,8 @@ private:
 
   // The inner side of a nested loop, one of its plans: a scan under filters
   // that each compare a column of the scan's table, read from its row, with
-  // a parameter or a column of the outer side, or of a loop outside it
-  // (outer_): a group's scans read the rows before the group.
+  // a parameter, another column of it or a column of the outer side, or of a
+  // loop outside it (outer_): a group's scans read the rows before the group.
   // `left_outer`: the join's ON may also compare the outer side's columns
   // alone, which decides the pairs.
   void inner_side(const Node& inner, const std::vector<std::uint32_t>& outer_side, bool left_outer) const {
@@ -1660,8 +1660,8 @@ private:
           broken("a nested loop whose inner filter compares a column outside its inner side");
         }
         if (sc->covering) broken("a nested loop whose inner filter reads the row of a covering scan");
-        if (c.args[1].kind == Expr::Kind::Column && std::ranges::find(outer, c.args[1].col.table) == outer.end()) {
-          broken("a nested loop whose inner filter reads a column outside its outer side");
+        if (c.args[1].kind == Expr::Kind::Column && c.args[1].col.table != sc->table && !of_outer(c.args[1])) {
+          broken("a nested loop whose inner filter reads a column of neither side");
         }
       }
     }

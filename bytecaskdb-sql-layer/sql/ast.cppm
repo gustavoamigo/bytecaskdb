@@ -153,7 +153,9 @@ struct Expr {
     friend auto operator==(const KeyOrder&, const KeyOrder&) -> bool = default;
   };
   Kind kind;
-  std::string column;       // Column
+  // Column: its name; "", which no statement can write, for the first column
+  // of the primary key of `table`, a hidden row id included.
+  std::string column;
   std::uint32_t param{0};   // Param: zero-based ($1 is 0)
   std::unique_ptr<Expr> lhs, rhs;  // Add, Sub, Mul, Div, Compare; Plus, Neg, IsNull and Cast: rhs
   std::int32_t pos{-1};
@@ -177,6 +179,10 @@ struct Expr {
   std::vector<std::int32_t> cast_typmods;
   std::shared_ptr<const Select> subquery;  // Subquery
   bool exists{false};  // Subquery: EXISTS (…), a BOOLEAN, not the subquery's value
+  // Case: WHEN a row of the THEN's table is there, written by the binder
+  // around a view's item where an outer join may have none: the item, of its
+  // type, or NULL.
+  bool null_extended{false};
   std::string alias;  // a select-list item's AS name, "" for none
   // And, Or: two or more operands; Not: one. Case: WHEN, THEN, WHEN, THEN … in order, `lhs` the simple form's operand
   // and `rhs` its ELSE, each none where absent. Coalesce: its arguments.
@@ -251,6 +257,7 @@ struct Compare {
   out.cast_schema = e.cast_schema;
   out.subquery = e.subquery;  // never changed once parsed: shared
   out.exists = e.exists;
+  out.null_extended = e.null_extended;
   for (const auto& a : e.args) out.args.push_back(clone(a));
   out.func = e.func;
   return out;

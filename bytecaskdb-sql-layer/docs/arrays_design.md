@@ -139,8 +139,9 @@ BY` with `DESC` and `NULLS FIRST`, its keys any expressions but a `NUMERIC`
 without a precision, a `CHAR(n)` expression other than a column (0A000) and
 an untyped `$n` (42601); beside `DISTINCT` that
 may name the argument alone (42P10). Without either, the elements come in
-the order the plan reads the rows, which PostgreSQL leaves open too. An
-untyped literal is 42725. `array_agg` of another type, arrays included, and
+the order the plan reads the rows, which PostgreSQL leaves open too; over a view with
+an `ORDER BY` PostgreSQL happens to give the view's order, the layer the
+table's. An untyped literal is 42725. `array_agg` of another type, arrays included, and
 its `FILTER` are refused, and so is an `ORDER BY` inside any other
 aggregate. `string_agg` is not built.
 

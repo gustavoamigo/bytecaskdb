@@ -972,6 +972,142 @@
     - DROP TABLE oj1
     - DROP TABLE oj3
 
+- name: a join sorted by a LEFT JOIN's column, with a table looked up by key after it
+  features: [F041-03, F041-04]
+  ordered: true
+  setup:
+    - CREATE TABLE ls_p (id INTEGER PRIMARY KEY, ch INTEGER, msg TEXT)
+    - CREATE TABLE ls_f (fid INTEGER PRIMARY KEY, pid INTEGER, name TEXT)
+    - CREATE TABLE ls_c (cid INTEGER PRIMARY KEY, title TEXT)
+    - INSERT INTO ls_p VALUES (1, 1, 'hi'), (2, 1, 'no file'), (3, 9, 'no town'), (4, NULL, 'none')
+    - INSERT INTO ls_f VALUES (1, 1, 'b'), (2, 1, 'a'), (3, 3, 'c'), (4, 3, NULL)
+    - INSERT INTO ls_c VALUES (1, 'town')
+  steps:
+    - sql: SELECT ls_p.msg, ls_f.name, ls_c.title FROM ls_p LEFT JOIN ls_f ON ls_f.pid = ls_p.id LEFT JOIN ls_c ON ls_c.cid = ls_p.ch WHERE ls_p.id = $1 ORDER BY ls_f.name
+      params: [1]
+      expected: [[hi, a, town], [hi, b, town]]
+    # A row the first join NULL-extends, and one the second does.
+    - sql: SELECT ls_p.msg, ls_f.name, ls_c.title FROM ls_p LEFT JOIN ls_f ON ls_f.pid = ls_p.id LEFT JOIN ls_c ON ls_c.cid = ls_p.ch WHERE ls_p.id = $1 ORDER BY ls_f.name
+      params: [2]
+      expected: [[no file, null, town]]
+    - sql: SELECT ls_p.msg, ls_f.name, ls_c.title FROM ls_p LEFT JOIN ls_f ON ls_f.pid = ls_p.id LEFT JOIN ls_c ON ls_c.cid = ls_p.ch WHERE ls_p.id = $1 ORDER BY ls_f.name DESC
+      params: [3]
+      expected: [[no town, null, null], [no town, c, null]]
+    - sql: SELECT ls_p.msg, ls_f.name, ls_c.title FROM ls_p LEFT JOIN ls_f ON ls_f.pid = ls_p.id LEFT JOIN ls_c ON ls_c.cid = ls_p.ch ORDER BY ls_f.name NULLS FIRST, ls_p.id LIMIT 4
+      expected:
+        - [no file, null, town]
+        - [no town, null, null]
+        - [none, null, null]
+        - [hi, a, town]
+    - sql: SELECT ls_f.name, ls_c.title FROM ls_p LEFT JOIN ls_f ON ls_f.pid = ls_p.id JOIN ls_c ON ls_c.cid = ls_p.ch WHERE ls_p.id = 1 ORDER BY ls_f.name
+      expected: [[a, town], [b, town]]
+  teardown:
+    - DROP TABLE ls_p
+    - DROP TABLE ls_f
+    - DROP TABLE ls_c
+
+- name: a join's ON that compares two columns of the joined table
+  features: [F041-01, F041-03, F041-04]
+  ordered: true
+  setup:
+    - CREATE TABLE oo_p (id INTEGER PRIMARY KEY, v INTEGER)
+    - CREATE TABLE oo_f (fid INTEGER PRIMARY KEY, pid INTEGER, up INTEGER, cr INTEGER)
+    - INSERT INTO oo_p VALUES (1, 10), (2, 20), (3, 30)
+    - INSERT INTO oo_f VALUES (1, 1, 2, 1), (2, 1, 1, 1), (3, 2, 1, 3), (4, 3, NULL, 1), (5, 3, 5, 3)
+  steps:
+    - sql: SELECT oo_p.id, oo_f.fid FROM oo_p LEFT JOIN oo_f ON oo_f.pid = oo_p.id AND oo_f.up > oo_f.cr ORDER BY oo_p.id
+      expected: [[1, 1], [2, null], [3, 5]]
+    - sql: SELECT oo_p.id, oo_f.fid FROM oo_p LEFT JOIN oo_f ON oo_f.pid = oo_p.id AND oo_f.up = oo_f.up ORDER BY oo_p.id, oo_f.fid
+      expected: [[1, 1], [1, 2], [2, 3], [3, 5]]
+    - sql: SELECT oo_p.id, oo_f.fid FROM oo_f RIGHT JOIN oo_p ON oo_f.pid = oo_p.id AND oo_f.up <= oo_f.cr ORDER BY oo_p.id
+      expected: [[1, 2], [2, 3], [3, null]]
+    - sql: SELECT oo_p.id, oo_f.fid FROM oo_p JOIN oo_f ON oo_f.pid + 1 > oo_p.id WHERE oo_f.pid = oo_p.id AND oo_f.up > oo_f.cr ORDER BY oo_f.fid
+      expected: [[1, 1], [3, 5]]
+    # Once an index holds every column the join reads.
+    - sql: CREATE INDEX oo_f_i ON oo_f (pid, up, cr)
+    - sql: SELECT oo_p.id, oo_f.up FROM oo_p LEFT JOIN oo_f ON oo_f.pid = oo_p.id AND oo_f.up > oo_f.cr ORDER BY oo_p.id
+      expected: [[1, 2], [2, null], [3, 5]]
+    - sql: SELECT count(oo_f.up) FROM oo_p LEFT JOIN oo_f ON oo_f.pid = oo_p.id AND oo_f.up > oo_f.cr
+      expected: [[2]]
+  teardown:
+    - DROP TABLE oo_p
+    - DROP TABLE oo_f
+
+- name: a row read alone by its key, joined by a text key
+  features: [F041-01, F041-03]
+  ordered: true
+  setup:
+    - CREATE TABLE tk_t (id INTEGER PRIMARY KEY, s TEXT)
+    - CREATE TABLE tk_q (s TEXT PRIMARY KEY, i INTEGER)
+    - CREATE TABLE tk_p (id INTEGER PRIMARY KEY, tid INTEGER, n INTEGER)
+    - INSERT INTO tk_t VALUES (1, 'a'), (2, 'b'), (3, 'zz'), (4, NULL)
+    - INSERT INTO tk_q VALUES ('a', 10), ('b', 20)
+    - INSERT INTO tk_p VALUES (1, 1, 1), (2, 2, 2), (3, 1, 5), (4, 3, 7), (5, 4, 8)
+  steps:
+    - sql: SELECT tk_q.i, tk_p.n FROM tk_t JOIN tk_q ON tk_q.s = tk_t.s LEFT JOIN tk_p ON tk_p.tid = tk_t.id WHERE tk_t.id = 1 ORDER BY tk_p.n
+      expected: [[10, 1], [10, 5]]
+    - sql: SELECT tk_q.i, tk_p.n FROM tk_t LEFT JOIN tk_p ON tk_p.tid = tk_t.id JOIN tk_q ON tk_q.s = tk_t.s WHERE tk_t.id = 1 ORDER BY tk_p.n DESC
+      expected: [[10, 5], [10, 1]]
+    - sql: SELECT tk_q.i, tk_p.n FROM tk_t LEFT JOIN tk_p ON tk_p.tid = tk_t.id LEFT JOIN tk_q ON tk_q.s = tk_t.s WHERE tk_t.id = 3 ORDER BY tk_p.n
+      expected: [[null, 7]]
+    - sql: SELECT tk_q.i, tk_p.n FROM tk_t LEFT JOIN tk_q ON tk_q.s = tk_t.s LEFT JOIN tk_p ON tk_p.tid = tk_t.id WHERE tk_t.id = 4 ORDER BY tk_p.n
+      expected: [[null, 8]]
+    - sql: SELECT count(*) FROM tk_t JOIN tk_q ON tk_q.s = tk_t.s LEFT JOIN tk_p ON tk_p.tid = tk_t.id WHERE tk_t.id = 1
+      expected: [[2]]
+    - sql: SELECT count(*) FROM tk_t JOIN tk_q ON tk_q.s = tk_t.s LEFT JOIN tk_p ON tk_p.tid = tk_t.id WHERE tk_t.id = 3
+      expected: [[0]]
+  teardown:
+    - DROP TABLE tk_t
+    - DROP TABLE tk_q
+    - DROP TABLE tk_p
+
+- name: DISTINCT or GROUP BY of an expression of the joined table, sorted by the first table
+  features: [F041-01, E051-02]
+  ordered: true
+  setup:
+    - CREATE TABLE ge_u (id INTEGER PRIMARY KEY, n INTEGER)
+    - CREATE TABLE ge_h (id INTEGER PRIMARY KEY, n INTEGER, t TEXT)
+    - INSERT INTO ge_u VALUES (1, 1), (2, 2), (3, 1), (4, 3)
+    - INSERT INTO ge_h VALUES (1, 1, 'a'), (2, 2, 'b'), (3, 1, 'A')
+    - CREATE VIEW ge_v AS SELECT id, n, upper(t) AS t, n + 1 AS m, 1 AS one FROM ge_h
+  steps:
+    - sql: SELECT DISTINCT ge_u.id, upper(ge_h.t) FROM ge_u JOIN ge_h ON ge_u.n = ge_h.n ORDER BY ge_u.id
+      expected: [[1, A], [2, B], [3, A]]
+    - sql: SELECT ge_u.id, upper(ge_h.t), count(*) FROM ge_u JOIN ge_h ON ge_u.n = ge_h.n GROUP BY ge_u.id, upper(ge_h.t) ORDER BY ge_u.id
+      expected: [[1, A, 2], [2, B, 1], [3, A, 2]]
+    - sql: SELECT ge_u.id, COALESCE(ge_h.t, 'x'), count(*) FROM ge_u LEFT JOIN ge_h ON ge_u.n = ge_h.n AND ge_h.t = 'a' GROUP BY ge_u.id, COALESCE(ge_h.t, 'x') ORDER BY ge_u.id
+      expected: [[1, a, 1], [2, x, 1], [3, a, 1], [4, x, 1]]
+    - sql: SELECT DISTINCT ge_u.id, ge_v.t, ge_v.m, ge_v.one FROM ge_u LEFT JOIN ge_v ON ge_u.n = ge_v.n ORDER BY ge_u.id
+      expected: [[1, A, 2, 1], [2, B, 3, 1], [3, A, 2, 1], [4, null, null, null]]
+  teardown:
+    - DROP VIEW ge_v
+    - DROP TABLE ge_u
+    - DROP TABLE ge_h
+
+- name: two rows found by unique keys, joined with a pair of tables joined on text, sorted
+  features: [F041-01]
+  ordered: true
+  setup:
+    - CREATE TABLE rk_p (i INTEGER PRIMARY KEY, w INTEGER, bi INTEGER)
+    - CREATE UNIQUE INDEX rk_pw ON rk_p (w)
+    - CREATE TABLE rk_q (s TEXT PRIMARY KEY, bi INTEGER)
+    - CREATE TABLE rk_y (id INTEGER PRIMARY KEY, s TEXT)
+    - CREATE TABLE rk_t (id INTEGER PRIMARY KEY, v TEXT)
+    - INSERT INTO rk_p VALUES (1, 2, 3), (2, 3, 1), (3, 4, 3)
+    - INSERT INTO rk_q VALUES ('a', 5), ('b', 6)
+    - INSERT INTO rk_y VALUES (1, 'b'), (2, 'c'), (3, NULL), (4, NULL)
+    - INSERT INTO rk_t VALUES (1, 'd'), (2, NULL), (3, 'b')
+  steps:
+    - sql: SELECT rk_p.bi, rk_q.bi FROM rk_p JOIN rk_q ON true JOIN rk_y ON true JOIN rk_t ON rk_t.v = rk_y.s WHERE rk_p.w = 4 AND rk_q.s = 'a' ORDER BY rk_p.bi
+      expected: [[3, 5]]
+    - sql: SELECT rk_p.bi, rk_q.bi, rk_y.id FROM rk_p JOIN rk_q ON true JOIN rk_y ON true WHERE rk_p.w = 4 AND rk_q.s = 'a' ORDER BY rk_y.s, rk_y.id
+      expected: [[3, 5, 1], [3, 5, 2], [3, 5, 3], [3, 5, 4]]
+  teardown:
+    - DROP TABLE rk_p
+    - DROP TABLE rk_q
+    - DROP TABLE rk_y
+    - DROP TABLE rk_t
+
 - name: a join in parentheses
   features: [F041-05]
   setup:
