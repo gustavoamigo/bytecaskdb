@@ -124,7 +124,15 @@ TEST_CASE("tsearch: words are divided and stemmed where PostgreSQL 17 divides an
   CHECK(document("hindi", "हिन्दी में किताबें") == "'किताब':3 'म':2 'हिन्द':1");
   // Of the marks, a letter written above another begins one, an accent does not.
   CHECK(document("simple", "\u0363a x\u1DE6y \u0301a") == "'a':3 'x\u1DE6y':2 '\u0363a':1");
-  // In a tag an em space is a space, and a no-break space is none.
+  for (std::string_view letter : {"\u0363", "\u036F", "\u1DD3", "\u1DE6"}) {
+    CHECK(document("simple", std::string{letter} + "a") == "'" + std::string{letter} + "a':1");
+  }
+  for (std::string_view accent : {"\u0362", "\u1DD2"}) CHECK(document("simple", std::string{accent} + "a") == "'a':1");
+  // In a tag an em space is a space; a no-break space and a next line are none.
+  for (std::string_view space : {"\u2003", "\u1680"}) CHECK(document("simple", "<a" + std::string{space} + "b>x") == "'x':1");
+  for (std::string_view none : {"\u0085", "\u00A0", "\u2007", "\u202F"}) {
+    CHECK(document("simple", "<a" + std::string{none} + "b>x") == "'a':1 'b':2 'x':3");
+  }
   CHECK(document("simple", "<p\u00A0x> <p\u2003x> z") == "'p':1 'x':2 'z':3");
   CHECK(document("simple", "<p\u2003x=1> <p\u00A0x=1> z") == "'1':3 'p':1 'x':2 'z':4");
   CHECK(document("simple", "<a href\u00A0=\"b c\">x</a> y") == "'a':1 'b':3 'c':4 'href':2 'x':5 'y':6");
@@ -244,7 +252,8 @@ TEST_CASE("tsearch: a query whose text could not be read back is an error where 
     std::size_t deepest;  // the most NOTs PostgreSQL reads back
   };
   for (const auto& [before, after, deepest] : {Around{"", "", 32}, {"x | ", "", 31}, {"x & ", "", 31}, {"x <-> ", "", 31},
-                                               {"x | y & z <-> ", "", 29}, {"x | (", ") & y", 31}, {"(", ") | x", 32}, {"x & (y | ", ")", 31}}) {
+                                               {"x | y & z <-> ", "", 29}, {"x | (", ") & y", 31}, {"(", ") | x", 32}, {"x & (y | ", ")", 31},
+                                               {"x <-> (", " <-> y)", 32}}) {
     for (std::size_t n = 25; n < 40; ++n) {
       INFO(before << n << " NOTs" << after);
       std::string nested{before};
@@ -262,6 +271,10 @@ TEST_CASE("tsearch: a query whose text could not be read back is an error where 
       CHECK(ts::query(QueryFrom::Text, kSimple, *text, Form::Value).value_or("") == *made);
     }
   }
+  // An operator right of its own kind waits for nothing: its text has no parentheses.
+  std::string right, flat;
+  for (int n = 0; n < 40; ++n) (right += "a & (", flat += "'a' & ");
+  CHECK(ts::query(QueryFrom::Text, kSimple, right + "b" + std::string(40, ')'), Form::Text).value_or("") == flat + "'b'");
 }
 
 TEST_CASE("tsearch: a query nested past its thread's stack is an error, whatever the stack's size", "[sql][tsearch]") {

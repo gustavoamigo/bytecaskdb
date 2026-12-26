@@ -371,13 +371,25 @@ TEST_CASE("embedded API: a slow text search ends at its cancel flag and its dead
 TEST_CASE("embedded API: a slow constant ends at its deadline in a transaction DDL has passed too", "[sql][api][tsearch]") {
   sql_test::TempDir dir{"api_tsearch_cancel_ddl"};
   auto db = documents(dir, {.statement_memory_bytes = 1u << 30});  // the deadline comes first, not the memory's bound
-  auto t = db->begin();
-  CHECK(t.execute("SELECT id FROM d WHERE id = 1").rows.size() == 1);  // pinned
-  (void)db->execute("CREATE TABLE other (id INTEGER PRIMARY KEY)");
-  CHECK(state_of([&] {
-          (void)t.execute("SELECT to_tsvector('english', '" + slow_document() + "') FROM d", {},
-                          {.deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds{50}});
-        }) == "57014");
+  (void)db->execute("CREATE PROCEDURE slow(INOUT n INTEGER) LANGUAGE plpgsql AS $$ BEGIN IF to_tsvector('english', '" + slow_document() +
+                    "') @@ 'x'::tsquery THEN n := 1; END IF; END $$");
+  // In a transaction whose catalog another session's DDL has passed: no
+  // catalog changes how a cancel, a deadline or a limit ends a statement, so
+  // none is 40001.
+  auto passed = [&](auto&& run) {
+    auto t = db->begin();
+    CHECK(t.execute("SELECT id FROM d WHERE id = 1").rows.size() == 1);  // pinned
+    (void)db->execute("CREATE TABLE other (id INTEGER PRIMARY KEY)");
+    auto out = state_of([&] { run(t); });
+    t.rollback();
+    (void)db->execute("DROP TABLE other");
+    return out;
+  };
+  auto soon = [] { return ExecutionOptions{.deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds{50}}; };
+  CHECK(passed([&](Transaction& t) { (void)t.execute("SELECT to_tsvector('english', '" + slow_document() + "') FROM d", {}, soon()); }) == "57014");
+  CHECK(passed([&](Transaction& t) { (void)t.call("slow", {std::int64_t{0}}, soon()); }) == "57014");
+  CHECK(passed([](Transaction& t) { (void)t.execute("SELECT '" + std::string(5000, 'a') + "'::tsvector FROM d"); }) == "54000");
+  CHECK(passed([](Transaction& t) { (void)t.execute("SELECT nosuch FROM d"); }) == "40001");
 }
 
 TEST_CASE("embedded API: a text search counts towards its statement's memory", "[sql][api][tsearch]") {
