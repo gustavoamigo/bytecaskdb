@@ -134,7 +134,8 @@ struct NodeOptions {
 };
 
 // Refused: the leader refused this node's configuration. stats() says why.
-enum class NodeState { Leading, Following, NoLeader, Refused, Forked, Degraded };
+// Copying: only with automatic failover.
+enum class NodeState { Leading, Following, NoLeader, Refused, Forked, Copying, Degraded };
 
 class Node {
 public:

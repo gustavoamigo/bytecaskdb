@@ -60,7 +60,8 @@ The server connects the two. The interface has:
 - **resume**, for a node whose disk write failed.
 
 With failover the server offers its operator `hand_over`, `add_member` and
-`remove_member`, and what `stats()` shows. Without it, it offers the `Node`'s
+`remove_member`, what `stats()` shows, and a command that runs `Node::make_record`
+while the server is stopped. Without it, it offers the `Node`'s
 position, markers and `wait`, while it refuses statements too, and a command that
 runs `Node::promote` on its directory while the server is stopped: replacing the
 leader needs them.
@@ -114,8 +115,8 @@ table would hold both.
   another one, often one that was already open.
 - *After a start*, because the node may have been stopped with a commit in flight,
   and keeps no trace of it. The client saw its connection break, and reads on a
-  new one to learn whether its row is there. Opening the database loads the
-  catalog the node holds, and does not need the leader.
+  new one to learn whether its row is there. Without failover, opening the
+  database loads the catalog the node holds, and does not need the leader.
 - *On the leader too*, after its own disk write failed: `resume()` may bring the
   write back.
 
