@@ -454,9 +454,10 @@ directory and starts the node again. The package never deletes a database.
 
 **Every node must take what the leader takes.** `ingest` applies the follower's
 own key and value limits, so a node with smaller ones would refuse a slice
-forever. Every `OPEN` and every pull carries a digest of the limits, the list of
-members and the protocol version, and the leader refuses one that differs from
-its own.
+forever. Every `OPEN` and every pull carries the limits, a digest of the list of
+members, and the protocol version. The leader refuses a node whose limits are
+lower than its own, whose list differs, or whose version it does not speak. Limits
+that are raised are raised on the followers first.
 
 ## Vacuum and the entries a slow node still needs
 

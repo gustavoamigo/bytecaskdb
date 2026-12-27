@@ -45,8 +45,8 @@ The server connects the two. The interface has:
 - **snapshot**, which every statement and transaction reads from. It is
   `Node::snapshot()`, so with failover a client sees only committed rows. It
   throws while a node that has just started has nothing to show. A first read
-  waits for `catch_up()` there, so it comes after that. A read with
-  `bytecask.outdated_reads` does not wait, and is refused until then;
+  waits for `catch_up()` there, so it comes after that. With failover the catalog
+  is loaded from that first snapshot, and opening the database reads none;
 - **the `DB`**, as `const`, asked for at each use because a node that is copied
   replaces it. For counters and the engine's state only: a row read there may be
   one that is later lost;
@@ -59,9 +59,11 @@ The server connects the two. The interface has:
 - **vacuum**, since the node knows what other nodes need;
 - **resume**, for a node whose disk write failed.
 
-The server also offers its operator the `Node`'s position, markers and `wait`,
-while it refuses statements too, and a command that runs `Node::promote` on its
-directory while the server is stopped: replacing the leader needs them.
+With failover the server offers its operator `hand_over`, `add_member` and
+`remove_member`, and what `stats()` shows. Without it, it offers the `Node`'s
+position, markers and `wait`, while it refuses statements too, and a command that
+runs `Node::promote` on its directory while the server is stopped: replacing the
+leader needs them.
 
 With that form, `Database` does not close the engine, and runs no `AtInterval`
 flusher, since every commit is synced.
@@ -209,7 +211,8 @@ SET LOCAL bytecask.outdated_reads = on;
 Refusing the first write after such a read, or closing the connections that made
 one, does not work: a client reads on one connection and writes on another.
 
-With automatic failover there is no such mode. Any majority makes a leader.
+With automatic failover there is no such mode, since any majority makes a leader.
+The `SET` is refused with 0A000.
 
 ## Seeing another node's schema changes
 

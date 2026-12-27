@@ -2,9 +2,10 @@
 
 Status: **proposed**. No code yet.
 
-**Being revised.** Checking has found mistakes in *Adding and removing members*,
-*Handing over to a chosen node*, *Giving up on a leader* and *If the record is lost*.
-The description of the pull request lists them. Do not build from these sections yet.
+**Being checked.** *Adding and removing members*, *Handing over to a chosen node*,
+*Giving up on a leader* and *If the record is lost* were corrected after a first
+round of checks. The models are being brought in line with the corrected text and
+have not all been run against it.
 
 This design replaces a dead leader of a `bytecaskdb-cluster` without an operator,
 and without losing a commit that was acknowledged. It builds on
@@ -61,29 +62,49 @@ decides a change outside the group, in a configuration master [4].
 | `state()` is `Forked`: the `DB` is closed | the node is being copied and still works |
 | A node that does not lead answers every request with "not the leader" | it also answers a promise and a confirmation |
 | `resume()` | on a leader, steps down first |
-| A node outside `members` closes its `DB`, and its `state()` is `Refused` | also, until it is being added |
-| | `NodeOptions::leader_timeout`, the same on every node: *Giving up on a leader* |
-| | `hand_over`, `add_member` and `remove_member`, below |
+| Every request carries a digest that has the list of members in it | the list is not in it. The leader goes by the sender's id and its own list |
+| A node outside `members` closes its `DB`, and its `state()` is `Refused` | the same, until the leader adds it. It asks again every `leader_timeout` |
+| | `NodeOptions::leader_timeout`: *Giving up on a leader* |
+| | `Node::make_record`, `hand_over`, `add_member` and `remove_member`, below |
 
 ```cpp
+// Makes the record: term 1, this leader, these members, no marker. Throws if there
+// is one. For *Starting to use failover* and *If the record is lost*.
+static void make_record(TermStore&, std::string leader, std::vector<std::string> members);
+
 enum class Changed {
-  Done,        // the record says so
-  NotLeading,  // this node does not lead, or no longer does. Nothing is known of the change
-  NotYet,      // the timeout came first. The leader goes on. Call again to go on
+  Done,        // made
+  NotYet,      // not made when the timeout came. This node leads
+  NotLeading,  // this node does not lead. Whether it was made is not known here
 };
-// To `node`, or to whichever member is the first to be ready if it is empty.
+// To `node`, or to any member if it is empty.
 [[nodiscard]] auto hand_over(std::string_view node, std::chrono::milliseconds timeout)
     -> Changed;
-// Copies the database to the node, and makes it a member when it has caught up.
+// Done: it is a member. After NotYet the leader goes on with it.
 [[nodiscard]] auto add_member(std::string_view node, std::chrono::milliseconds timeout)
     -> Changed;
-// Throws std::invalid_argument for the leader itself: hand over first.
+// Done: it is not a member and is not being added. After NotYet nothing goes on.
 [[nodiscard]] auto remove_member(std::string_view node, std::chrono::milliseconds timeout)
     -> Changed;
 ```
 
-All three are for the leader, and can be called again after any answer: a change
-that is already made is `Done`.
+**The last three are for the leader, and are made to be called again.** A program
+that lost an answer, or was restarted, calls again and gets the present state: a
+change that is there already is `Done`. They throw `std::invalid_argument` for a
+call that can never succeed: `hand_over` to a node that is not a member, and
+`remove_member` of the leader itself. `hand_over` with an empty name means that
+this node is not to lead. It is repeated on the same node, where `NotLeading` then
+says that it does not.
+
+**`open()` waits for nobody.** It opens what the directory holds and returns. Until
+there is a database `db()` and `snapshot()` throw. `state()` is `NoLeader` until the
+node has heard from the leader of its term.
+
+**`stats()` shows an operator** the term, its leader and whether that has
+registered, the committed position, and how long ago the record was last read. On
+the leader it shows the members, the list before the last change, the nodes being
+added, and the position and last request of each. A name is part of a key there,
+since the values are numbers.
 
 ## The term record
 
@@ -105,8 +126,10 @@ public:
   // The latest record. Reads and swaps are linearizable: a read includes every
   // swap that has returned Yes, and all that an earlier read has shown. Empty if
   // the store cannot say.
+  // There is no record: term 0, and an empty version.
   virtual auto read(std::chrono::milliseconds timeout) -> std::optional<Entry> = 0;
-  // Stores `next` if the record is still at `version`. Unknown: it may have.
+  // Stores `next` if the record is still at `version`, or if there is none and
+  // `version` is empty. Unknown: it may have.
   enum class Swapped { Yes, No, Unknown };
   virtual auto swap(const std::string& version, const TermRecord& next,
                     std::chrono::milliseconds timeout) -> Swapped = 0;
@@ -136,6 +159,10 @@ key's revision [5]. So does the Kubernetes API, through `resourceVersion` [6].
 
 If the store is away, a leader that leads goes on, and nothing can be elected. A
 node that starts then answers nobody until it can read the record.
+
+**A leader reads the record every `leader_timeout`** and before each change of the
+members. It takes the list it finds. If the term is higher, it steps down, and its
+answers tell the others. So whoever raises a term need not reach any node.
 
 ## What a node keeps in memory
 
@@ -171,12 +198,10 @@ steps down. The node promises only after that.
 Any node may do this, or a separate process, or several at once. A chooser keeps
 nothing that matters and may stop between any two steps.
 
-1. **Raise the term**, when the leader has been silent for the timeout or asks for
-   it. If the record already has a term with no leader, go on with that one. A
-   term whose leader registers no marker within the timeout is raised again. A
-   chooser that is a node first asks the others, and raises the term only if a
-   majority has not heard from the leader either. Otherwise one node that cannot
-   reach the leader would stop all the others again and again.
+1. **Raise the term**, when the leader is given up. *Giving up on a leader* says
+   when. If the record already has a term with no leader, go on with that one. It
+   is not raised: there is nobody to give up, and promises are as good later as at
+   once.
 2. **Ask every member to promise the term.** A node adopts the term first, and
    only then reads its position and its markers. So it can no longer acknowledge
    anything to the old leader after it has said what it holds.
@@ -217,43 +242,85 @@ place of an entry's term.
 An operator or an orchestrator that wants a certain node to lead, or wants to stop
 the leader, cannot just name another. It calls `hand_over` on the leader:
 
-1. The leader refuses new plans with `NotApplied`. Those it has taken go on.
-2. It waits until its whole log is committed, every commit in it is answered, and
-   the chosen node has reported the leader's own position. If that takes longer
-   than the timeout, it takes plans again: `NotYet`.
-3. It raises the term and chooses as in *Choosing a leader*. The chosen node ranks
-   as high as any, and is taken in the tie. If it cannot lead, another is.
-4. It returns `Done` when the record has a marker for a term that the chosen node
-   leads, and `NotLeading` if another node was taken or the timeout came first.
+1. The leader waits until the chosen node is close: a pull of it is at or past the
+   end that the leader's log had at its pull before. Without a name, the first
+   member that is. Plans are taken as usual, so a node that is away stops nothing.
+2. It refuses new plans with `NotApplied`, and waits until every plan it has taken
+   is answered, its whole log is committed, and the chosen node has reported the
+   leader's own position.
+3. It raises the term and chooses as in *Choosing a leader*, but waits for the
+   promise of the chosen node too. That one ranks as high as any and is taken in
+   the tie. If it does not promise in time, or cannot lead, the others are asked
+   before the old leader takes itself again.
+4. It answers when the record has the marker of the new leader: `Done` if that is
+   the chosen one, `NotLeading` if it is another, `NotYet` if it is this node
+   again.
+
+If the timeout comes before it knows of a higher term, it takes plans again and
+answers `NotYet`. A raise that arrives after that is one like any other.
 
 **Nothing is lost, whoever leads next**, not even a write whose client got no
-answer: all that the old leader had was committed before it raised the term.
-Without the first half of step 2 this would hold only if the chosen node wins.
+answer: all that the old leader had was committed before it raised the term, and it
+took nothing after. So it need not be copied either.
+
+`close()` does not hand over. The commits in flight return `Unknown`, and the others
+give the leader up after `leader_timeout`. A program that stops a leader on purpose
+hands over first.
 
 ### Giving up on a leader
 
 Timeouts decide when to try, never what is safe. They still have to be such that
-trying ends. There is one, `leader_timeout`, 10 seconds unless it is set, and a
-different one on another node is refused as other differences are.
+trying ends. There is one, `leader_timeout`, 10 seconds unless it is set.
 
-- **A leader is heard in every answer to a pull.** It answers a waiting pull after a
-  quarter of `leader_timeout` at the latest, with nothing in it if there is
-  nothing. It does not while a write of its own has been in the engine for longer
-  than that: a leader whose disk hangs must be given up too.
-- **A node that has heard no leader for `leader_timeout` asks the other members.**
-  It raises the term if a majority, itself included, has heard none for as long.
-- **A chooser that finds a term without a leader never raises it at once.** It
-  goes on with that term, as step 1 says. So several choosers do not work against
-  each other: they ask for the same promises, and one names the leader.
-- **It raises a term that gets no marker, and waits twice as long each time.** The
-  wait is `leader_timeout` for the first term after one that has a marker, twice
-  that for the second, and so on to 64 times, counted from when the chooser first
-  saw the term. The record shows how many terms there have been without a marker,
-  so nothing has to be remembered. With a fixed wait, a leader that needs longer
-  than that to be ready would be replaced for ever.
+**When a node has heard the leader.** Every answer that the leader of its term
+gives it counts: a slice, a refusal, a part of a copy.
 
-An orchestrator that has its own reason to replace a leader raises the term once,
-and leaves the rest to the nodes or does it by the same rules.
+- The leader answers a waiting pull after a quarter of `leader_timeout` at the
+  latest, with nothing in it if there is nothing. The pull says how long that is,
+  so that nodes may have different settings, and one can be changed node by node.
+- **It answers nothing at all in two cases:** while a write of its own has been in
+  the engine for longer than a quarter of `leader_timeout`, and while it has had
+  requests of no majority for `leader_timeout`. A leader whose disk hangs, or that
+  most nodes cannot reach, must be given up by those that still reach it too.
+- A node gives up a pull that has no answer after half of `leader_timeout`, and
+  pulls again a quarter of it after a refusal.
+- **A pull, its answer and `ingest()` must take less than a quarter of
+  `leader_timeout`** together, for a plan of `max_plan_bytes` as well. On a slow
+  network one of the two is set to fit.
+
+**When a node raises the term.**
+
+- It counts from the last time it heard the leader, from when it saw that leader's
+  marker in the record, or from its own start, whichever is latest. A new leader
+  could answer nobody before it had registered.
+- When `leader_timeout` has passed it reads the record. If the leader has only now
+  registered, it goes on counting from there.
+- Then it asks the other members of the record's list. It raises the term if a
+  majority, itself included, has heard nothing for `leader_timeout` either. A node
+  that has not been up for as long says that it cannot tell. Only the answers to the
+  last question count. Otherwise one node that cannot reach the leader would stop
+  all the others again and again.
+- A leader that steps down after a failure of its engine, or that finds after a
+  restart that it leads the present term, raises it at once and asks nobody.
+
+**When a term gets no marker.** A leader was named and does not register. The term
+is raised again, by whoever sees it first, and **the wait is twice as long each
+time**: `leader_timeout` for the first term after one that has a marker, twice
+that for the second, and so on to 64 times. It counts from when the chooser first
+saw who is named. The record shows how many terms there have been without a
+marker, so nothing has to be remembered. With a fixed wait, a leader that needs
+longer than that to be ready would be replaced for ever. One that needs longer
+than the longest wait still is.
+
+A named node whose promotion fails does not raise the term. It starts again at
+step 1 of *Becoming the leader*, until the others raise it. Otherwise each failure
+would double the wait.
+
+Several choosers do not work against each other. A raise is a compare-and-swap, so
+one of them raises, and the others find a term without a leader and go on with it.
+
+An orchestrator that has its own reason to replace a leader raises the term once.
+The leader finds that when it next reads the record, and the nodes do the rest.
 
 ## Becoming the leader
 
@@ -376,9 +443,11 @@ ranks by its last registered marker, so it is counted for what it holds.
 
 1. The node fetches the leader's files into a second directory beside its own,
    and syncs them.
-2. The copy comes from the leader of the node's current term. It is given up if
-   the node restarts before it is complete, is about to lead, or ingests an entry.
-   Otherwise it could replace a log that is ahead of it.
+2. The copy comes from the leader of the term the node is in when it begins. It is
+   given up if the node restarts before it is complete, is about to lead, or
+   ingests an entry. Otherwise it could replace a log that is ahead of it. A
+   change of the term does not end it, and a node that no longer leads finishes
+   the copies it began.
 3. The node closes its database and swaps the directories by renaming. The copy
    has one name while it is fetched and another once it is complete and synced. At
    the next open, with the store or without it, a directory under the first name
@@ -413,8 +482,8 @@ sends anything. A leader that has registered its marker does not lead again in
 that term after a restart, since its next marker would be a second one; the term
 is raised.
 
-If a majority of the nodes has lost its disks and no leader is left, the cluster
-stops, and only the operator can go on:
+If no majority of the members has its data any more and no leader is left, the
+cluster stops, and only the operator can go on:
 
 1. Stop every node, and every other process that chooses leaders. Open each node
    as in step 1 of *If the record is lost*, one with a lost disk too: a complete
@@ -438,9 +507,12 @@ stops, and only the operator can go on:
 
 A majority is not enough here. The member left out would miss a delete.
 
-- A node that is being added counts as a member here, from the end of the copy that
-  the leader gave it. *Adding and removing members* says how it is made sure that
-  no other node is missed.
+A leader that is the only member, and adds nobody, is held back by nothing.
+
+**A node that is being added counts here too**, at 0 until the leader has given it a
+copy, then at the end of that copy, and then at what it reports in pulls that the
+leader accepts. A further copy does not raise it: until a pull says so, the node may
+still have the directory it had.
 
 ## Adding and removing members
 
@@ -452,26 +524,42 @@ common.** So a commit that a majority of one list holds is found by a majority o
 the other, in *Choosing a leader*. That says nothing of lists that differ by two.
 Hence the rule for every change:
 
-> **The leader changes the list only when a majority of the present one holds its own
-> marker and everything it has acknowledged.**
+> **The leader changes the list only when a majority of the present one holds its
+own > marker and everything up to its committed position.**
 
-What was acknowledged under earlier lists is then on a majority of this one, and the
+What was committed under earlier lists is then on a majority of this one, and the
 next list is one node away from it. Raft changes its members one at a time for the
-same reason, and needs the leader's own entry committed first as well [9, §4.1; 10].
-There the list is an entry of the log, and is in force where that is. Here it is in
-the record.
+same reason, and needs an entry of the leader's own term committed first as well
+[8, §4.1; 9]. There the list is an entry of the log, and is in force where that
+is. Here it is in the record.
 
-- **The leader takes the list from the record when it registers its marker**, and
-  goes on with it until it knows that a change was made. In between it may count
-  on a list that is one change behind. That is safe, by the same argument. After
-  `No` or `Unknown` it reads the record again and takes the list it finds. If the
-  term is higher, it steps down.
-- **A change is a compare-and-swap on the record that was read**, so one that
-  arrives after another was made does nothing.
-- **A commit and a confirmation are counted on the leader's list only.** What a node
-  outside it reports counts for neither.
-- What was acknowledged stays so. If a new list has reached less, the committed
-  position waits where it is.
+**A second condition keeps the cluster going:** a majority of the *next* list
+holds what was committed when the call was made. Otherwise a removal could leave a
+leader that can neither commit nor change the list again: with A and B holding
+everything and C far behind, removing B leaves two nodes of which one lacks a
+commit, and if that one is gone it never catches up.
+
+The steps of a change, of which one runs at a time:
+
+1. The leader reads the record, and takes the list in it as its own. If the term is
+   higher, it steps down.
+2. It waits until both conditions hold, counted on that list and the next.
+3. It swaps, on the version that it read. After `Unknown` it sends the same swap
+   again until the answer is `Yes` or `No`: one of them has settled it then, and a
+   late copy does nothing. Then it reads the record again.
+
+Until it has read the new list the leader goes on with the old one, and so may
+count on a list that is one change behind. That is safe, by the same argument. A
+leader that has been replaced and does not know it may be further behind. It
+commits nothing that a later leader lacks: a majority of its last list, or of the
+next one, has promised the later term.
+
+- **A leader takes the list from the record when it registers its marker.**
+- **Commits, confirmations and `leader_timeout` are counted on the leader's list
+  only.** A node confirms a term if it has data and is in that term, whether it
+  knows that it is a member or not.
+- A committed position never goes back. If a majority of a new list has reached
+  less, it waits where it is.
 
 ### Adding a node
 
@@ -480,13 +568,13 @@ The operator starts the node with an id that is not in the list, and calls
 
 1. The leader notes that the node is being added. This is in memory: after another
    leader takes over, the call has to be made again, and starts again.
-2. **The node fetches a copy, whatever its directory holds.** The leader refuses its
-   pulls until it has given it a copy in this term, and then any below the end of
-   that copy. The node may have been a member before. While it was out, nothing held
-   back vacuum for it, and nothing in its directory shows that.
+2. **The node fetches a copy, whatever its directory holds.** The leader refuses
+   its pulls until it has given it a copy since step 1, and then any below the end
+   of the first such copy. The node may have been a member before. While it was
+   out, nothing held back vacuum for it, and nothing in its directory shows that.
 3. It follows like any other node, and shows what is committed. It is in no
-   majority: it promises nothing, confirms nothing, and cannot be named. The leader
-   counts it for vacuum.
+   majority: it is asked for no promise, and cannot be named. The leader counts it
+   for vacuum.
 4. When a pull of it is at or past the end that the leader's log had at its pull
    before, the leader makes the change.
 
@@ -497,18 +585,23 @@ complete.
 ### Removing a node
 
 `remove_member` on the leader makes the change. The node may be running or gone. A
-leader does not remove itself: it hands over first. From then on the leader refuses
-the node, and vacuum does not wait for it. The node reads the record when it is
-refused, sees that it is not a member, and closes its `DB`. Until it hears of it, it
-goes on showing what it showed.
+leader does not remove itself: it hands over first.
 
-- **To replace a machine under another id**, remove the old one and add the new one.
-  Under the same id no change is needed (*A node on an abandoned history*).
+- **If the node is being added, that ends first.** A swap that adds it and is not
+  answered yet is settled as above, and if the node is a member then, it is
+  removed.
+- **The leader forgets all it knows of the node**: its position, and any copy it
+  gave it. It refuses the node from then on, and vacuum does not wait for it.
+- The node reads the record when it is refused, sees that it is not a member, and
+  closes its `DB`. Until it hears of it, it goes on showing what it showed.
+- **To replace a machine under another id**, add the new one and remove the old
+  one. Under the same id no change is needed (*A node on an abandoned history*).
 - **A removed id can be used again**, by *Adding a node*, which begins with a
   copy. The old process is stopped for good first, as for any id.
-- **Nodes that are gone can be removed one after another**, even when no majority is
-  left, as long as the leader still leads and what they had reported covers all it
-  has acknowledged. If it does not, that commit may be on their disks alone.
+- **Several nodes that are gone are removed one after another, the one that is
+  furthest behind first.** In another order the second condition can answer
+  `NotYet`. This works even when no majority is left, as long as the leader still
+  leads.
 
 ## Starting to use failover
 
@@ -521,13 +614,35 @@ describes, a new one included.
    too, or the next open swaps it in. A majority must have reached it before step
    2.
 2. Stop every node.
-3. Make the record: term 1, the present leader's name, the members, no marker.
+3. Make the record with `Node::make_record`: the present leader, and the members.
 4. Start the nodes with the store, and with `leader` and `members` empty.
 
 Step 1 is needed for two reasons. No marker from before is registered, so until
 the first leader's is on a majority the other logs all rank the same, and any of
 them may win. And a new leader needs promises from a majority with data: with only
 one copy made, a leader that restarts could never be replaced.
+
+## Going back to a cluster without failover
+
+1. `hand_over` to the node that will lead, unless it leads already.
+2. Stop the application's writes, and wait until every member has reached the
+   leader's `position()`.
+3. Stop every node, and every other process that chooses leaders. Delete the record.
+4. Go on at step 4 of *Replacing the leader by hand* with that node.
+
+## Changing the settings and the version of a running cluster
+
+Nodes are restarted one at a time, the followers first. The leader comes last, after
+`hand_over`. A node is up again when `state()` says that it follows.
+
+- **`leader_timeout`** may differ between nodes.
+- **The limits of keys, values and plans** can only grow. The leader refuses a
+  node whose limits are lower than its own, not one whose limits are higher. A
+  plan from such a node that is over the leader's limits is `NotApplied`.
+- **The protocol.** Every release speaks its own version and the one before. A
+  request is answered in the version it came in, and one in an unknown version is
+  refused with the versions that the receiver speaks. So a cluster moves by one
+  version at a time.
 
 ## What the design rests on
 
@@ -553,9 +668,13 @@ does instead:
 2. Two logs are the same up to the end of the shorter one, or up to the first
    marker that only one of them has, without it. For each majority of the members,
    find how far all its logs are the same, and take the majority where that is the
-   furthest. The members are those of the last record. The list before the last
-   change does as well, an older one does not: `stats()` shows the list, and it is
-   worth keeping a note of it after each change.
+   furthest. The members here are those of the last list, or of the one before the
+   last change: **of these two, the one with an odd number of nodes.** A majority
+   of the even list has a majority of the odd one in it, so every commit is on a
+   majority of the odd one, whichever it was counted on. The reverse does not
+   hold. `stats()` on the leader shows both lists, and they have to be noted
+   before and after each change. If the list was never changed, it is the one, odd
+   or even.
 3. Any node of that majority holds every acknowledged commit. An acknowledged commit
    is on a majority, and shares a node with this one. So either this one agrees
    past the commit, or that other majority would agree further. Choose the longest
@@ -567,12 +686,12 @@ acknowledged commit. If they differ, the operator must choose, and may lose
 commits.
 
 Then go on at step 4 of *Replacing the leader by hand* with the chosen node, and
-start as in *Starting to use failover* with a new record. If it cannot be
-promoted, or cannot be started as leader after that, or the others cannot reach
-it, do not go back to step 3 or step 1 there: no list says which of the other logs
-is good. Take the longest log among the other nodes of that majority. Empty and
-copy one node after another: until a copy is complete, the chosen node's disk may
-be the only one with a commit.
+start as in *Starting to use failover* with a new record, which has the members of
+the last list. If it cannot be promoted, or cannot be started as leader after
+that, or the others cannot reach it, do not go back to step 3 or step 1 there: no
+list says which of the other logs is good. Take the longest log among the other
+nodes of that majority. Empty and copy one node after another: until a copy is
+complete, the chosen node's disk may be the only one with a commit.
 
 ## How failover is tested
 
@@ -631,10 +750,8 @@ Each rule that `model-check/failover` takes out one at a time is a mutation here
    2012. The view change.
 8. D. Ongaro. [Consensus: Bridging Theory and
    Practice](https://github.com/ongardie/dissertation). PhD thesis, Stanford
-   University, 2014. Read-only queries after a round of heartbeats to a majority.
-9. D. Ongaro. [Consensus: Bridging Theory and
-   Practice](https://github.com/ongardie/dissertation). PhD thesis, Stanford, 2014.
-   §4.1: members added and removed one at a time.
-10. D. Ongaro. [Bug in single-server membership
+   University, 2014. §4.1: members added and removed one at a time. §6.4: read-only
+   queries after a round of heartbeats to a majority.
+9. D. Ongaro. [Bug in single-server membership
     changes](https://groups.google.com/g/raft-dev/c/t4xj6dJTP6E). raft-dev, 2015. Why a
     leader must have an entry of its own term committed before it changes the list.
