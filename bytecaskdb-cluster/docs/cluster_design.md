@@ -150,8 +150,11 @@ public:
                                  std::shared_ptr<Transport>) -> Node;
   void close();
 
-  // Every read, snapshot and iterator. The same DB for the Node's life.
-  [[nodiscard]] auto db() const -> const bytecask::DB&;
+  // For reads and as the base of a plan. Without failover, db()->snapshot().
+  [[nodiscard]] auto snapshot() const -> bytecask::Snapshot;
+  // The node's own database, in its latest state: iterators, changes_since,
+  // counters. *What `snapshot()` and `db()` guarantee* says how they differ.
+  [[nodiscard]] auto db() const -> std::shared_ptr<const bytecask::DB>;
 
   // Always synced. Never sent twice. Throws std::invalid_argument, with
   // nothing written, for a plan over max_plan_bytes or the engine's limits.
@@ -201,7 +204,7 @@ public:
 }  // namespace bytecask::cluster
 ```
 
-**`const DB&` is the guard.** Reads, snapshots, `changes_since` and
+**`const DB` is the guard.** Reads, snapshots, `changes_since` and
 `durable_sequence` are `const` on `DB`. Every call that would break a cluster is
 not: `put`, `apply_batch`, `vacuum`, `set_mode`, `ingest`. An application that
 tries to write around the package does not compile.
@@ -237,6 +240,13 @@ that snapshot's `sequence()` and `marker()`. This is stricter in two ways:
 
 Both refuse a plan the leader itself would take, never the reverse. On the
 leader a plan keeps the base it was built with.
+
+**The leader checks the history of its own plans too.** The engine compares a
+snapshot with its state by sequence alone. An application can still hold a
+snapshot of a database that this node has since replaced, and there the same
+sequence may be another write: the plan would pass as if nothing had changed. So
+`commit()` compares the base's sequence and marker with the leader's log before
+`apply_batch`, and answers `TooOld` if they differ.
 
 **A plan with no base stays without one.** Adding a base would make a blind
 write conflict on a hot key, and would check the application's guards against a
@@ -367,6 +377,31 @@ from before the write. **A process that has just started counts as one after an
 
 An application that needs exactly-once across a dead leader puts a key of its own
 in the plan, `ensure_absent(id)` and `put(id)`, and looks for it.
+
+## What `snapshot()` and `db()` guarantee
+
+Both can be used on every node, with failover or without. They promise different
+things:
+
+| | Without failover | With failover (`failover_design.md`) |
+|---|---|---|
+| `snapshot()` | the node's latest state | only committed writes: no failover loses what it shows, and it never goes back. It throws while the node has nothing to show, as after a restart |
+| `db()` | the node's latest state | the node's latest state, which may hold writes that are not committed. A failover can lose them |
+| The `DB` that `db()` returned | the same one for the `Node`'s life | replaced when the node is copied. The old one then throws `DbClosed`, and `db()` returns the new one |
+
+- **A committed write can be seen; there is no other read level.** Use
+  `snapshot()` for anything a client acts on.
+- **A state read through `db()` can be checked later.** The `sequence()` and
+  `marker()` of a snapshot are a `Position`. When `wait()` for it returns
+  `Reached`, all that the snapshot holds is committed, and so is every change that
+  `changes_since` of the same `DB` gave for it. `OtherHistory` means that its last
+  entries are lost.
+- **A plan may be built on either.** If it is `Committed`, so is everything it
+  read: the leader has checked that its base is in the same log, before the plan.
+- Snapshots, iterators and values already taken stay readable after a `DbClosed`.
+
+Replacing the leader by hand can lose writes that both have shown. *Replacing the
+leader by hand* says which.
 
 ## Positions, and reading from more than one node
 
@@ -664,6 +699,10 @@ The first tests need no network: several nodes in one process, over a
   deletes; every node's keys are compared with a model of the writes.
 - **Encoding.** A plan sent and rebuilt gets the outcome of the original, for
   each kind of guard. The decoder is fuzzed.
+- **What a read holds.** A plan on a snapshot of a database the node has since
+  replaced, committed on that node while it leads, is `TooOld`, also when the new
+  log has another write of the same key at the same sequence. A `DB` from `db()`
+  throws `DbClosed` after that, and what was taken from it stays readable.
 - **Retention.** Restart the leader with one member away, vacuum, bring the
   member back: it misses nothing. A removed member that keeps running is
   refused.
@@ -682,21 +721,22 @@ The first tests need no network: several nodes in one process, over a
 
 Mutations that must fail these: skip the origin's wait; compare the sequence
 without the marker; send the plan's read sequence as the leader's current one;
-drop the guards; report a lost reply as a conflict; ignore a silent member when
-finding the lowest position; count the position of a refused pull, also after the
-node has been copied again; accept a pull below the member's report; leave a
-sequence out before a promotion's marker; let a promoted node serve before its
-list is saved; release a settled request's number; send an `OPEN` again; send a
-plan before its `OPEN` is answered; answer an `OPEN` while a request of the
-session it ended still runs; accept an `OPEN` whatever session it names; let two
-threads open a session at once; let a late request lower the lowest number; answer
-a `SETTLE` below the lowest number without waiting for a request that is running;
-take the leader's position before checking its health; promote an empty directory;
-keep a promoted node that differs from another; throw the old list away at the
-promotion; note a node of an abandoned history; go back to the old list when the
-new leader cannot be started; choose a node again that cannot be promoted; keep
-the marker of an abandoned leader in the list; list only the last marker; count
-every node that ends before a listed marker; let a node that does not lead answer.
+take a plan on the leader without comparing its base's marker; drop the guards;
+report a lost reply as a conflict; ignore a silent member when finding the lowest
+position; count the position of a refused pull, also after the node has been
+copied again; accept a pull below the member's report; leave a sequence out before
+a promotion's marker; let a promoted node serve before its list is saved; release
+a settled request's number; send an `OPEN` again; send a plan before its `OPEN` is
+answered; answer an `OPEN` while a request of the session it ended still runs;
+accept an `OPEN` whatever session it names; let two threads open a session at
+once; let a late request lower the lowest number; answer a `SETTLE` below the
+lowest number without waiting for a request that is running; take the leader's
+position before checking its health; promote an empty directory; keep a promoted
+node that differs from another; throw the old list away at the promotion; note a
+node of an abandoned history; go back to the old list when the new leader cannot
+be started; choose a node again that cannot be promoted; keep the marker of an
+abandoned leader in the list; list only the last marker; count every node that
+ends before a listed marker; let a node that does not lead answer.
 
 ## Order of work
 

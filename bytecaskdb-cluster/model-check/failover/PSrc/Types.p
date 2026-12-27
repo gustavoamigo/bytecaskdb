@@ -82,7 +82,7 @@ enum tVariant {
   CountRefused,           // the position of a pull the leader refused is counted
 
   // What a read shows, and what a pull carries.
-  ReadLiveState,          // reads see the engine's live state, as db() does
+  ReadLiveState,          // snapshot() returns the engine's live state, as db() does
   ForkedLearns,           // a node told that it has forked uses the committed position
   LearnWithoutIngest,     // it is used though ingest() refused the slice it came with
   KeepUnshown,            // snapshots not shown yet outlive the swap of a directory

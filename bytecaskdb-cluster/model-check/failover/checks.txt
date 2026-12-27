@@ -31,7 +31,8 @@
 #   and "another one may have an acknowledged commit" that the chosen one lacks. That the
 #   operator opens the nodes without the store, which matters for the same choice.
 # - The Node interface: what open(), db(), snapshot(), state(), `here` and commit()
-#   return or throw. Keys and values: a refusal may happen to any plan.
+#   return or throw. Keys and values: a refusal may happen to any plan. The base of a
+#   plan, and that the leader compares its marker.
 # - Time. Every timeout may fire at any moment, so nothing safe rests on one. That
 #   a chooser asks the others before it raises a term, that a leader without a
 #   majority refuses plans, and that a handover is given up, only save time.

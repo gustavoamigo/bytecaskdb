@@ -37,12 +37,19 @@ The layer is close to this already:
 
 ## Opening a database on a node
 
-`Database::open` opens its own engine today. It gains a second form that takes
-one that is already open: a `const DB&`, and an interface of the layer's own for
-everything else. The layer then links nothing of the package, and an embedded
-user of one database sees no change. The server connects the two. The interface
-has:
+`Database::open` opens its own engine today. It gains a second form that takes one
+that is already open, through an interface of the layer's own. The layer then
+links nothing of the package, and an embedded user of one database sees no change.
+The server connects the two. The interface has:
 
+- **snapshot**, which every statement and transaction reads from. It is
+  `Node::snapshot()`, so with failover a client sees only committed rows. It
+  throws while a node that has just started has nothing to show. A first read
+  waits for `catch_up()` there, so it comes after that. A read with
+  `bytecask.outdated_reads` does not wait, and is refused until then;
+- **the `DB`**, as `const`, asked for at each use because a node that is copied
+  replaces it. For counters and the engine's state only: a row read there may be
+  one that is later lost;
 - **commit**, a `WritePlan` for an outcome, a position, and whether this node has
   reached it;
 - **wait** and **catch up**, as `Node` has them, with a way to end both early;
@@ -62,8 +69,8 @@ flusher, since every commit is synced.
 How long a commit may wait is a `DatabaseOptions` value of its own, not the
 statement's deadline: a statement timeout must not turn a commit into 08007.
 
-The parts of the layer that only read take `const DB&`, so a write that goes
-around the commit function does not compile.
+The parts of the layer that only read take a `Snapshot` or a `const DB&`, so a
+write that goes around the commit function does not compile.
 
 ## Commit outcomes as SQLSTATEs
 

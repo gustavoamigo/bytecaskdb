@@ -49,9 +49,9 @@ decides a change outside the group, in a configuration master [4].
 | `Node::open(dir, options, transport)` | takes a `std::shared_ptr<TermStore>` as well |
 | `NodeOptions::leader` | must be empty: the record names the leader |
 | `NodeOptions::members` | must equal the record's list, or `open` throws; every majority is counted on it |
-| `db()` | throws `std::logic_error` |
-| | `snapshot()` returns what is shown, for reads and as the base of a plan. It throws while nothing is shown |
-| An application that follows changes waits on `durable_sequence()` and calls `changes_since` | it keeps a version key in its own data and reads it from `snapshot()` |
+| `snapshot()`: the node's latest state | only what is committed. It throws while nothing is shown |
+| `db()`: the node's latest state, one `DB` for the `Node`'s life | also the latest state, which may hold writes that are later lost. After a copy it is another `DB`, and the old one throws `DbClosed` |
+| An application that follows changes waits on `durable_sequence()` and calls `changes_since` | what it gets is committed once `wait()` for the position of the snapshot it read from returns `Reached`. A node that was copied may lack dropped entries, so a version key read from `snapshot()` is the safer way |
 | `here = true`: this node holds the write | this node shows it |
 | `Committed`, with another marker at that sequence here: `Unknown` | `Committed` with `here = false`: this node has forked, not the write |
 | `state()` is `Forked`: the `DB` is closed | the node is being copied and still works |
@@ -242,13 +242,15 @@ A leader that has reached no majority for the timeout refuses new plans with
 ## What a read shows
 
 **Nothing that is not committed**, or a client could act on a write that is later
-lost. The engine's live state holds such writes, so `db()` is not offered.
+lost. This is what `snapshot()` promises. The engine's live state holds such
+writes, so `db()` does not: it can be used, and *What `snapshot()` and `db()`
+guarantee* in `cluster_design.md` says what for.
 
-- `snapshot()` takes its place. It returns the newest snapshot the node has taken
-  at or below the committed position. A node takes one when it opens or swaps its
-  database and after each slice it ingests, and a leader after its marker and after
-  each write. Without the one after the marker, `catch_up()` on a new leader would
-  wait until somebody writes.
+- `snapshot()` returns the newest snapshot the node has taken at or below the
+  committed position. A node takes one when it opens or swaps its database and
+  after each slice it ingests, and a leader after its marker and after each write.
+  Without the one after the marker, `catch_up()` on a new leader would wait until
+  somebody writes.
 - **A committed position is used only if the leader accepted the pull it answers**,
   and after the slice is ingested. From a leader that says the node has forked it
   means nothing: that sequence is another write here. Snapshots not shown yet are
