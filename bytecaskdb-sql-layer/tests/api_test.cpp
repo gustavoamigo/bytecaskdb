@@ -6,6 +6,7 @@
 // show the catalog and the data persist.
 
 #include <catch2/catch_test_macros.hpp>
+#include <catch2/generators/catch_generators.hpp>
 
 #include <algorithm>
 #include <chrono>
@@ -799,6 +800,28 @@ TEST_CASE("embedded API: table_rows reads a table in key order; errors carry the
     CHECK(e.code() == BC_E_CORRUPT);
   }
   fourth->close();
+}
+
+TEST_CASE("embedded API: after a reopen, an insert in a transaction whose snapshot holds rows deleted since is no duplicate",
+          "[sql][api]") {
+  // Which insert draws the table's first row id since the reopen: the
+  // transaction's own, or another session's.
+  auto other_first = GENERATE(false, true);
+  sql_test::TempDir dir{"api_row_id_snapshot"};
+  auto db = Database::open(dir.path());
+  (void)db->execute("CREATE TABLE k (a INTEGER)");
+  for (int n = 1; n <= 3; ++n) (void)db->execute("INSERT INTO k VALUES ($1)", {i(n)});
+  db->close();
+  db = Database::open(dir.path());
+
+  auto t = db->begin();
+  CHECK(t.execute("SELECT COUNT(*) FROM k").rows == Grid{{i(3)}});
+  CHECK(db->execute("DELETE FROM k").affected == 3);
+  if (other_first) (void)db->execute("INSERT INTO k VALUES (10)");
+  for (int n = 20; n < 23; ++n) CHECK(t.execute("INSERT INTO k VALUES ($1)", {i(n)}).affected == 1);
+  CHECK(t.commit() == CommitOutcome::Committed);
+  CHECK(db->execute("SELECT COUNT(*) FROM k").rows == Grid{{i(other_first ? 4 : 3)}});
+  db->close();
 }
 
 TEST_CASE("embedded API: a table without a primary key keeps every row, duplicates included, under hidden row ids",

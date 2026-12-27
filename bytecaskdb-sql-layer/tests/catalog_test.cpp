@@ -492,6 +492,34 @@ TEST_CASE("catalog: a table without a primary key has a hidden row id as its key
       std::runtime_error);
 }
 
+TEST_CASE("catalog: a row id is past every id the insert's own snapshot holds", "[sql][catalog]") {
+  sql_test::TempDir dir{"catalog_row_ids_view"};
+  auto db = DB::open(dir.path());
+  LiveCatalog live{db};
+  (void)live.apply(CreateTableDdl{{kPublicSchema, "a"}, {col("v", SqlKind::BigInt)}, {}});
+  auto cat = live.current();
+  const auto& a = *cat->table({kPublicSchema, "a"});
+  std::map<std::int64_t, Bytes> keys;
+  for (std::int64_t id : {5, 9}) {
+    RowWriter w{a.layout};
+    REQUIRE(w.set_i64(a.row_id()->id, id));
+    Bytes row;
+    REQUIRE(w.finish(row));
+    REQUIRE(encode_pk_from_row(a, row, keys[id]));
+    db.put({}, keys[id], row);
+  }
+  auto holds_9 = db.snapshot();
+  REQUIRE(db.del({}, keys[9]));
+  auto holds_5 = db.snapshot();
+  REQUIRE(db.del({}, keys[5]));
+
+  CHECK(live.next_row_id(a, db.snapshot()) == 1);  // seeded where the table is empty
+  CHECK(live.next_row_id(a, holds_5) == 6);
+  CHECK(live.next_row_id(a, holds_9) == 10);  // older still, read again
+  CHECK(live.next_row_id(a, holds_5) == 11);
+  CHECK(live.next_row_id(a, db.snapshot()) == 12);
+}
+
 TEST_CASE("catalog: row ids start past the greatest the data holds and are never handed out twice", "[sql][catalog]") {
   sql_test::TempDir dir{"catalog_row_ids"};
   auto put_row = [](DB& db, const Table& t, std::int64_t id) {
@@ -512,17 +540,17 @@ TEST_CASE("catalog: row ids start past the greatest the data holds and are never
     const auto& a = *cat->table({kPublicSchema, "a"});
     const auto& b = *cat->table({kPublicSchema, "b"});
     // An empty table starts at 1; each table counts on its own.
-    CHECK(live.next_row_id(a) == 1);
-    CHECK(live.next_row_id(a) == 2);
+    CHECK(live.next_row_id(a, db.snapshot()) == 1);
+    CHECK(live.next_row_id(a, db.snapshot()) == 2);
     // A table's first draw reads the greatest id the engine holds, not the
     // neighbouring table's.
     put_row(db, b, 41);
     put_row(db, b, 7);
     put_row(db, *cat->table({kPublicSchema, "c"}), 1000);
-    CHECK(live.next_row_id(b) == 42);
+    CHECK(live.next_row_id(b, db.snapshot()) == 42);
     // Seeded once: a row written behind the counter's back is not read again.
     put_row(db, a, 500);
-    CHECK(live.next_row_id(a) == 3);
+    CHECK(live.next_row_id(a, db.snapshot()) == 3);
 
     // Concurrent draws never repeat.
     constexpr int kThreads = 4;
@@ -532,7 +560,7 @@ TEST_CASE("catalog: row ids start past the greatest the data holds and are never
       std::vector<std::jthread> threads;
       for (auto& d : drawn) {
         threads.emplace_back([&] {
-          for (int i = 0; i < kEach; ++i) d.push_back(live.next_row_id(b));
+          for (int i = 0; i < kEach; ++i) d.push_back(live.next_row_id(b, db.snapshot()));
         });
       }
     }
@@ -545,9 +573,9 @@ TEST_CASE("catalog: row ids start past the greatest the data holds and are never
   auto db = DB::open(dir.path());
   LiveCatalog live{db};
   auto cat = live.current();
-  CHECK(live.next_row_id(*cat->table({kPublicSchema, "a"})) == 501);
-  CHECK(live.next_row_id(*cat->table({kPublicSchema, "b"})) == 42);
-  CHECK(live.next_row_id(*cat->table({kPublicSchema, "c"})) == 1001);
+  CHECK(live.next_row_id(*cat->table({kPublicSchema, "a"}), db.snapshot()) == 501);
+  CHECK(live.next_row_id(*cat->table({kPublicSchema, "b"}), db.snapshot()) == 42);
+  CHECK(live.next_row_id(*cat->table({kPublicSchema, "c"}), db.snapshot()) == 1001);
 }
 
 TEST_CASE("catalog: counters of the wrong width or past the id ceiling are refused at load", "[sql][catalog]") {
