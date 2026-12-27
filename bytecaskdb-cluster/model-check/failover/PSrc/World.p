@@ -14,8 +14,9 @@
 // that is down is a node that takes no step, and what it forgets is forgotten
 // when it starts.
 //
-// There are c.nodes nodes, three but in the rows of PTst/FiveNodes.p. What the
-// operator does, the end of the failures and Fold are written for three.
+// There are c.nodes nodes, three but in the rows of PTst/FiveNodes.p and
+// PTst/Members.p. All are members where c.changes is 0. The operator's steps are written
+// for three, but for what he takes when the record is lost.
 
 event eStep;
 
@@ -28,6 +29,11 @@ machine World {
   var registered: map[int, int];    // marker -> the term it was registered for
   var known: map[int, int];         // the same as it was when recTerm was raised: what its choosers read
   var inFlight: map[int, int];      // a registration still on its way
+  // Its list. Empty where nothing changes it: every node is a member.
+  var members: seq[bool];
+  var earlier: seq[bool];           // the list before the last change, empty for none
+  var changing: map[int, bool];     // a change on its way, which adds or removes this node
+  var settled: bool;                // LostSettledList: a majority of the new list has all that was acknowledged
 
   // On each node's disk.
   var log: seq[seq[int]];
@@ -47,6 +53,14 @@ machine World {
   var carries: seq[int];            // the committed position its next pull carries. Kept if c.idle
   var hidden: map[int, int];        // a degraded node: the write that threw, in the file and unseen
   var toldLast: map[int, int];      // ToldOnce, MovedWhileWaiting: what the leader compares with instead
+  // Of a leader: its list, if the record has another one that it does not know of.
+  var behind: map[int, seq[bool]];
+  // Of(n, x): the leader x is adding node n. The end of the copy it gave it, 0 before.
+  var joining: map[int, int];
+  // What it knows to be committed, while a new list has reached less.
+  var kept: map[int, int];
+  // Outside the list, and its process is an earlier one, or there is none.
+  var stopped: map[int, bool];
 
   // Messages.
   var promises: map[int, bool];      // for the current term: Of(node, rank)
@@ -58,9 +72,25 @@ machine World {
   var plan: tPlan;
   var verdict: int;                 // what the read after catch_up() said of it: 1 absent, 2 there
 
+  // An application's snapshot from db(). It may go to any node, and outlive the one it is from.
+  var base: seq[int];
+  var baseAt: tKept;                // Placed: the plan on it is in some leader's log
+  var baseBy: int;                  // the leader that has checked the plan, and not applied it yet
+  var waited: tWaited;              // what wait() said of it
+
+  // Of a leader that hands over: the node it has chosen.
+  var handing: map[int, int];
+  // For the properties: who raised the term to hand over, to whom, and all commits it had.
+  var handedTerm: int; var handedTo: int; var handed: seq[int];
+
+  // Messages that will be delivered a second time.
+  var pullsAgain: map[int, tPull];
+  var slicesAgain: map[int, tSlice];
+  var copiesAgain: map[int, tCopy]; // the request; the answer that it had is for CopyAnswered only
+
   // How much has happened, against the limits in c.
   var writes: int; var markers: int; var restarts: int; var losses: int;
-  var fails: int; var asks: int; var vacuums: int;
+  var fails: int; var asks: int; var vacuums: int; var changes: int; var hands: int; var repeats: int;
   var startedAgain: bool;
   var openedAgain: bool;            // the operator found a majority with data
   var over: bool;                   // the failures have ended, or the record is lost: nothing follows
@@ -71,7 +101,8 @@ machine World {
   var seen: seq[int];               // the furthest position each node has shown
   var top: seq[int];                // the log of the last registered leader, then
   var topTerm: int;
-  var ghost: int;                   // variants: -1 once they did their one wrong thing. RcCopiedVotes: 2n + 1
+  var ghost: int;                   // variants: -1 once they did their one wrong thing. RcCopiedVotes: 2n + 1.
+                                    // The other rows that deny say where they set it
   var oldMachine: map[int, seq[int]]; // OldMachineReturns, ..Emptied: the directory of the machine that was replaced
   var decided: int;                 // DisksLostRunning, LostRunning: 1 + the node the operator took when he read the logs
   var oldTerm: int; var oldRegistered: map[int, int]; // LostChooserRuns: the record that was lost
@@ -82,8 +113,11 @@ machine World {
     entry (cfg: tCfg) {
       var i: int;
       c = cfg;
-      assert c.nodes == 3 || !(c.fold || c.lost || c.again || c.disks || c.hand || c.goesOn || c.idle || c.fresh > 0),
-        "written for three nodes";
+      assert (c.nodes == 3 && c.changes == 0) || !(c.again || c.disks || c.fresh > 0),
+        "written for three members";
+      assert c.nodes == 3 || c.changes > 0 || !c.lost, "written for three members, or a list";
+      assert !c.hand || c.changes == 0, "written for a list that stays";
+      assert !(c.again || c.disks) || !(c.base || c.hands > 0 || c.repeats > 0), "not written for a new record";
       Begin();
       // A long run-up is given as steps, each of which has to be possible.
       while (i < sizeof(c.script)) {
@@ -110,8 +144,12 @@ machine World {
     if (over) { return s; }
     ChooserSteps();
     LeaderSteps();
+    MemberSteps();
+    HandoverSteps();
     FollowerSteps();
     ClientSteps();
+    ApplicationSteps();
+    RepeatedSteps();
     CrashSteps();
     OperatorSteps();
     EndSteps();
@@ -128,6 +166,9 @@ machine World {
     if (!c.fold) {
       print format("STEP {0} node {1} arg {2} | logs {3} terms {4} | record: term {5}, leaders {6}, markers {7}",
                    s.what, n, x, log, term, recTerm, named, registered);
+      if (c.changes > 0) {
+        print format("     members {0}, leaders behind {1}, being added {2}, reported {3}", members, behind, joining, reported);
+      }
     }
     // The chooser.
     if (s.what == kRaise) { Raise(); }
@@ -152,6 +193,13 @@ machine World {
     else if (s.what == kConfirm) { q.confirmed[n] = true; Answer(); }
     // Any node.
     else if (s.what == kVacuum) { Vacuum(n); }
+    // The members.
+    else if (s.what == kAdd) { NoteJoiner(n, x); }
+    else if (s.what == kChange) { changes = changes + 1; ChangeList(x, n); }
+    else if (s.what == kChangeSent) { changes = changes + 1; changing[x] = true; }
+    else if (s.what == kChangeLands) { changing -= (n); ChangeList(n, -1); }
+    else if (s.what == kReadList) { ReadList(n); }
+    else if (s.what == kChangeTwo) { changes = changes + 2; ChangeList(x / 10, n); ChangeList(NodeOf(x), n); }
     // A client.
     else if (s.what == kAsk) { AskQuestion(n, false); }
     else if (s.what == kAskByPlan) { AskQuestion(n, true); }
@@ -159,6 +207,22 @@ machine World {
     else if (s.what == kReturns) { Returns(n); }
     else if (s.what == kSendPlan) { plan = (at = Sent, term = term[n], node = n, position = 0, marker = 0); }
     else if (s.what == kPlanArrives) { PlanArrives(n); }
+    // An application.
+    else if (s.what == kTake) { TakeBase(n); }
+    else if (s.what == kWait) { WaitForBase(n); }
+    else if (s.what == kCheckBase) { baseAt = Checked; baseBy = n; }
+    else if (s.what == kCommitBase) { CommitBase(n); }
+    // Handing over.
+    else if (s.what == kHandBegin) { hands = hands + 1; handing[x] = n; }
+    else if (s.what == kHandNotYet) { NotYet(n); }
+    else if (s.what == kHandRaise) { RaiseToHandOver(n); }
+    // Messages delivered twice.
+    else if (s.what == kKeepPull) { repeats = repeats + 1; pullsAgain[Of(n, x)] = pulls[Of(n, x)]; }
+    else if (s.what == kKeepSlice) { repeats = repeats + 1; slicesAgain[Of(n, leads[x])] = Slice(x, sizeof(log[x])); }
+    else if (s.what == kKeepCopy) { repeats = repeats + 1; copiesAgain[Of(n, leads[x])] = CopyOf(x); }
+    else if (s.what == kPullAgain) { PullAgain(x, n); }
+    else if (s.what == kSliceAgain) { SliceAgain(x, n); }
+    else if (s.what == kCopyAgain) { CopyAgain(x, n); }
     // Crashes and failures.
     else if (s.what == kRestart) { Restart(n, false); }
     else if (s.what == kPowerCut) { Restart(n, true); }
@@ -168,13 +232,14 @@ machine World {
     else if (s.what == kResume) { Resume(n, x == 1); }
     else if (s.what == kRegistrationLands) { Reach(RcLanded); registered[0 - x] = inFlight[0 - x]; inFlight -= (0 - x); }
     // The operator.
-    else if (s.what == kHandOver) { HandOver(n, x); }
     else if (s.what == kRecordLost) { RecordLost(n, x == 1); }
     else if (s.what == kStartAgain) { StartAgain(n, x == 1); }
     else if (s.what == kDisksLost) { DisksLost(); }
     // The failures end.
     else if (s.what == kGoOn) { GoOn(n); }
     else if (s.what == kGoIdle) { GoIdle(n); }
+    else if (s.what == kGoAlone) { GoAlone(n); }
+    else if (s.what == kGoHandOver) { GoHandOver(n, x); }
     // What the text forbids.
     else if (s.what == kForkedLearns) { Learn(n, Committed(x)); }
     else if (s.what == kResumeAndLead) { ResumeAndGoOn(n); }
@@ -182,6 +247,7 @@ machine World {
     else if (s.what == kOldMachine) { OldMachine(n); }
     else if (s.what == kReadLogs) { decided = n + 1; }
     else if (s.what == kOldChooser) { OldChooser(); }
+    else if (s.what == kCopyAnswered) { copy[n] = copiesAgain[Of(n, x)]; copiesAgain -= (Of(n, x)); }
     else { RestoreRecord(); }
   }
 
@@ -216,6 +282,28 @@ machine World {
     top = l; topTerm = 1;
     if (c.idle) { carries[1] = 1; carries[2] = 1; }
     if (LeaderKeepsTrack()) { toldLast[11] = 1; toldLast[12] = 1; }
+    if (c.changes > 0) { BeginWithList(); }
+  }
+
+  // The first c.members nodes are in the list. Another one has never run, or was a
+  // member (c.was).
+  fun BeginWithList() {
+    var i: int;
+    members = FirstList();
+    while (i < c.nodes) {
+      if (!In(members, i)) {
+        stopped[i] = true;
+        reported[0][i] = 0;
+        if (c.was) { pulls[Of(i, 1)] = MyPull(i); } else { Empty(i); shows[i] = -1; seen[i] = -1; }
+      }
+      i = i + 1;
+    }
+  }
+
+  fun FirstList(): seq[bool] {
+    var i: int; var l: seq[bool];
+    while (i < c.nodes) { l += (i, i < c.members); i = i + 1; }
+    return l;
   }
 
   // *Starting to use failover*: a cluster that ran without it. -9 is its last
@@ -243,6 +331,7 @@ machine World {
     named = default(map[int, int]); named[1] = leader;
     registered = default(map[int, int]); known = registered; inFlight = registered;
     promises = default(map[int, bool]);
+    kept = default(map[int, int]);
     q = NobodyAsks();
     if (plan.at == Sent) { plan.at = Settled; }   // its session has ended
     top = log[leader]; topTerm = 0;
@@ -269,19 +358,27 @@ machine World {
     if (recTerm < c.terms) { Can(kRaise, 0, 0); }
     while (n < c.nodes) {
       // A promise is asked for the term the record holds, while nobody is named.
-      if (!StillRuns(n) && !(recTerm in named)
+      if (!StillRuns(n) && !(recTerm in named) && (In(Voters(), n) || Is(OutsidersPromise))
           && ((term[n] < recTerm && !KeepsTerm(n)) || (has[n] && !(MyPromise(n) in promises)))) {
         Can(kPromise, n, 0);
       }
-      if ((!(recTerm in named) || (NamesBlindly() && ghost == 0)) && CanWin(n)) { Can(kName, n, 0); }
+      if ((!(recTerm in named) || (NamesBlindly() && ghost == 0)) && In(Voters(), n) && CanWin(n)) { Can(kName, n, 0); }
       n = n + 1;
     }
+  }
+
+  // "The majority is of the members in the record of this term, and only they are asked
+  // and named."
+  fun Voters(): seq[bool] {
+    if (Is(ElectOnFirstList)) { return FirstList(); }
+    return members;
   }
 
   // Raise is always allowed: the term + 1, and no leader. "Reports made for a lower
   // term are never used."
   fun Raise() {
     recTerm = recTerm + 1;
+    if (!Is(ChangeUnfenced)) { changing = default(map[int, bool]); }
     known = registered;
     inFlight = default(map[int, int]);   // its compare-and-swap fails from now on
     if (!Is(OldReports)) { promises = default(map[int, bool]); }
@@ -341,7 +438,7 @@ machine World {
           if (n in hidden) { return false; }
           foreach (o in keys(promises)) { if (NodeOf(o) in hidden) { return true; } }
         }
-        if (sizeof(NoneBetter(n, RankOf(p))) + 1 >= Majority()) { return true; }
+        if (sizeof(NoneBetter(n, RankOf(p))) + 1 >= MajorityOf(Voters())) { return true; }
       }
     }
     return false;
@@ -354,7 +451,15 @@ machine World {
     return r;
   }
 
-  fun Majority(): int { return c.nodes / 2 + 1; }
+  // Whether node n is in a list, and how many of its nodes are a majority.
+  fun In(l: seq[bool], n: int): bool { return sizeof(l) == 0 || l[n]; }
+
+  fun MajorityOf(l: seq[bool]): int {
+    var m: bool; var k: int;
+    if (sizeof(l) == 0) { return c.nodes / 2 + 1; }
+    foreach (m in l) { if (m) { k = k + 1; } }
+    return k / 2 + 1;
+  }
 
   // Name is allowed when "the term has no leader".
   fun Name(n: int) {
@@ -389,7 +494,7 @@ machine World {
       if (role[n] == Promoting && (!Is(RegisterAfterAck) || Reaches(n) >= LastMarkerPosition(log[n]))) {
         Can(kRegister, n, 0);
       }
-      if (Serves(n) && !(n in hidden) && writes < c.writes) { Can(kWrite, n, 0); }
+      if (Serves(n) && TakesPlans(n) && !(n in hidden) && writes < c.writes) { Can(kWrite, n, 0); }
       if (vacuums < c.vacuums && has[n] && RetainAfter(n) > dropped[n]) { Can(kVacuum, n, 0); }
       if (Is(ResumeAndLead) && role[n] == Leading && ghost == 0) { Can(kResumeAndLead, n, 0); }
       n = n + 1;
@@ -430,7 +535,8 @@ machine World {
   }
 
   // "Register the marker. Only then does the node lead. If the record has moved on,
-  // the node steps down."
+  // the node steps down." "The leader takes the list from the record when it registers
+  // its marker": it is not in `behind`.
   fun Register(x: int) {
     var t: int;
     t = leads[x];
@@ -448,9 +554,12 @@ machine World {
         format("A1 acknowledged {0}, the leader of term {1} has {2}", acked, t, log[x]);
       assert IsPrefix(shown, log[x]),
         format("A2 shown {0}, the leader of term {1} has {2}", shown, t, log[x]);
+      LeadsAfterHandover(x, t);
+      LookAtBase(log[x], true);
       top = log[x];
       topTerm = t;
     }
+    if (Alone(x)) { Acknowledge(x, sizeof(log[x])); }
   }
 
   // Whether slices and acknowledgements leave this node: "until the marker is
@@ -474,40 +583,69 @@ machine World {
   fun Write(x: int) {
     writes = writes + 1;
     log[x] += (sizeof(log[x]), writes);
+    TookPlan(x);
     Snapshot(x);
-    if (Is(AckAlone) || StillRuns(x)) { Acknowledge(x, sizeof(log[x])); }
+    if (Is(AckAlone) || StillRuns(x) || Alone(x)) { Acknowledge(x, sizeof(log[x])); }
     if (Is(ReadLiveState)) { Show(x, log[x]); }
   }
 
   // "That pull is its only acknowledgement." The leader compares it with its own
-  // log, and "a pull the leader refuses is not a report" (cluster_design.md).
+  // log, and "a pull the leader refuses is not a report" (cluster_design.md). It refuses
+  // a node outside its list, and one that is being added below the end of its copy.
   fun HearPull(t: int, n: int) {
-    var m: tPull; var x: int;
+    var m: tPull;
     m = pulls[Of(n, t)];
     pulls -= (Of(n, t));
-    x = LeaderOf(t);
+    Reports(LeaderOf(t), n, t, m);
+  }
+
+  fun Reports(x: int, n: int, t: int, m: tPull) {
+    if (c.changes > 0 && !Served(x, n, m.pos)) {
+      if (Of(n, x) in joining && joining[Of(n, x)] > 0) { Reach(RcBelowCopy); }
+      return;
+    }
     if (Is(MovedWhileWaiting)) { toldLast[Of(n, t)] = Committed(x); }
     if ((m.pos > sizeof(log[x]) || MarkerAt(log[x], m.pos) != m.marker) && !Is(CountRefused)) { return; }
-    reported[x][n] = Max(reported[x][n], m.pos);
+    // "A pull below what the same member has already reported is refused" (cluster_design.md).
+    if (!Is(LowerPullCounts)) { m.pos = Max(reported[x][n], m.pos); }
+    reported[x][n] = m.pos;
+    if (x in kept && Reaches(x) >= kept[x]) { kept -= (x); }
+    if (Is(LostSettledList)) { LookSettled(x); }
     if (Committed(x) > 0) { Acknowledge(x, Min(Committed(x), sizeof(log[x]))); }
   }
 
-  // The furthest position that a majority has reached, the leader x included.
+  // The furthest position that a majority has reached, the leader x included. "A commit
+  // and a confirmation are counted on the leader's list only."
   fun Reaches(x: int): int {
-    var p: int; var o: int; var have: int; var far: int;
-    foreach (p in reported[x]) {
-      have = 1;
-      foreach (o in reported[x]) { if (o >= p) { have = have + 1; } }
-      if (p > far && have >= Majority()) { far = p; }
+    var l: seq[bool]; var i: int; var o: int; var p: int;
+    var need: int; var have: int; var far: int;
+    l = ListOf(x);
+    need = MajorityOf(l);
+    if (need == 1) { return sizeof(log[x]); }
+    while (i < c.nodes) {
+      p = reported[x][i];
+      if (p > far && (In(l, i) || CountsOutside(x, i))) {
+        have = 1; o = 0;
+        while (o < c.nodes) {
+          if (reported[x][o] >= p && (In(l, o) || CountsOutside(x, o))) { have = have + 1; }
+          o = o + 1;
+        }
+        if (have >= need) { far = p; }
+      }
+      i = i + 1;
     }
     return far;
   }
 
   // How far x knows its log to be committed: "once a majority holds it, the leader
   // included, and that majority also holds the leader's own marker". 0 until then.
+  // "If a new list has reached less, the committed position waits where it is."
   fun Committed(x: int): int {
+    var p: int;
     if (role[x] == Following) { return 0; }
-    if (Reaches(x) >= LastMarkerPosition(log[x]) || Is(AckBeforeOwnMarker)) { return Reaches(x); }
+    if (x in kept) { return kept[x]; }
+    p = Reaches(x);
+    if (p >= LastMarkerPosition(log[x]) || Is(AckBeforeOwnMarker)) { return p; }
     return 0;
   }
 
@@ -529,6 +667,8 @@ machine World {
       if (startedAgain && leads[x] >= 2) { Reach(RcAgainLed); }
       if (openedAgain) { Reach(RcCopyCounted); }
       if (sizeof(l) < LastMarkerPosition(log[x])) { Reach(RcOldEntryAcked); }
+      if (c.changes > 0) { LookAtLists(x); }
+      LookAtBase(l, false);
       acked = l;
       Conclusive(l);
     }
@@ -545,6 +685,12 @@ machine World {
     if (q.at == AtLeader && q.leader == x) { Unanswered(); }
     role[x] = Following;
     leads[x] = 0;
+    behind -= (x);
+    kept -= (x);
+    handing -= (x);
+    // "NotApplied for a plan that wrote nothing": the application may try again.
+    if (baseAt == Checked && baseBy == x && !Is(BaseCheckKept)) { baseAt = Taken; baseBy = 0; }
+    foreach (k in keys(joining)) { if (TermOf(k) == x) { joining -= (k); } }
     if (Is(ReportsKept)) { return; }
     while (i < c.nodes) { reported[x][i] = 0; i = i + 1; }
   }
@@ -568,6 +714,266 @@ machine World {
   fun LeaderKeepsTrack(): bool { return Is(ToldOnce) || Is(MovedWhileWaiting); }
 
   // =========================================================================
+  // The leader and its members: *Adding and removing members*.
+  // =========================================================================
+
+  // "The leader changes it, one node at a time." Only the leader of the record's term can:
+  // the compare-and-swap of another one fails, and it steps down.
+  fun MemberSteps() {
+    var x: int; var n: int; var o: int; var k: int;
+    if (c.changes == 0) { return; }
+    while (x < c.nodes) {
+      if (role[x] == Leading && leads[x] == recTerm && !(x in hidden)) {
+        if (x in behind && !Is(OldListForEver)) { Can(kReadList, x, 0); }
+        n = 0;
+        while (n < c.nodes) {
+          if (MayChange(x, n)) {
+            // With c.unsure in three steps, the last of which may never come.
+            if (!c.unsure) { Can(kChange, x, n); } else if (!(n in changing)) { Can(kChangeSent, x, n); }
+            o = 0;
+            while (Is(TwoAtOnce) && o < n) {
+              if (MayChange(x, o) && changes + 1 < c.changes) { Can(kChangeTwo, x, Of(o, n)); }
+              o = o + 1;
+            }
+          }
+          if (n != x && changes < c.changes && !In(ListOf(x), n) && !(Of(n, x) in joining) && !(n in hidden)) { Can(kAdd, n, x); }
+          n = n + 1;
+        }
+      }
+      x = x + 1;
+    }
+    foreach (k in keys(changing)) { Can(kChangeLands, k, 0); }
+  }
+
+  // *The term record*: allowed when "the caller is the leader, and its marker is
+  // registered". It "adds one member, or removes one that is not the leader". A leader that
+  // is behind has not read the record, and its swap would fail.
+  fun MayChange(x: int, n: int): bool {
+    if (changes >= c.changes || !Holds(x, n)) { return false; }
+    if (Is(OldListForEver)) { return n != x && (In(members, n) || Ready(x, n)); }
+    if (x in behind) { return false; }
+    if (In(members, n)) { return n != x || Is(LeaderRemovesItself); }
+    return Ready(x, n);
+  }
+
+  // "The leader changes the list only when a majority of the present one holds its own
+  // marker and everything it has acknowledged."
+  fun MayCount(x: int): bool {
+    if (!Is(ChangeBeforeAcked) && x in kept) { return false; }
+    return Is(ChangeBeforeMarker) || Reaches(x) >= LastMarkerPosition(log[x]);
+  }
+
+  // The rule for this change. ChangeByNextList: of the next list, those without the marker or
+  // without something acknowledged are too few for a majority.
+  fun Holds(x: int, n: int): bool {
+    var i: int; var need: int; var without: int; var next: seq[bool];
+    if (!Is(ChangeByNextList)) { return MayCount(x); }
+    next = ListOf(x);
+    next[n] = !next[n];
+    need = Max(Committed(x), LastMarkerPosition(log[x]));
+    while (i < c.nodes) {
+      if (next[i] && i != x && reported[x][i] < need) { without = without + 1; }
+      i = i + 1;
+    }
+    return without < MajorityOf(next);
+  }
+
+  // What the leader could tell the operator after a change.
+  fun LookSettled(x: int) {
+    if (leads[x] == recTerm && !(x in behind) && MayCount(x)) { settled = true; }
+  }
+
+  // The node n has its copy and follows. The text asks for more: "when a pull of it is at
+  // or past the end that the leader's log had at its pull before". That saves time, and
+  // nothing safe rests on it.
+  fun Ready(x: int, n: int): bool {
+    var k: int;
+    k = Of(n, x);
+    if (!(k in joining)) { return false; }
+    return Is(AddedWithoutData) || (joining[k] > 0 && reported[x][n] >= joining[k]);
+  }
+
+  // add_member on x: "The leader notes that the node is being added." "The old process is
+  // stopped for good first, as for any id": n begins as a new one. One that another leader
+  // was adding goes on, and finds the term in the record.
+  fun NoteJoiner(n: int, x: int) {
+    joining[Of(n, x)] = 0;
+    if (n in stopped) { stopped -= (n); StepDown(n); Open(n, false); }
+    else if (term[n] < recTerm) { Adopt(n, recTerm); }
+  }
+
+  // The swap on the record: n is added or removed. `by` is the leader that knows of it, -1
+  // if the answer is lost. "A change is a compare-and-swap on the record that was read, so
+  // one that arrives after another was made does nothing."
+  fun ChangeList(n: int, by: int) {
+    var y: int; var was: int; var old: seq[bool];
+    if (Is(OldListForEver)) { by = -1; }
+    if (by >= 0) { was = Committed(by); }
+    old = members;
+    earlier = old;
+    settled = false;
+    members[n] = !members[n];
+    if (!members[n]) { stopped[n] = true; }
+    if (!Is(ChangeUnfenced)) { changing = default(map[int, bool]); }
+    while (y < c.nodes) {
+      if (role[y] == Leading && y != by && !(y in behind)) { behind[y] = old; }
+      if (y in behind && behind[y] == members) { behind -= (y); }
+      y = y + 1;
+    }
+    if (by >= 0) { TakeList(by, was); }
+  }
+
+  // "After No or Unknown it reads the record again and takes the list it finds." It may at
+  // any moment, or never.
+  fun ReadList(x: int) {
+    var was: int;
+    was = Committed(x);
+    behind -= (x);
+    TakeList(x, was);
+  }
+
+  // x goes by the list of the record from now on, and had committed `was` before.
+  fun TakeList(x: int, was: int) {
+    var n: int;
+    while (n < c.nodes) {
+      if (members[n]) { joining -= (Of(n, x)); }
+      else if (!(Of(n, x) in joining) && !Is(RemovedCounted)) { reported[x][n] = 0; }
+      n = n + 1;
+    }
+    kept -= (x);
+    if (Reaches(x) < was && !Is(CommittedGoesBack)) { Reach(RcCommittedWaits); kept[x] = was; }
+    if (Is(LostSettledList)) { LookSettled(x); }
+    // A shorter list may have reached more.
+    if (Committed(x) > 0) { Acknowledge(x, Min(Committed(x), sizeof(log[x]))); }
+  }
+
+  // The list that x counts on: "it may count on a list that is one change behind".
+  fun ListOf(x: int): seq[bool] {
+    if (x in behind) { return behind[x]; }
+    return members;
+  }
+
+  // x is the only member in its list: what it writes is committed.
+  fun Alone(x: int): bool { return c.changes > 0 && MajorityOf(ListOf(x)) == 1; }
+
+  // Whether x serves n, which is at this position, and takes its pull for a report. "The
+  // leader refuses its pulls until it has given it a copy in this term, and then any below
+  // the end of that copy."
+  fun Served(x: int, n: int, position: int): bool {
+    var k: int;
+    k = Of(n, x);
+    if (In(ListOf(x), n) || Is(RemovedServed) || Is(RemovedCounted)) { return true; }
+    if (!(k in joining)) { return false; }
+    if (Is(JoinerKeepsDirectory)) { return true; }
+    return joining[k] > 0 && (position >= joining[k] || Is(JoinerBelowCopy));
+  }
+
+  // The variants that count nodes outside the list for commits.
+  fun CountsOutside(x: int, n: int): bool {
+    return (Is(JoinerCounted) && Of(n, x) in joining) || (Is(RemovedCounted) && n in stopped);
+  }
+
+  // Whether n runs the protocol: it is a member, or was started to be added. One that was
+  // removed goes on with a leader that still counts it, and does nothing else.
+  fun Runs(n: int): bool { return !(n in stopped); }
+
+  // For the reach rows only: x acknowledges.
+  fun LookAtLists(x: int) {
+    var y: int; var n: int; var l: seq[bool];
+    l = ListOf(x);
+    if (x in behind) { Reach(RcBehindAck); }
+    if (MajorityOf(l) == 1) { Reach(RcAlone); }
+    if (c.deny == RcBehindReplaced && x in behind) { ghost = leads[x]; }
+    if (c.deny == RcBehindReplaced && ghost > 0 && leads[x] > ghost) { Reach(RcBehindReplaced); }
+    while (y < c.nodes) {
+      if (y != x && role[y] == Leading && ListOf(y) != l) { Reach(RcOverlappingLists); }
+      if (!In(FirstList(), y) && In(l, y) && y != x && MajorityOf(l) > 1) {
+        n = reported[x][y];
+        reported[x][y] = 0;
+        if (Reaches(x) <= sizeof(acked)) { Reach(RcJoinerNeeded); if (c.was) { Reach(RcAddedAgain); } }
+        reported[x][y] = n;
+      }
+      y = y + 1;
+    }
+  }
+
+  // =========================================================================
+  // The leader hands over: *Handing over to a chosen node*. Everything else goes on
+  // meanwhile. The leader that has raised the term takes no plan any more in its own: the
+  // text does not say so, and HandoverNotYetLate is the variant without that. When the term
+  // is raised, choosing is what it always is, for any chooser. "The chosen node is taken in
+  // the tie" only if this chooser is the one that names, so here any of the best may be.
+  // =========================================================================
+
+  fun HandoverSteps() {
+    var x: int; var n: int;
+    if (c.hands == 0) { return; }
+    while (x < c.nodes) {
+      if (role[x] == Leading && !(x in handing) && leads[x] == recTerm && !(x in hidden) && hands < c.hands) {
+        n = 0;
+        while (n < c.nodes) { if (n != x && In(ListOf(x), n)) { Can(kHandBegin, n, x); } n = n + 1; }
+      }
+      if (x in handing) {
+        if (handedTerm != leads[x] || Is(HandoverNotYetLate)) { Can(kHandNotYet, x, 0); }
+        if (leads[x] == recTerm && recTerm < c.terms && MayRaise(x)) { Can(kHandRaise, x, 0); }
+      }
+      x = x + 1;
+    }
+  }
+
+  // "The leader refuses new plans with NotApplied. Those it has taken go on."
+  fun TakesPlans(x: int): bool { return !(x in handing) || Is(HandoverTakesPlans); }
+
+  // "It waits until its whole log is committed, every commit in it is answered, and the
+  // chosen node has reported the leader's own position." A commit is answered as soon as it
+  // is committed.
+  fun MayRaise(x: int): bool {
+    if (Is(HandoverEarly)) { return true; }
+    return reported[x][handing[x]] >= sizeof(log[x])
+        && (Committed(x) >= sizeof(log[x]) || Is(HandoverUncommitted));
+  }
+
+  // "If that takes longer than the timeout, it takes plans again: NotYet."
+  fun NotYet(x: int) {
+    handing -= (x);
+    if (c.deny == RcHandedLater) { ghost = 1; }
+  }
+
+  // "It raises the term and chooses as in *Choosing a leader*. The chosen node ranks as high
+  // as any, and is taken in the tie. If it cannot lead, another is." It cannot if it has lost
+  // its disk since, or was removed.
+  fun RaiseToHandOver(x: int) {
+    var i: int; var n: int;
+    n = handing[x];
+    handedTerm = leads[x];
+    handedTo = n;
+    handed = Commits(log[x], sizeof(log[x]));
+    if (ghost == 2) { Reach(RcHandedLater); }
+    if (!In(members, n)) { Reach(RcHandedAway); }
+    Raise();
+    while (i < c.nodes) {
+      assert !has[i] || !has[n] || !In(members, i) || !In(members, n) || Rank(log[i]) <= Rank(log[n]),
+        "A7 the chosen node does not even tie";
+      i = i + 1;
+    }
+  }
+
+  // The leader x has taken a plan.
+  fun TookPlan(x: int) {
+    if (handedTerm > 0 && leads[x] == handedTerm) { handed = Commits(log[x], sizeof(log[x])); }
+    if (c.deny == RcHandedLater && ghost == 1) { ghost = 2; }
+  }
+
+  // "Nothing is lost, whoever leads next, not even a write whose client got no answer."
+  fun LeadsAfterHandover(x: int, t: int) {
+    if (handedTerm == 0 || t <= handedTerm) { return; }
+    assert IsPrefix(handed, log[x]),
+      format("A7 the leader that handed over had {0}, the leader of term {1} has {2}", handed, t, log[x]);
+    if (t == handedTerm + 1 && x == handedTo) { Reach(RcHandedOver); }
+    if (t == handedTerm + 1 && x != handedTo) { Reach(RcHandedToAnother); }
+  }
+
+  // =========================================================================
   // A follower: *Adopting a term*, *Following in a term*, *A node on an abandoned
   // history*.
   // =========================================================================
@@ -576,11 +982,11 @@ machine World {
     var n: int; var x: int; var t: int; var k: int;
     while (n < c.nodes) {
       foreach (t in keys(named)) {
-        if (t > term[n] && !StillRuns(n)) { Can(kAdopt, n, t); }
+        if (t > term[n] && !StillRuns(n) && In(members, n)) { Can(kAdopt, n, t); }
       }
       x = 0;
       while (x < c.nodes) {
-        if (x != n && Serves(x)) { StepsTowards(n, x); }
+        if (x != n && Serves(x) && (In(ListOf(x), n) || Of(n, x) in joining || Outsider(n))) { StepsTowards(n, x); }
         x = x + 1;
       }
       if (Copying(n)) {
@@ -599,18 +1005,27 @@ machine World {
     return false;
   }
 
-  // What passes between node n and x, which leads.
+  // The variants in which a node outside the list of the leader is not refused.
+  fun Outsider(n: int): bool {
+    return Is(RemovedServed) || Is(RemovedCounted) || Is(OutsidersConfirm);
+  }
+
+  // What passes between node n and x, which leads. A node that is being added "fetches a
+  // copy, whatever its directory holds".
   fun StepsTowards(n: int, x: int) {
-    if (term[n] == leads[x] && !(n in hidden) && !Ingesting(n)) {
-      if (has[n] && OnHistory(log[n], log[x])) {
+    if (term[n] == leads[x] && !(n in hidden) && !Ingesting(n) && !(n in stopped && Is(OutsidersConfirm))) {
+      if (has[n] && OnHistory(log[n], log[x]) && Served(x, n, sizeof(log[n]))) {
         if (HasNews(x, n)) {
           Can(kPull, n, x);
           if (c.cuts && sizeof(log[x]) > sizeof(log[n]) + 1) { Can(kPullOne, n, x); }
+          if (repeats < c.repeats) { Can(kKeepSlice, n, x); }
         }
-        if ((c.vacuums > 0 || Is(AckBeforeOwnMarker)) && !Reported(x, n)) { Can(kReport, n, x); }
+        if ((c.vacuums > 0 || !In(ListOf(x), n) || Is(AckBeforeOwnMarker)) && !Reported(x, n)) { Can(kReport, n, x); }
       } else {
         if (!Copying(n) && !(Is(StopForked) && !has[n])) {
           if (Is(PartialCopyCounts) && !has[n]) { Can(kPullOne, n, x); } else { Can(kCopy, n, x); }
+          if (repeats < c.repeats) { Can(kKeepCopy, n, x); }
+          if (Is(CopyAnswered) && Of(n, leads[x]) in copiesAgain) { Can(kCopyAnswered, n, leads[x]); }
         }
         if (has[n] && Is(ForkedLearns) && CanLearn(n, Committed(x))) { Can(kForkedLearns, n, x); }
         if (has[n] && Is(CountRefused) && !Reported(x, n)) { Can(kReport, n, x); }
@@ -618,6 +1033,7 @@ machine World {
     }
     // "Then it asks the members to confirm the term." A degraded node still does.
     if (q.at == AtLeader && q.leader == x && !(n in q.confirmed) && (has[n] || Is(EmptyConfirms))
+        && (In(ListOf(x), n) || Is(OutsidersConfirm))
         && (term[n] == leads[x] || (Is(ConfirmAnyTerm) && term[n] > leads[x]))) {
       Can(kConfirm, n, x);
     }
@@ -647,9 +1063,12 @@ machine World {
     if (one) { cut = Min(cut, sizeof(log[n]) + 1); }
     assert dropped[x] <= sizeof(log[n]), "V1 the leader has vacuumed past the node's position";
     if (LeaderKeepsTrack()) { toldLast[Of(n, leads[x])] = Committed(x); }
-    slices[Of(n, leads[x])] =
-      (entries = First(log[x], cut), committed = Committed(x), bound = RetainAfter(x));
+    slices[Of(n, leads[x])] = Slice(x, cut);
     if (!c.late || over) { Ingest(leads[x], n); }
+  }
+
+  fun Slice(x: int, cut: int): tSlice {
+    return (entries = First(log[x], cut), committed = Committed(x), bound = RetainAfter(x));
   }
 
   // ingest(): the slice continues this node's history, or nothing is written.
@@ -714,14 +1133,30 @@ machine World {
 
   // "The node fetches the leader's files into a second directory beside its own",
   // because it has no data, or was told that it has forked. The leader's position
-  // came with that refusal, and "what came with a refusal does not count".
+  // came with that refusal, and "what came with a refusal does not count". Of a node that
+  // is being added the leader notes the end of the copy.
   fun FetchCopy(n: int, x: int) {
+    GiveCopy(n, x);
     if (has[n]) {
       if (Is(CarriesRefused) || Is(CarriesAll)) { carries[n] = Committed(x); }
       if (Is(RemoveForked) || Is(RemoveForkedCounts) || Is(StopForked)) { Empty(n); }
       if (Is(StopForked)) { return; }
     }
-    copy[n] = (entries = log[x], dropped = dropped[x], complete = false, undone = false);
+    copy[n] = CopyOf(x);
+  }
+
+  // The leader's part of it. "A member that is copied again counts as new" (cluster_design.md),
+  // and what was acknowledged stays so.
+  fun GiveCopy(n: int, x: int) {
+    var was: int;
+    was = Committed(x);
+    if (Of(n, x) in joining) { joining[Of(n, x)] = sizeof(log[x]); }
+    reported[x][n] = 0;
+    if (Reaches(x) < was) { kept[x] = was; }
+  }
+
+  fun CopyOf(x: int): tCopy {
+    return (entries = log[x], dropped = dropped[x], complete = false, undone = false);
   }
 
   // The node has a copy that may be swapped in.
@@ -778,20 +1213,21 @@ machine World {
   fun ClientSteps() {
     var n: int; var x: int;
     while (n < c.nodes) {
-      if (q.at == NoQuestion && asks < c.asks && has[n]) {
+      if (q.at == NoQuestion && asks < c.asks && has[n] && Runs(n)) {
         if (c.reads) { Can(kAsk, n, 0); }
         if (c.refusals) { Can(kAskByPlan, n, 0); }
       }
-      if (c.request && plan.at == NotSent && term[n] in named) { Can(kSendPlan, n, 0); }
-      if (plan.at == Sent && role[n] == Leading && named[plan.term] == n
-          && (leads[n] == plan.term || Is(PlanWithoutTerm))) {
+      if (c.request && plan.at == NotSent && term[n] in named && Runs(n)) { Can(kSendPlan, n, 0); }
+      if (plan.at == Sent && role[n] == Leading && TakesPlans(n) && named[plan.term] == n
+          && (leads[n] == plan.term || Is(PlanWithoutTerm)) && Hears(n, plan.node)) {
         Can(kPlanArrives, n, 0);
       }
       n = n + 1;
     }
     if (q.at == OnItsWay) {
       x = LeaderOf(term[q.node]);
-      if (x >= 0 && role[x] == Leading && has[q.node] && OnHistory(log[q.node], log[x])) {
+      if (x >= 0 && role[x] == Leading && has[q.node] && OnHistory(log[q.node], log[x])
+          && Hears(x, q.node)) {
         Can(kQuestionArrives, q.node, x);
       }
     }
@@ -801,6 +1237,9 @@ machine World {
       Can(kReturns, q.node, 0);
     }
   }
+
+  // The leader x takes requests of n: a member, or one that is being added.
+  fun Hears(x: int, n: int): bool { return n == x || In(ListOf(x), n) || Of(n, x) in joining; }
 
   // catch_up() on node n, or a commit() there whose plan will be refused, or
   // writes nothing.
@@ -843,7 +1282,7 @@ machine World {
   // position is committed, and answers."
   fun Answer() {
     if (q.at != AtLeader) { return; }
-    if (sizeof(q.confirmed) < Majority() && !Is(AnswerUnconfirmed) && !Is(RefusalUnconfirmed)) { return; }
+    if (Confirmations() < MajorityOf(ListOf(q.leader)) && !Is(AnswerUnconfirmed) && !Is(RefusalUnconfirmed)) { return; }
     if (Is(AnswerPositionLast)) {
       if (Committed(q.leader) == 0) { return; }
       q.position = Committed(q.leader);
@@ -854,6 +1293,15 @@ machine World {
     q.at = Answered;
     q.leader = 0;
     q.confirmed = default(map[int, bool]);
+  }
+
+  // "Counted on the leader's list only."
+  fun Confirmations(): int {
+    var n: int; var r: int;
+    foreach (n in keys(q.confirmed)) {
+      if (n == q.leader || Is(OutsidersConfirm) || In(ListOf(q.leader), n)) { r = r + 1; }
+    }
+    return r;
   }
 
   // The leader stepped down. catch_up() asks again, in the next term. A plan that
@@ -874,7 +1322,7 @@ machine World {
     assert OneLine(l, acked), format("A2 a refusal tells of {0}, acknowledged {1}", l, acked);
     assert q.checked >= q.before,
       format("A3 {0} was acknowledged before the commit() began, it was checked at {1}", q.before, q.checked);
-    if (sizeof(l) > sizeof(acked)) { shown = l; }
+    if (sizeof(l) > Max(sizeof(acked), sizeof(shown))) { shown = l; }
     if (leads[q.leader] > 1) { Reach(RcRefused); }
     q = NobodyAsks();
   }
@@ -899,7 +1347,9 @@ machine World {
     plan.at = Applied;
     plan.position = sizeof(log[x]);
     plan.marker = MarkerAt(log[x], plan.position);
+    TookPlan(x);
     Snapshot(x);
+    if (Alone(x)) { Acknowledge(x, sizeof(log[x])); }
   }
 
   // After an Unknown without a position, "catch_up() settles it": what a read then
@@ -909,13 +1359,168 @@ machine World {
   }
 
   // =========================================================================
+  // An application: *What `snapshot()` and `db()` guarantee*, and "The leader checks the
+  // history of its own plans too" (cluster_design.md). It takes one snapshot of a node's live
+  // state at any time and keeps it, whatever happens to the node. It may ask any node and
+  // any leader about it, more than the text allows: a plan is given to the node that the
+  // snapshot is from.
+  // =========================================================================
+
+  fun ApplicationSteps() {
+    var n: int;
+    if (!c.base) { return; }
+    while (n < c.nodes) {
+      if (baseAt == NotTaken && has[n] && Runs(n)) { Can(kTake, n, 0); }
+      if (baseAt == Taken && role[n] == Leading && TakesPlans(n) && !(n in hidden)) {
+        if (OnThisHistory(n)) { Can(kCheckBase, n, 0); }
+        else if (sizeof(base) <= sizeof(log[n])) { Reach(RcBaseRefused); }
+      }
+      if (baseAt == Checked && baseBy == n && role[n] == Leading && !(n in hidden)) { Can(kCommitBase, n, 0); }
+      if (baseAt != NotTaken && waited == NoAnswer && c.reads && has[n] && Runs(n)
+          && (HasPosition(n, sizeof(base)) || IsBelowElsewhere(n))) {
+        Can(kWait, n, 0);
+      }
+      n = n + 1;
+    }
+  }
+
+  // "db(): the node's latest state." "A sync = true write is never visible before it is
+  // durable" (CONTRACT.md), and one that threw is not visible: it is the log.
+  fun TakeBase(n: int) {
+    base = log[n];
+    baseAt = Taken;
+    // For the reach rows: it has a write that no leader has acknowledged and no node shows.
+    if (LooksAtBase() && base[sizeof(base) - 1] > 0 && sizeof(base) > Max(sizeof(acked), sizeof(shown))) { ghost = 1; }
+  }
+
+  fun LooksAtBase(): bool { return c.deny == RcBaseLater || c.deny == RcBaseReached || c.deny == RcBaseOther; }
+
+  // "commit() compares the base's sequence and marker with the leader's log before
+  // apply_batch, and answers TooOld if they differ." Without the marker "the plan would pass
+  // as if nothing had changed": the engine finds no write after that sequence that touches
+  // what the plan read. Whether it finds one is left open, so a plan that passes may be
+  // refused all the same, and then the application goes on as if it had not sent it.
+  fun OnThisHistory(x: int): bool {
+    if (Is(BaseBySequence)) { return sizeof(base) <= sizeof(log[x]); }
+    return OnHistory(base, log[x]);
+  }
+
+  // apply_batch, which may come long after the check.
+  fun CommitBase(x: int) {
+    log[x] += (sizeof(log[x]), 101);
+    baseAt = Placed;
+    baseBy = 0;
+    TookPlan(x);
+    Snapshot(x);
+    if (Alone(x)) { Acknowledge(x, sizeof(log[x])); }
+  }
+
+  // "position() and wait() speak of what is shown."
+  fun HasPosition(n: int, p: int): bool {
+    if (Is(WaitOnHeld)) { return sizeof(log[n]) >= p; }
+    return shows[n] >= p;
+  }
+
+  // WaitBelow: the position is above what n shows, whose marker there is another one.
+  fun IsBelowElsewhere(n: int): bool {
+    return Is(WaitBelow) && shows[n] >= 0 && MarkerAt(log[n], shows[n]) != MarkerAt(base, sizeof(base));
+  }
+
+  // "The sequence() and marker() of a snapshot are a Position", and a client asks a node to
+  // wait() for it.
+  fun WaitForBase(n: int) {
+    var p: int; var had: seq[int];
+    p = sizeof(base);
+    if (HasPosition(n, p) && (MarkerAt(log[n], p) == MarkerAt(base, p) || Is(WaitBySequence))) { waited = ReachedIt; }
+    else { waited = IsOther; }
+    had = Commits(base, p);
+    assert waited != ReachedIt || IsPrefix(had, acked) || IsPrefix(had, shown),
+      format("B2 wait() returns Reached for {0}, acknowledged {1}, shown {2}", base, acked, shown);
+    if (ghost == 1 && waited == ReachedIt) { Reach(RcBaseReached); }
+    if (ghost == 1 && waited == IsOther) { Reach(RcBaseOther); }
+  }
+
+  // l is acknowledged, or shown, or the log of a new leader. "When wait() for it returns
+  // Reached, all that the snapshot holds is committed." "OtherHistory means that its last
+  // entries are lost." "If it is Committed, so is everything it read: the leader has checked
+  // that its base is in the same log, before the plan."
+  fun LookAtBase(l: seq[int], leader: bool) {
+    var i: int; var had: seq[int];
+    if (baseAt == NotTaken) { return; }
+    had = Commits(base, sizeof(base));
+    if (waited == ReachedIt) {
+      assert IsPrefix(had, l) || (!leader && IsPrefix(l, had)), format("B2 wait() returned Reached for {0}, now {1}", base, l);
+    }
+    if (waited == IsOther) { assert !IsPrefix(base, l), format("B3 wait() returned OtherHistory for {0}, now {1}", base, l); }
+    if (leader || !(101 in l)) { return; }
+    while (l[i] != 101) { i = i + 1; }
+    if (ghost == 1) { Reach(RcBaseLater); }
+    assert IsPrefix(base, First(l, i)), format("B1 the plan read {0}, and is Committed in {1}", base, l);
+  }
+
+  // =========================================================================
+  // Messages delivered twice, the second time at any later moment. What a promise, a
+  // request for one and a confirmation do is kept until the term is raised, or until the
+  // question is answered: World uses them as often as it likes, and a second one changes
+  // nothing. A question has a number, so what comes later is not used
+  // (ConfirmedEarlier is the variant without it). Here are the others: a pull, a slice and a
+  // request for a copy.
+  // =========================================================================
+
+  fun RepeatedSteps() {
+    var k: int; var x: int; var n: int;
+    if (c.repeats == 0) { return; }
+    foreach (k in keys(pulls)) { if (repeats < c.repeats) { Can(kKeepPull, NodeOf(k), TermOf(k)); } }
+    foreach (k in keys(pullsAgain)) {
+      x = LeaderOf(TermOf(k));
+      if (x >= 0 && role[x] == Leading) { Can(kPullAgain, NodeOf(k), TermOf(k)); }
+    }
+    foreach (k in keys(slicesAgain)) {
+      n = NodeOf(k);
+      if (term[n] == TermOf(k) && has[n] && role[n] == Following && !(k in slices)) { Can(kSliceAgain, n, TermOf(k)); }
+    }
+    foreach (k in keys(copiesAgain)) {
+      x = LeaderOf(TermOf(k));
+      if (x >= 0 && Serves(x) && Hears(x, NodeOf(k))) { Can(kCopyAgain, NodeOf(k), TermOf(k)); }
+    }
+  }
+
+  fun PullAgain(t: int, n: int) {
+    var x: int; var was: int; var m: tPull;
+    x = LeaderOf(t);
+    m = pullsAgain[Of(n, t)];
+    pullsAgain -= (Of(n, t));
+    was = reported[x][n];
+    Reports(x, n, t, m);
+    if (reported[x][n] > was) { Reach(RcPullAgain); }
+  }
+
+  fun SliceAgain(t: int, n: int) {
+    var was: int;
+    slices[Of(n, t)] = slicesAgain[Of(n, t)];
+    slicesAgain -= (Of(n, t));
+    was = sizeof(log[n]);
+    Ingest(t, n);
+    if (sizeof(log[n]) > was) { Reach(RcSliceAgain); }
+  }
+
+  // Nobody waits for the answer. The leader does what it does for any such request.
+  fun CopyAgain(t: int, n: int) {
+    var x: int;
+    x = LeaderOf(t);
+    copiesAgain -= (Of(n, t));
+    if (reported[x][n] > 0) { Reach(RcCopyAgain); }
+    GiveCopy(n, x);
+  }
+
+  // =========================================================================
   // Crashes and failures: *Restarting a node*, a lost disk, an engine that fails.
   // =========================================================================
 
   fun CrashSteps() {
     var n: int; var k: int;
     while (n < c.nodes) {
-      if (restarts < c.restarts && Forgets(n) && !(n in hidden)) {
+      if (restarts < c.restarts && Forgets(n) && !(n in hidden) && Runs(n)) {
         Can(kRestart, n, 0);
         // A power cut differs only by the renames that it undoes.
         if (n in copy && copy[n].undone) { Can(kPowerCut, n, 0); }
@@ -923,7 +1528,7 @@ machine World {
       if (losses < c.losses && has[n] && !(n in hidden) && !(Is(BackupUsed) && sizeof(log[n]) < 2)) {
         Can(kLoseDisk, n, 0);
       }
-      if (Serves(n) && !(n in hidden) && fails < c.fails) {
+      if (Serves(n) && TakesPlans(n) && !(n in hidden) && fails < c.fails) {
         if (writes < c.writes) { Can(kWriteThrows, n, 0); }
         if (plan.at == Sent && leads[n] == plan.term) { Can(kPlanThrows, n, 0); }
       }
@@ -952,6 +1557,7 @@ machine World {
   // The process ends, and another opens the directory.
   fun Restart(n: int, powerCut: bool) {
     restarts = restarts + 1;
+    if (c.deny == RcRestartedJoining && !In(members, n) && n in copy) { Reach(RcRestartedJoining); }
     StepDown(n);
     Open(n, powerCut);
   }
@@ -1044,11 +1650,11 @@ machine World {
 
   // =========================================================================
   // The operator: *If the record is lost*, a majority of the disks lost (*Restarting
-  // a node*), *Handing over to a chosen node*.
+  // a node*).
   // =========================================================================
 
   fun OperatorSteps() {
-    var n: int; var x: int;
+    var n: int;
     if (c.disks) { DisksLostSteps(); }
     if (Is(LostRunning)) {
       if (decided > 0) { Can(kRecordLost, 3, 0); return; }
@@ -1058,7 +1664,7 @@ machine World {
     if (Is(LostChooserRuns) && startedAgain && recTerm == 1 && ghost == 0) { Can(kOldChooser, 0, 0); }
     n = 0;
     if (c.lost) {
-      while (n < 4) {
+      while (n <= c.nodes) {
         Can(kRecordLost, n, 0);
         if (sizeof(hidden) > 0) { Can(kRecordLost, n, 1); }
         n = n + 1;
@@ -1072,18 +1678,11 @@ machine World {
         n = n + 1;
       }
     }
-    if (c.hand) {
-      x = LeaderOf(recTerm);
-      n = 0;
-      while (n < 3) {
-        if (x >= 0 && n != x && has[n]) { Can(kHandOver, n, x); }
-        n = n + 1;
-      }
-    }
   }
 
   // The operator may take this node.
   fun Chosen(n: int) {
+    LookAtBase(log[n], true);
     assert IsPrefix(acked, log[n]),
       format("A1 acknowledged {0}, the operator chose a node with {1}", acked, log[n]);
     assert IsPrefix(shown, log[n]),
@@ -1097,7 +1696,8 @@ machine World {
     var n: int; var o: int;
     over = true;
     OpenWithoutStore(there);
-    if (gone < 3) { has[gone] = false; }
+    if (gone < c.nodes) { has[gone] = false; }
+    if (c.changes > 0) { ChooseWithLists(); return; }
     if (Is(LostLongest)) {
       while (n < 3) { if (sizeof(log[n]) > sizeof(log[o])) { o = n; } n = n + 1; }
       Chosen(o);
@@ -1123,7 +1723,7 @@ machine World {
   // the second is swapped in." there: a write that threw on a leader is in its file.
   fun OpenWithoutStore(there: bool) {
     var n: int;
-    while (n < 3) {
+    while (n < c.nodes) {
       if (there && n in hidden) { log[n] += (sizeof(log[n]), hidden[n]); }
       if (n in copy && !Is(LostCopyLeft)) {
         if (c.names && copy[n].complete) { PutInPlace(n); } else { copy -= (n); }
@@ -1168,6 +1768,86 @@ machine World {
   }
 
   fun Next(n: int): int { if (n == 2) { return 0; } return n + 1; }
+
+  // The same with a list that was changed: ListsToTry() has the ones he goes by, and every
+  // majority of each is looked at.
+  fun ChooseWithLists() {
+    var lists: seq[seq[bool]]; var l: seq[bool]; var majorities: seq[seq[int]]; var m: seq[int];
+    var n: int; var o: int; var most: int;
+    lists = ListsToTry();
+    foreach (l in lists) { foreach (m in Majorities(l)) { majorities += (sizeof(majorities), m); } }
+    foreach (m in majorities) { foreach (n in m) { if (!has[n]) { ChooseWithoutSome(lists); return; } } }
+    foreach (m in majorities) { most = Max(most, AgreeAll(m)); }
+    foreach (m in majorities) {
+      if (AgreeAll(m) == most) {
+        // "Any node of that majority holds every acknowledged commit." "Choose the longest log
+        // of this majority": the variants look at that one only.
+        o = m[0];
+        foreach (n in m) {
+          if (!Is(LostLastList) && !Is(LostListBefore) && !Is(LostOlderList)) { Chosen(n); }
+          if (sizeof(log[n]) > sizeof(log[o])) { o = n; }
+        }
+        Chosen(o);
+      }
+    }
+  }
+
+  // The leader may count on the list before the last change, and until the next change what it
+  // acknowledged may be on a majority of that one only. Until a new list has it too, the last
+  // one alone may not do either: so both.
+  fun ListsToTry(): seq[seq[bool]] {
+    var r: seq[seq[bool]];
+    if (Is(LostOlderList)) { r += (0, FirstList()); return r; }
+    if (Is(LostListBefore) && sizeof(earlier) > 0) { r += (0, earlier); return r; }
+    r += (0, members);
+    if (Is(LostLastList) || (Is(LostSettledList) && settled)) { return r; }
+    if (sizeof(earlier) > 0) { r += (1, earlier); }
+    return r;
+  }
+
+  // "If a minority has none, it is still safe when all the others are on one history: the
+  // longest of them holds every acknowledged commit."
+  fun ChooseWithoutSome(lists: seq[seq[bool]]) {
+    var l: seq[bool]; var n: int; var o: int; var best: int; var have: int; var some: set[int];
+    foreach (l in lists) {
+      n = 0; have = 0;
+      while (n < c.nodes) { if (l[n] && has[n]) { have = have + 1; some += (n); } n = n + 1; }
+      if (have < MajorityOf(l)) { return; }
+    }
+    best = -1;
+    foreach (n in some) {
+      foreach (o in some) { if (Agree(log[n], log[o], 0) != Min(sizeof(log[n]), sizeof(log[o]))) { return; } }
+      if (best < 0 || sizeof(log[n]) > sizeof(log[best])) { best = n; }
+    }
+    if (sizeof(acked) > 1) { Reach(RcLostOneGone); }
+    Chosen(best);
+  }
+
+  // "How far all its logs are the same."
+  fun AgreeAll(m: seq[int]): int {
+    var n: int; var o: int; var r: int;
+    r = 99;
+    foreach (n in m) { foreach (o in m) { if (n <= o) { r = Min(r, Agree(log[n], log[o], 0)); } } }
+    return r;
+  }
+
+  // Every smallest majority of a list.
+  fun Majorities(l: seq[bool]): seq[seq[int]] {
+    var r: seq[seq[int]]; var next: seq[seq[int]]; var m: seq[int]; var one: seq[int]; var n: int; var need: int;
+    need = MajorityOf(l);
+    r += (0, one);
+    while (n < c.nodes) {
+      next = r;
+      foreach (m in r) {
+        if (l[n] && sizeof(m) < need) { one = m; one += (sizeof(one), n); next += (sizeof(next), one); }
+      }
+      r = next;
+      n = n + 1;
+    }
+    next = default(seq[seq[int]]);
+    foreach (m in r) { if (sizeof(m) == need) { next += (sizeof(next), m); } }
+    return next;
+  }
 
   // The whole way: the record is lost, "choose the longest log of this majority",
   // and go on with that node. The run goes on.
@@ -1353,23 +2033,6 @@ machine World {
     if (odd) { Reach(RcLostForked); }
   }
 
-  // "The leader refuses new plans, waits until that node has reported the leader's
-  // own position, and asks for a new term, saying which node it prefers. The
-  // chooser then takes that one in the tie."
-  fun HandOver(n: int, x: int) {
-    var i: int;
-    over = true;
-    slices = default(map[int, tSlice]);
-    if (!Is(HandoverEarly)) { CatchUp(n, x); }
-    Raise();
-    while (i < 3) { if (has[i]) { PromiseTerm(i); } i = i + 1; }
-    i = 0;
-    while (i < 3) {
-      assert !has[i] || Rank(log[i]) <= Rank(log[n]), "A7 the chosen node does not even tie";
-      i = i + 1;
-    }
-  }
-
   // =========================================================================
   // Every node: *What a read shows*.
   // =========================================================================
@@ -1414,7 +2077,8 @@ machine World {
     seen[n] = p;
     l = Commits(s, p);
     assert OneLine(l, acked), format("A2 node {0} shows {1}, acknowledged {2}", n, l, acked);
-    if (sizeof(l) > sizeof(acked)) { shown = l; }
+    LookAtBase(l, false);
+    if (sizeof(l) > Max(sizeof(acked), sizeof(shown))) { shown = l; }
     // "After an Unknown with a position, wait() settles it: Reached means applied,
     // and OtherHistory means it never will be."
     if (plan.at == Applied && p >= plan.position) {
@@ -1435,6 +2099,8 @@ machine World {
   // The leader "uses the lowest position the other members have reported in this
   // term. One not heard from counts as 0." Another node "uses the highest value any
   // leader has sent it since it started, and 0 before the first", and again after a swap.
+  // "A node that is being added counts as a member here, from the end of the copy that the
+  // leader gave it."
   fun RetainAfter(n: int): int {
     var i: int; var lo: int; var hi: int; var heard: int;
     if (c.vacuums == 0) { return 0; }
@@ -1444,13 +2110,16 @@ machine World {
     }
     lo = 99; heard = 99;
     while (i < c.nodes) {
-      if (i != n) {
+      if (i != n && In(ListOf(n), i)) {
         lo = Min(lo, reported[n][i]);
         hi = Max(hi, reported[n][i]);
         if (reported[n][i] > 0) { heard = Min(heard, reported[n][i]); }
+      } else if (Of(i, n) in joining && joining[Of(i, n)] > 0 && !Is(JoinerUnbounded)) {
+        lo = Min(lo, Max(joining[Of(i, n)], reported[n][i]));
       }
       i = i + 1;
     }
+    if (lo == 99) { return sizeof(log[n]); }   // it is the only member
     if (Is(RetainMajority)) { return hi; }
     if (Is(RetainHeard)) { if (heard == 99) { return 0; } return heard; }
     return lo;
@@ -1469,38 +2138,44 @@ machine World {
 
   fun EndSteps() {
     var n: int;
-    while (n < 4) {
+    while (n <= c.nodes) {
       // StartAlone: with all nodes up, once its first leader has led.
-      if (c.goesOn && (!Is(StartAlone) || (n == 3 && recTerm in values(registered)))) { Can(kGoOn, n, 0); }
+      if (c.goesOn && (!Is(StartAlone) || (n == c.nodes && recTerm in values(registered)))) { Can(kGoOn, n, 0); }
       if (c.idle) { Can(kGoIdle, n, 0); }
+      if (c.hand && n < c.nodes && LeaderOf(recTerm) >= 0 && n != LeaderOf(recTerm) && has[n]) { Can(kGoHandOver, n, LeaderOf(recTerm)); }
+      if (c.gone && n < c.nodes && role[n] == Leading && leads[n] == recTerm && !(n in hidden)) { Can(kGoAlone, n, 0); }
       n = n + 1;
     }
   }
 
-  // Whether two nodes are up with their data and a healthy engine, or a healthy leader
-  // and a node without data, which it copies: without them nothing is promised.
+  // Whether a majority of the members is up with their data and a healthy engine, or a
+  // healthy leader and nodes without data, which it copies: without them nothing is promised.
   fun MajorityUp(away: int): bool {
     var n: int; var up: int; var well: int; var x: int;
     over = true;
+    changing = default(map[int, bool]);
     pulls = default(map[int, tPull]);
     slices = default(map[int, tSlice]);
     q = NobodyAsks();
-    while (n < 3) {
-      if (n != away && !(n in hidden)) { well = well + 1; }
+    while (n < c.nodes) {
+      if (n != away && !(n in hidden) && In(members, n)) { well = well + 1; }
       // A disk that was lost and not copied yet is not part of the majority.
-      if (n != away && !(n in hidden) && (has[n] || (c.losses == 0 && c.fresh != 2))) { up = up + 1; }
+      if (n != away && !(n in hidden) && In(members, n) && (has[n] || (c.losses == 0 && c.fresh != 2))) { up = up + 1; }
       n = n + 1;
     }
     x = LeaderOf(recTerm);
-    return up >= 2 || (well >= 2 && x >= 0 && x != away && !(x in hidden));
+    return up >= MajorityOf(members) || (well >= MajorityOf(members) && x >= 0 && x != away && !(x in hidden));
   }
 
-  // The leader there is, or one that is chosen now.
+  // The leader there is, or one that is chosen now. One that counts on the list before may
+  // wait for a node that was removed, though a majority of the members is up. Its change came
+  // after it had read the record, so the text must send it there again: tcReadsOnce.
   fun LeaderNow(away: int): int {
     var x: int;
     x = LeaderOf(recTerm);
     if (x < 0 || x == away) { x = Elect(away); }
     assert x >= 0, format("A5 no leader, node {0} is away", away);
+    if (x in behind && !Is(ReadsOnce)) { ReadList(x); }
     return x;
   }
 
@@ -1511,8 +2186,8 @@ machine World {
     var n: int; var best: int; var well: int; var votes: int;
     Raise();
     best = -1; well = -1;
-    while (n < 3) {
-      if (n != away) {
+    while (n < c.nodes) {
+      if (n != away && In(members, n)) {
         PromiseTerm(n);
         if (has[n]) {
           if (best < 0 || Rank(log[n]) > Rank(log[best])) { best = n; }
@@ -1524,7 +2199,7 @@ machine World {
       }
       n = n + 1;
     }
-    if (best in hidden && votes >= 2 && !Is(NameSick)) { best = well; }
+    if (best in hidden && votes >= MajorityOf(members) && !Is(NameSick)) { best = well; }
     if (best < 0 || best in hidden || !CanWin(best)) { return -1; }
     Name(best);
     Promote(best, recTerm);
@@ -1552,7 +2227,32 @@ machine World {
 
   fun CatchUpAll(x: int, away: int) {
     var n: int;
-    while (n < 3) { if (n != away && n != x && !(n in hidden && c.idle)) { CatchUp(n, x); } n = n + 1; }
+    while (n < c.nodes) {
+      if (n != away && n != x && !(n in hidden && c.idle) && In(members, n) && In(ListOf(x), n)) { CatchUp(n, x); }
+      n = n + 1;
+    }
+  }
+
+  // The leader x hands over to node n, and every node that has data is up.
+  fun GoHandOver(n: int, x: int) {
+    var i: int;
+    over = true;
+    slices = default(map[int, tSlice]);
+    handing[x] = n;
+    if (!Is(HandoverEarly)) { CatchUp(n, x); }
+    if (!Is(HandoverEarly) && !Is(HandoverUncommitted)) {
+      while (Committed(x) < sizeof(log[x])) { if (i != x) { CatchUp(i, x); } i = i + 1; }
+    }
+    assert MayRaise(x), "A7 the leader waits, and every node has all that it has";
+    RaiseToHandOver(x);
+    i = 0;
+    while (i < c.nodes) { if (has[i]) { PromiseTerm(i); } i = i + 1; }
+    i = 0;
+    while (i < c.nodes) {
+      assert !has[i] || !CanWin(i) || IsPrefix(handed, log[i]),
+        format("A7 the leader had {0}, and node {1} may lead with {2}", handed, i, log[i]);
+      i = i + 1;
+    }
   }
 
   // A leader is chosen, and a commit is acknowledged.
@@ -1562,8 +2262,44 @@ machine World {
     x = LeaderNow(away);
     CatchUpAll(x, away);
     log[x] += (sizeof(log[x]), 200);
+    if (Alone(x)) { Acknowledge(x, sizeof(log[x])); }
     CatchUpAll(x, away);
     assert 200 in acked, format("A5 no commit, node {0} is away", away);
+  }
+
+  // "Nodes that are gone can be removed one after another, even when no majority is left, as
+  // long as the leader still leads and what they had reported covers all it has
+  // acknowledged." All but the leader x are gone. The one that had reported least goes first:
+  // after another one, the rest may not cover it.
+  fun GoAlone(x: int) {
+    var n: int; var left: seq[int];
+    over = true;
+    changing = default(map[int, bool]);
+    if (x in behind) { ReadList(x); }
+    if (!Is(ChangeByNextList) && !MayCount(x)) { return; }
+    while (!Alone(x)) {
+      left = Leaving(x);
+      n = left[OneOf(sizeof(left))];
+      assert Holds(x, n), format("A5 node {0} is gone, and cannot be removed", n);
+      ChangeList(n, x);
+    }
+    log[x] += (sizeof(log[x]), 200);
+    Acknowledge(x, sizeof(log[x]));
+  }
+
+  // The members that may be removed next: any of those that had reported least.
+  fun Leaving(x: int): seq[int] {
+    var n: int; var least: int; var r: seq[int];
+    least = 99;
+    while (n < c.nodes) { if (n != x && members[n]) { least = Min(least, reported[x][n]); } n = n + 1; }
+    n = 0;
+    while (n < c.nodes) {
+      if (n != x && members[n] && (reported[x][n] == least || Is(GoneInAnyOrder) || Is(ChangeByNextList))) {
+        r += (sizeof(r), n);
+      }
+      n = n + 1;
+    }
+    return r;
   }
 
   // The same without another write. Pulls are answered only when they have news.
@@ -1573,8 +2309,8 @@ machine World {
     x = LeaderNow(away);
     p = sizeof(log[x]);
     CatchUpAll(x, away); CatchUpAll(x, away); CatchUpAll(x, away); CatchUpAll(x, away);
-    while (n < 3) {
-      if (n != away && !(n in hidden)) {
+    while (n < c.nodes) {
+      if (n != away && !(n in hidden) && In(members, n)) {
         assert shows[n] >= p,
           format("A6 catch_up() needs {0}, node {1} shows {2} and hears nothing more", p, n, shows[n]);
         assert n == x || bound[n] >= RetainAfter(x),
@@ -1628,9 +2364,12 @@ machine World {
   // which have the same future. Fold keeps one of them, by a number made from each
   // node's state. Any choice is sound.
   fun Fold() {
-    if (Key(1) < Key(2)) { Swap(1, 2); }
-    if (Key(0) < Key(1)) { Swap(0, 1); }
-    if (Key(1) < Key(2)) { Swap(1, 2); }
+    var i: int; var n: int;
+    while (i < c.nodes - 1) {
+      n = c.nodes - 2;
+      while (n >= i) { if (Key(n) < Key(n + 1)) { Swap(n, n + 1); } n = n - 1; }
+      i = i + 1;
+    }
   }
 
   fun Key(n: int): int {
@@ -1649,8 +2388,29 @@ machine World {
     foreach (m in keys(slices)) { if (NodeOf(m) == n) { k = k + 17011 * TermOf(m); } }
     foreach (p in keys(promises)) { if (NodeOf(p) == n) { k = k + 211 * RankOf(p); } }
     i = 0;
-    while (i < 3) { k = k + (reported[n][i] * 3 + reported[i][n] * 5) * 1117; i = i + 1; }
+    while (i < c.nodes) { k = k + (reported[n][i] * 3 + reported[i][n] * 5) * 1117; i = i + 1; }
+    if (c.changes > 0) { k = k + ListKey(n); }
+    if (baseAt == Checked && baseBy == n) { k = k + 410009; }
+    if (n in handing) { k = k + 530003; }
+    foreach (m in keys(handing)) { if (handing[m] == n) { k = k + 610031; } }
+    if (handedTerm > 0 && handedTo == n) { k = k + 830003; }
+    foreach (m in keys(pullsAgain)) { if (NodeOf(m) == n) { k = k + 23003 * TermOf(m); } }
+    foreach (m in keys(slicesAgain)) { if (NodeOf(m) == n) { k = k + 29009 * TermOf(m); } }
+    foreach (m in keys(copiesAgain)) { if (NodeOf(m) == n) { k = k + 31013 * TermOf(m); } }
     return k + carries[n] * 40009 + dropped[n] * 3001 + bound[n] * 5003 + seen[n] * 9001;
+  }
+
+  fun ListKey(n: int): int {
+    var k: int; var x: int;
+    if (members[n]) { k = 3000017; }
+    if (sizeof(earlier) > 0 && earlier[n]) { k = k + 190027; }
+    if (n in stopped) { k = k + 370009; }
+    if (n in changing) { k = k + 710009; }
+    if (n in kept) { k = k + 90001 * kept[n]; }
+    if (n in behind) { k = k + 1300021; }
+    foreach (x in keys(behind)) { if (behind[x][n]) { k = k + 170003; } }
+    foreach (x in keys(joining)) { if (NodeOf(x) == n) { k = k + (joining[x] + 1) * 230003; } }
+    return k;
   }
 
   fun Other(n: int, a: int, b: int): int {
@@ -1663,6 +2423,29 @@ machine World {
     var t: int;
     t = l[a]; l[a] = l[b]; l[b] = t;
     return l;
+  }
+
+  fun SwapBools(l: seq[bool], a: int, b: int): seq[bool] {
+    var t: bool;
+    if (sizeof(l) == 0) { return l; }
+    t = l[a]; l[a] = l[b]; l[b] = t;
+    return l;
+  }
+
+  fun SwapLists(a: int, b: int) {
+    var k: int; var bs: map[int, seq[bool]]; var js: map[int, int];
+    var st: map[int, bool]; var ch: map[int, bool];
+    members = SwapBools(members, a, b);
+    earlier = SwapBools(earlier, a, b);
+    foreach (k in keys(behind)) { bs[Other(k, a, b)] = SwapBools(behind[k], a, b); }
+    behind = bs;
+    foreach (k in keys(joining)) { js[Of(Other(NodeOf(k), a, b), Other(TermOf(k), a, b))] = joining[k]; }
+    joining = js;
+    foreach (k in keys(stopped)) { st[Other(k, a, b)] = true; }
+    stopped = st;
+    foreach (k in keys(changing)) { ch[Other(k, a, b)] = true; }
+    changing = ch;
+    kept = SwapKeys(kept, a, b);
   }
 
   fun SwapKeys(m: map[int, int], a: int, b: int): map[int, int] {
@@ -1678,7 +2461,8 @@ machine World {
     var pr: map[int, bool]; var cf: map[int, bool];
     l = log[a]; log[a] = log[b]; log[b] = l;
     l = reported[a]; reported[a] = reported[b]; reported[b] = l;
-    while (i < 3) { reported[i] = SwapInts(reported[i], a, b); i = i + 1; }
+    while (i < c.nodes) { reported[i] = SwapInts(reported[i], a, b); i = i + 1; }
+    if (c.changes > 0) { SwapLists(a, b); }
     f = has[a]; has[a] = has[b]; has[b] = f;
     r = role[a]; role[a] = role[b]; role[b] = r;
     ss = snaps[a]; snaps[a] = snaps[b]; snaps[b] = ss;
@@ -1703,5 +2487,25 @@ machine World {
       q.confirmed = cf;
     }
     if (plan.at != NotSent) { plan.node = Other(plan.node, a, b); }
+    if (baseAt == Checked) { baseBy = Other(baseBy, a, b); }
+    if (c.hands > 0) { SwapHandover(a, b); }
+    if (c.repeats > 0) { SwapRepeated(a, b); }
+  }
+
+  fun SwapHandover(a: int, b: int) {
+    var k: int; var hs: map[int, int];
+    foreach (k in keys(handing)) { hs[Other(k, a, b)] = Other(handing[k], a, b); }
+    handing = hs;
+    if (handedTerm > 0) { handedTo = Other(handedTo, a, b); }
+  }
+
+  fun SwapRepeated(a: int, b: int) {
+    var k: int; var ps: map[int, tPull]; var sl: map[int, tSlice]; var cs: map[int, tCopy];
+    foreach (k in keys(pullsAgain)) { ps[Of(Other(NodeOf(k), a, b), TermOf(k))] = pullsAgain[k]; }
+    pullsAgain = ps;
+    foreach (k in keys(slicesAgain)) { sl[Of(Other(NodeOf(k), a, b), TermOf(k))] = slicesAgain[k]; }
+    slicesAgain = sl;
+    foreach (k in keys(copiesAgain)) { cs[Of(Other(NodeOf(k), a, b), TermOf(k))] = copiesAgain[k]; }
+    copiesAgain = cs;
   }
 }

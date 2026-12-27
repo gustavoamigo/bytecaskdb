@@ -2,8 +2,9 @@
 // What System.p keeps true. Lemmas first, then the promises (Theorems leader_complete and
 // safety).
 //
-// Proven, for any number of nodes, terms, writes, choosers, restarts, lost disks and
-// copies, with messages lost, late and in any order. Of every write whose commit() returned
+// Proven, for any number of nodes, terms, writes, choosers, restarts, lost disks, copies,
+// member lists and changes of them, with messages lost, late, in any order and delivered
+// more than once. Of every write whose commit() returned
 // Committed:
 //   A1_before, A1_in_log      it is in the log on which every later leader that registered
 //                             wrote its marker;
@@ -11,7 +12,8 @@
 //                             later one, for as long as that node leads;
 //   A1_one_history            any two of them are in one history: the log of the one with the
 //                             higher sequence has the other.
-// So "every later leader has every acknowledged commit". That is all.
+// So "every later leader has every acknowledged commit". That is all. The list may change
+// between the commit and the later leader, any number of times.
 //
 // Not proven:
 //   - vacuum and its bound: that no node drops an entry which another one still needs;
@@ -21,8 +23,12 @@
 //   - the steps of a copy: two names, renames and syncs. Here a swap is one step;
 //   - an engine that fails, and resume(). A leader that steps down for it can only raise
 //     the term here;
-//   - what the operator does: the record lost, a majority of the disks lost, a change of
-//     `members`, the first start;
+//   - what the operator does: the record lost, a majority of the disks lost, the first
+//     start;
+//   - what add_member, remove_member and hand_over do besides the change of the list: a
+//     node may be added here that has no data or lacks entries, and the leader may be
+//     removed. Nothing above needs that they are not. Nor does it need that only members
+//     are asked and named: here any node may be, and only a majority of the list counts;
 //   - that anything ends: a node is ever chosen, a commit is ever acknowledged.
 // The failover model checks most of these on small instances, ../proof-outcomes the sessions
 // and catch_up() of a single leader.
@@ -32,12 +38,14 @@
 //      made with is a node;
 //   2. no two nodes draw the same marker (drew). A node does not draw one twice, because it
 //      counts them;
-//   3. any two majorities share a node (isIn, meet). Nothing is counted;
+//   3. any two majorities share a node, of one list or of two that differ by one node
+//      (isIn, ofList, near, meet). Nothing is counted: of n nodes and of n + 1, the smallest
+//      majorities have n + 2 together. Of lists further apart nothing is assumed;
 //   4. a marker stands for a finite history (under, and the history_ facts);
 //   5. the names for a condition on a whole log, map or set (fits, joined, ranks, voted,
 //      held, loses) hold only where the condition does;
-//   6. failover starts as in *Starting to use failover*: term 1, a leader, no marker, and
-//      each node with the log of that leader or without data;
+//   6. failover starts as in *Starting to use failover*: term 1, a leader, no marker, any
+//      list, and each node with the log of that leader or without data;
 //   7. every other field starts at its default, or the proof does not care how.
 // And by the way System.p is written:
 //   - one process per node id, and a disk that keeps what was synced or loses all of it;
@@ -59,9 +67,11 @@
 init-condition store() is Store && client() is World && first() is Node;
 init-condition forall (s: Store) :: s == store();
 
-// No two nodes draw the same id. Two majorities share a node.
+// No two nodes draw the same id. Two majorities share a node, if their lists are near.
 init-condition forall (a: Node, b: Node, m: tMarker) :: drew(a, m) && drew(b, m) ==> a == b;
-init-condition forall (a: int, b: int) :: isIn(a, meet(a, b)) && isIn(b, meet(a, b));
+init-condition forall (a: int, b: int) :: near(ofList(a), ofList(b)) ==>
+  isIn(a, meet(a, b)) && isIn(b, meet(a, b));
+init-condition forall (a: int) :: near(a, a);
 
 // The conditions System.p names.
 pure fits_is(): bool = forall (m: tMarker, log: map[int, tMarker], len: int) :: fits(m, log, len) ==>
@@ -80,12 +90,14 @@ pure held_is(): bool = forall (q: int, self: machine, reported: map[machine, int
     (forall (n: machine) :: isIn(q, n) ==> n == self || (n in reported && reported[n] >= at));
 // Under every marker of a term above `best` all is lost, under best's all after `at`, or
 // what was before, and the rest stays.
-pure loses_is(): bool = forall (next: map[int, int], by: map[int, int], lost: map[int, int],
-    lostBy: map[int, int], markers: map[int, tMarker], q: int, best: int, at: int) ::
-  loses(next, by, lost, lostBy, markers, q, best, at) ==>
-    (forall (t: int) :: t in next ==> (t in lost && next[t] == lost[t] && by[t] == lostBy[t])
-      || (by[t] == q && t in markers && t > best && next[t] == markers[t].since)
-      || (by[t] == q && t == best && next[t] == at + 1))
+pure loses_is(): bool = forall (next: map[int, int], by: map[int, int], over: map[int, int],
+    lost: map[int, int], lostBy: map[int, int], lostVer: map[int, int], markers: map[int, tMarker],
+    q: int, ver: int, best: int, at: int) ::
+  loses(next, by, over, lost, lostBy, lostVer, markers, q, ver, best, at) ==>
+    (forall (t: int) :: t in next ==>
+      (t in lost && next[t] == lost[t] && by[t] == lostBy[t] && over[t] == lostVer[t])
+      || (by[t] == q && over[t] == ver && t in markers && t > best && next[t] == markers[t].since)
+      || (by[t] == q && over[t] == ver && t == best && next[t] == at + 1))
     && (forall (t: int) :: t in markers && t > best ==> t in next && next[t] == markers[t].since)
     && (forall (t: int) :: t in lost && t <= best ==> t in next && next[t] <= lost[t])
     && best in next && next[best] <= at + 1;
@@ -109,11 +121,11 @@ init-condition history_since() && history_self() && history_below() && history_t
 init-condition origin().term == 0 && origin().since == 0 && origin().num == 0;
 
 // *Starting to use failover*: the record has term 1, a leader and no marker. A node has the
-// log of that leader, or no data.
+// log of that leader, or no data. The first list has version 0 and may be any.
 init-condition store().term == 1
   && (forall (t: int) :: t in store().leaders == (t == 1)) && store().leaders[1] == first()
   && (forall (t: int) :: t in store().markers == (t == 0)) && store().markers[0] == origin()
-  && (forall (t: int) :: !(t in store().lost));
+  && store().ver == 0 && (forall (t: int) :: !(t in store().lost));
 init-condition forall (n: Node) :: n.len == 0 && n.log[0] == origin()
   && n.term == 1 && n.role == FOLLOWER && n.copying == 0;
 init-condition forall (n: Node) :: n.num == 0 && n.kept == 0 && n.copies == 0
@@ -165,6 +177,7 @@ Lemma senders {
 Lemma typed {
   invariant is_name: forall (e: eName) :: sent e ==> e.leader is Node;
   invariant is_register: forall (e: eRegister) :: sent e ==> e.leader is Node;
+  invariant is_change: forall (e: eChange) :: sent e ==> e.leader is Node;
   invariant is_promise: forall (e: ePromise) :: sent e ==> e.c is Chooser;
   invariant is_leader: forall (t: int) :: t in store().leaders ==> store().leaders[t] is Node;
   invariant is_voter: forall (c: Chooser, n: machine) :: n in c.votes ==> n is Node;
@@ -177,6 +190,7 @@ Lemma config {
   invariant to_store3: forall (e: eNodeReads) :: sent e ==> e targets store() && e.n is Node;
   invariant to_store4: forall (e: eName) :: sent e ==> e targets store();
   invariant to_store5: forall (e: eRegister) :: sent e ==> e targets store();
+  invariant to_store6: forall (e: eChange) :: sent e ==> e targets store();
   invariant to_chooser1: forall (e: eOpenTerm, m: machine) :: sent e && e targets m ==> m is Chooser;
   invariant to_chooser2: forall (e: ePromised, m: machine) :: sent e && e targets m ==> m is Chooser;
   invariant to_chooser3: forall (e: eAsk, m: machine) :: sent e && e targets m ==> m is Chooser && e.n is Node;
@@ -193,12 +207,18 @@ Lemma config {
   invariant to_node10: forall (e: eWrite, m: machine) :: sent e && e targets m ==> m is Node;
   invariant to_node11: forall (e: eCommit, m: machine) :: sent e && e targets m ==> m is Node;
   invariant to_node12: forall (e: eRestart, m: machine) :: sent e && e targets m ==> m is Node;
+  invariant to_node13: forall (e: eChangeNow, m: machine) :: sent e && e targets m ==> m is Node;
+  invariant to_node14: forall (e: eChanged, m: machine) :: sent e && e targets m ==> m is Node;
   invariant to_client: forall (e: eAcknowledged) :: sent e ==> e targets client();
 }
 
 // What never changes. `axiom` is no use for these: UCLID leaves it out of every step.
 Lemma unique { invariant drew_once: forall (a: Node, b: Node, m: tMarker) :: drew(a, m) && drew(b, m) ==> a == b; }
-Lemma quorums { invariant majorities_meet: forall (a: int, b: int) :: isIn(a, meet(a, b)) && isIn(b, meet(a, b)); }
+Lemma quorums {
+  invariant majorities_meet: forall (a: int, b: int) :: near(ofList(a), ofList(b)) ==>
+    isIn(a, meet(a, b)) && isIn(b, meet(a, b));
+  invariant near_self: forall (a: int) :: near(a, a);
+}
 
 Lemma name_fits { invariant fits_all: fits_is(); }
 Lemma name_joined { invariant joined_all: joined_is(); }
@@ -220,8 +240,9 @@ Lemma record {
 }
 Lemma clock {
   invariant node_term: forall (n: Node) :: 1 <= n.term && n.term <= store().term;
+  invariant asked_term: forall (n: Node) :: n.copyTerm <= n.term;
   invariant chooser_term: forall (c: Chooser) :: c.term != 1 && c.term <= store().term;
-  invariant name_term: forall (e: eName) :: sent e ==> e.term != 1;
+  invariant name_term: forall (e: eName) :: sent e ==> e.term != 1 && e.term <= store().term;
   invariant promise_term: forall (e: ePromise) :: sent e ==> e.term != 1 && e.term <= store().term;
   invariant promised_term: forall (e: ePromised) :: sent e ==> 1 < e.term && e.term <= e.node.term;
 }
@@ -344,7 +365,7 @@ Lemma longest {
 
 // What a node acknowledged keeps its rank while the node has data. Copies.
 Lemma copies {
-  invariant copy_id: forall (n: Node) :: 0 <= n.copying && n.copying <= n.copies && n.copyTerm <= n.term;
+  invariant copy_id: forall (n: Node) :: 0 <= n.copying && n.copying <= n.copies;
   invariant copy_is: forall (e: eCopy) :: sent e ==> 1 <= e.id && e.id <= e.node.copies
     && (e.id == e.node.copying ==> e.term == e.node.copyTerm);
   invariant copied_id: forall (e: eCopied, n: Node) :: sent e && e targets n ==> 1 <= e.id && e.id <= n.copies
@@ -396,6 +417,104 @@ Lemma committed {
 Lemma tops {
   invariant committed_top: forall (l: Node, e: eAcknowledged) :: sent e && l.role != FOLLOWER
     && l.log[l.len] == e.marker && isIn(e.majority, meet(e.majority, e.majority)) ==> e.at <= l.len;
+}
+
+// The member lists. Each version is one node away from the one before.
+Lemma versions {
+  invariant ver_low: 0 <= store().ver;
+  invariant near_next: forall (j: int, k: int) :: 0 <= j && j <= k && k <= j + 1 && k <= store().ver ==>
+    near(store().lists[j], store().lists[k]);
+  invariant change_list: forall (e: eChange) :: sent e ==> 0 <= e.ver && e.ver <= store().ver
+    && near(store().lists[e.ver], e.wanted) && ofList(e.majority) == store().lists[e.ver];
+  invariant registered_list: forall (e: eRegistered) :: sent e ==> 0 <= e.ver && e.ver <= store().ver
+    && e.members == store().lists[e.ver];
+  invariant changed_list: forall (e: eChanged) :: sent e ==> 0 <= e.ver && e.ver <= store().ver
+    && e.members == store().lists[e.ver];
+  invariant leads_list: forall (n: Node) :: n.role == LEADING ==> 0 <= n.ver && n.ver <= store().ver
+    && n.members == store().lists[n.ver];
+  invariant acknowledged_list: forall (e: eAcknowledged) :: sent e ==> 0 <= e.ver && e.ver <= store().ver
+    && ofList(e.majority) == store().lists[e.ver];
+  invariant base_list: forall (k: int) :: 1 <= k && k <= store().ver ==>
+    ofList(store().baseBy[k]) == store().lists[k - 1];
+}
+// The present term, while it may still get a leader: its list does not change.
+pure unled(t: int): bool = t == store().term && !(t in store().markers);
+Lemma choosers_lists {
+  invariant open_list: forall (e: eOpenTerm) :: sent e && !e.named && unled(e.term) ==>
+    e.members == store().lists[store().ver];
+  invariant chooser_list: forall (c: Chooser) :: unled(c.term) ==> c.members == store().lists[store().ver];
+  invariant name_list: forall (e: eName) :: sent e && unled(e.term) ==>
+    ofList(e.majority) == store().lists[store().ver];
+}
+// What let a change through is in its leader's term, and is held like a commit.
+Lemma changes {
+  invariant change_is: forall (e: eChange) :: sent e ==>
+    registered(e.marker) && e.marker.term == e.term && 1 <= e.term && e.marker.since <= e.at;
+  invariant changed_is: forall (e: eChanged) :: sent e ==> e.term in store().markers;
+  invariant base_is: forall (k: int) :: 1 <= k && k <= store().ver ==>
+    1 <= store().baseTerm[k] && store().baseTerm[k] in store().markers;
+}
+Lemma grounds {
+  invariant change_node: forall (e: eChange, n: machine) :: sent e && isIn(e.majority, n) ==> n is Node;
+  invariant change_held: forall (e: eChange, n: Node) :: sent e && isIn(e.majority, n) ==>
+    e.marker in n.acked && e.at <= n.acked[e.marker];
+  invariant base_node: forall (k: int, n: machine) :: 1 <= k && k <= store().ver
+    && isIn(store().baseBy[k], n) ==> n is Node;
+}
+Lemma held_on {
+  invariant base_held: forall (k: int, n: Node) :: 1 <= k && k <= store().ver
+    && isIn(store().baseBy[k], n) ==> store().markers[store().baseTerm[k]] in n.acked
+      && store().baseAt[k] <= n.acked[store().markers[store().baseTerm[k]]];
+}
+// A leader that is not leading yet has asked for no change and acknowledged nothing.
+Lemma fresh {
+  invariant drew_register: forall (l: Node, e: eRegister) :: sent e && drew(l, e.marker) ==>
+    e.marker.num <= l.num;
+  invariant drew_marker: forall (l: Node, t: int) :: t in store().markers && drew(l, store().markers[t]) ==>
+    store().markers[t].num <= l.num;
+  invariant fresh_change: forall (n: Node, e: eChange) :: sent e && n.role == PROMOTING ==>
+    e.marker != n.log[n.len];
+  invariant fresh_acknowledged: forall (n: Node, e: eAcknowledged) :: sent e && n.role == PROMOTING ==>
+    e.marker != n.log[n.len];
+}
+// A leader goes on from the version of its last change, and past all it has acknowledged.
+Lemma leads {
+  invariant leads_change: forall (l: Node, e: eChange) :: sent e && l.role == LEADING
+    && e.marker == l.log[l.len] ==> e.ver <= l.ver;
+  invariant leads_acknowledged: forall (l: Node, e: eAcknowledged) :: sent e && l.role == LEADING
+    && e.marker == l.log[l.len] ==> e.at <= l.answered && e.ver <= l.ver;
+}
+Lemma waited {
+  invariant change_waited: forall (c: eChange, e: eAcknowledged) :: sent c && sent e
+    && c.marker == e.marker && e.ver < c.ver ==> e.at <= c.at;
+}
+// A leader's list is the record's or the one before, until a later term changes the list.
+Lemma behind {
+  invariant registered_behind: forall (n: Node, e: eRegistered, k: int) :: sent e && n.role == PROMOTING
+    && e.marker == n.log[n.len] && e.ver + 1 <= k && k <= store().ver ==> e.marker.term < store().baseTerm[k];
+  invariant leads_behind: forall (l: Node, k: int) :: l.role == LEADING
+    && l.ver + 2 <= k && k <= store().ver ==> l.term < store().baseTerm[k];
+}
+// What was acknowledged under one version is covered by the second change after it, and by
+// every later one.
+Lemma covered {
+  invariant acknowledged_covered: forall (e: eAcknowledged, k: int) :: sent e
+    && e.ver + 2 <= k && k <= store().ver ==> e.term < store().baseTerm[k]
+      || (e.term == store().baseTerm[k] && e.at <= store().baseAt[k]);
+}
+// The election that says what of a term is lost was held after its leader's last list.
+Lemma lost_versions {
+  invariant lost_below: forall (s: int) :: s in store().lost ==> s < store().term;
+  invariant lost_list: forall (s: int) :: s in store().lost ==> 0 <= store().lostVer[s]
+    && store().lostVer[s] <= store().ver && ofList(store().lostBy[s]) == store().lists[store().lostVer[s]];
+  invariant lost_registered_ver: forall (e: eRegistered) :: sent e && e.marker.term in store().lost ==>
+    e.ver <= store().lostVer[e.marker.term];
+  invariant lost_changed_ver: forall (e: eChanged) :: sent e && e.term in store().lost ==>
+    e.ver <= store().lostVer[e.term];
+  invariant lost_leads_ver: forall (l: Node) :: l.role == LEADING && l.term in store().lost ==>
+    l.ver <= store().lostVer[l.term];
+  invariant lost_acknowledged_ver: forall (e: eAcknowledged) :: sent e && e.term in store().lost ==>
+    e.ver <= store().lostVer[e.term];
 }
 
 // Of any majority that promised, one had acknowledged. First, a promise carries all that
@@ -484,11 +603,45 @@ Lemma ranked {
     store().best.term in store().lost && store().lost[store().best.term] <= store().bestAt + 1;
 }
 
-// The two majorities share a node, so what is acknowledged is not lost. The third condition
-// is always true, and makes the solver think of that node.
+// The best report ranks at least as high as what let the last change through: that was
+// held by a majority of the list before the present one.
+pure topped_by(k: int, best: int, at: int): bool =
+  store().baseTerm[k] < best || (store().baseTerm[k] == best && store().baseAt[k] <= at);
+Lemma over_shared {
+  invariant name_shared: forall (e: eName) :: sent e && unled(e.term) && 1 <= store().ver
+    && isIn(store().baseBy[store().ver], meet(store().baseBy[store().ver], e.majority))
+    && isIn(e.majority, meet(store().baseBy[store().ver], e.majority)) ==>
+    topped_by(store().ver, e.best.term, e.at);
+}
+Lemma over {
+  invariant name_over: forall (e: eName) :: sent e && unled(e.term) && 1 <= store().ver ==>
+    topped_by(store().ver, e.best.term, e.at);
+}
+Lemma lost_over {
+  // With k and not lostVer[s] inside: the solver gets lost in terms it can nest.
+  invariant lost_base: forall (s: int, k: int) :: s in store().lost && 1 <= k && k == store().lostVer[s] ==>
+    store().baseTerm[k] < s || (store().baseTerm[k] == s && store().baseAt[k] < store().lost[s]);
+}
+
+// So what is acknowledged is not lost. Counted on the list that the election was held on or
+// on the one before: the two majorities share a node. Counted on an older one: what let the
+// last change through covers it. The conditions on meet(), here and in name_shared, and the
+// one on baseTerm follow from the lemmas above; they are written out to make the solver
+// think of that node and of that change.
+Lemma shared_near {
+  invariant shared_one: forall (e: eAcknowledged) :: sent e && e.term in store().lost
+    && isIn(e.majority, meet(e.majority, store().lostBy[e.term]))
+    && isIn(store().lostBy[e.term], meet(e.majority, store().lostBy[e.term])) ==>
+    e.at < store().lost[e.term];
+}
+Lemma shared_far {
+  invariant shared_older: forall (e: eAcknowledged) :: sent e && e.term in store().lost
+    && e.ver + 2 <= store().lostVer[e.term] && 1 <= store().baseTerm[store().lostVer[e.term]] ==>
+    e.at < store().lost[e.term];
+}
 Lemma shared {
-  invariant shared_node: forall (e: eAcknowledged) :: sent e && e.term in store().lost
-    && isIn(e.majority, meet(e.majority, store().lostBy[e.term])) ==> e.at < store().lost[e.term];
+  invariant shared_node: forall (e: eAcknowledged) :: sent e && e.term in store().lost ==>
+    e.at < store().lost[e.term];
 }
 
 // The induction over terms, as one invariant. For each marker o that is or may still be
@@ -557,25 +710,39 @@ Proof {
   prove placed, logs, within using histories, name_fits, name_joined, place, senders, config,
     record, clock, terms, own;
   prove bounds, lines, rising, topped using histories, own, logs, within;
+  prove versions, choosers_lists using quorums, place, senders, config, record, clock, terms, own;
   prove shipped, acks, drawn, acknowledged, longest, copies, commits, committed using unique,
     name_joined, name_held, place, senders, config, record, clock, terms, own, within, bounds;
-  prove swaps, ranks, standing, promised, carried using name_joined, place, senders, record,
-    clock, own, within, bounds, shipped, acks, copies;
+  prove changes, grounds using unique, name_held, place, senders, config, record, clock, terms, own,
+    within, bounds, versions, longest, acks, commits;
+  prove held_on, fresh, leads, waited using unique, place, senders, config, record, clock, terms,
+    own, within, bounds, versions, drawn, acknowledged, longest, changes, grounds;
+  prove behind, covered, swaps, ranks, standing, promised, carried using name_joined, place,
+    senders, record, clock, own, within, bounds, versions, shipped, acks, acknowledged, copies,
+    changes, fresh, leads, waited;
   prove chosen, named, winners, chooser_voters, name_voters, won, ranked using name_joined,
     name_ranks, name_voted, name_loses, place, senders, record, clock, own, within, rising,
     topped, registries, swaps, standing, carried;
   prove losses using name_loses, place, senders, record, clock, own, named, name_voters;
-  prove shared, ready using quorums, record, placed, within, bounds, lines, acknowledged,
-    committed, won, ranked, losses;
+  prove lost_versions, over_shared using name_loses, place, senders, record, clock, own,
+    versions, choosers_lists, changes, grounds, held_on, named, name_voters;
+  prove over, shared_near, ready using place, quorums, record, placed, within, bounds, lines,
+    versions, choosers_lists, acknowledged, committed, won, ranked, losses, over_shared;
+  prove lost_over using name_loses, place, record, versions, changes, lost_versions, over;
   prove waits using ready;
+  prove shared_far using place, versions, covered, lost_versions, lost_over;
+  prove shared using quorums, versions, changes, lost_versions, shared_near, shared_far;
   prove choosable, leader_complete using quorums, histories, name_fits, name_loses, place,
     record, own, terms, placed, logs, acknowledged, shared, waits;
   prove tops, safety using quorums, record, own, placed, within, bounds, lines, longest,
     acknowledged, committed, leader_complete;
   prove default using place, senders, typed, config, unique, quorums, histories, name_fits,
     name_joined, name_ranks, name_voted, name_held, name_loses, record, clock, terms, own,
-    registries, placed, logs, within, bounds, lines, rising, topped, shipped, acks, drawn,
-    acknowledged, longest, copies, commits, committed, swaps, ranks, standing, promised,
-    carried, chosen, named, winners, chooser_voters, name_voters, won, ranked, losses, shared,
-    ready, waits, choosable, leader_complete, tops, safety;
+    registries, placed, logs, within, bounds, lines, rising, topped, versions, choosers_lists,
+    shipped, acks, drawn, acknowledged, longest, copies, commits, committed, changes, grounds,
+    held_on, fresh, leads, waited, behind, covered, swaps, ranks, standing, promised, carried,
+    chosen, named, winners, chooser_voters, name_voters, won, ranked, losses, lost_versions,
+    over_shared, over, lost_over, shared_near, shared_far, shared,
+    ready, waits, choosable, leader_complete,
+    tops, safety;
 }

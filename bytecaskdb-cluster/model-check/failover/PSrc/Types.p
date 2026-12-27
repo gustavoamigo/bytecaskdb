@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: MIT
 // Automatic failover for bytecaskdb-cluster, as bytecaskdb-cluster/docs/
 // failover_design.md describes it: three nodes, the term record, and whatever
-// chooses the leader.
+// chooses the leader. The list of members changes in the rows of PTst/Members.p only.
 //
 // Read checks.txt first: it says what each check shows, what the properties A1 to
 // D1 are, and what is not modelled. Then World.p, which has every step of the
@@ -25,14 +25,22 @@ enum tDo {
   kVacuum,
   // A client: catch_up(), a plan that is refused, a plan whose reply is lost.
   kAsk, kAskByPlan, kQuestionArrives, kReturns, kSendPlan, kPlanArrives,
+  // An application: a snapshot from db(), wait() for its position, and a plan on it.
+  kTake, kWait, kCheckBase, kCommitBase,
   // Crashes and failures.
   kRestart, kPowerCut, kLoseDisk, kWriteThrows, kPlanThrows, kResume, kRegistrationLands,
+  // Changing the members: the leader, and the store when an answer is late or lost.
+  kAdd, kChange, kChangeSent, kChangeLands, kReadList,
+  // Handing over: the leader.
+  kHandBegin, kHandNotYet, kHandRaise,
+  // A message is delivered a second time: which one, and when.
+  kKeepPull, kKeepSlice, kKeepCopy, kPullAgain, kSliceAgain, kCopyAgain,
   // The operator.
-  kHandOver, kRecordLost, kStartAgain, kDisksLost,
-  // The failures end. Do commits go on, and does catch_up() return?
-  kGoOn, kGoIdle,
+  kRecordLost, kStartAgain, kDisksLost,
+  // The failures end. Do commits go on, does catch_up() return, and can a leader hand over?
+  kGoOn, kGoIdle, kGoAlone, kGoHandOver,
   // What the text forbids. Variants only.
-  kForkedLearns, kResumeAndLead, kOldCopied, kOldMachine, kRestoreRecord, kReadLogs, kOldChooser
+  kForkedLearns, kResumeAndLead, kOldCopied, kOldMachine, kRestoreRecord, kReadLogs, kOldChooser, kChangeTwo, kCopyAnswered
 }
 
 type tStep = (what: tDo, node: int, arg: int);
@@ -71,7 +79,12 @@ enum tVariant {
   BlindAndExtends,        // both: its entries count, and the leader is named blindly
   SickLeftOut,            // a sick node's report is left out though no majority remains
   NameSick,               // a node that says it cannot lead is named again and again
+
+  // Handing over.
   HandoverEarly,          // the leader does not wait for the node it hands over to
+  HandoverUncommitted,    // it waits for that node only, not until its whole log is committed
+  HandoverTakesPlans,     // it goes on taking plans
+  HandoverNotYetLate,     // it gives up, and takes plans again, after it tried to raise the term
 
   // Leading and committing.
   EmptyNodeLeads,         // a named node leads though its data is gone
@@ -115,6 +128,17 @@ enum tVariant {
   ReturnsEarly,           // it returns before the node shows the position
   PlanWithoutTerm,        // a leader takes a plan sent to another term
   NoSettle,               // catch_up() leaves the lost request alone
+
+  // A snapshot from db(), and a plan on it.
+  BaseBySequence,         // commit() compares the base's sequence with the leader's log, not its marker
+  BaseCheckKept,          // a plan that was checked is applied though its leader has stepped down since
+  WaitOnHeld,             // wait() goes by what the node holds, not by what it shows
+  WaitBySequence,         // wait() compares sequences only
+  WaitBelow,              // it compares markers before the node has come to the position
+
+  // Messages delivered twice.
+  CopyAnswered,           // the answer to an earlier request for a copy is taken for the answer to this one
+  LowerPullCounts,        // a pull below the same member's earlier report is one too
 
   // Copies, lost disks, restarts.
   EmptyNodeCounts,        // a node that lost its data promises and is counted
@@ -162,6 +186,32 @@ enum tVariant {
   LostEmptiedAtOnce,      // all nodes that have forked from the chosen one are emptied at once
   LostBehind,             // a node that has not reached the chosen one starts with its own log
 
+  // Adding and removing members.
+  ChangeBeforeMarker,     // the leader changes the list before its own marker is on a majority
+  ChangeBeforeAcked,      // ... before all that it has acknowledged is on a majority of the present one
+  ChangeUnfenced,         // a change is made whatever the record is by now
+  TwoAtOnce,              // one change removes a node and adds another
+  LeaderRemovesItself,    // the leader takes itself out, and goes on
+  OldListForEver,         // a leader goes on with the list that it began with
+  ReadsOnce,              // a leader that reaches no majority does not read the record again
+  ElectOnFirstList,       // a chooser goes by the first list
+  OutsidersPromise,       // a node outside the list, or one that is being added, promises and is counted
+  OutsidersConfirm,       // ... confirms the term and is counted
+  JoinerCounted,          // a node that is being added is counted for commits
+  RemovedCounted,         // a node that was removed is
+  RemovedServed,          // a node that was removed is not refused
+  JoinerKeepsDirectory,   // a node that is being added is not copied if its directory is on the history
+  JoinerBelowCopy,        // its pulls are accepted below the end of the copy it was given
+  JoinerUnbounded,        // vacuum does not count it
+  GoneInAnyOrder,         // nodes that are gone are removed in any order, not the one that reported least first
+  ChangeByNextList,       // the leader changes the list when the next one has no majority without what it asks for
+  AddedWithoutData,       // it is made a member at once, and copied after that
+  CommittedGoesBack,      // the committed position falls when a new list has reached less
+  LostListBefore,         // the record is lost: only the list before the last change is used
+  LostLastList,           // ... only the last one
+  LostOlderList,          // ... the first one, two changes ago
+  LostSettledList,        // ... the last one, if its leader had all it acknowledged on a majority of it
+
   // Second line of defence: what is removed here breaks nothing by itself.
   SendBeforeRegister,     // slices leave before the marker is registered
   RankFromMarker,         // an unregistered marker's own sequence is the position, which overstates it
@@ -194,7 +244,27 @@ enum tReach {
   RcLostForked,        // the record is lost after a commit, with an unregistered marker and three histories
   RcLostOneGone,       // ... with one node's data, and the others on one history
   RcAgainLed,          // failover is started again, and a second leader of the new record acknowledges
-  RcCopyCounted        // two disks are lost, a complete copy is found, and a leader of the same record acknowledges
+  RcCopyCounted,       // two disks are lost, a complete copy is found, and a leader of the same record acknowledges
+  RcBehindAck,         // a leader acknowledges on a list that is not the record's any more
+  RcBehindReplaced,    // ... and one that was elected on the new list acknowledges after it
+  RcJoinerNeeded,      // a commit needs the node that was added
+  RcAddedAgain,        // ... and this node was removed before, with its directory
+  RcBelowCopy,         // a pull of the old directory arrives after the copy was given, and is refused
+  RcCommittedWaits,    // a new list has reached less than what was committed
+  RcAlone,             // a leader is the only member left, and acknowledges
+  RcRestartedJoining,  // a node restarts while it is being added, and its copy is given up
+  RcOverlappingLists,  // two leaders count on lists that are not the same
+  RcBaseRefused,       // a plan is refused for the marker of its base alone
+  RcBaseLater,         // a plan is Committed, and nothing of the last writes in its base was when it was taken
+  RcBaseReached,       // wait() returns Reached for such a snapshot
+  RcBaseOther,         // ... or OtherHistory
+  RcHandedOver,        // a leader hands over, and the chosen node leads next
+  RcHandedToAnother,   // ... another node does
+  RcHandedLater,       // ... it had given up before, and taken a plan since
+  RcHandedAway,        // ... to a node that is not a member any more
+  RcPullAgain,         // a pull that is delivered again raises a report
+  RcSliceAgain,        // a slice that is delivered again brings entries
+  RcCopyAgain          // a request for a copy that is delivered again makes the leader forget a report
 }
 
 // One instance: how much may happen in it. PTst/Tests.p has one per test.
@@ -202,7 +272,8 @@ type tCfg = (
   variant: tVariant,
   deny: tReach,
 
-  nodes: int,      // 3, or 5 for what three do not show about vacuum
+  nodes: int,      // 3, 4 or 5 with changes, or 5 for what three do not show
+  members: int,    // with changes: the first so many are in the list at the start
 
   // How often.
   terms: int,      // the highest term the choosers raise to
@@ -212,22 +283,29 @@ type tCfg = (
   fails: int,      // apply_batch calls that throw on a leader
   asks: int,       // questions: catch_up() calls, or plans that are refused
   vacuums: int,
+  changes: int,    // of the list of members
+  hands: int,      // handovers begun
+  repeats: int,    // messages that are delivered a second time
 
   // What.
   cuts: bool,      // a slice may end after one entry
   late: bool,      // a slice being applied when the node promises still lands
   reads: bool,     // track what each node shows
   request: bool,   // one plan whose reply is lost
+  base: bool,      // one snapshot from db() that an application keeps, and a plan on it
   refusals: bool,  // a question may also be a plan that is refused or writes nothing
   full: bool,      // apply_batch throws because the disk is full: that node never leads again
   names: bool,     // a copy is fetched under one name and complete under another
   lands: bool,     // a leader may crash with its registration still on its way
+  unsure: bool,    // the answer to a change of the list may be lost, and the change lands later or never
+  was: bool,       // a node outside the list was a member: it has its directory, and a pull on its way
 
   // From where, and to what end.
   fresh: int,      // start as in *Starting to use failover*: 1 all equal, 2 node 2 empty
   script: seq[tStep], // steps to take first
   goesOn: bool,    // from any state: do failures ending lead to a commit?
   idle: bool,      // ... and to a catch_up() that returns, without another write? Pulls wait as the text says
+  gone: bool,      // ... and can the leader remove all others, if they are gone for good, and commit?
   hand: bool,      // ... and can the leader hand over to a chosen node?
   lost: bool,      // from any state the record may be lost, and the operator chooses. The run ends there
   again: bool,     // the same once, and he goes on to start failover again with a new record
@@ -281,6 +359,10 @@ fun NobodyAsks(): tQuestion { var q: tQuestion; q.at = NoQuestion; return q; }
 // The one plan whose reply is lost, and where a leader applied it.
 enum tSent { NotSent, Sent, Applied, Settled }
 type tPlan = (at: tSent, term: int, node: int, position: int, marker: int);
+
+// The one snapshot that an application keeps, and the plan it built on that.
+enum tKept { NotTaken, Taken, Checked, Placed }
+enum tWaited { NoAnswer, ReachedIt, IsOther }
 
 // ---------------------------------------------------------------------------
 // Logs. A write is a positive number, a change marker a negative one: its id.

@@ -180,8 +180,8 @@ public:
   [[nodiscard]] auto vacuum(bytecask::VacuumOptions = {}) -> bool;
   void resume();  // DB::resume
 
-  // One request from a peer the transport has authenticated: a peer can read
-  // and write every key.
+  // One request from a peer that the transport vouches for: a peer can read and
+  // write every key.
   [[nodiscard]] auto handle(BytesView request) -> Bytes;
 
   [[nodiscard]] auto position() const -> Position;
@@ -191,6 +191,7 @@ public:
   [[nodiscard]] auto stats() const -> std::map<std::string, std::int64_t>;
 };
 
+// Gives `handle` the requests of this cluster's nodes and of nobody else.
 class Transport {
 public:
   virtual ~Transport() = default;
@@ -619,6 +620,25 @@ one is chosen. **An orchestrator that only picks a leader and restarts nodes mus
 follow *Replacing the leader by hand***, step 1 included. Anything less loses
 commits that were acknowledged.
 
+## What the transport must guarantee
+
+- **Only nodes of this cluster reach `handle`.** A peer can read and write every
+  key, and what it says of its position is believed. The package checks no
+  identity: it is the transport's part, and can be left to what is around it, such
+  as a service mesh or a private network. To know that the peer belongs to this
+  cluster is enough, since its nodes trust each other. An id is a node's own word,
+  and a wrong one is the mistake of *Starting, adding and stopping nodes*: two
+  processes under one id.
+- **A request arrives at most once, or never.** A request that is refused for its
+  identity is one that never arrived, so a certificate that has run out stops
+  commits and loses none. What sits between two nodes must not repeat a request on
+  its own, as proxies for HTTP do.
+- **It turns an id into an address.** The package knows ids only, so a node may
+  move.
+
+The TCP transport of this package does the last two, and is for a network that does
+the first. One with TLS is another `Transport`, and changes nothing in this design.
+
 ## Costs per commit away from the leader
 
 - **On disk:** one `fdatasync` on the leader, then one on the sending node.
@@ -749,12 +769,6 @@ ends before a listed marker; let a node that does not lead answer.
 3. **The SQL layer.**
 
 Automatic failover (`failover_design.md`) comes after step 2.
-
-## Open questions
-
-- **How nodes identify each other.** A peer can read and write every key, so the
-  TCP transport needs authentication before it leaves a private network. TLS
-  with a certificate per node is the usual answer, and brings a dependency.
 
 ## References
 

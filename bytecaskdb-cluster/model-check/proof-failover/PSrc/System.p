@@ -1,11 +1,18 @@
 // SPDX-License-Identifier: MIT
 // bytecaskdb-cluster/docs/failover_design.md, for any number of nodes, terms, writes,
-// choosers, restarts, lost disks and copies. ../failover checks more of the
-// text, on three nodes. Quotes are from the text, and *so* are the names of its sections.
+// member lists and changes of them, choosers, restarts, lost disks and copies. ../failover
+// checks more of the text, on a few nodes. Quotes are from the text, and *so* are the names
+// of its sections.
 //
-// The verifier delivers any message in flight, in any order, or never. Each handler is
-// one atomic step: one swap of the store, one engine call, or one message handled under
-// the node's mutex. What a node decides on its own is a message the World sends it.
+// The verifier delivers any message in flight, in any order, or never. What goes between
+// the store, the choosers and the nodes may also arrive again, any number of times. An
+// answer: its handler may send itself the same one (`if ($) { send this, ... }`). A request:
+// its sender may send the same one again, or read the record again. Only eRegister is sent
+// once: a second one finds the marker and does nothing.
+//
+// Each handler is one atomic step: one swap of the store, one engine call, or one message
+// handled under the node's mutex. What a node decides on its own is a message the World
+// sends it.
 
 // A change marker is a random id. What it is made of here is read by the proof only: the
 // term it was written for, its sequence, and what it was written on. The nodes and the
@@ -17,17 +24,23 @@ type tMarker = (num: int, term: int, since: int, kept: int, past: int);
 // and longest_log in Proof.p). Entry 0 is the end of the log that failover started with.
 // Nothing is meant above the length that goes with a log.
 
+// A member list is a number, one for each set of nodes. Every change gives it the next
+// version: the record's present list is lists[ver].
+
 enum tRole { FOLLOWER, PROMOTING, LEADING }
 
-// The record: Raise, Name, Register, and two readers.
+// The record: Raise, Name, Register, Change, and two readers. In eChange, `at` and
+// `majority` are ghosts.
 event eRaise;
 event eChooserReads: (c: Chooser);
 event eNodeReads: (n: Node);
 event eName: (term: int, leader: Node, majority: int, best: tMarker, at: int);
 event eRegister: (term: int, leader: Node, marker: tMarker);
-event eOpenTerm: (term: int, named: bool, registry: map[int, tMarker]);
+event eChange: (term: int, leader: Node, marker: tMarker, ver: int, wanted: int, at: int, majority: int);
+event eOpenTerm: (term: int, named: bool, registry: map[int, tMarker], members: int);
 event eRecord: (term: int, named: bool, leader: Node, registered: bool);
-event eRegistered: (term: int, marker: tMarker);
+event eRegistered: (term: int, marker: tMarker, ver: int, members: int);
+event eChanged: (term: int, ver: int, members: int);
 
 // Between a chooser and the nodes. `kept` is a ghost.
 event ePromise: (term: int, c: Chooser);
@@ -40,8 +53,9 @@ event eSlice: (term: int, from: int, last: int, log: map[int, tMarker]);
 event eCopy: (term: int, node: Node, id: int);
 event eCopied: (term: int, id: int, len: int, log: map[int, tMarker]);
 
-// commit() returned Committed: the write at `at` under `marker`. `majority` is a ghost.
-event eAcknowledged: (term: int, marker: tMarker, at: int, majority: int);
+// commit() returned Committed: the write at `at` under `marker`. `ver` and `majority`
+// are ghosts: the list it was counted on, and who held it.
+event eAcknowledged: (term: int, marker: tMarker, at: int, ver: int, majority: int);
 
 // What happens at any time.
 event eAsk: (n: Node);
@@ -50,6 +64,7 @@ event ePullNow: (l: Node);
 event eCopyNow: (l: Node);
 event eWrite;
 event eCommit: (at: int, majority: int);
+event eChangeNow: (at: int, majority: int, wanted: int);
 event eRestart: (disk: bool);
 
 // The registered markers go by term. The one of term T has T as its own (marker_le).
@@ -70,9 +85,13 @@ pure under(m: tMarker, q: int): tMarker;
 // Which node draws an id. No two draw the same.
 pure drew(n: Node, m: tMarker): bool;
 
-// Whether node n is in majority q: a number for each set of nodes that is one. All that
-// is used is that any two share a member, which meet() names.
+// Whether node n is in majority q: a number for each list and each majority of it, and
+// ofList() is that list.
 pure isIn(q: int, n: machine): bool;
+pure ofList(q: int): int;
+// The two lists differ by one node at most. "Two lists that differ by one node have no two
+// majorities without a node in common." That is all that is used, and meet() names the node.
+pure near(a: int, b: int): bool;
 pure meet(a: int, b: int): machine;
 
 // What handlers test of a whole log, map or set. Each is a name for a condition, and all
@@ -90,9 +109,11 @@ pure ranks(registry: map[int, tMarker], log: map[int, tMarker], len: int, at: in
 pure voted(q: int, votes: set[machine]): bool;
 // All of majority q but `self` has reported `at` or more.
 pure held(q: int, self: machine, reported: map[machine, int], at: int): bool;
-// The ghosts `lost` and `lostBy` after majority q chose a leader for the rank (best, at).
-pure loses(next: map[int, int], by: map[int, int], lost: map[int, int], lostBy: map[int, int],
-           markers: map[int, tMarker], q: int, best: int, at: int): bool;
+// The ghosts `lost`, `lostBy` and `lostVer` after majority q of the list of version ver
+// chose a leader for the rank (best, at).
+pure loses(next: map[int, int], by: map[int, int], over: map[int, int],
+           lost: map[int, int], lostBy: map[int, int], lostVer: map[int, int],
+           markers: map[int, tMarker], q: int, ver: int, best: int, at: int): bool;
 
 // Whoever uses the cluster, and whatever may happen to it. There is any number of these,
 // and each sends one thing, to anyone. A local has no value until it is assigned, so what
@@ -104,6 +125,7 @@ machine World {
       var o: Node;
       var c: Chooser;
       var i: int;
+      var j: int;
       var q: int;
       var d: bool;
       if (n is Node && o is Node && c is Chooser) {
@@ -116,6 +138,7 @@ machine World {
         else if ($) { send n, eCopyNow, (l=o,); }
         else if ($) { send n, eWrite; }
         else if ($) { send n, eCommit, (at=i, majority=q); }
+        else if ($) { send n, eChangeNow, (at=i, majority=q, wanted=j); }
         else { send n, eRestart, (disk=d,); }
       }
     }
@@ -129,14 +152,23 @@ machine Store {
   var leaders: map[int, Node];     // the record's leader is leaders[term]; the rest is history
   // The registered markers, and the origin for term 0.
   var markers: map[int, tMarker];
+  var ver: int;
+  var lists: map[int, int];        // the record's list is lists[ver]; the rest is history
 
-  // Ghosts. The rank the last leader was chosen for.
+  // Ghosts. What let the change to version v through: in term baseTerm[v], majority
+  // baseBy[v] of the list before held its leader's marker and all up to baseAt[v].
+  var baseTerm: map[int, int];
+  var baseAt: map[int, int];
+  var baseBy: map[int, int];
+  // The rank the last leader was chosen for.
   var best: tMarker;
   var bestAt: int;
   // From lost[t] on, nothing under markers[t] can be acknowledged any more: majority
-  // lostBy[t] has promised a higher term without having acknowledged it.
+  // lostBy[t] has promised a higher term without having acknowledged it. That is a majority
+  // of the list of version lostVer[t].
   var lost: map[int, int];
   var lostBy: map[int, int];
+  var lostVer: map[int, int];
 
   start state Serving {
     // Raise, allowed always: "`term + 1`, no leader".
@@ -147,13 +179,17 @@ machine Store {
     on eName do (m: (term: int, leader: Node, majority: int, best: tMarker, at: int)) {
       var next: map[int, int];
       var by: map[int, int];
+      var over: map[int, int];
+      if ($) { send this, eName, m; }
       if (m.term == term && !(term in leaders)
-          && loses(next, by, lost, lostBy, markers, m.majority, m.best.term, m.at)) {
+          && loses(next, by, over, lost, lostBy, lostVer, markers, m.majority, ver,
+                   m.best.term, m.at)) {
         leaders[term] = m.leader;
         best = m.best;
         bestAt = m.at;
         lost = next;
         lostBy = by;
+        lostVer = over;
       }
     }
     // Register, allowed when "the caller is the leader, and the term has no marker".
@@ -161,11 +197,28 @@ machine Store {
       if (m.term == term && term in leaders && leaders[term] == m.leader && !(term in markers)) {
         markers[term] = m.marker;
         // Or the leader finds it in the record, after `Unknown`.
-        send m.leader, eRegistered, (term=term, marker=m.marker);
+        send m.leader, eRegistered, (term=term, marker=m.marker, ver=ver, members=lists[ver]);
+      }
+    }
+    // Change, allowed when "the caller is the leader, and its marker is registered". "A
+    // change is a compare-and-swap on the record that was read, so one that arrives after
+    // another was made does nothing." The rest was looked at by the leader (eChangeNow).
+    on eChange do (m: (term: int, leader: Node, marker: tMarker, ver: int, wanted: int, at: int, majority: int)) {
+      if (m.term == term && term in leaders && leaders[term] == m.leader && term in markers
+          && m.ver == ver) {
+        ver = ver + 1;
+        lists[ver] = m.wanted;
+        baseTerm[ver] = m.term;
+        baseAt[ver] = m.at;
+        baseBy[ver] = m.majority;
+        // Or the leader finds it in the record: "After `No` or `Unknown` it reads the
+        // record again and takes the list it finds."
+        send m.leader, eChanged, (term=m.term, ver=ver, members=m.wanted);
       }
     }
     on eChooserReads do (m: (c: Chooser)) {
-      send m.c, eOpenTerm, (term=term, named=(term in leaders), registry=markers);
+      send m.c, eOpenTerm, (term=term, named=(term in leaders), registry=markers,
+                            members=lists[ver]);
     }
     on eNodeReads do (m: (n: Node)) {
       send m.n, eRecord, (term=term, named=(term in leaders), leader=leaders[term],
@@ -178,6 +231,7 @@ machine Store {
 machine Chooser {
   var term: int;
   var registry: map[int, tMarker];
+  var members: int;
   var votes: set[machine];
   var found: bool;
   var leader: Node;    // the best report so far, if one was found: the node, and its rank
@@ -186,15 +240,18 @@ machine Chooser {
 
   start state Choosing {
     // 1. It raised the term, or found one with no leader, and has the markers of then.
-    on eOpenTerm do (m: (term: int, named: bool, registry: map[int, tMarker])) {
+    on eOpenTerm do (m: (term: int, named: bool, registry: map[int, tMarker], members: int)) {
+      if ($) { send this, eOpenTerm, m; }
       if (!m.named) {
         term = m.term;
         registry = m.registry;
+        members = m.members;
         votes = default(set[machine]);
         found = false;
       }
     }
-    // 2. "Ask every member to promise the term", as often as it likes.
+    // 2. "Ask every member to promise the term", as often as it likes. It may ask others
+    // too, and even name one: only the majority matters here.
     on eAsk do (m: (n: Node)) {
       send m.n, ePromise, (term=term, c=this);
     }
@@ -203,6 +260,7 @@ machine Chooser {
     // from it on." A log with no registered marker ranks by the origin.
     on ePromised do (m: (term: int, node: Node, len: int, log: map[int, tMarker], kept: int)) {
       var at: int;
+      if ($) { send this, ePromised, m; }
       if (m.term == term && ranks(registry, m.log, m.len, at)) {
         if (!found || m.log[at].term > best.term || (m.log[at].term == best.term && at > bestAt)) {
           leader = m.node;
@@ -213,9 +271,10 @@ machine Chooser {
         votes += (m.node);
       }
     }
-    // 3 and 4. "Wait for promises from a majority, all for this term." "Name the best".
+    // 3 and 4. "Wait for promises from a majority, all for this term. The majority is of the
+    // members in the record of this term". "Name the best".
     on eDecide do (m: (majority: int)) {
-      if (found && voted(m.majority, votes)) {
+      if (found && ofList(m.majority) == members && voted(m.majority, votes)) {
         send store(), eName, (term=term, leader=leader, majority=m.majority, best=best, at=bestAt);
       }
     }
@@ -233,6 +292,10 @@ machine Node {
   var role: tRole;
   var reported: map[machine, int];
   var copying: int;  // the copy in progress, 0 for none
+  // On the leader: the list it counts on, and how far it has acknowledged in this term.
+  var members: int;
+  var ver: int;
+  var answered: int;
 
   // Ghosts.
   var num: int;                       // markers written: a node never draws an id again
@@ -264,12 +327,17 @@ machine Node {
         send store(), eRegister, (term=term, leader=this, marker=marker);
       }
     }
-    // 3. "Register the marker. Only then does the node lead."
-    on eRegistered do (m: (term: int, marker: tMarker)) {
+    // 3. "Register the marker. Only then does the node lead." "The leader takes the list
+    // from the record when it registers its marker".
+    on eRegistered do (m: (term: int, marker: tMarker, ver: int, members: int)) {
+      if ($) { send this, eRegistered, m; }
       if (role == PROMOTING && m.term == term && m.marker == log[len]) {
         role = LEADING;
         reported = default(map[machine, int]);
         acked[log[len]] = len;
+        members = m.members;
+        ver = m.ver;
+        answered = 0;
       }
     }
     // "A node adopts the term first, and only then reads its position and its markers."
@@ -312,6 +380,7 @@ machine Node {
     // "a slice already inside `ingest()` may finish": any slice of a lower term, here.
     on eSlice do (m: (term: int, from: int, last: int, log: map[int, tMarker])) {
       var next: map[int, tMarker];
+      if ($) { send this, eSlice, m; }
       if (role == FOLLOWER && hasData && m.term <= term && m.from <= len && len < m.last
           && m.log[len] == log[len]
           && joined(next, log, len, m.log, m.last)) {
@@ -328,22 +397,51 @@ machine Node {
       }
     }
     // *When a commit counts*: "once a majority holds it, the leader included, and that
-    // majority also holds the leader's own marker."
+    // majority also holds the leader's own marker." "A commit and a confirmation are counted
+    // on the leader's list only."
     on eCommit do (m: (at: int, majority: int)) {
       if (role == LEADING && 0 <= m.at && m.at <= len && log[m.at] == log[len]
-          && held(m.majority, this, reported, m.at)) {
-        send client(), eAcknowledged, (term=term, marker=log[len], at=m.at, majority=m.majority);
+          && ofList(m.majority) == members && held(m.majority, this, reported, m.at)) {
+        send client(), eAcknowledged, (term=term, marker=log[len], at=m.at, ver=ver, majority=m.majority);
+        if (answered < m.at) { answered = m.at; }
+      }
+    }
+    // *Adding and removing members*: "The leader changes the list only when a majority of
+    // the present one holds its own marker and everything it has acknowledged." Which node
+    // comes or goes, and whether it has caught up, does not matter here.
+    on eChangeNow do (m: (at: int, majority: int, wanted: int)) {
+      if (role == LEADING && near(members, m.wanted)
+          && 0 <= m.at && m.at <= len && log[m.at] == log[len]
+          && answered <= m.at
+          && ofList(m.majority) == members && held(m.majority, this, reported, m.at)) {
+        send store(), eChange, (term=term, leader=this, marker=log[len], ver=ver, wanted=m.wanted,
+                                at=m.at, majority=m.majority);
+      }
+    }
+    // It "goes on with it until it knows that a change was made."
+    on eChanged do (m: (term: int, ver: int, members: int)) {
+      if ($) { send this, eChanged, m; }
+      if (role == LEADING && m.term == term && ver < m.ver) {
+        ver = m.ver;
+        members = m.members;
       }
     }
     // *A node on an abandoned history*: "The copy comes from the leader of the node's
     // current term. It is given up if the node restarts before it is complete, is about
-    // to lead, or ingests an entry." The swap is one step.
+    // to lead, or ingests an entry." The swap is one step. It may ask for a new copy, or
+    // again for the one in progress.
     on eCopyNow do (m: (l: Node)) {
       if (role == FOLLOWER) {
-        copies = copies + 1;
-        copying = copies;
-        copyTerm = term;
-        send m.l, eCopy, (term=term, node=this, id=copying);
+        if (copying == 0) {
+          copies = copies + 1;
+          copying = copies;
+          copyTerm = term;
+        } else if ($) {
+          copies = copies + 1;
+          copying = copies;
+          copyTerm = term;
+        }
+        send m.l, eCopy, (term=copyTerm, node=this, id=copying);
       }
     }
     on eCopy do (m: (term: int, node: Node, id: int)) {
@@ -352,6 +450,7 @@ machine Node {
       }
     }
     on eCopied do (m: (term: int, id: int, len: int, log: map[int, tMarker])) {
+      if ($) { send this, eCopied, m; }
       if (copying != 0 && m.id == copying) {
         hasData = true;
         log = m.log;

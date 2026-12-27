@@ -1,0 +1,124 @@
+# testcase | expected | backend | budget: seconds for pex, schedules for check | what it shows
+#
+# *Giving up on a leader* and steps 1 to 4 of *Choosing a leader* in
+# bytecaskdb-cluster/docs/failover_design.md: does trying end? What must never happen is in
+# the failover model, where every timeout may fire at any moment. Here time is counted.
+# PSrc/Trying.p has the record and the choosers, PSrc/Hearing.p the pull loop of one node,
+# which shows what the first one assumes: how soon a leader is heard. PTst/Tests.p has the
+# numbers of each row.
+#
+# P1 with a majority up, the first term whose wait is longer than what a named node needs to
+#    learn of it and to be ready gets a marker. Each node that stops meanwhile costs one
+#    term at the most: the function Most()
+# P2 a leader that a majority hears is not replaced
+# P3 with a majority up, there is no leader for Longest() ticks at the most. That is
+#    leader_timeout, once more what its term had to wait if the leader stops as soon as it
+#    has registered, the waits of all terms but the last, a few steps for each, and
+#    leader_timeout for each node that starts again
+# P4 a named node that is up has the whole wait to get ready
+# P5 the wait is the same for every chooser that knows the term
+# H1 a node never finds a leader silent that it reaches and that is well
+# H2 a leader whose write does not return is found silent when that write is five quarters
+#    of leader_timeout and one message old
+#
+# Time is a step, the tick. What can happen has a longest time, and may happen at any tick
+# until then, in any order. Assumed:
+# - A node that can go on does so within a tick: a question or a request for a promise and
+#   its answer, a read and a swap of the record. Nothing of that is lost.
+# - A named node is ready within a time that no chooser knows, if it does not stop.
+# - A run ends some ticks after a leader has registered, the pull loop after 40.
+#
+# "Correct for any depth" covers every behaviour of that small instance and no other. A row
+# of `check` is a sample and proves nothing.
+#
+# The model has seven rules that the text does not say, or not clearly. T1 to T7 are the
+# rows without them:
+# T1 a node that finds the marker in the record counts leader_timeout from then. It reads
+#    the record when its wait is over, before it asks the others
+# T2 the wait of a term is counted from when the chooser first saw who is named, not from
+#    when it saw the term
+# T3 a named node whose promotion fails does not raise the term. It tries again in the same
+#    one
+# T4 a node that has started less than leader_timeout ago says that it cannot tell yet
+# T5 only the answers to the last question count
+# T6 a leader whose write has been in the engine for too long answers no pull at all
+# T7 a node gives up a pull after half of leader_timeout, and pulls again a quarter of it
+#    after a refusal
+#
+# Not modelled:
+# - Which log is the best, and a node that says it cannot lead: any that promised may be
+#   named. A node without data.
+# - hand_over, a leader that steps down, an orchestrator, and any other chooser that is not
+#   a node. A change of the members.
+# - The record out of reach, or a swap whose answer is lost.
+# - Nodes that reach each other at one time and not at another, but for a node that misses
+#   the leader's answers for leader_timeout.
+# - A leader that serves several nodes: a pull of one that lets it answer another sooner.
+
+# == The text as it is meant, above: each must hold. ==
+tcStops | ok | pex | 300 | the leader stops, and the next one is ready at once: one term is enough
+tcSlow | ok | pex | 300 | the next one needs three and a half times leader_timeout to be ready: the third term is long enough
+tcComesBack | ok | pex | 600 | the old leader comes back, so that three nodes choose, and the next one is slow
+tcChoosersStop | ok | pex | 300 | any two nodes stop at any time, a chooser or the named one too, and one comes back
+tcMajorityDown | ok | pex | 600 | the same, and for a time there is no majority: a node that is named after that has the whole wait
+tcRestarts | ok | pex | 300 | a chooser restarts twice, at any time: that costs time and no term
+tcDeaf | ok | pex | 300 | one of three nodes does not hear a healthy leader
+tcDeafFive | ok | pex | 300 | two of five do not
+tcDeafStops | ok | pex | 600 | one of three does not, the leader stops at any time and comes back, and the next one is slow
+tcMissing | ok | pex | 600 | one of five never hears it, and two others miss it for leader_timeout, one after the other or both at once
+tcFiveSampled | ok | check | 5000 | five nodes, two stop and come back, and two restarts
+tcPullsAll | ok | pex | 300 | leader_timeout 16. A pull, its answer and ingest() take 3 together, one message in a row is lost, a write takes up to 5 or never returns
+tcPullsReady | ok | pex | 300 | the same from a leader that registers at some time, with nothing lost: a node that was refused pulls again after 4
+tcPullsBehind | ok | pex | 300 | a node far behind, and a leader whose disk hangs
+tcPullsLongTrip | ok | pex | 300 | nothing is lost and a pull is not given up before leader_timeout: a pull, its answer and ingest() may take 11
+
+# == What it does not stand: the text as it is meant, and an assumption not met. ==
+tcNeverReady | bug:P1 | pex | 300 | a leader that needs longer than the longest wait is replaced for ever. The wait doubles twice here, six times in the text
+tcHeardTooLate | bug:P2 | pex | 300 | answers of a healthy leader may be leader_timeout apart
+tcPullsLongTripMore | bug:H1 | pex | 300 | a pull and its answer take 12, three quarters of leader_timeout
+tcPullsLossTrip | bug:H1 | pex | 300 | one is lost, and the two take 4, a quarter of it
+tcPullsReadyLoss | bug:H1 | pex | 300 | a message is lost just after the leader has registered
+tcPullsSlowWrites | bug:H1 | pex | 300 | writes of 7, one after another
+
+# == Without a rule that the text has. ==
+tcFixedWait | bug:P1 | pex | 300 | the wait does not double: a leader that needs longer is replaced for ever
+tcRaisesUnnamed | bug:P1 | pex | 300 | a chooser that finds a term without a leader raises it: two choosers replace each other's term for ever
+tcRaisesAlone | bug:P2 | pex | 300 | a node does not ask the others: one that does not hear the leader replaces it
+tcRaisesAloneFive | bug:P2 | pex | 300 | the same with four of five that hear it
+tcInMemory | bug:P5 | pex | 300 | a chooser counts the terms that it saw: after a restart it waits for less time than another
+tcInMemoryTerms | bug:P1 | pex | 300 | ... and each restart costs a leader that is getting ready
+tcSinceHeard | bug:P1 | pex | 300 | the wait is counted from when the chooser last heard a leader: the second term is raised at once
+tcPullsHangEmpty | bug:H2 | pex | 300 | a leader whose disk hangs answers with nothing in it, and is not given up
+tcPullsWhenThereIs | bug:H1 | pex | 300 | a waiting pull is answered only when there is something: a quiet leader is given up
+tcPullsWholeTimeout | bug:H1 | pex | 300 | it is answered after leader_timeout, not after a quarter of it
+
+# == Without a rule that the text does not say, or not clearly. Until it does, these rows are the text. ==
+tcSilentAllAlong | bug:P2 | pex | 300 | T1: a node waits for a marker, finds it in the record, and has heard no leader for leader_timeout all the same. It raises the term of a leader that is ready since a moment ago
+tcFromTheTerm | bug:P4 | pex | 600 | T2: the wait is counted from the term. It runs while no majority is up, and the node that is named after that has only what is left
+tcFailsAndRaises | bug:P1 | pex | 300 | T3: a named node whose promotion fails raises the term. Nobody can be promoted for a time, and the terms grow with each failure, not with the waits
+tcSilentAtStart | bug:P2 | pex | 300 | T4: a node that starts says that it has heard no leader for leader_timeout. With one that does not hear it, that replaces a healthy leader
+tcOldAnswers | bug:P2 | pex | 300 | T5: an answer to an earlier question counts. One of five never hears the leader, and two others missed it at different times
+tcPullsHangEntries | bug:H2 | pex | 300 | T6: a leader whose disk hangs answers a pull when it has entries for it: it is heard until the slowest node has caught up
+tcPullsCallWhole | bug:H1 | pex | 300 | T7: a node waits for the answer to a pull for leader_timeout. One lost message, and a healthy leader is silent
+tcPullsAgainWhole | bug:H1 | pex | 300 | T7: a node that was refused by a leader that is not ready pulls again after leader_timeout
+
+# == Second line of defence: a rule removed that nothing here breaks without. ==
+# These rows do not detect the rule.
+tcUnnamedRunsOut | ok | pex | 600 | a term without a leader may be raised once its wait is over, also after a time without a majority
+tcAsksOnlyIfMarked | ok | pex | 300 | in a term without a marker a node need not ask the others: the record says that nobody can have heard its leader
+tcAsksOnlyIfMarkedDeaf | ok | pex | 300 | the same with a node that does not hear a healthy leader
+tcFromTheTermUp | ok | pex | 300 | the wait may be counted from the term as long as a majority stays up, if naming is counted in
+
+# == The situations that matter are reached: each run denies one. ==
+tcReachLaterTerm | bug:a leader that needs long registers in a later term | pex | 300 | that can happen
+tcReachReadyLate | bug:a leader is ready after the term was raised | pex | 300 | that can happen
+tcReachNamedStopped | bug:a node that stopped before it was ready is given up | pex | 300 | that can happen
+tcReachChooserStopped | bug:a chooser goes on after the one that raised the term has stopped | pex | 300 | that can happen
+tcReachNamesLate | bug:a chooser names too late | pex | 300 | that can happen
+tcReachFindsMarker | bug:a node that has waited long enough finds the marker | pex | 300 | that can happen
+tcReachDeafAsks | bug:a node that does not hear the leader asks one that does | pex | 300 | that can happen
+tcReachThreeMiss | bug:a leader is replaced that three of five do not hear at the same time | pex | 300 | that can happen
+tcReachLastTerm | bug:the last term that P1 allows | pex | 300 | that can happen
+tcReachHangFound | bug:a leader whose disk hangs is found silent | pex | 300 | that can happen
+tcReachCallGivenUp | bug:a call without an answer is given up | pex | 300 | that can happen
+tcReachSlowWrite | bug:a slow write ends in time | pex | 300 | that can happen

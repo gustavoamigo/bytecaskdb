@@ -1,0 +1,65 @@
+Breaks: versions_near_next
+
+The swap does not compare the version. Two changes asked for from the same list are both
+made, and the list differs by two nodes from the one the leader learns of first.
+Only the line of the Proof that breaks is kept.
+
+--- a/PSrc/System.p
++++ b/PSrc/System.p
+@@ -204,8 +204,7 @@
+     // change is a compare-and-swap on the record that was read, so one that arrives after
+     // another was made does nothing." The rest was looked at by the leader (eChangeNow).
+     on eChange do (m: (term: int, leader: Node, marker: tMarker, ver: int, wanted: int, at: int, majority: int)) {
+-      if (m.term == term && term in leaders && leaders[term] == m.leader && term in markers
+-          && m.ver == ver) {
++      if (m.term == term && term in leaders && leaders[term] == m.leader && term in markers) {
+         ver = ver + 1;
+         lists[ver] = m.wanted;
+         baseTerm[ver] = m.term;
+--- a/PSrc/Proof.p
++++ b/PSrc/Proof.p
+@@ -705,44 +705,5 @@
+ }
+ 
+ Proof {
+-  prove place, senders, typed, config, unique, quorums, histories, name_fits, name_joined,
+-    name_ranks, name_voted, name_held, name_loses, record, clock, terms, own, registries;
+-  prove placed, logs, within using histories, name_fits, name_joined, place, senders, config,
+-    record, clock, terms, own;
+-  prove bounds, lines, rising, topped using histories, own, logs, within;
+   prove versions, choosers_lists using quorums, place, senders, config, record, clock, terms, own;
+-  prove shipped, acks, drawn, acknowledged, longest, copies, commits, committed using unique,
+-    name_joined, name_held, place, senders, config, record, clock, terms, own, within, bounds;
+-  prove changes, grounds using unique, name_held, place, senders, config, record, clock, terms, own,
+-    within, bounds, versions, longest, acks, commits;
+-  prove held_on, fresh, leads, waited using unique, place, senders, config, record, clock, terms,
+-    own, within, bounds, versions, drawn, acknowledged, longest, changes, grounds;
+-  prove behind, covered, swaps, ranks, standing, promised, carried using name_joined, place,
+-    senders, record, clock, own, within, bounds, versions, shipped, acks, acknowledged, copies,
+-    changes, fresh, leads, waited;
+-  prove chosen, named, winners, chooser_voters, name_voters, won, ranked using name_joined,
+-    name_ranks, name_voted, name_loses, place, senders, record, clock, own, within, rising,
+-    topped, registries, swaps, standing, carried;
+-  prove losses using name_loses, place, senders, record, clock, own, named, name_voters;
+-  prove lost_versions, over_shared using name_loses, place, senders, record, clock, own,
+-    versions, choosers_lists, changes, grounds, held_on, named, name_voters;
+-  prove over, shared_near, ready using place, quorums, record, placed, within, bounds, lines,
+-    versions, choosers_lists, acknowledged, committed, won, ranked, losses, over_shared;
+-  prove lost_over using name_loses, place, record, versions, changes, lost_versions, over;
+-  prove waits using ready;
+-  prove shared_far using place, versions, covered, lost_versions, lost_over;
+-  prove shared using quorums, versions, changes, lost_versions, shared_near, shared_far;
+-  prove choosable, leader_complete using quorums, histories, name_fits, name_loses, place,
+-    record, own, terms, placed, logs, acknowledged, shared, waits;
+-  prove tops, safety using quorums, record, own, placed, within, bounds, lines, longest,
+-    acknowledged, committed, leader_complete;
+-  prove default using place, senders, typed, config, unique, quorums, histories, name_fits,
+-    name_joined, name_ranks, name_voted, name_held, name_loses, record, clock, terms, own,
+-    registries, placed, logs, within, bounds, lines, rising, topped, versions, choosers_lists,
+-    shipped, acks, drawn, acknowledged, longest, copies, commits, committed, changes, grounds,
+-    held_on, fresh, leads, waited, behind, covered, swaps, ranks, standing, promised, carried,
+-    chosen, named, winners, chooser_voters, name_voters, won, ranked, losses, lost_versions,
+-    over_shared, over, lost_over, shared_near, shared_far, shared,
+-    ready, waits, choosable, leader_complete,
+-    tops, safety;
+ }

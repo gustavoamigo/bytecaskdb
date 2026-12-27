@@ -287,8 +287,6 @@ machine TestProceedsDisksLost { start state S { entry { var c: tCfg; c = Cfg(2, 
 test tcProceedsDisksLost [main=TestProceedsDisksLost]: { TestProceedsDisksLost, World };
 machine TestProceedsFullDisk { start state S { entry { var c: tCfg; c = Cfg(2, 2); c.goesOn = true; c.fails = 1; c.full = true; new World(c); } } }
 test tcProceedsFullDisk [main=TestProceedsFullDisk]: { TestProceedsFullDisk, World };
-machine TestHandover { start state S { entry { var c: tCfg; c = Cfg(3, 1); c.hand = true; new World(c); } } }
-test tcHandover [main=TestHandover]: { TestHandover, World };
 machine TestCatchUpIdle { start state S { entry { var c: tCfg; c = Cfg(2, 1); c.reads = true; c.idle = true; c.restarts = 1; new World(c); } } }
 test tcCatchUpIdle [main=TestCatchUpIdle]: { TestCatchUpIdle, World };
 machine TestCatchUpIdleLate { start state S { entry { var c: tCfg; c = Cfg(2, 1); c.reads = true; c.idle = true; c.late = true; new World(c); } } }
@@ -347,8 +345,6 @@ machine TestNameSick { start state S { entry { var c: tCfg; c = Var(NameSick, 2,
 test tcNameSick [main=TestNameSick]: { TestNameSick, World };
 machine TestSickLeftOut { start state S { entry { var c: tCfg; c = Var(SickLeftOut, 2, 2); c.fails = 1; c.full = true; new World(c); } } }
 test tcSickLeftOut [main=TestSickLeftOut]: { TestSickLeftOut, World };
-machine TestHandoverEarly { start state S { entry { var c: tCfg; c = Var(HandoverEarly, 2, 1); c.hand = true; new World(c); } } }
-test tcHandoverEarly [main=TestHandoverEarly]: { TestHandoverEarly, World };
 
 // Without a rule of leading and committing.
 machine TestEmptyNodeLeads { start state S { entry { var c: tCfg; c = Var(EmptyNodeLeads, 2, 1); c.losses = 1; new World(c); } } }
