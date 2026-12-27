@@ -524,8 +524,8 @@ common.** So a commit that a majority of one list holds is found by a majority o
 the other, in *Choosing a leader*. That says nothing of lists that differ by two.
 Hence the rule for every change:
 
-> **The leader changes the list only when a majority of the present one holds its
-own > marker and everything up to its committed position.**
+> **The leader changes the list only when a majority of the present one holds its own
+> marker and everything up to its committed position.**
 
 What was committed under earlier lists is then on a majority of this one, and the
 next list is one node away from it. Raft changes its members one at a time for the
