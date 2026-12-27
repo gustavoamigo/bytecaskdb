@@ -1,0 +1,146 @@
+# testcase | expected | backend | budget: seconds for pex, schedules for check | what it shows
+
+# The design. An OPEN, a plan or a SETTLE that its caller gave up on may arrive at any later time
+tcLostReplies | ok | pex | 120 | four lost calls: commit, SETTLE, OPEN or the question
+tcNodeRestart | ok | pex | 120 | the node's process restarts; what it sent stays in the network, and wait() may still complete a catch_up() of before
+tcLeaderRestart | ok | pex | 120 | the leader's process restarts; a write in flight is kept or cut
+tcFailedSync | ok | pex | 120 | the leader degrades, then resume() or a restart decides the write
+tcThreeRestarts | ok | pex | 120 | every restart and a failed sync, no lost call
+tcEveryFault | ok | pex | 400 | one of each: a lost call, both restarts, a failed sync
+tcConflictReply | ok | pex | 120 | a plan refused for a write of the leader's; its reply is lost, or its wait runs out
+tcOtherNode | ok | pex | 120 | a commit acknowledged on another node
+tcLeadersCommit | ok | pex | 120 | a commit made on the leader, a catch_up() on a node
+tcLeadersCatchUp | ok | pex | 120 | a commit and a catch_up() on the leader
+tcTwoCommits | ok | pex | 400 | two threads share one session
+tcTwoCommitsNodeRestart | ok | pex | 400 | two threads, a lost call and a restart of the node
+tcTwoCommitsRestarts | ok | pex | 400 | two threads, while the node and the leader restart
+tcTwoCommitsLeaderRestart | ok | pex | 400 | two threads, a lost call and a restart of the leader
+tcTwoCommitsFailedSync | ok | pex | 400 | two threads, a failed sync, then resume() or a restart of the leader
+tcThreeCommits | ok | pex | 400 | three threads, no catch_up(), and two lost calls
+tcThreeCommitsRestart | ok | pex | 400 | three threads, no catch_up(), and a restart of the leader
+tcConflictRestart | ok | pex | 400 | two threads that may refuse each other, and a restart of the leader
+tcTwoCatchUps | ok | pex | 120 | two catch_up() settle one request, and the leader lets go of it, or of its number, in between
+tcUnsettledUnknown | ok | pex | 400 | three commits, and no catch_up() settles an Unknown: the leader still forgets them all (O10)
+tcUnsettledUnknownThrown | ok | pex | 400 | the same with a failed sync and a restart of the node
+tcForgetsWithCatchUp | ok | pex | 400 | the same with a catch_up(): what its SETTLE makes the leader record is forgotten too
+tcLeaderReplaced | ok | pex | 400 | the leader comes back as a follower; the node still asks it
+tcLeaderReplacedFailedSync | ok | pex | 120 | the same after a failed sync and a restart
+tcSettleRefuses | ok | pex | 400 | the other reading: Unknown to a SETTLE in a session that is not open also replaces it
+tcLargerThreeNodes | ok | check | 1500 | four commits and three catch_up() on three nodes
+tcLargerOneNode | ok | check | 3000 | three commits and two catch_up() on one node, which share its sessions' numbers
+tcLargerFinds | bug:O7 | check | 3000 | sampling Larger finds a late OPEN that ends the session in use; mutants that need a rarer schedule it can miss
+tcLargerReplaced | ok | check | 3000 | three commits and three catch_up() on two nodes, and the leader is replaced
+
+# Mutants: the outcome of a commit
+tcLostIsConflict | bug:O1 | pex | 60 | a lost reply is reported as a conflict
+tcPlanSentAgain | bug:O2 | pex | 60 | the package sends a plan again
+tcThrowIsNotApplied | bug:O1 | pex | 60 | an exception of apply_batch is reported as NotApplied
+tcDegradedTakesPlan | bug:O7 | pex | 60 | a degraded leader calls apply_batch, and answers Unknown where NotApplied is known
+tcHereWithoutWait | bug:O3 | pex | 60 | commit() does not wait for its write
+tcHereFalseIsNotApplied | bug:O1 | pex | 60 | here = false is reported as NotApplied
+tcAnswerBeforeSync | bug:O3 | pex | 60 | the leader answers before the write is synced, and a restart cuts it
+tcConflictWithoutWait | bug:O9 | pex | 60 | commit() does not wait for what refused its plan
+tcConflictPositionFirst | bug:O9 | pex | 60 | the leader takes the position of a refusal before the check
+tcConflictWithUnpublished | bug:O9 | pex | 60 | apply_batch refuses a plan for a write not yet published
+
+# Mutants: SETTLE and the numbers
+tcSettleForgets | bug:O1 | pex | 60 | SETTLE answers NotApplied and does not refuse the number
+tcNumberAboveLowestForgotten | bug:O1 | pex | 60 | the number goes with the outcome, though the lowest has not passed it
+tcNumberAboveLowestForgottenTwo | bug:O1 | pex | 60 | the same, while an earlier request holds the lowest number back
+tcLowerNumberTaken | bug:O1 | pex | 60 | the leader forgets the numbers below the lowest and takes a plan with one
+tcOlderNumberLowers | bug:O1 | pex | 60 | a late plan with an older number lowers the lowest number
+tcOtherSessionsNumber | bug:O7 | pex | 300 | the leader goes by the highest number of the node, whatever the session
+tcLowestBeforeRunning | bug:O4 | pex | 60 | SETTLE looks at the lowest number before it looks whether the request runs, and does not wait
+tcUnknownHoldsLowest | bug:O10 | pex | 200 | an Unknown that nobody settles holds the lowest number: the leader remembers it and every later request, here three
+tcPassedWhileRunningIsKept | bug:O10 | pex | 60 | a request that the lowest number passes while it runs is not forgotten when it ends
+tcInFlightIsDone | bug:O7 | pex | 60 | the node counts a request in flight as done: Unknown, where the leader had the outcome
+tcUnsentLeftOut | bug:O7 | pex | 120 | the lowest number leaves out one that is taken and has not reached the leader
+tcOutcomeDroppedWhenAnswered | bug:O7 | pex | 60 | the leader drops an outcome once it has answered with it, though the lowest number has not passed it
+tcSettleIgnoresRunning | bug:O1 | pex | 60 | SETTLE does not wait for a running request
+tcAcceptInTwoSteps | bug:O1 | pex | 60 | the leader checks a request, and marks it as running later
+tcWaitersForgotten | bug:O6 | pex | 60 | nobody tells the SETTLE and the OPEN that wait: a stuck state
+
+# Mutants: sessions
+tcOpenNamesNothing | bug:O7 | pex | 60 | an OPEN ends whatever is open: a late one ends the session in use
+tcTwoOpensAtOnce | bug:O7 | pex | 60 | a second thread sends an OPEN of its own: naming the session is not enough
+tcRefusalHidesId | bug:O6 | pex | 60 | the refusal of an OPEN does not say which session is open
+tcOpenSentAgain | bug:O1 | pex | 60 | an unanswered OPEN is sent again with the same id
+tcPlanBeforeOpenAnswered | bug:O4 | pex | 200 | a plan is sent before its OPEN is answered
+tcOpenEndsNothing | bug:O4 | pex | 60 | the earlier process's session goes on
+tcOpenAnswersAtOnce | bug:O4 | pex | 60 | OPEN does not wait for running requests
+tcOpenEndsWhenAnswered | bug:O4 | pex | 60 | the earlier session ends with the answer, not on arrival
+tcOpenWaitsForLastOnly | bug:O4 | pex | 60 | OPEN waits for the session it ends, not for those ended before
+tcOpenIgnoresThrowing | bug:O8 | pex | 60 | OPEN does not wait for a request whose apply_batch is throwing
+tcUnknownSessionTakesPlan | bug:O1 | pex | 60 | a restarted leader takes a plan of a session it does not know
+tcUnknownSessionSaysNotApplied | bug:O1 | pex | 60 | a SETTLE in a session the leader does not know is answered NotApplied
+tcNotLeaderSaysNotApplied | bug:O1 | pex | 60 | "not the leader" to a SETTLE is taken as NotApplied, as it is for a plan
+tcAnyRefusalReplaces | bug:O7 | pex | 120 | a thread replaces the session for a refusal of an older one
+tcAnyUnknownReplaces | bug:O7 | pex | 400 | a thread replaces the session for any Unknown, also of a session that is open
+
+# Mutants: catch_up()
+tcRunningCatchUpCounts | bug:O4 | pex | 60 | a catch_up() called before Unknown was returned counts, and so does a wait() for its position
+tcEarlierPositionCounts | bug:O4 | pex | 60 | a restarted process waits for a position it had from before, and takes that for its catch_up()
+tcCatchUpWithoutSession | bug:O4 | pex | 60 | catch_up() of a new process opens no session
+tcCatchUpWithoutSettle | bug:O4 | pex | 60 | catch_up() settles nothing
+tcCatchUpSettlesAll | bug:O7 | pex | 60 | catch_up() settles a commit that still runs, and takes its outcome from it
+tcAskBeforeSettle | bug:O4 | pex | 60 | the position is taken before the SETTLE
+tcAskAnyLeader | bug:O4 | pex | 60 | a degraded leader answers the question
+tcPositionFirst | bug:O4 | pex | 60 | the leader takes its position, then looks at its health: a resume() in between brings a write back
+tcCatchUpWithoutWait | bug:O5 | pex | 60 | catch_up() does not wait for the position
+
+# Second line of defence: nothing breaks without these rules until another one goes too
+tcAskInAnySession | ok | pex | 400 | the leader answers the question in a session that is not open
+tcAskInAnySessionOpenNamesNothing | bug:O4 | pex | 60 | until an OPEN names nothing
+tcAnsweredNumberReleased | ok | pex | 120 | the number of an answered request goes with its outcome
+tcAnsweredNumberReleasedTransportDeliversTwice | bug:O2 | pex | 60 | until the transport delivers twice
+tcTransportDeliversTwice | ok | pex | 120 | a plan delivered twice is still applied once
+tcEndedSessionSaysNotApplied | ok | pex | 400 | a SETTLE in a session the leader has ended is answered NotApplied
+tcEndedSessionSaysNotAppliedOpenNamesNothing | bug:O1 | pex | 60 | until an OPEN names nothing
+tcRunningNumberTaken | ok | pex | 120 | the leader takes a plan whose number is running
+tcRunningNumberTakenTransportDeliversTwice | bug:O2 | pex | 60 | until the transport delivers twice: the plan is applied twice
+tcLetGoSaysNotApplied | ok | pex | 400 | a SETTLE for an outcome already let go of is answered NotApplied
+tcLetGoSaysNotAppliedCatchUpSettlesAll | bug:O1 | pex | 60 | until catch_up() settles a commit that still runs
+
+# The operator breaks "an id belongs to one running process": nodes 1 and 2 are two processes under one id
+tcOneIdNeedlessUnknown | bug:O7 | pex | 60 | a commit whose reply is lost is Unknown, since the other process ended its session
+tcOneIdWithoutEnd | bug:O6 | pex | 60 | the two end each other's sessions, with more OPENs than one process under the id ever needs
+tcOneIdSafe | ok | pex | 400 | what does not break, up to three OPENs: every promise but O7
+
+# The model reaches each situation: these deny it
+tcReachPlanAfterSettle | bug:reach plan after its SETTLE | pex | 60 | reached
+tcReachPlanBelowLowest | bug:reach plan below the lowest number | pex | 60 | reached
+tcReachOlderNumber | bug:reach a lowest number older than one received before | pex | 60 | reached
+tcReachPlanRunning | bug:reach plan whose number is running | pex | 60 | reached
+tcReachPlanAfterNewerSession | bug:reach plan after a newer session | pex | 60 | reached
+tcReachPlanAfterRestart | bug:reach plan after a leader restart | pex | 60 | reached
+tcReachPlanDegraded | bug:reach plan refused by a degraded leader | pex | 60 | reached
+tcReachSettleRunning | bug:reach SETTLE finds the request running | pex | 60 | reached
+tcReachLostReplyApplied | bug:reach lost reply of a write that was applied | pex | 60 | reached
+tcReachConflictWaits | bug:reach Conflict waits for what refused the plan | pex | 60 | reached
+tcReachNotHere | bug:reach here = false | pex | 60 | reached
+tcReachSettleAgain | bug:reach SETTLE sent again | pex | 60 | reached
+tcReachSettleAfterRestart | bug:reach SETTLE after a leader restart | pex | 60 | reached
+tcReachSettleAfterReplaced | bug:reach SETTLE at a leader that was replaced | pex | 60 | reached
+tcReachSettleAfterLetGo | bug:reach SETTLE after its outcome was let go | pex | 60 | reached
+tcReachSettleBelowLowest | bug:reach SETTLE below the lowest number | pex | 60 | reached
+tcReachSettleBelowLowestRunning | bug:reach SETTLE below the lowest number finds the request running | pex | 60 | reached
+tcReachSettleClosed | bug:reach SETTLE in a closed session | pex | 60 | reached
+tcReachOpenRunning | bug:reach OPEN finds a request running | pex | 60 | reached
+tcReachOpenLost | bug:reach answer to an OPEN lost | pex | 60 | reached
+tcReachLateOpenSame | bug:reach OPEN after a later one of its process | pex | 60 | reached
+tcReachLateOpenOld | bug:reach OPEN after one of a later process | pex | 60 | reached
+tcReachOpenRefused | bug:reach OPEN refused, it names another session | pex | 60 | reached
+tcReachQuestionRefused | bug:reach question refused, its session is not open | pex | 60 | reached
+tcReachCatchUpUnknown | bug:reach SETTLE of catch_up answered Unknown | pex | 60 | reached
+tcReachCatchUpRacing | bug:reach catch_up succeeds while a commit runs | pex | 60 | reached
+tcReachUnknownRacing | bug:reach Unknown returned while catch_up runs | pex | 60 | reached
+tcReachPositionKept | bug:reach position of catch_up kept over a restart of the node | pex | 60 | reached
+tcReachCatchUpRefused | bug:reach catch_up refused by a degraded leader | pex | 60 | reached
+tcReachOtherNode | bug:reach catch_up holds a write of another node | pex | 60 | reached
+tcReachPresent | bug:reach Unknown, then present | pex | 60 | reached
+tcReachAbsent | bug:reach Unknown, then absent | pex | 60 | reached
+tcReachResumeKeeps | bug:reach resume() keeps a thrown write | pex | 60 | reached
+tcReachResumeCuts | bug:reach resume() cuts a thrown write | pex | 60 | reached
+tcReachResumeKeepsOld | bug:reach resume() keeps a write of an ended session, after the OPEN was answered | pex | 60 | reached
+tcReachRestartKeeps | bug:reach write in flight kept by a leader restart | pex | 60 | reached
+tcReachRestartCuts | bug:reach write in flight cut by a leader restart | pex | 60 | reached

@@ -1,0 +1,27 @@
+Breaks: settled_closed
+
+The leader answers NotApplied for a request that never arrived and does not record that
+it must be refused: a plan that arrives later is applied.
+Only the group of goals that breaks is kept.
+
+--- a/PSrc/System.p
++++ b/PSrc/System.p
+@@ -366,8 +366,6 @@
+           send m.q.node, eSettled, (q=m.q, outcome=UNKNOWN, at=tip, refused=false);
+         } else {
+           // "The leader records that it must be refused if it does [arrive]."
+-          closed += (m.q);
+-          outcomes[m.q] = NOT_APPLIED;
+           send m.q.node, eSettled, (q=m.q, outcome=NOT_APPLIED, at=tip, refused=false);
+         }
+       }
+--- a/PSrc/Proof.p
++++ b/PSrc/Proof.p
+@@ -329,7 +329,5 @@
+ // `No longer proven` says that the solver could not close a goal, not that a promise can
+ // be broken: a run that breaks one is what the outcomes model shows.
+ Proof {
+-  prove config, sessions;
+   prove in_use, requests, answers, numbers, the_list, safety using config, sessions;
+-  prove default using config, sessions, in_use, requests, answers, numbers, the_list, safety;
+ }

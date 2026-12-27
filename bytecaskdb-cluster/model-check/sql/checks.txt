@@ -1,0 +1,258 @@
+# testcase | expected | backend | budget | what it shows
+#
+# Every property (S..) is named in the head of the model it belongs to.
+#   ok     the property holds. On pex that is every order of the steps, for the sizes that
+#          PTst/Tests.p sets, and says nothing of larger ones. On check it is a sample.
+#   bug:S  a row with one rule removed. The line says what goes wrong then.
+#   bug:R  a row that denies a situation, to show that the model reaches it.
+#
+# Not modelled: DDL that is too large, two releases of the layer, 23505 against 40001 from
+# the local copy, SQLSTATEs as drivers treat them, how long anything takes (so not the deadline
+# of a commit, nor "shorter than the client's socket timeout"), SERIALIZABLE and its refusal, a
+# second replacement of the leader, replacing it automatically, the workers of the server (so
+# not "In the server such a wait holds no worker": as many waiting sessions as there are
+# workers would stop all the others, and no row shows it).
+#
+# The limit on a wait before a snapshot is taken for granted: such a wait can always run out.
+# It is turned off in tcConnNoLimit and in the rows with a cancel request, close() or a stop
+# of the server.
+
+# What a connection must see (PSrc/Connection.p)
+# The text as it is. Each row lets other things go wrong.
+tcConnReference | ok | pex | 300 | a pool of two: an 08007 on either, an outdated read, the leader crashes, its write throws, the node restarts
+tcConnThree | ok | pex | 300 | three INSERTs: an outdated read, the leader crashes, the node restarts
+tcConnReplaced | ok | pex | 300 | a pool of two: the leader crashes, its write throws, and another node or this one is promoted
+tcConnNotCounted | ok | pex | 300 | a pool of two: another node is promoted, and this one may not have counted
+tcConnEmbedded | ok | pex | 300 | an embedded caller keeps its positions over a restart and a promotion: told once, and only of a commit that is lost
+tcConnEmbeddedNotCounted | ok | pex | 300 | the same, and this node may not have counted
+tcConnUpdate | ok | pex | 300 | two UPDATEs refused by another node's commit and retried: the leader crashes, the node restarts
+tcConnUpdateReplaced | ok | pex | 300 | two UPDATEs of an embedded caller: a refusal's position is dropped without an error after a promotion
+tcConnLock | ok | pex | 300 | an INSERT, and SELECT ... FOR UPDATE with COMMIT, of an embedded caller: the leader crashes
+tcConnLockReplaced | ok | pex | 300 | an UPDATE, and SELECT ... FOR UPDATE with COMMIT, of an embedded caller: another node is promoted
+tcConnLeads | ok | pex | 300 | this node leads: its own write throws, it resumes, restarts or is replaced
+
+# A node that is further behind than the limit (PSrc/Connection.p)
+# The text as it is: two waits run out, and another client goes on writing.
+tcConnFarBehind | ok | pex | 300 | after an 08007 the position is kept when the first call is refused, and a later call is served once the node has reached it
+tcConnFarBehindStart | ok | pex | 300 | the same, and the node restarts
+tcConnRunsOn | ok | pex | 300 | this node runs on while the leader is replaced, which the steps by hand do not allow: OtherHistory for that position makes it ask again
+
+# A client that has lost its connection (PSrc/Connection.p)
+# The text as it is. The connection breaks at any moment of the INSERT, which may be refused
+# as TooOld and run again. The client opens a new connection at any time after.
+tcConnBackRestart | ok | pex | 300 | three INSERTs: the leader crashes, the node restarts
+tcConnBackThrow | ok | pex | 300 | three INSERTs: a write throws, the node restarts
+tcConnBackReplaced | ok | pex | 300 | three INSERTs: another node or this one is promoted
+tcConnBackLeads | ok | pex | 300 | this node leads: its write throws, it resumes, restarts or is replaced. A refusal stands for a Conflict here
+tcConnBackOther | ok | pex | 300 | another client of the node commits before, during or after, and the leader crashes
+tcConnBackOtherTwice | ok | pex | 300 | another client of the node commits twice
+tcConnBackNotCounted | ok | pex | 300 | another client commits, another node is promoted, and this one may not have counted
+tcConnBackPool | ok | pex | 300 | a pool of two of which one stays open, and another client commits
+tcConnBackOutdated | ok | pex | 300 | an outdated read on the new connection, and the leader crashes
+tcConnBackLock | ok | pex | 300 | a commit that wrote nothing, and the leader crashes
+tcConnBackTwice | ok | pex | 300 | the connection breaks twice, and the leader crashes
+
+# The two together, larger (PSrc/Connection.p): sampled
+tcConnSampledServer | ok | check | 5000 | four INSERTs, two UPDATEs, a lock, a pool of three, everything goes wrong
+tcConnSampledEmbedded | ok | check | 5000 | the same for an embedded caller with two connections
+tcConnSampledBack | ok | check | 5000 | a client that loses one connection of two, twice, five INSERTs, another client, everything goes wrong
+
+# Situations that the rows above reach (PSrc/Connection.p)
+tcConnReach1 | bug:R1 | pex | 90 | reached: the lost reply of a write that was applied
+tcConnReach2 | bug:R2 | pex | 90 | reached: an 08007 whose request can still arrive
+tcConnReach3 | bug:R3 | pex | 90 | reached: a second INSERT after an answer that the row is not there
+tcConnReach4 | bug:R4 | pex | 90 | reached: a statement that waits for its connection's position
+tcConnReach5 | bug:R5 | pex | 90 | reached: a call refused because its catch_up() failed
+tcConnReach6 | bug:R6 | pex | 90 | reached: a connection whose commit returned success is refused a read, with no leader
+tcConnReach7 | bug:R7 | pex | 90 | reached: a 40001 whose cause the node does not hold yet
+tcConnReach8 | bug:R8 | pex | 90 | reached: a node stopped with a commit on its way
+tcConnReach9 | bug:R9 | pex | 90 | reached: a caller told that its commit is lost
+tcConnReach11 | bug:R11 | pex | 90 | reached: a commit that returns success after its connection is gone
+tcConnReach12 | bug:R12 | pex | 90 | reached: the client comes back after its statement has ended
+tcConnReach14 | bug:R14 | pex | 90 | reached: a read refused because of an 08007 on another connection
+tcConnReach15 | bug:R15 | pex | 90 | reached: a refusal's position dropped after a promotion
+tcConnReach16 | bug:R16 | pex | 90 | reached: a commit that wrote nothing and returned with here = false
+tcConnReach17 | bug:R17 | pex | 90 | reached: an 08007 for the leader's own write
+tcConnReach18 | bug:R18 | pex | 90 | reached: a write that threw and came back
+tcConnReach20 | bug:R20 | pex | 90 | reached: a connection whose commit was refused is refused its next call, with no leader
+tcConnReach23 | bug:R23 | pex | 90 | reached: a refused INSERT runs again after its connection is gone
+tcConnReach26 | bug:R26 | pex | 90 | reached: a new connection is refused because a commit takes too long
+tcConnReach28 | bug:R28 | pex | 90 | reached: a call served for a position that an earlier call was refused for
+tcConnReach29 | bug:R29 | pex | 90 | reached: a position is kept, and a commit that ran all the while returns Unknown
+tcConnReach30 | bug:R30 | pex | 90 | reached: OtherHistory for the position that a catch-up left, on a node that runs on
+
+# What the text says it does not give (PSrc/Connection.p)
+tcConnLimitNotReached | bug:S2 the table | pex | 90 | the connection breaks before the INSERT reaches its commit; a new one shows no row; the INSERT commits; a client that inserts again has two rows
+tcConnLimitNotShown | bug:R25 | pex | 90 | reached: the same, and the INSERT commits before the read, which does not show it
+tcConnLimitOpenConnection | bug:S2 the table | pex | 90 | one connection breaks with its commit running; another that was open already shows no row; a client that inserts again has two rows
+tcConnLimitNewRefused | bug:R19 | pex | 90 | reached: with no leader, a new connection is refused a read for a commit of another that returned success
+tcConnLimitNotCounted | bug:R13 | pex | 90 | reached: this node did not count in a promotion: a commit that returned with here = true is gone and nobody is told
+tcConnLimitWaitedFor | bug:R24 | pex | 90 | reached: the same for one that returned with here = false and was waited for since
+tcConnLimitLeader | bug:R13 | pex | 90 | reached: the same for a commit made on the leader that is replaced
+tcConnLimitUntold | bug:R10 | pex | 90 | reached: a client of a server is not told of a lost commit, here = false either
+tcConnLimitHeldBack | bug:R27 | pex | 90 | reached: with nothing wrong but one refusal, a new connection is refused a read because the refused statement is run again
+tcConnLimitReconnects | bug:R31 | pex | 90 | reached: with nothing wrong, on a node further behind than the limit: a client that opens a connection for each call is refused each time, for a later commit of another
+
+# After an Unknown and after a start: one rule removed (PSrc/Connection.p)
+tcConnNodeForgets | bug:S2 the table | pex | 90 | the node stops with an INSERT on its way, starts and reads at once: no row; the INSERT arrives; so does the second
+tcConnNothingAfterUnknown | bug:S2 the table | pex | 90 | an INSERT gets 08007, the next read shows no row, and then it arrives
+tcConnOnlyItsOwn | bug:S2 the table | pex | 90 | 08007 stops only the connection that got it; the pool hands out another, which shows no row
+tcConnGoneUnknown | bug:S2 the table | pex | 90 | the INSERT of a connection that is gone ends as Unknown, and nobody notes it; a new connection shows no row
+tcConnLeaderReadsOn | bug:S2 the table | pex | 90 | a write of the leader throws, its own node shows no row, and resume() brings the row back
+tcConnJoinsCatchUp | bug:S2 the table | pex | 90 | a catch_up() asked for its position before the INSERT was applied, and counts for the read after its 08007
+tcConnRunsAfterFailedCatchUp | bug:S2 the table | pex | 90 | the catch-up fails, the read runs all the same and shows no row
+tcConnAsksAgain | bug:S18 refused for a later | pex | 90 | the position is dropped when the wait for it runs out: the node reaches it, and the next read is refused for a later one, and so on for ever
+tcConnCancelDropsAsked | bug:S18 refused for a later | pex | 90 | the same when a cancel request ends the wait: a client whose driver cancels slow statements is never served
+tcConnKeptForLaterUnknown | bug:S2 the table | pex | 90 | a position kept from before an INSERT serves the read after its 08007, which shows no row, and then the INSERT arrives
+tcConnAskedOutlives | bug:S2 the table | pex | 90 | a position kept from before a restart serves the first read after it, and the INSERT that was on its way arrives
+tcConnAskedOtherIsLimit | bug:S18 refused for a position | pex | 90 | a node that runs on while the leader is replaced takes OtherHistory for that position as a wait that ran out: every read is refused, for ever
+tcConnRetriesUnknown | bug:S2 the table | pex | 90 | an Unknown is retried like a conflict, and the first one was applied
+tcConnParseDoesNotWait | bug:S1 its own commit is not in what | pex | 90 | a commit returns with here = false, and the next Parse is bound without it
+tcConnCatchUpSettlesNothing | bug:S2 the table | pex | 90 | the package: catch_up() only asks for the position, and the INSERT arrives after it
+tcConnCatchUpDoesNotWait | bug:S2 the table | pex | 90 | the package: catch_up() returns before the node has ingested the row
+tcConnAsksDegraded | bug:S2 the table | pex | 90 | the package: a degraded leader answers catch_up(), and resume() brings the write back
+
+# The position of a connection: one rule removed (PSrc/Connection.p)
+tcConnForgetsNotHere | bug:S1 its own commit | pex | 90 | a commit returns with here = false, and the next read of its connection does not show it
+tcConnRefusalLeavesNothing | bug:S9 | pex | 90 | an UPDATE is refused, and its retry starts before the node has what refused it: refused again by the same commit
+tcConnNotHereIsError | bug:S2 the table | pex | 90 | Committed with here = false is reported as nothing written, and the client inserts again
+tcConnLockLeaves | bug:S12 | pex | 90 | SELECT ... FOR UPDATE and COMMIT; the leader dies; the connection's next read is refused
+tcConnLockLeavesLost | bug:S10 | pex | 90 | the same, and a node is promoted: the caller is told that a commit is lost, and it had written nothing
+tcConnCatchUpForPosition | bug:S1 its own commit | pex | 90 | the node's catch-up after a promotion stands in for the caller's position: nobody tells it that its commit is lost
+tcConnOutdatedTakesPosition | bug:S1 its own commit | pex | 90 | an outdated read uses up the position, and the default read after it does not show the connection's commit
+tcConnLostIsReached | bug:S1 its own commit | pex | 90 | OtherHistory lets the call go on, and the caller is not told that its commit is lost
+tcConnLostIsNoLeader | bug:S11 | pex | 240 | OtherHistory is taken for a wait that ran out: every call is refused, for ever
+tcConnRefusalSaidLost | bug:S10 | pex | 90 | a refusal left the position, and OtherHistory reports a lost commit
+tcConnWaitIgnoresMarker | bug:S1 a position of an abandoned history | pex | 90 | the package: wait() compares the sequence alone, and takes another history's entry for the commit
+
+# What a new connection waits for: one rule removed (PSrc/Connection.p)
+# In each the connection breaks during an INSERT, and the client reads on a new one.
+tcConnNewDoesNotWait | bug:S2 the table | pex | 90 | it waits for nothing: the read shows no row while the commit runs
+tcConnNewNotForRetry | bug:S2 the table | pex | 90 | the commit is refused as TooOld, the read shows no row, and the second attempt commits
+tcConnNewAsksBetween | bug:S2 the table | pex | 90 | it asks between the two attempts, when no commit runs, and does not wait for the second
+tcConnNewPositionFirst | bug:S2 the table | pex | 90 | it takes the kept position, then waits for the commit, which returns with here = false and leaves a higher one
+tcConnNewSettlesAtOpen | bug:S15 | pex | 90 | it settles this when it is opened; a commit of another client returns; its first read does not show that commit
+tcConnNewWaitsForLater | bug:S16 | pex | 90 | it also waits for commits that begin after its first call; on a busy node there is always one, and it is refused
+tcConnNewFollowsKept | bug:S16 | pex | 90 | it waits until the node has reached whatever it keeps now; other clients go on committing, and it is refused
+tcConnOutdatedEndsNew | bug:S2 the table | pex | 90 | an outdated read makes it an old connection, and the default read after it waits for nothing
+tcConnKeepsNothing | bug:S2 the table | pex | 90 | the commit returns with here = false, the node keeps nothing, and the read shows no row
+tcConnKeepsNotTheGone | bug:S2 the table | pex | 90 | the node keeps nothing of a commit that had nobody to return to
+tcConnKeepsOnlyTheGone | bug:S15 | pex | 90 | the node keeps nothing of another client's commit, and the first read does not show it
+tcConnKeepsTheLast | bug:S15 | pex | 90 | two commits return, the higher one first, and the node keeps the lower
+tcConnKeepsForOne | bug:S15 | pex | 90 | the first new connection takes the position with it, and the second reads without that commit
+tcConnKeepsLock | bug:S12 | pex | 240 | SELECT ... FOR UPDATE and COMMIT leaves a position with the node; the leader dies; new connections are refused
+tcConnKeptOutlives | bug:S11 | pex | 90 | the position outlives the node's process; its commit is lost in a promotion; every new connection is refused
+
+# That every call returns (PSrc/Connection.p)
+# The leader dies, or its disk write fails, and it stays like that. In the text as it is
+# every wait may run out; without a limit, a cancel request, close() or a stop ends it.
+tcConnEndsLeaderAway | ok | pex | 300 | the leader dies and stays away, a connection breaks, an INSERT is refused: every call and every statement ends
+tcConnEndsPool | ok | pex | 300 | the same with a pool of two of which one breaks, and another client of the node
+tcConnEndsDegraded | ok | pex | 300 | this node leads, its write throws and nobody resumes it: the same
+tcConnEndsUpdate | ok | pex | 300 | two UPDATEs refused by another node's commit: the same
+tcConnEndsByCancel | ok | pex | 300 | the limit is turned off, and the client cancels each call that waits: every call returns
+tcConnCancelKeepsAsked | ok | pex | 90 | a cancel request ends a wait for the leader's position, and the node keeps the position
+tcConnEndsByClose | ok | pex | 300 | the limit is turned off, and an embedded caller calls close() at any moment: it returns, and so does every call before it
+tcConnEndsByStop | ok | pex | 300 | the limit is turned off, and the server is stopped at any moment: every statement ends, also of a connection that is gone, and then it can call close()
+tcConnNoLimit | bug:S17 | pex | 90 | without a limit: an INSERT gets 08007, the leader stays away, and the next read, which has no deadline, never returns
+tcConnCancelDoesNotEndWaits | bug:S17 | pex | 90 | the limit is turned off, a read waits for a leader that stays away, and a cancel request does not end it: the read never returns
+tcConnCloseDoesNotEndWaits | bug:S17 | pex | 90 | the same for an embedded caller: close() waits for the read, and never returns
+tcConnStopDoesNotEndWaits | bug:S17 | pex | 90 | only close() ends the waits: a server that is stopped calls it after its statements have returned, and the read does not, so the server never stops
+
+# Outdated reads (PSrc/OutdatedReads.p)
+# The text as it is.
+tcOutReference | ok | pex | 240 | one connection, three transactions with a savepoint and any modes: an 08007, a restart, the leader crashes and another node is promoted
+tcOutPool | ok | pex | 240 | two connections with transactions side by side: an 08007, a restart, the leader crashes
+tcOutLarger | ok | check | 8000 | three connections, five transactions, three INSERTs, everything goes wrong: sampled
+tcOutReach1 | bug:R1 | pex | 90 | reached: a node that has started serves an outdated read with no leader
+tcOutReach2 | bug:R2 | pex | 90 | reached: it does not show a row whose outcome is unknown and that the leader holds
+tcOutReach3 | bug:R3 | pex | 90 | reached: it does not show a row whose INSERT has returned success
+tcOutReach4 | bug:R4 | pex | 90 | reached: it shows a row that a promotion then drops
+tcOutReach5 | bug:R5 | pex | 90 | reached: a transaction that does not ask shows the row absent, and its client writes
+tcOutReach6 | bug:R6 | pex | 90 | reached: a savepoint after the setting
+tcOutLimitClientWrites | bug:S2 | pex | 90 | a client that inserts because an outdated read shows no row has two, as the text says
+
+# Outdated reads: one rule removed (PSrc/OutdatedReads.p)
+tcOutSavepointWrites | bug:S13 | pex | 90 | SAVEPOINT, READ ONLY, the setting, a query, RELEASE: READ WRITE is back, and the transaction writes on the old snapshot
+tcOutSavepointReads | bug:S14 | pex | 90 | the same with ROLLBACK TO: default reads are back, on the old snapshot
+tcOutSavepointTwice | bug:S2 | pex | 90 | the same: the table holds both rows
+tcOutForWriter | bug:S13 | pex | 90 | the setting is taken in a transaction that may write, and it writes on that snapshot
+tcOutForWriterTwice | bug:S2 | pex | 90 | the same: the table holds both rows
+tcOutForSession | bug:S14 | pex | 90 | one client sets it for the session, and the pool hands the session to one that did not ask
+tcOutForSessionTwice | bug:S2 | pex | 90 | the same: the table holds both rows
+tcOutWriterAfter | bug:S13 | pex | 90 | READ WRITE is set after the setting, and the transaction writes on that snapshot
+tcOutOffAfter | bug:S14 | pex | 90 | the setting is turned off after the first query, and the next one reads the same old snapshot
+tcOutHoldsCursor | bug:S14 | pex | 90 | DECLARE ... WITH HOLD is taken, and a later transaction fetches old rows from the cursor
+tcOutWritesReadOnly | bug:S13 | pex | 90 | DML in the READ ONLY transaction is not refused, and is decided on that snapshot
+tcOutSettles | bug:S14 | pex | 90 | an outdated transaction counts as the catch-up of its node, and default reads run without one
+
+# The published catalog (PSrc/Catalog.p)
+# The text as it is.
+tcCatReference | ok | pex | 240 | two statements, a DDL of this node, a DDL of another
+tcCatTwoOthers | ok | pex | 240 | one statement, a DDL of this node, two of another
+tcCatTwoDdls | ok | pex | 240 | one statement, two DDLs of this node
+tcCatAlone | ok | pex | 240 | S6: everything but the statement stops at any point, and it ends
+tcCatAloneLarger | ok | check | 10000 | S6 with two statements, two DDLs of this node and two of another: sampled
+tcCatLarger | ok | check | 5000 | three statements, two DDLs of this node, three of another: sampled
+tcCatReach1 | bug:R1 | pex | 90 | reached: a pin while the reply of this node's DDL is outstanding
+tcCatReach2 | bug:R2 | pex | 90 | reached: two objects of one version
+tcCatReach3 | bug:R3 | pex | 90 | reached: a DDL returned with here = false
+tcCatReach4 | bug:R4 | pex | 90 | reached: a committed DDL reported as 08007
+tcCatReach5 | bug:R5 | pex | 90 | reached: a pin publishes this node's DDL before its commit does
+tcCatReach6 | bug:R6 | pex | 90 | reached: a DDL between a statement's binding and its snapshot
+tcCatReach7 | bug:R7 | pex | 90 | reached: a DDL refused because one is in progress, without a wait
+
+# What the SQL layer does today, without a cluster (PSrc/Catalog.p)
+tcCatPinWaits | bug:S6 a statement waits | pex | 90 | the node has ingested its own DDL and the reply is lost: pin() waits for that DDL, and so does every statement
+tcCatBindPublished | bug:S4 | pex | 90 | another node's CREATE TABLE has arrived, and a statement is bound against the published catalog, without the table
+tcCatCompareObjects | bug:S8 | pex | 90 | two statements load the same new version; a DDL on one of the two objects is refused with no other DDL
+
+# The published catalog: one rule removed (PSrc/Catalog.p)
+tcCatCheckThenStore | bug:S5 the published catalog went back | pex | 90 | a pin sees that its catalog is newer, a later one is published, and the pin stores the older one over it
+tcCatPublishNotHere | bug:S5 the published catalog is ahead | pex | 90 | a DDL returns with here = false and publishes a catalog that the engine does not have yet
+tcCatPublishUnknown | bug:S5 the published catalog is ahead | pex | 90 | the same after an Unknown
+tcCatPinStoresAny | bug:S5 the published catalog went back | pex | 90 | a slow pin() puts an older catalog over a newer one
+tcCatCommitStoresAny | bug:S5 the published catalog went back | pex | 90 | a slow commit puts its own over a newer one
+tcCatPinKeepsPublished | bug:S3 | pex | 90 | pin() loses the swap and uses the published catalog, which is not its snapshot's
+tcCatPinTrustsPublished | bug:S3 | pex | 90 | pin() does not compare the versions, and a statement runs with the catalog of before a DDL
+tcCatRunsOldPlan | bug:S3 a plan | pex | 90 | a DDL arrives between binding and snapshot, and the old plan runs on the new snapshot
+
+# Hidden row ids (PSrc/RowIds.p)
+# The text as it is.
+tcIdReference | ok | pex | 240 | one node, three transactions open side by side, two rows deleted: the node is killed, the leader restarts
+tcIdTwoNodes | ok | pex | 240 | two nodes, a row deleted: one is killed, the leader restarts
+tcIdTwoDeleted | ok | pex | 240 | two rows of an earlier process are deleted while two transactions hold snapshots of any age
+tcIdReplaced | ok | pex | 240 | one node, three INSERTs, a row deleted: a node with any part of the log is promoted, a kill
+tcIdReplacedTwoNodes | ok | pex | 240 | the same with two nodes and two INSERTs
+tcIdRangeEnds | ok | pex | 240 | a range that ends beside the other node's: the INSERT is refused, not moved over
+tcIdLarger | ok | check | 10000 | two nodes, six INSERTs, three deletes, everything goes wrong: sampled
+tcIdReach1 | bug:R1 | pex | 90 | reached: a seed above the rows an earlier process wrote
+tcIdReach2 | bug:R2 | pex | 90 | reached: a plan of an earlier process, refused
+tcIdReach3 | bug:R3 | pex | 90 | reached: a plan of an earlier process, applied after it ended
+tcIdReach4 | bug:R4 | pex | 90 | reached: a snapshot that holds a deleted row above the counter
+tcIdReach5 | bug:R5 | pex | 90 | reached: an INSERT refused at the end of its range
+tcIdReach6 | bug:R6 | pex | 90 | reached: rows lost in a promotion
+tcIdReach7 | bug:R7 | pex | 90 | reached: a node that inserts and did not count in it
+
+# Hidden row ids: one rule removed (PSrc/RowIds.p)
+tcIdSnapshotFirst | bug:S7 40001 | pex | 90 | a transaction has its snapshot before the node's first catch_up(), which brings a row; its INSERT draws the id after that: a conflict
+tcIdSeedLatestOnly | bug:S7 23505 | pex | 90 | the greatest row is deleted, the seed does not see it, and the INSERT's older snapshot still holds that id
+tcIdScansOnce | bug:S7 23505 | pex | 90 | the same for the second INSERT: only the one that seeds scans its snapshot
+tcIdSeedWholeTable | bug:S7 | pex | 90 | the seed is the greatest id of the table, in the other node's range, and both draw the same
+tcIdNumberMoved | bug:S7 40001 | pex | 90 | a node takes the number of a stopped one whose last commit is still on its way, and draws the same id
+tcIdSeedAtOpen | bug:S7 | pex | 90 | a range is seeded at open, and a row written before the restart arrives after
+tcIdSeedAtOpenReplaced | bug:S7 | pex | 90 | the same after a promotion, which restarts the node
+tcIdCatchUpDoesNotWait | bug:S7 | pex | 90 | the package: catch_up() returns before the node has ingested its own rows
+tcIdSharedRange | bug:S7 | pex | 90 | every node draws from one range
+tcIdReseeds | bug:S7 | pex | 90 | each INSERT scans for its id, and two open transactions find the same
+tcIdCountsPastRange | bug:S7 | pex | 90 | the count stops at the largest integer, and runs into the next node's range
+tcIdOldSessionLives | bug:S7 | pex | 90 | the package: a commit of the process before is applied after the seed
+tcIdSameNumber | bug:S7 | pex | 90 | two nodes are given one number by mistake: an INSERT is refused
+tcIdSameNumberNoCheck | bug:L1 | pex | 90 | and without the leader's check of the key, a row is lost
+
+# Second line of defence: a rule removed, and nothing fails
+tcOutAfterQuery | ok | pex | 240 | the setting is taken after the first query too: the snapshot is there already
+tcCatCommitNeverPublishes | ok | pex | 240 | a commit does not publish its catalog: the next pin() does
+tcCatNoBaseCheck | ok | pex | 240 | a DDL's base is not compared with the published catalog: its plan's guard decides
+tcIdNoLeaderCheck | ok | pex | 240 | the leader does not check the key of an INSERT: with a number for each node the ids differ
+tcIdNumberMovedLater | ok | pex | 240 | a number is given on once the leader has restarted, which ends the stopped node's session

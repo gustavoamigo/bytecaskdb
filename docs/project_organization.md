@@ -90,8 +90,10 @@ what it guarantees is in `bytecaskdb-sql-layer/CONTRACT.md`, whose vocabulary
 
 A library that lets any node of a cluster commit through one leader, for any
 application of the engine. A design only, in
-`bytecaskdb-cluster/docs/cluster_design.md`. It includes `include/bytecask.hpp`
-and nothing from the SQL layer or the plugin; both may depend on it.
+`bytecaskdb-cluster/docs/cluster_design.md`, and the models it was checked with, in
+`bytecaskdb-cluster/model-check/` (`README.md` there says how to run them). The library will
+include `include/bytecask.hpp` and nothing from the SQL layer or the plugin; both
+may depend on it.
 
 ### GPL-2.0 — MariaDB Integration (`bytecaskdb-mariadb-plugin/`)
 
@@ -149,7 +151,8 @@ bytecask/
 │   └── xmake.lua         # sql_layer, sql_layer_testing, sql_layer_tests, sql_layer_bench, bytecask_sql; libpg_query and TinyCC package rules
 │
 ├── bytecaskdb-cluster/   # MIT — any node commits through one leader (design only)
-│   └── docs/
+│   ├── docs/
+│   └── model-check/      # P models of the design, and proofs; run.py runs them all
 │
 ├── tests/                # MIT — engine tests (no MariaDB)
 ├── benchmarks/           # MIT — engine benchmarks

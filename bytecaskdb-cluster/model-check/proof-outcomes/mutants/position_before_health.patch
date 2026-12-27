@@ -1,0 +1,48 @@
+Breaks: P6_unknown
+
+The leader takes its position and then checks its health. A write that had thrown is not
+in the position, resume() brings it back, and the leader is healthy when it looks.
+Only the group of goals that breaks is kept.
+
+--- a/PSrc/System.p
++++ b/PSrc/System.p
+@@ -43,7 +43,7 @@
+ event ePositionRefused: (s: tSession);
+ 
+ // The leader to itself: healthy, and the position still to be taken.
+-event eTakePosition: (s: tSession, owed: set[tReq]);
++event eTakePosition: (s: tSession, at: int, owed: set[tReq]);
+ 
+ // The node to itself: a catch_up() that waits until all of `todo` is settled.
+ event eCatchUp: (node: Node, todo: set[tReq], owed: set[tReq]);
+@@ -381,14 +381,16 @@
+     on ePosition do (m: (s: tSession, owed: set[tReq])) {
+       if (!(m.s.node in latest && latest[m.s.node] == m.s.session)) {
+         send m.s.node, ePositionRefused, (s=m.s,);
+-      } else if (undecided == default(set[tReq])) {
+-        send this, eTakePosition, (s=m.s, owed=m.owed);
++      } else {
++        send this, eTakePosition, (s=m.s, at=tip, owed=m.owed);
+       }
+     }
+     // "And takes its position after." Anything may have happened in between; that a
+     // restart would drop this step is not used.
+-    on eTakePosition do (m: (s: tSession, owed: set[tReq])) {
+-      send m.s.node, ePositionIs, (s=m.s, at=tip, owed=m.owed);
++    on eTakePosition do (m: (s: tSession, at: int, owed: set[tReq])) {
++      if (undecided == default(set[tReq])) {
++        send m.s.node, ePositionIs, (s=m.s, at=m.at, owed=m.owed);
++      }
+     }
+     // DB::resume(): each undecided write is in the log or gone. `after` and `last` are
+     // arbitrary, and nothing happens unless they are such a log.
+--- a/PSrc/Proof.p
++++ b/PSrc/Proof.p
+@@ -329,7 +329,5 @@
+ // `No longer proven` says that the solver could not close a goal, not that a promise can
+ // be broken: a run that breaks one is what the outcomes model shows.
+ Proof {
+-  prove config, sessions;
+   prove in_use, requests, answers, numbers, the_list, safety using config, sessions;
+-  prove default using config, sessions, in_use, requests, answers, numbers, the_list, safety;
+ }

@@ -1,0 +1,28 @@
+Breaks: in_use_open
+
+The leader takes an OPEN whatever session it names. One that was given up and arrives
+late ends the session in use, and a SETTLE there is Unknown though the leader has the
+outcome: P7.
+Only the group of goals that breaks is kept.
+
+--- a/PSrc/System.p
++++ b/PSrc/System.p
+@@ -269,7 +269,7 @@
+     // "If the leader has another one open for that node, it refuses and answers with that
+     // one's id." "Opening a session refuses the same node's earlier ones from that moment."
+     on eOpen do (m: (s: tSession, names: int)) {
+-      if (m.s.node in latest && latest[m.s.node] != m.names) {
++      if (false) {
+         send m.s.node, eOpenRefused, (s=m.s, other=latest[m.s.node]);
+       } else {
+         latest[m.s.node] = m.s.session;
+--- a/PSrc/Proof.p
++++ b/PSrc/Proof.p
+@@ -329,7 +329,5 @@
+ // `No longer proven` says that the solver could not close a goal, not that a promise can
+ // be broken: a run that breaks one is what the outcomes model shows.
+ Proof {
+-  prove config, sessions;
+   prove in_use, requests, answers, numbers, the_list, safety using config, sessions;
+-  prove default using config, sessions, in_use, requests, answers, numbers, the_list, safety;
+ }

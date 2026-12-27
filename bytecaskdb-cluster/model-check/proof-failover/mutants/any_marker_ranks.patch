@@ -1,0 +1,50 @@
+Breaks: chosen_chooser_best
+
+The chooser ranks a log by its last marker, registered or not. A leader that wrote its
+marker, never registered it and never led outranks the ones that did.
+Only the line of the Proof that breaks is kept.
+
+--- a/PSrc/System.p
++++ b/PSrc/System.p
+@@ -203,7 +203,7 @@
+     // from it on." A log with no registered marker ranks by the origin.
+     on ePromised do (m: (term: int, node: Node, len: int, log: map[int, tMarker], kept: int)) {
+       var at: int;
+-      if (m.term == term && ranks(registry, m.log, m.len, at)) {
++      if (m.term == term && at == m.len && 0 <= at) {
+         if (!found || m.log[at].term > best.term || (m.log[at].term == best.term && at > bestAt)) {
+           leader = m.node;
+           best = m.log[at];
+--- a/PSrc/Proof.p
++++ b/PSrc/Proof.p
+@@ -552,30 +552,7 @@
+ }
+ 
+ Proof {
+-  prove place, senders, typed, config, unique, quorums, histories, name_fits, name_joined,
+-    name_ranks, name_voted, name_held, name_loses, record, clock, terms, own, registries;
+-  prove placed, logs, within using histories, name_fits, name_joined, place, senders, config,
+-    record, clock, terms, own;
+-  prove bounds, lines, rising, topped using histories, own, logs, within;
+-  prove shipped, acks, drawn, acknowledged, longest, copies, commits, committed using unique,
+-    name_joined, name_held, place, senders, config, record, clock, terms, own, within, bounds;
+-  prove swaps, ranks, standing, promised, carried using name_joined, place, senders, record,
+-    clock, own, within, bounds, shipped, acks, copies;
+   prove chosen, named, winners, chooser_voters, name_voters, won, ranked using name_joined,
+     name_ranks, name_voted, name_loses, place, senders, record, clock, own, within, rising,
+     topped, registries, swaps, standing, carried;
+-  prove losses using name_loses, place, senders, record, clock, own, named, name_voters;
+-  prove shared, ready using quorums, record, placed, within, bounds, lines, acknowledged,
+-    committed, won, ranked, losses;
+-  prove waits using ready;
+-  prove choosable, leader_complete using quorums, histories, name_fits, name_loses, place,
+-    record, own, terms, placed, logs, acknowledged, shared, waits;
+-  prove tops, safety using quorums, record, own, placed, within, bounds, lines, longest,
+-    acknowledged, committed, leader_complete;
+-  prove default using place, senders, typed, config, unique, quorums, histories, name_fits,
+-    name_joined, name_ranks, name_voted, name_held, name_loses, record, clock, terms, own,
+-    registries, placed, logs, within, bounds, lines, rising, topped, shipped, acks, drawn,
+-    acknowledged, longest, copies, commits, committed, swaps, ranks, standing, promised,
+-    carried, chosen, named, winners, chooser_voters, name_voters, won, ranked, losses, shared,
+-    ready, waits, choosable, leader_complete, tops, safety;
+ }

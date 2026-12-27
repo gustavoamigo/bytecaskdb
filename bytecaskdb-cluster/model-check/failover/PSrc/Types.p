@@ -1,0 +1,361 @@
+// SPDX-License-Identifier: MIT
+// Automatic failover for bytecaskdb-cluster, as bytecaskdb-cluster/docs/
+// failover_design.md describes it: three nodes, the term record, and whatever
+// chooses the leader.
+//
+// Read checks.txt first: it says what each check shows, what the properties A1 to
+// D1 are, and what is not modelled. Then World.p, which has every step of the
+// protocol, grouped by who takes it. Dirs.p has the directories of one node. A few rows
+// have five nodes: PTst/FiveNodes.p.
+// Sentences in quotes are from the document.
+
+// ---------------------------------------------------------------------------
+// The steps, by who takes them. A step is what is done, by which node, and an
+// argument, mostly the other node or the term.
+// ---------------------------------------------------------------------------
+
+enum tDo {
+  // The chooser: "any node may do this, or a separate process, or several at once".
+  kRaise, kPromise, kName,
+  // The leader.
+  kPromote, kPromoteCrash, kPromoteCrashSent, kRegister, kWrite, kHearPull,
+  // A follower.
+  kAdopt, kPull, kPullOne, kIngest, kReport, kCopy, kCopyComplete, kSwap, kConfirm,
+  // Any node.
+  kVacuum,
+  // A client: catch_up(), a plan that is refused, a plan whose reply is lost.
+  kAsk, kAskByPlan, kQuestionArrives, kReturns, kSendPlan, kPlanArrives,
+  // Crashes and failures.
+  kRestart, kPowerCut, kLoseDisk, kWriteThrows, kPlanThrows, kResume, kRegistrationLands,
+  // The operator.
+  kHandOver, kRecordLost, kStartAgain, kDisksLost,
+  // The failures end. Do commits go on, and does catch_up() return?
+  kGoOn, kGoIdle,
+  // What the text forbids. Variants only.
+  kForkedLearns, kResumeAndLead, kOldCopied, kOldMachine, kRestoreRecord, kReadLogs, kOldChooser
+}
+
+type tStep = (what: tDo, node: int, arg: int);
+
+fun Step(what: tDo, node: int, arg: int): tStep { return (what = what, node = node, arg = arg); }
+
+// ---------------------------------------------------------------------------
+// One rule of the document removed or changed per variant. checks.txt says which
+// of them must fail and with what. Reference is the text as it stands.
+// ---------------------------------------------------------------------------
+
+enum tVariant {
+  Reference,
+
+  // The term record.
+  RegisterUnfenced,       // a marker is registered whatever the term is by now
+  RegisterTwice,          // two leaders register in one term
+  RecogniseAny,           // a leader takes any marker registered for its term for its own
+  RegisterAfterAck,       // the leader registers its marker after it acknowledges
+  MarkersPruned,          // the record keeps the last marker only
+  RecordRestored,         // the record of term 1 comes back from a backup
+
+  // Terms, promises, and naming a leader.
+  ReportWithoutPromise,   // a node reports its position and stays in the old term
+  LeaderKeepsLeading,     // a leader promises and goes on leading the old term
+  ReportOldTerm,          // a position reached after the promise goes to the old leader
+  OldReports,             // reports for a lower term are used for a higher one
+  OnePromise,             // one promise is enough
+  ReportShown,            // a promise reports what the node shows, not what it holds
+  LongestLogWins,         // the best log is the highest sequence
+  RankTermOnly,           // the best log is the highest term, whatever its sequence
+  MarkersOrderLeaders,    // the best log is decided by a random marker id
+  UnknownMarkerLowest,    // a last marker nobody registered ranks below all
+  UnknownMarkerHighest,   // ... or above all
+  UnknownMarkerExtends,   // ... or its entries count for the marker below it
+  BlindAndExtends,        // both: its entries count, and the leader is named blindly
+  SickLeftOut,            // a sick node's report is left out though no majority remains
+  NameSick,               // a node that says it cannot lead is named again and again
+  HandoverEarly,          // the leader does not wait for the node it hands over to
+
+  // Leading and committing.
+  EmptyNodeLeads,         // a named node leads though its data is gone
+  ResumeAndLead,          // a leader that needed resume() goes on in its term
+  FailedLeaderAnswers,    // a leader whose engine failed goes on answering
+  AckAlone,               // a commit on the leader is acknowledged at once
+  AckBeforeOwnMarker,     // a majority counts below the leader's own marker
+  CountRefused,           // the position of a pull the leader refused is counted
+
+  // What a read shows, and what a pull carries.
+  ReadLiveState,          // reads see the engine's live state, as db() does
+  ForkedLearns,           // a node told that it has forked uses the committed position
+  LearnWithoutIngest,     // it is used though ingest() refused the slice it came with
+  KeepUnshown,            // snapshots not shown yet outlive the swap of a directory
+  ShownAtOnce,            // a copy is shown as soon as it is swapped in
+  ReadAllAfterRestart,    // a restarted node shows all it recovered
+  ShowBelowRecovered,     // ... or a position below that
+  NoMarkerSnapshot,       // a leader takes no snapshot after its marker
+  PullWaitsForEntries,    // a waiting pull is answered only when there are entries
+  ToldOnce,               // ... when the committed position is above what the leader sent that node last
+  MovedWhileWaiting,      // ... when it has moved since the pull arrived
+  BoundUntold,            // a higher bound for vacuum answers no pull
+  CarriesRefused,         // a pull carries what came with a refusal
+  CarriesNotIngested,     // ... or with a slice that ingest() refused
+  CarriesOverSwap,        // ... or what the node used before its directory was swapped
+  CarriesAll,             // ... all three
+
+  // Refusals, and plans that wrote nothing.
+  RefusalUnconfirmed,     // answered without asking the members
+  RefusalUncommitted,     // answered without waiting for the commit
+  RefusalKnownCommit,     // it waits for the committed position, not the end of the log
+  RefusalCheckedLast,     // the position is taken before the check
+
+  // catch_up(), and a lost reply.
+  AnswerUnconfirmed,      // it is answered without asking a majority
+  ConfirmAnyTerm,         // a node in a later term confirms too
+  ConfirmedEarlier,       // confirmations from before the question are used
+  AnswerKnownCommit,      // a new leader answers with the commits it knows of
+  AnswerCommitted,        // the answer is the committed position, not the end
+  AnswerPositionLast,     // the position is taken after the confirmations
+  ReturnsEarly,           // it returns before the node shows the position
+  PlanWithoutTerm,        // a leader takes a plan sent to another term
+  NoSettle,               // catch_up() leaves the lost request alone
+
+  // Copies, lost disks, restarts.
+  EmptyNodeCounts,        // a node that lost its data promises and is counted
+  PartialCopyCounts,      // a node being copied counts from its first slice
+  CopyKeptOnLead,         // a node leads and keeps its copy, which replaces the directory later
+  CopyKeptOnIngest,       // ... a node ingests an entry and keeps it
+  RenamesUnsynced,        // renames are synced only before something is removed
+  GivenUpUnsynced,        // ... the rename of a copy that is given up
+  RemoveForked,           // a forked directory is removed before the copy
+  RemoveForkedCounts,     // ... and the empty node still counts
+  StopForked,             // a forked node stops, as in the design without failover
+  OldMachineReturns,      // the machine that was replaced comes back under the same id
+  OldMachineEmptied,      // ... with its directory removed, so that it is copied like any other
+  BackupUsed,             // a node starts from an older directory of its own
+  StartWithoutAsking,     // a restarted node goes back to the leader it started with
+  OpenAsLeader,           // a restarted leader leads again in its term
+
+  // Vacuum.
+  RetainMajority,         // retain_after follows the majority
+  RetainHeard,            // a member that has not reported is ignored
+  RetainUnbounded,        // a node no leader has sent a bound uses its own position
+  BoundKept,              // a node keeps the bound that was sent for the directory before
+  ReportsKept,            // a leader that leads again uses the reports of its earlier term
+
+  // Starting to use failover.
+  StartBehind,            // a member that has not reached the leader's position stays
+  StartAlone,             // only the leader has data
+  StartRunning,           // the old leader is not stopped before the record is used
+
+  // A majority of the disks is lost.
+  DisksLostRunning,       // the nodes go on after the operator has read the logs
+  DisksLostCopyMissed,    // a node with a lost disk is not opened, so its complete copy does not count
+
+  // The record is lost.
+  LostLongest,            // the longest log of all is taken
+  LostAnyMajority,        // any majority is taken, not the one that agrees the furthest
+  LostPastMarker,         // two logs count as the same past a marker that one of them lacks
+  LostWithoutOne,         // the rule is used though one node has no data and the others differ
+  LostShorter,            // with one node's data gone, the shorter of the other two logs is taken
+  LostRunning,            // the nodes go on after the operator has read the logs
+  LostNextHighest,        // the chosen node cannot be promoted: the highest position among all others is taken
+  LostByList,             // it is promoted and cannot be started: the best by the list that its promotion returned
+  LostChooserRuns,        // a chooser that read the old record is not stopped
+  LostCopyLeft,           // a node opened without the store leaves its copy where it is
+  LostEmptiedAtOnce,      // all nodes that have forked from the chosen one are emptied at once
+  LostBehind,             // a node that has not reached the chosen one starts with its own log
+
+  // Second line of defence: what is removed here breaks nothing by itself.
+  SendBeforeRegister,     // slices leave before the marker is registered
+  RankFromMarker,         // an unregistered marker's own sequence is the position, which overstates it
+  NameBlindly,            // the leader is named without compare-and-swap
+  EmptyConfirms,          // a node without data confirms the term
+  LearnOldTerm            // the committed position in a reply of an older term is used
+}
+
+// Situations a reference run must be able to reach. `deny` makes the model
+// assert that the chosen one cannot happen.
+enum tReach {
+  Nothing,
+  RcUnregisteredSpread,// a marker its term never registered, received from a later leader
+  RcSwappedAtOpen,     // a complete copy is swapped in when the node opens
+  RcGivenUp,           // a complete copy is given up
+  RcLateAck,           // an old leader acknowledges after the next one is named
+  RcLateSlice,         // a slice from an older term arrives after the promise
+  RcOldEntryAcked,     // an entry of an older term becomes committed
+  RcThirdTerm,         // a third leader acknowledges a commit
+  RcCopiedVotes,       // a node that lost its data is counted again and elects
+  RcAnsweredLater,     // catch_up() ends in a later term than the plan was sent in
+  RcAppliedUnknown,    // the lost request was applied and is read back
+  RcRefusedUnknown,    // the lost request was refused by SETTLE
+  RcAbandonedUnknown,  // the lost request is in a log that lost
+  RcOtherHistory,      // the lost request's position belongs to another history
+  RcRefused,           // a refusal is answered, in a term after the first
+  RcRefusedStale,      // a replaced leader cannot answer one: NotApplied
+  RcCameBack,          // a write whose apply_batch threw is there after resume()
+  RcLanded,            // a marker is registered after its node crashed
+  RcLostForked,        // the record is lost after a commit, with an unregistered marker and three histories
+  RcLostOneGone,       // ... with one node's data, and the others on one history
+  RcAgainLed,          // failover is started again, and a second leader of the new record acknowledges
+  RcCopyCounted        // two disks are lost, a complete copy is found, and a leader of the same record acknowledges
+}
+
+// One instance: how much may happen in it. PTst/Tests.p has one per test.
+type tCfg = (
+  variant: tVariant,
+  deny: tReach,
+
+  nodes: int,      // 3, or 5 for what three do not show about vacuum
+
+  // How often.
+  terms: int,      // the highest term the choosers raise to
+  writes: int,
+  restarts: int,
+  losses: int,     // disks lost
+  fails: int,      // apply_batch calls that throw on a leader
+  asks: int,       // questions: catch_up() calls, or plans that are refused
+  vacuums: int,
+
+  // What.
+  cuts: bool,      // a slice may end after one entry
+  late: bool,      // a slice being applied when the node promises still lands
+  reads: bool,     // track what each node shows
+  request: bool,   // one plan whose reply is lost
+  refusals: bool,  // a question may also be a plan that is refused or writes nothing
+  full: bool,      // apply_batch throws because the disk is full: that node never leads again
+  names: bool,     // a copy is fetched under one name and complete under another
+  lands: bool,     // a leader may crash with its registration still on its way
+
+  // From where, and to what end.
+  fresh: int,      // start as in *Starting to use failover*: 1 all equal, 2 node 2 empty
+  script: seq[tStep], // steps to take first
+  goesOn: bool,    // from any state: do failures ending lead to a commit?
+  idle: bool,      // ... and to a catch_up() that returns, without another write? Pulls wait as the text says
+  hand: bool,      // ... and can the leader hand over to a chosen node?
+  lost: bool,      // from any state the record may be lost, and the operator chooses. The run ends there
+  again: bool,     // the same once, and he goes on to start failover again with a new record
+  unfit: bool,     // ... and the node he chose may not be fit to be promoted, or to be started as leader
+  disks: bool,     // when fewer than two nodes have data, the operator goes on by *Restarting a node*
+
+  fold: bool       // merge states that differ only in the nodes' names; no trace
+);
+
+// ---------------------------------------------------------------------------
+// What a node, a message and a client hold.
+// ---------------------------------------------------------------------------
+
+// "Its role: following, promoting or leading."
+enum tRole { Following, Promoting, Leading }
+
+// A pull is named by its term and the node that sends it, a promise by its rank and
+// its node. Both are one number: the checker sees two maps as equal only if their
+// keys are numbers.
+fun Of(node: int, x: int): int { return x * 10 + node; }
+fun NodeOf(k: int): int { return k - k / 10 * 10; }
+fun TermOf(k: int): int { return k / 10; }
+fun RankOf(k: int): int { return k / 10; }
+
+type tPull = (pos: int, marker: int);
+type tSlice = (entries: seq[int], committed: int, bound: int);
+
+// A directory beside the node's own. complete: it has the second name. undone: a
+// rename that is not on the disk yet has put it out of use, and a power cut brings
+// it back; never so by the text, which syncs every rename at once.
+type tCopy = (entries: seq[int], dropped: int, complete: bool, undone: bool);
+
+// The question in progress: catch_up(), or a plan that is refused or wrote
+// nothing, which is answered in the same way.
+enum tAsked { NoQuestion, OnItsWay, AtLeader, Answered }
+type tQuestion = (
+  at: tAsked,
+  byPlan: bool,
+  node: int, leader: int,
+  position: int, marker: int,     // what the leader answers with
+  checked: int,                   // the end of the log the plan was checked against
+  confirmed: map[int, bool],
+  settles: bool,                  // it settles the lost plan of this node
+  before: int                     // for the properties: what was acknowledged when it began
+);
+
+// No question. Written out: default() gives an enum in a tuple a value that the
+// checker prints, and counts, as another state.
+fun NobodyAsks(): tQuestion { var q: tQuestion; q.at = NoQuestion; return q; }
+
+// The one plan whose reply is lost, and where a leader applied it.
+enum tSent { NotSent, Sent, Applied, Settled }
+type tPlan = (at: tSent, term: int, node: int, position: int, marker: int);
+
+// ---------------------------------------------------------------------------
+// Logs. A write is a positive number, a change marker a negative one: its id.
+// Position p holds entry p - 1; position 0 is before the first entry.
+// ---------------------------------------------------------------------------
+
+// The marker in force at position p, 0 for the origin.
+fun MarkerAt(l: seq[int], p: int): int {
+  p = p - 1;
+  while (p >= 0) {
+    if (l[p] < 0) { return l[p]; }
+    p = p - 1;
+  }
+  return 0;
+}
+
+// Where the last marker is, as a position.
+fun LastMarkerPosition(l: seq[int]): int {
+  var p: int;
+  p = sizeof(l);
+  while (p > 0) {
+    if (l[p - 1] < 0) { return p; }
+    p = p - 1;
+  }
+  return 0;
+}
+
+// The leader's check on a position: a node ahead of it, or with another marker
+// at that sequence, has forked.
+fun OnHistory(l: seq[int], leader: seq[int]): bool {
+  return sizeof(l) <= sizeof(leader)
+      && MarkerAt(l, sizeof(l)) == MarkerAt(leader, sizeof(l));
+}
+
+// "Two logs are the same up to the end of the shorter one, or up to the first
+// marker that only one of them has, without it." Lengths and markers only.
+// `past` is 0; 1 counts that marker too.
+fun Agree(a: seq[int], b: seq[int], past: int): int {
+  var i: int; var end: int;
+  end = Min(sizeof(a), sizeof(b));
+  while (i < end) {
+    if (a[i] != b[i] && (a[i] < 0 || b[i] < 0)) { return Min(end, i + past); }
+    i = i + 1;
+  }
+  return end;
+}
+
+fun First(l: seq[int], n: int): seq[int] {
+  var r: seq[int];
+  var i: int;
+  while (i < n) { r += (i, l[i]); i = i + 1; }
+  return r;
+}
+
+// The commits up to position p, with the markers between them: a marker that
+// nothing follows is nobody's commit.
+fun Commits(l: seq[int], p: int): seq[int] {
+  while (p > 0 && l[p - 1] < 0) { p = p - 1; }
+  return First(l, p);
+}
+
+// Entry by entry, for the properties only. No node can do this.
+fun IsPrefix(a: seq[int], b: seq[int]): bool {
+  var i: int;
+  if (sizeof(a) > sizeof(b)) { return false; }
+  while (i < sizeof(a)) {
+    if (a[i] != b[i]) { return false; }
+    i = i + 1;
+  }
+  return true;
+}
+
+fun OneLine(a: seq[int], b: seq[int]): bool {
+  return IsPrefix(a, b) || IsPrefix(b, a);
+}
+
+fun Min(a: int, b: int): int { if (a < b) { return a; } return b; }
+fun Max(a: int, b: int): int { if (a > b) { return a; } return b; }
