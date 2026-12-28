@@ -7,7 +7,7 @@ Only the line of the Proof that breaks is kept.
 
 --- a/PSrc/System.p
 +++ b/PSrc/System.p
-@@ -358,7 +358,7 @@
+@@ -389,7 +389,7 @@
      // leader, and has nobody to pull from.
      on ePullNow do (m: (l: Node)) {
        if (role == FOLLOWER && hasData && !(log[len].term == term && drew(this, log[len]))) {
@@ -18,7 +18,7 @@ Only the line of the Proof that breaks is kept.
          }
 --- a/PSrc/Proof.p
 +++ b/PSrc/Proof.p
-@@ -705,44 +705,6 @@
+@@ -717,45 +717,6 @@
  }
  
  Proof {
@@ -51,6 +51,7 @@ Only the line of the Proof that breaks is kept.
 -  prove shared using quorums, versions, changes, lost_versions, shared_near, shared_far;
 -  prove choosable, leader_complete using quorums, histories, name_fits, name_loses, place,
 -    record, own, terms, placed, logs, acknowledged, shared, waits;
+-  prove all_below using histories, placed, acknowledged, leader_complete;
 -  prove tops, safety using quorums, record, own, placed, within, bounds, lines, longest,
 -    acknowledged, committed, leader_complete;
 -  prove default using place, senders, typed, config, unique, quorums, histories, name_fits,
@@ -61,5 +62,5 @@ Only the line of the Proof that breaks is kept.
 -    chosen, named, winners, chooser_voters, name_voters, won, ranked, losses, lost_versions,
 -    over_shared, over, lost_over, shared_near, shared_far, shared,
 -    ready, waits, choosable, leader_complete,
--    tops, safety;
+-    all_below, tops, safety;
  }

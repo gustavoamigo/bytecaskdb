@@ -1,23 +1,23 @@
 Breaks: changes_change_is
 
 A change does not wait until a majority holds the leader's own marker. What earlier leaders
-had acknowledged is then on a majority of an older list only.
+had committed is then on a majority of an older list only.
 Only the line of the Proof that breaks is kept.
 
 --- a/PSrc/System.p
 +++ b/PSrc/System.p
-@@ -411,7 +411,7 @@
-     // comes or goes, and whether it has caught up, does not matter here.
+@@ -447,7 +447,7 @@
+     // just before: a swap on an old version does nothing.
      on eChangeNow do (m: (at: int, majority: int, wanted: int)) {
        if (role == LEADING && near(members, m.wanted)
 -          && 0 <= m.at && m.at <= len && log[m.at] == log[len]
 +          && 0 <= m.at && m.at <= len
-           && answered <= m.at
+           && committedAt <= m.at
            && ofList(m.majority) == members && held(m.majority, this, reported, m.at)) {
          send store(), eChange, (term=term, leader=this, marker=log[len], ver=ver, wanted=m.wanted,
 --- a/PSrc/Proof.p
 +++ b/PSrc/Proof.p
-@@ -705,44 +705,6 @@
+@@ -717,45 +717,6 @@
  }
  
  Proof {
@@ -50,6 +50,7 @@ Only the line of the Proof that breaks is kept.
 -  prove shared using quorums, versions, changes, lost_versions, shared_near, shared_far;
 -  prove choosable, leader_complete using quorums, histories, name_fits, name_loses, place,
 -    record, own, terms, placed, logs, acknowledged, shared, waits;
+-  prove all_below using histories, placed, acknowledged, leader_complete;
 -  prove tops, safety using quorums, record, own, placed, within, bounds, lines, longest,
 -    acknowledged, committed, leader_complete;
 -  prove default using place, senders, typed, config, unique, quorums, histories, name_fits,
@@ -60,5 +61,5 @@ Only the line of the Proof that breaks is kept.
 -    chosen, named, winners, chooser_voters, name_voters, won, ranked, losses, lost_versions,
 -    over_shared, over, lost_over, shared_near, shared_far, shared,
 -    ready, waits, choosable, leader_complete,
--    tops, safety;
+-    all_below, tops, safety;
  }

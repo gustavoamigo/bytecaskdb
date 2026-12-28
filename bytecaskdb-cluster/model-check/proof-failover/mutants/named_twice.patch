@@ -5,7 +5,7 @@ Only the line of the Proof that breaks is kept.
 
 --- a/PSrc/System.p
 +++ b/PSrc/System.p
-@@ -181,7 +181,7 @@
+@@ -194,7 +194,7 @@
        var by: map[int, int];
        var over: map[int, int];
        if ($) { send this, eName, m; }
@@ -16,7 +16,7 @@ Only the line of the Proof that breaks is kept.
          leaders[term] = m.leader;
 --- a/PSrc/Proof.p
 +++ b/PSrc/Proof.p
-@@ -707,42 +707,4 @@
+@@ -719,43 +719,4 @@
  Proof {
    prove place, senders, typed, config, unique, quorums, histories, name_fits, name_joined,
      name_ranks, name_voted, name_held, name_loses, record, clock, terms, own, registries;
@@ -47,6 +47,7 @@ Only the line of the Proof that breaks is kept.
 -  prove shared using quorums, versions, changes, lost_versions, shared_near, shared_far;
 -  prove choosable, leader_complete using quorums, histories, name_fits, name_loses, place,
 -    record, own, terms, placed, logs, acknowledged, shared, waits;
+-  prove all_below using histories, placed, acknowledged, leader_complete;
 -  prove tops, safety using quorums, record, own, placed, within, bounds, lines, longest,
 -    acknowledged, committed, leader_complete;
 -  prove default using place, senders, typed, config, unique, quorums, histories, name_fits,
@@ -57,5 +58,5 @@ Only the line of the Proof that breaks is kept.
 -    chosen, named, winners, chooser_voters, name_voters, won, ranked, losses, lost_versions,
 -    over_shared, over, lost_over, shared_near, shared_far, shared,
 -    ready, waits, choosable, leader_complete,
--    tops, safety;
+-    all_below, tops, safety;
  }

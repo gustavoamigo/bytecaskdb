@@ -6,10 +6,10 @@ Only the line of the Proof that breaks is kept.
 
 --- a/PSrc/System.p
 +++ b/PSrc/System.p
-@@ -204,8 +204,7 @@
-     // change is a compare-and-swap on the record that was read, so one that arrives after
-     // another was made does nothing." The rest was looked at by the leader (eChangeNow).
+@@ -222,8 +222,7 @@
+     // at by the leader (eChangeNow).
      on eChange do (m: (term: int, leader: Node, marker: tMarker, ver: int, wanted: int, at: int, majority: int)) {
+       if ($) { send this, eChange, m; }
 -      if (m.term == term && term in leaders && leaders[term] == m.leader && term in markers
 -          && m.ver == ver) {
 +      if (m.term == term && term in leaders && leaders[term] == m.leader && term in markers) {
@@ -18,7 +18,7 @@ Only the line of the Proof that breaks is kept.
          baseTerm[ver] = m.term;
 --- a/PSrc/Proof.p
 +++ b/PSrc/Proof.p
-@@ -705,44 +705,5 @@
+@@ -717,45 +717,5 @@
  }
  
  Proof {
@@ -51,6 +51,7 @@ Only the line of the Proof that breaks is kept.
 -  prove shared using quorums, versions, changes, lost_versions, shared_near, shared_far;
 -  prove choosable, leader_complete using quorums, histories, name_fits, name_loses, place,
 -    record, own, terms, placed, logs, acknowledged, shared, waits;
+-  prove all_below using histories, placed, acknowledged, leader_complete;
 -  prove tops, safety using quorums, record, own, placed, within, bounds, lines, longest,
 -    acknowledged, committed, leader_complete;
 -  prove default using place, senders, typed, config, unique, quorums, histories, name_fits,
@@ -61,5 +62,5 @@ Only the line of the Proof that breaks is kept.
 -    chosen, named, winners, chooser_voters, name_voters, won, ranked, losses, lost_versions,
 -    over_shared, over, lost_over, shared_near, shared_far, shared,
 -    ready, waits, choosable, leader_complete,
--    tops, safety;
+-    all_below, tops, safety;
  }

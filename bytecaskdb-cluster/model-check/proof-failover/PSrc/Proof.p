@@ -1,35 +1,44 @@
 // SPDX-License-Identifier: MIT
-// What System.p keeps true. Lemmas first, then the promises (Theorems leader_complete and
-// safety).
+// What System.p keeps true. Lemmas first, then the promises (Theorems leader_complete,
+// all_below and safety).
 //
 // Proven, for any number of nodes, terms, writes, choosers, restarts, lost disks, copies,
 // member lists and changes of them, with messages lost, late, in any order and delivered
-// more than once. Of every write whose commit() returned
-// Committed:
-//   A1_before, A1_in_log      it is in the log on which every later leader that registered
-//                             wrote its marker;
-//   A1_reached, A1_leading    it is in the log of every node that leads in its term or a
-//                             later one, for as long as that node leads;
+// more than once. The message eAcknowledged stands for a position that a leader knows to be
+// committed, whether a client waits for it or not. For each of them:
+//   A1_before, A1_in_log      the entry there is in the log on which every later leader that
+//                             registered wrote its marker;
+//   A1_shown                  so is everything below it;
+//   A1_reached, A1_leading    the entry is in the log of every node that leads in its term or
+//                             in a later one, for as long as that node leads;
 //   A1_one_history            any two of them are in one history: the log of the one with the
 //                             higher sequence has the other.
-// So "every later leader has every acknowledged commit". That is all. The list may change
-// between the commit and the later leader, any number of times.
+// So "every later leader has every acknowledged commit". It also has every other entry that
+// is committed as far as any leader knew, and only of such entries may a node show anything:
+// those of a client that got Unknown, of a plan that nobody waits for, and of earlier terms.
+// The list may change between the commit and the later leader, any number of times.
 //
 // Not proven:
 //   - vacuum and its bound: that no node drops an entry which another one still needs;
-//   - reads: what a node shows, snapshot(), wait(), the committed position a leader sends;
-//   - catch_up(), the confirmation of a term, and what is answered to a refused plan;
+//   - reads: that a node shows no more than a committed position which its leader sent it for
+//     the log it has, snapshot() and wait();
+//   - catch_up(), the confirmation of a term, which any node in the term with data may give,
+//     and what is answered to a refused plan;
 //   - Unknown, Conflict, TooOld and NotApplied, sessions, and that a plan is applied once;
 //   - the steps of a copy: two names, renames and syncs. Here a swap is one step;
-//   - an engine that fails, and resume(). A leader that steps down for it can only raise
-//     the term here;
-//   - what the operator does: the record lost, a majority of the disks lost, the first
-//     start;
+//   - what resume() writes. A leader steps down here for an engine that fails, or for
+//     nothing, and its log stays as it is;
+//   - what the operator does: the record lost, no majority with data, the first start, going
+//     back to a cluster without failover;
 //   - what add_member, remove_member and hand_over do besides the change of the list: a
 //     node may be added here that has no data or lacks entries, and the leader may be
 //     removed. Nothing above needs that they are not. Nor does it need that only members
 //     are asked and named: here any node may be, and only a majority of the list counts;
-//   - that anything ends: a node is ever chosen, a commit is ever acknowledged.
+//   - that anything ends: a node is ever chosen, a commit is ever acknowledged. So the second
+//     condition for a change, that a majority of the next list holds as much as one of the
+//     present list, is not in System.p. It keeps the cluster going, and no invariant needs
+//     it. The same goes for every timeout: here a term is raised, and the record read, at
+//     any time.
 // The failover model checks most of these on small instances, ../proof-outcomes the sessions
 // and catch_up() of a single leader.
 //
@@ -208,7 +217,6 @@ Lemma config {
   invariant to_node11: forall (e: eCommit, m: machine) :: sent e && e targets m ==> m is Node;
   invariant to_node12: forall (e: eRestart, m: machine) :: sent e && e targets m ==> m is Node;
   invariant to_node13: forall (e: eChangeNow, m: machine) :: sent e && e targets m ==> m is Node;
-  invariant to_node14: forall (e: eChanged, m: machine) :: sent e && e targets m ==> m is Node;
   invariant to_client: forall (e: eAcknowledged) :: sent e ==> e targets client();
 }
 
@@ -428,7 +436,7 @@ Lemma versions {
     && near(store().lists[e.ver], e.wanted) && ofList(e.majority) == store().lists[e.ver];
   invariant registered_list: forall (e: eRegistered) :: sent e ==> 0 <= e.ver && e.ver <= store().ver
     && e.members == store().lists[e.ver];
-  invariant changed_list: forall (e: eChanged) :: sent e ==> 0 <= e.ver && e.ver <= store().ver
+  invariant record_list: forall (e: eRecord) :: sent e ==> 0 <= e.ver && e.ver <= store().ver
     && e.members == store().lists[e.ver];
   invariant leads_list: forall (n: Node) :: n.role == LEADING ==> 0 <= n.ver && n.ver <= store().ver
     && n.members == store().lists[n.ver];
@@ -450,7 +458,6 @@ Lemma choosers_lists {
 Lemma changes {
   invariant change_is: forall (e: eChange) :: sent e ==>
     registered(e.marker) && e.marker.term == e.term && 1 <= e.term && e.marker.since <= e.at;
-  invariant changed_is: forall (e: eChanged) :: sent e ==> e.term in store().markers;
   invariant base_is: forall (k: int) :: 1 <= k && k <= store().ver ==>
     1 <= store().baseTerm[k] && store().baseTerm[k] in store().markers;
 }
@@ -482,7 +489,7 @@ Lemma leads {
   invariant leads_change: forall (l: Node, e: eChange) :: sent e && l.role == LEADING
     && e.marker == l.log[l.len] ==> e.ver <= l.ver;
   invariant leads_acknowledged: forall (l: Node, e: eAcknowledged) :: sent e && l.role == LEADING
-    && e.marker == l.log[l.len] ==> e.at <= l.answered && e.ver <= l.ver;
+    && e.marker == l.log[l.len] ==> e.at <= l.committedAt && e.ver <= l.ver;
 }
 Lemma waited {
   invariant change_waited: forall (c: eChange, e: eAcknowledged) :: sent c && sent e
@@ -509,7 +516,7 @@ Lemma lost_versions {
     && store().lostVer[s] <= store().ver && ofList(store().lostBy[s]) == store().lists[store().lostVer[s]];
   invariant lost_registered_ver: forall (e: eRegistered) :: sent e && e.marker.term in store().lost ==>
     e.ver <= store().lostVer[e.marker.term];
-  invariant lost_changed_ver: forall (e: eChanged) :: sent e && e.term in store().lost ==>
+  invariant lost_record_ver: forall (e: eRecord) :: sent e && e.term in store().lost ==>
     e.ver <= store().lostVer[e.term];
   invariant lost_leads_ver: forall (l: Node) :: l.role == LEADING && l.term in store().lost ==>
     l.ver <= store().lostVer[l.term];
@@ -694,6 +701,11 @@ Theorem leader_complete {
   invariant A1_in_log: forall (e: eAcknowledged, t: int) :: sent e && t in store().markers
     && e.term < t ==> under(store().markers[t], e.at) == e.marker;
 }
+Theorem all_below {
+  // So is everything below it, whoever wrote it and whatever its client was told.
+  invariant A1_shown: forall (e: eAcknowledged, t: int, q: int) :: sent e && t in store().markers
+    && e.term < t && 0 <= q && q <= e.at ==> under(store().markers[t], q) == under(e.marker, q);
+}
 Theorem safety {
   invariant A1_reached: forall (e: eAcknowledged, n: Node) :: sent e && n.role == LEADING
     && e.term <= n.term ==> e.at <= n.len;
@@ -734,6 +746,7 @@ Proof {
   prove shared using quorums, versions, changes, lost_versions, shared_near, shared_far;
   prove choosable, leader_complete using quorums, histories, name_fits, name_loses, place,
     record, own, terms, placed, logs, acknowledged, shared, waits;
+  prove all_below using histories, placed, acknowledged, leader_complete;
   prove tops, safety using quorums, record, own, placed, within, bounds, lines, longest,
     acknowledged, committed, leader_complete;
   prove default using place, senders, typed, config, unique, quorums, histories, name_fits,
@@ -744,5 +757,5 @@ Proof {
     chosen, named, winners, chooser_voters, name_voters, won, ranked, losses, lost_versions,
     over_shared, over, lost_over, shared_near, shared_far, shared,
     ready, waits, choosable, leader_complete,
-    tops, safety;
+    all_below, tops, safety;
 }

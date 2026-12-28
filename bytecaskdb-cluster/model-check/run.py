@@ -32,7 +32,7 @@ BUILD = HERE.parent.parent / "build" / "cluster-model-check"
 JOBS = max(1, (os.cpu_count() or 2) // 4)
 # The verifier starts one JVM per goal and core, so two proofs fill a machine.
 PROOF_JOBS = 2
-PROOF_TIMEOUT = 1800  # seconds; see README.md, Running the checks
+PROOF_TIMEOUT = 3600  # seconds; see README.md, Running the checks
 ENV = {**os.environ, "JAVA_OPTS": "-XX:+UseSerialGC -XX:TieredStopAtLevel=1 -Xss16m"}
 
 # P 3.1 reads the verifier's output only after it has exited, so output that
@@ -42,7 +42,7 @@ ENV = {**os.environ, "JAVA_OPTS": "-XX:+UseSerialGC -XX:TieredStopAtLevel=1 -Xss
 # busy machine then leaves a good proof undecided. More time proves nothing false.
 UCLID_SHIM = """#!/bin/bash
 set -o pipefail
-sed -i 's/":Timeout", 600)/":Timeout", 10000)/' "${{@: -1}}" || exit
+sed -i 's/":Timeout", 600)/":Timeout", 30000)/' "${{@: -1}}" || exit
 {real} "$@" | {{ grep -v '^ *PASSED ->' || true; }}
 """
 

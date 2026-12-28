@@ -6,12 +6,12 @@
 //
 // The verifier delivers any message in flight, in any order, or never. What goes between
 // the store, the choosers and the nodes may also arrive again, any number of times. An
-// answer: its handler may send itself the same one (`if ($) { send this, ... }`). A request:
-// its sender may send the same one again, or read the record again. Only eRegister is sent
-// once: a second one finds the marker and does nothing.
+// answer, a Name or a Change: its handler may send itself the same one (`if ($) { send this,
+// ... }`). Another request: its sender may send the same one again, or read the record again.
+// Only eRegister is sent once: a second one finds the marker and does nothing.
 //
 // Each handler is one atomic step: one swap of the store, one engine call, or one message
-// handled under the node's mutex. What a node decides on its own is a message the World
+// handled under the node's mutex. What a node decides on its own is a message a World
 // sends it.
 
 // A change marker is a random id. What it is made of here is read by the proof only: the
@@ -38,9 +38,8 @@ event eName: (term: int, leader: Node, majority: int, best: tMarker, at: int);
 event eRegister: (term: int, leader: Node, marker: tMarker);
 event eChange: (term: int, leader: Node, marker: tMarker, ver: int, wanted: int, at: int, majority: int);
 event eOpenTerm: (term: int, named: bool, registry: map[int, tMarker], members: int);
-event eRecord: (term: int, named: bool, leader: Node, registered: bool);
+event eRecord: (term: int, named: bool, leader: Node, registered: bool, ver: int, members: int);
 event eRegistered: (term: int, marker: tMarker, ver: int, members: int);
-event eChanged: (term: int, ver: int, members: int);
 
 // Between a chooser and the nodes. `kept` is a ghost.
 event ePromise: (term: int, c: Chooser);
@@ -53,8 +52,11 @@ event eSlice: (term: int, from: int, last: int, log: map[int, tMarker]);
 event eCopy: (term: int, node: Node, id: int);
 event eCopied: (term: int, id: int, len: int, log: map[int, tMarker]);
 
-// commit() returned Committed: the write at `at` under `marker`. `ver` and `majority`
-// are ghosts: the list it was counted on, and who held it.
+// The leader knows that its log is committed up to `at`, where `marker` is in force. It may
+// tell so to anyone: the client whose write is at `at`, and with the committed position
+// each node, which then shows what it has up to there. A client that got Unknown was told
+// nothing, and the write is shown all the same. `ver` and `majority` are ghosts: the list it
+// was counted on, and who held it.
 event eAcknowledged: (term: int, marker: tMarker, at: int, ver: int, majority: int);
 
 // What happens at any time.
@@ -117,24 +119,36 @@ pure loses(next: map[int, int], by: map[int, int], over: map[int, int],
 
 // Whoever uses the cluster, and whatever may happen to it. There is any number of these,
 // and each sends one thing, to anyone. A local has no value until it is assigned, so what
-// is sent is arbitrary.
+// is sent is arbitrary. They are two machines, one for the record and the choosers and one
+// for the nodes, because a step with many cases takes the verifier too long.
 machine World {
   start state Acting {
     entry {
       var n: Node;
-      var o: Node;
       var c: Chooser;
-      var i: int;
-      var j: int;
       var q: int;
-      var d: bool;
-      if (n is Node && o is Node && c is Chooser) {
+      if (n is Node && c is Chooser) {
         if ($) { send store(), eRaise; }
         else if ($) { send store(), eChooserReads, (c=c,); }
         else if ($) { send store(), eNodeReads, (n=n,); }
         else if ($) { send c, eAsk, (n=n,); }
-        else if ($) { send c, eDecide, (majority=q,); }
-        else if ($) { send n, ePullNow, (l=o,); }
+        else { send c, eDecide, (majority=q,); }
+      }
+    }
+    ignore eAcknowledged;
+  }
+}
+machine NodeWorld {
+  start state Acting {
+    entry {
+      var n: Node;
+      var o: Node;
+      var i: int;
+      var j: int;
+      var q: int;
+      var d: bool;
+      if (n is Node && o is Node) {
+        if ($) { send n, ePullNow, (l=o,); }
         else if ($) { send n, eCopyNow, (l=o,); }
         else if ($) { send n, eWrite; }
         else if ($) { send n, eCommit, (at=i, majority=q); }
@@ -142,7 +156,6 @@ machine World {
         else { send n, eRestart, (disk=d,); }
       }
     }
-    ignore eAcknowledged;
   }
 }
 
@@ -200,10 +213,15 @@ machine Store {
         send m.leader, eRegistered, (term=term, marker=m.marker, ver=ver, members=lists[ver]);
       }
     }
-    // Change, allowed when "the caller is the leader, and its marker is registered". "A
-    // change is a compare-and-swap on the record that was read, so one that arrives after
-    // another was made does nothing." The rest was looked at by the leader (eChangeNow).
+    // Change, allowed when "the caller is the leader, and its marker is registered". The
+    // leader "swaps, on the version that it read". With the same term, still with a marker,
+    // and the same list, the record is the one it read. "After `Unknown` it sends the same
+    // swap again until the answer is `Yes` or `No`: one of them has settled it then, and a
+    // late copy does nothing. Then it reads the record again." So no answer is needed here:
+    // the leader finds the list with eNodeReads. What the change had to wait for was looked
+    // at by the leader (eChangeNow).
     on eChange do (m: (term: int, leader: Node, marker: tMarker, ver: int, wanted: int, at: int, majority: int)) {
+      if ($) { send this, eChange, m; }
       if (m.term == term && term in leaders && leaders[term] == m.leader && term in markers
           && m.ver == ver) {
         ver = ver + 1;
@@ -211,9 +229,6 @@ machine Store {
         baseTerm[ver] = m.term;
         baseAt[ver] = m.at;
         baseBy[ver] = m.majority;
-        // Or the leader finds it in the record: "After `No` or `Unknown` it reads the
-        // record again and takes the list it finds."
-        send m.leader, eChanged, (term=m.term, ver=ver, members=m.wanted);
       }
     }
     on eChooserReads do (m: (c: Chooser)) {
@@ -222,7 +237,7 @@ machine Store {
     }
     on eNodeReads do (m: (n: Node)) {
       send m.n, eRecord, (term=term, named=(term in leaders), leader=leaders[term],
-                          registered=(term in markers));
+                          registered=(term in markers), ver=ver, members=lists[ver]);
     }
   }
 }
@@ -260,9 +275,11 @@ machine Chooser {
     // from it on." A log with no registered marker ranks by the origin.
     on ePromised do (m: (term: int, node: Node, len: int, log: map[int, tMarker], kept: int)) {
       var at: int;
+      var better: bool;
       if ($) { send this, ePromised, m; }
       if (m.term == term && ranks(registry, m.log, m.len, at)) {
-        if (!found || m.log[at].term > best.term || (m.log[at].term == best.term && at > bestAt)) {
+        better = !found || m.log[at].term > best.term || (m.log[at].term == best.term && at > bestAt);
+        if (better) {
           leader = m.node;
           best = m.log[at];
           bestAt = at;
@@ -292,10 +309,10 @@ machine Node {
   var role: tRole;
   var reported: map[machine, int];
   var copying: int;  // the copy in progress, 0 for none
-  // On the leader: the list it counts on, and how far it has acknowledged in this term.
+  // On the leader: the list it counts on, and its committed position.
   var members: int;
   var ver: int;
-  var answered: int;
+  var committedAt: int;
 
   // Ghosts.
   var num: int;                       // markers written: a node never draws an id again
@@ -305,12 +322,22 @@ machine Node {
   var copyTerm: int;                  // the term it was asked for in
 
   start state Running {
-    // *Adopting a term*, and *Becoming the leader*, 1 and 2, if this node is named. The
-    // record may have moved on since it was read.
-    on eRecord do (m: (term: int, named: bool, leader: Node, registered: bool)) {
+    // A node may read the record at any time, and the record may have moved on since.
+    // *Adopting a term*: a leader that finds a higher one steps down. It may step down
+    // without one: when its engine fails, or its promotion did. A named node then "starts
+    // again at step 1 of *Becoming the leader*". What `resume()` writes is left out.
+    // *Becoming the leader*, 1 and 2, if this node is named and there is no marker.
+    // "A leader reads the record every `leader_timeout` and before each change of the
+    // members. It takes the list it finds." It "has one call to the record at a time, and
+    // uses the answer before it makes the next. The answer of a call that it gave up is not
+    // used." So its list never goes back: here it leaves out an older one that comes late.
+    on eRecord do (m: (term: int, named: bool, leader: Node, registered: bool, ver: int, members: int)) {
       var marker: tMarker;
       if (m.term > term) {
         term = m.term;
+        role = FOLLOWER;
+        reported = default(map[machine, int]);
+      } else if ($) {
         role = FOLLOWER;
         reported = default(map[machine, int]);
       }
@@ -326,9 +353,13 @@ machine Node {
         role = PROMOTING;
         send store(), eRegister, (term=term, leader=this, marker=marker);
       }
+      if (m.term == term && role == LEADING && ver < m.ver) {
+        ver = m.ver;
+        members = m.members;
+      }
     }
-    // 3. "Register the marker. Only then does the node lead." "The leader takes the list
-    // from the record when it registers its marker".
+    // 3. "Register the marker. Only then does the node lead." "A leader takes the list
+    // from the record when it registers its marker."
     on eRegistered do (m: (term: int, marker: tMarker, ver: int, members: int)) {
       if ($) { send this, eRegistered, m; }
       if (role == PROMOTING && m.term == term && m.marker == log[len]) {
@@ -337,7 +368,7 @@ machine Node {
         acked[log[len]] = len;
         members = m.members;
         ver = m.ver;
-        answered = 0;
+        committedAt = 0;
       }
     }
     // "A node adopts the term first, and only then reads its position and its markers."
@@ -397,39 +428,38 @@ machine Node {
       }
     }
     // *When a commit counts*: "once a majority holds it, the leader included, and that
-    // majority also holds the leader's own marker." "A commit and a confirmation are counted
-    // on the leader's list only."
+    // majority also holds the leader's own marker." "Commits, confirmations and
+    // `leader_timeout` are counted on the leader's list only." "A committed position never
+    // goes back. If a majority of a new list has reached less, it waits where it is."
     on eCommit do (m: (at: int, majority: int)) {
       if (role == LEADING && 0 <= m.at && m.at <= len && log[m.at] == log[len]
           && ofList(m.majority) == members && held(m.majority, this, reported, m.at)) {
         send client(), eAcknowledged, (term=term, marker=log[len], at=m.at, ver=ver, majority=m.majority);
-        if (answered < m.at) { answered = m.at; }
+        if (committedAt < m.at) { committedAt = m.at; }
       }
     }
     // *Adding and removing members*: "The leader changes the list only when a majority of
-    // the present one holds its own marker and everything it has acknowledged." Which node
-    // comes or goes, and whether it has caught up, does not matter here.
+    // the present one holds its own marker and everything up to its committed position."
+    // The second condition, that "a majority of the *next* list holds the same", is left
+    // out. It only "keeps the cluster going": a leader that waits for it as well does
+    // nothing that this one may not do. Which node comes or goes, and whether it has caught
+    // up, does not matter here either. Nor does it whether the leader has read the record
+    // just before: a swap on an old version does nothing.
     on eChangeNow do (m: (at: int, majority: int, wanted: int)) {
       if (role == LEADING && near(members, m.wanted)
           && 0 <= m.at && m.at <= len && log[m.at] == log[len]
-          && answered <= m.at
+          && committedAt <= m.at
           && ofList(m.majority) == members && held(m.majority, this, reported, m.at)) {
         send store(), eChange, (term=term, leader=this, marker=log[len], ver=ver, wanted=m.wanted,
                                 at=m.at, majority=m.majority);
       }
     }
-    // It "goes on with it until it knows that a change was made."
-    on eChanged do (m: (term: int, ver: int, members: int)) {
-      if ($) { send this, eChanged, m; }
-      if (role == LEADING && m.term == term && ver < m.ver) {
-        ver = m.ver;
-        members = m.members;
-      }
-    }
-    // *A node on an abandoned history*: "The copy comes from the leader of the node's
-    // current term. It is given up if the node restarts before it is complete, is about
-    // to lead, or ingests an entry." The swap is one step. It may ask for a new copy, or
-    // again for the one in progress.
+    // *A node on an abandoned history*: "The copy comes from the leader of the term the node
+    // is in when it begins. It is given up if the node restarts before it is complete, is
+    // about to lead, or ingests an entry." The swap is one step. The node may ask for a new
+    // copy, or again for the one in progress. The text has it given up also "when the node
+    // learns of another leader, or gets no part for `leader_timeout`". Here it may be, and
+    // may as well be finished.
     on eCopyNow do (m: (l: Node)) {
       if (role == FOLLOWER) {
         if (copying == 0) {
@@ -449,6 +479,9 @@ machine Node {
         send m.node, eCopied, (term=term, id=m.id, len=len, log=log);
       }
     }
+    // "A higher term with the same leader does not end it." Nor does any other here. What is
+    // copied is fixed when the copy begins, and the message arrives whatever has become of
+    // either node's term and role: the node that gave it may no longer lead.
     on eCopied do (m: (term: int, id: int, len: int, log: map[int, tMarker])) {
       if ($) { send this, eCopied, m; }
       if (copying != 0 && m.id == copying) {

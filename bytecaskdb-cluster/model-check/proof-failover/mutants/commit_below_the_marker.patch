@@ -1,26 +1,26 @@
 Breaks: acknowledged_committed_is
 
-The leader acknowledges what a majority holds below its own marker. Those entries are of
-an earlier term, and a leader of a later one may be chosen by a node that has others.
+The leader takes what a majority holds below its own marker for committed. Those entries are
+of an earlier term, and a leader of a later one may be chosen by a node that has others.
 Only the line of the Proof that breaks is kept.
 
 --- a/PSrc/System.p
 +++ b/PSrc/System.p
-@@ -400,9 +400,9 @@
-     // majority also holds the leader's own marker." "A commit and a confirmation are counted
-     // on the leader's list only."
+@@ -432,9 +432,9 @@
+     // `leader_timeout` are counted on the leader's list only." "A committed position never
+     // goes back. If a majority of a new list has reached less, it waits where it is."
      on eCommit do (m: (at: int, majority: int)) {
 -      if (role == LEADING && 0 <= m.at && m.at <= len && log[m.at] == log[len]
 +      if (role == LEADING && 0 <= m.at && m.at <= len
            && ofList(m.majority) == members && held(m.majority, this, reported, m.at)) {
 -        send client(), eAcknowledged, (term=term, marker=log[len], at=m.at, ver=ver, majority=m.majority);
 +        send client(), eAcknowledged, (term=term, marker=log[m.at], at=m.at, ver=ver, majority=m.majority);
-         if (answered < m.at) { answered = m.at; }
+         if (committedAt < m.at) { committedAt = m.at; }
        }
      }
 --- a/PSrc/Proof.p
 +++ b/PSrc/Proof.p
-@@ -705,44 +705,6 @@
+@@ -717,45 +717,6 @@
  }
  
  Proof {
@@ -53,6 +53,7 @@ Only the line of the Proof that breaks is kept.
 -  prove shared using quorums, versions, changes, lost_versions, shared_near, shared_far;
 -  prove choosable, leader_complete using quorums, histories, name_fits, name_loses, place,
 -    record, own, terms, placed, logs, acknowledged, shared, waits;
+-  prove all_below using histories, placed, acknowledged, leader_complete;
 -  prove tops, safety using quorums, record, own, placed, within, bounds, lines, longest,
 -    acknowledged, committed, leader_complete;
 -  prove default using place, senders, typed, config, unique, quorums, histories, name_fits,
@@ -63,5 +64,5 @@ Only the line of the Proof that breaks is kept.
 -    chosen, named, winners, chooser_voters, name_voters, won, ranked, losses, lost_versions,
 -    over_shared, over, lost_over, shared_near, shared_far, shared,
 -    ready, waits, choosable, leader_complete,
--    tops, safety;
+-    all_below, tops, safety;
  }
