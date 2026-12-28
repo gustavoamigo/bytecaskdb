@@ -354,9 +354,10 @@ has no data yet, goes on pulling, and is refused.
   must be given up by those that still reach it too.
 - **A leader reaches a majority** if so many members, itself counted, have pulled,
   or had a pull waiting, within the last `leader_timeout`: for each the setting
-  that its pull carries. A pull does not count, and says so, if its node could not
-  write what it was last sent, an entry or a part of a copy, or has been writing it
-  for longer than a quarter of `leader_timeout`.
+  that its pull carries. A pull that it refused before it had registered counts
+  too. A pull does not count, and says so, if its node could not write what it was
+  last sent, an entry or a part of a copy, or has been writing it for longer than
+  a quarter of `leader_timeout`.
 - While the leader does not reach a majority, it refuses new plans with
   `NotApplied`, and says that it has heard no leader if it is asked. **A node that
   could not write is still sent the same again**, marked as no answer of a leader:

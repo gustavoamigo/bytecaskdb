@@ -34,8 +34,8 @@ the head of each file in `PSrc/`, and `checks.txt` adds what is not modelled.
   promises follow from them. It says nothing about whether anything ever finishes.
 - **"correct for any depth"** (PEx, P's exhaustive checker; `pex` in the third column of
   `checks.txt`) means that every order of the steps was tried, for the sizes that this
-  row sets and from the state where it starts: the leader and one or two other nodes, a
-  few commits and a few failures. Some rows start after a fixed series of steps. It says
+  row sets and from the state where it starts: three nodes most often, a few commits and a
+  few failures. Some rows start after a fixed series of steps. It says
   nothing about larger ones. Two of the vacuum rules need five nodes before a check fails
   without them; `failover/PTst/FiveNodes.p` has them.
 - **Sampled** (`check` in the third column of `checks.txt`) means that some thousands of
@@ -60,7 +60,7 @@ such list.
 ## The rules, and what fails without each
 
 These are the ones that matter most. `checks.txt` has every rule that is
-modelled; those for members, handing over and `choosing` are only there so far. "proof" marks a patch in the `mutants/` directory of the proof.
+modelled. "proof" marks a patch in the `mutants/` directory of the proof.
 
 ### Commit outcomes: `outcomes` and `proof-outcomes`
 
@@ -109,22 +109,61 @@ request.
 | A node without data promises nothing | *What a node keeps in memory* | `proof-failover/System.p` Node, ePromise | proof: `empty_node_promises` | A node that lost its disk completes a majority that knows nothing of the writes it had acknowledged. |
 | A node never goes back on a promise, not even over a restart | *What a node keeps in memory* | `proof-failover/System.p` Node, eRestart | proof: `promise_forgotten` | It acknowledges to the old leader after the new one was chosen, and a commit is lost. |
 | A leader is named only on promises from a majority | *Choosing a leader* | `World.p` CanWin | `tcOnePromise`; proof: `chosen_by_a_few` | The other two nodes had the commit, and a node without it leads. |
+| Those that promised and do not rank higher than it are a majority of the members | *Choosing a leader* | `World.p` CanWin | `tcAnyPromised`; proof: `higher_rank_counted` | One that lacks a commit is named, though most of the members rank higher. |
+| A node that cannot lead is compared like the others, and named only if no other can | *Choosing a leader* | `World.p` BestToName | `tcNameSick`, `tcNeverNamesThem`, `tcSickLeftOut` | A node with a full disk is named for ever, or nobody is, or the commit that only it has is lost. |
 | Logs rank by the term of their last registered marker, then by sequence | *Which log is the best* | `World.p` Rank | `tcLongestLogWins`; proof: `longest_log_wins`, `any_marker_ranks` | An old leader with a long tail that nobody else has beats the log with the commit. |
 | Entries from an unregistered marker on do not count for the marker below it, and a leader is named by compare-and-swap | *Which log is the best* | `World.p` Rank and Name | `tcBlindAndExtends`; proof: `named_twice` | With both rules gone, entries above the unknown marker beat an acknowledged commit. With one gone, no row of the model fails. |
 | A log with an unregistered marker ranks by the last registered one, not lowest or highest | *Which log is the best* | `World.p` Rank | `tcUnknownMarkerLowest`, `tcUnknownMarkerHighest` | A log with the commit ranks below all, or an abandoned one ranks above all, and commits are lost. |
 | Registering a marker is a compare-and-swap | *The term record* | `World.p` Register | `tcRegisterUnfenced`; proof: `registered_in_an_old_term`, `registered_twice` | A replaced leader registers its marker, and the next chooser trusts a history that nobody followed. |
+| A leader has one call to the record at a time, and does not use the answer of one that it gave up | *The term record* | `World.p` UseList | `tcOldAnswerUsed`, `tcOldListForEver`; proof: `old_list_taken` | It is two changes of the members behind, and its majority has no node in common with the next leader's. |
 | A leader never writes after `resume()`: it steps down | *Becoming the leader* | `World.p` WriteThrows and Resume | `tcResumeAndLead` | Its next commits follow a marker of no term, rank for nothing, and are lost. |
+| Every plan of an earlier term has ended before a node is promoted | *Becoming the leader* | `World.p` MayPromote | `tcPlanOutlivesTerm`, `tcNameHung` | A write that hung is made after a read has shown that it never was. |
+| A node calls `resume()` by itself, and takes a snapshot after it | *Following in a term* | `World.p` Resume | `tcResumeByHand`, `tcNoResumeSnapshot` | With another node away no commit is acknowledged, or the last one is not shown. |
 | A commit counts once a majority holds it | *When a commit counts* | `World.p` Committed | `tcAckAlone`; proof: `acknowledged_by_a_few` | A leader acknowledges what only it holds, and dies. |
 | The majority of a commit also holds the leader's own marker | *When a commit counts* | `World.p` Committed | `tcAckBeforeOwnMarker`; proof: `commit_below_the_marker` | An entry of an older term is acknowledged, and a log of a later term replaces it. |
 | After a restart a node shows nothing until everything it recovered is committed | *What a read shows* | `World.p` Open | `tcReadAllAfterRestart` | Readers see a recovered write that is lost with the next leader. |
 | A copy shows nothing newer until the committed position has reached it | *A node on an abandoned history* | `World.p` PutInPlace | `tcShownAtOnce` | The node promised a later term, swaps in a copy with a write that is not committed, and shows it. The next leader does not have it. |
 | `catch_up()` is answered only after a majority confirms the term | `catch_up()` | `World.p` Answer | `tcAnswerUnconfirmed` | A replaced leader answers, and the read misses commits of the next leader. |
-| A copy is given up before the node leads or ingests | *A node on an abandoned history* | `World.p` GiveUpCopy | `tcCopyKeptOnLead`, `tcCopyKeptOnIngest`; proof: `copy_over_an_ingest` | The old copy later replaces a directory with a newer acknowledged commit. |
+| Before that the leader settles the caller's requests, and then takes the end of its log | `catch_up()` | `World.p` QuestionArrives | `tcNoSettle`, `tcAnswerKnownCommit`, `tcAnswerCommitted`, `tcAnswerPositionLast` | A read finds a write absent that is committed later, or misses one that was acknowledged. |
+| `wait()` goes by what is shown, and compares markers | *What a read shows* | `World.p` WaitForBase | `tcWaitOnHeld`, `tcWaitBySequence`, `tcWaitBelow` | It returns `Reached` for a write that is lost, or `OtherHistory` for one that is only late. |
+| A copy is given up before the node leads or ingests | *A node on an abandoned history* | `World.p` GiveUpCopy | `tcCopyKeptOnLead`, `tcCopyKeptOnIngest`, `tcCopyKeptOnThrow`; proof: `copy_over_an_ingest`, `copy_kept_when_ingest_throws` | The old copy later replaces a directory with a newer acknowledged commit. |
+| A copy is of one directory | *A node on an abandoned history* | `World.p` CopiesFrom | `tcCopyOfTwoDirectories`, `tcCopyOfTwoDirectoriesRestart` | A log with parts of two histories, which no marker shows. |
 | Each rename is synced before the node does anything else | *A node on an abandoned history* | `World.p` PutInPlace; Dirs.p | `tcRenamesUnsynced` | A power cut brings the old log back after the node has reported a write that was acknowledged. |
 | The bound for vacuum is 0 again after a swap | *Vacuum under failover* | `World.p` PutInPlace | `tcBoundKept` | With five nodes, a node vacuums by a bound of another history, leads, and a node below it misses a delete. |
 | The leader uses only positions reported in this term | *Vacuum under failover* | `World.p` StepDown and RetainAfter | `tcReportsKept` | With five nodes, a leader that leads again vacuums past a node that was copied to another history since. |
+| The leader changes the list only when a majority of it holds its marker and all that is committed | *Adding and removing members* | `World.p` MayChange | `tcChangeBeforeMarker`, `tcChangeBeforeAcked`, `tcCommittedGoesBack`; proof: `change_below_the_marker`, `change_forgets_committed` | After the next change a majority elects that has no node with the commit. |
+| One node at a time, by compare-and-swap, and never the leader itself | *Adding and removing members* | `World.p` ChangeList | `tcTwoAtOnce`, `tcChangeUnfenced`, `tcLeaderRemovesItself`; proof: `changed_by_more_than_one`, `changed_without_comparing`, `changed_in_an_old_term` | Two lists have majorities without a node in common. |
+| A majority of the next list holds the same | *Adding and removing members* | `World.p` HoldsNext | `tcWithoutNext`, `tcNextAtCall` | The leader can neither commit nor change the list again. |
+| Only the members in the record promise, are named and are counted | *Adding and removing members* | `World.p` ListOf and Served | `tcRemovedPromises`, `tcJoinerPromises`, `tcRemovedCounted`, `tcJoinerCounted`, `tcElectOnFirstList`; proof: `chosen_by_another_list`, `committed_on_another_list` | A majority counts that the next one does not meet. |
+| A node that is added begins with a copy, whatever its directory holds | *Adding a node* | `World.p` Served | `tcJoinerKeepsDirectory`, `tcJoinerBelowCopy`, `tcEarlierCopyCounts` | Nothing held back vacuum while it was out, and it misses a delete. |
+| Vacuum waits for a node that is being added, by what it reports in pulls | *Vacuum under failover* | `World.p` CountsOutside | `tcJoinerUnbounded`, `tcJoinerRaised` | The same. |
+| The leader forgets a node only when no swap is open | *Removing a node* | `World.p` MayForget | `tcForgetsAtOnce` | The swap lands after a vacuum, and the member misses a delete. |
+| Before it hands over a leader refuses plans, and waits until its whole log is committed and the chosen node has it | *Handing over to a chosen node* | `World.p` RaiseToHandOver | `tcHandoverEarly`, `tcHandoverUncommitted`, `tcHandoverTakesPlans`, `tcHandoverTakenLate` | A planned change of the leader loses a write, or the chosen node cannot win. |
+| One that answered `NotLeading` does not lead in that term | *Handing over to a chosen node* | `World.p` HasQuit | `tcHandoverLeadsAgain` | An operator stops a node that leads. |
 | Take the majority of logs that agree the furthest | *If the record or a majority of the disks is lost* | `World.p` BestMajorities | `tcLostAnyMajority` | The operator promotes a node that lacks an acknowledged commit. |
 | A chosen node that cannot lead: take the same majority, not a list | *If the record or a majority of the disks is lost* | `World.p` CannotLead | `tcLostByList` | Its list has a marker nobody followed. The node with the commit does not count and is emptied. |
+| Of the last two lists, take the one with an odd number of nodes | *If the record or a majority of the disks is lost* | `World.p` ListsToTry | `tcLostLastList`, `tcLostListBefore`, `tcLostOlderList` | No majority of the list that was taken agrees on the commit. |
+| When failover is started, no member that is behind keeps its data | *Starting to use failover* | `World.p` StartToUseFailover | `tcStartBehind`, `tcStartAlone` | No marker is registered yet, so it ranks like the others and is named without a commit. |
+| Before going back `catch_up()` succeeds on every member | *Going back to a cluster without failover* | `World.p` GoBack | `tcBackByPosition` | The leader is new and shows less than what was acknowledged. A node without that is promoted. |
+
+### Whether trying ends: `choosing`
+
+| Rule | Where in the text | Where in the model | Fails without it | What goes wrong then |
+|---|---|---|---|---|
+| The wait for a named node doubles for each term without a marker, as the record shows them | *Giving up on a leader* | `Trying.p` Wait and Gaps | `tcFixedWait`, `tcInMemory`, `tcInMemoryTerms` | A leader that needs longer is replaced for ever. |
+| It counts the last twelve terms, not those since the last marker | *Giving up on a leader* | `Trying.p` Gaps | `tcFullLeadsMarker`, `tcTermsSinceMarker` | A leader whose disk is full registers and fails, and makes the wait short again for the others. |
+| A term that has no leader is not raised, and any member goes on with it | *Choosing a leader* | `Trying.p` GoesOn | `tcRaisesUnnamed`, `tcOthersNever` | Two choosers replace each other's term for ever, or nobody goes on after the first one stopped. |
+| A node asks the others before it raises the term, and only their last answers count | *Giving up on a leader* | `Trying.p` AsksAndRaises | `tcRaisesAlone`, `tcOldAnswers` | One node that does not hear a healthy leader replaces it. |
+| Only a member that has data and can write raises the term | *Giving up on a leader* | `Trying.p` CanTell | `tcDegradedThreeRaises`, `tcStuckThreeRaises`, `tcEmptyRaises`, `tcDegradedAwayTells` | Terms and markers grow without end, and nobody else could lead. |
+| A leader that reaches no majority answers no pull | *Giving up on a leader* | `Trying.p` Withholds | `tcLinksAnswers`, `tcHubSaysItLeads` | It is never given up by those that still reach it, and can commit nothing. |
+| A pull of a node that could not write does not count | *Giving up on a leader* | `Trying.p` Pull | `tcDegradedPulls`, `tcFullPulls`, `tcDegradedPulled` | The same. |
+| A pull that was refused before the leader had registered counts, and so does one of a node that is being copied | *Giving up on a leader* | `Trying.p` Register and Pull | `tcRefusedForgotten`, `tcCopiedNoRequests` | A healthy leader is replaced. |
+| A refusal counts as hearing the leader, a part of a copy does not | *Giving up on a leader* | `Trying.p` Pull | `tcCopiedSlices`, `tcPartsCount` | A healthy leader is replaced during a copy, or one that can commit nothing is not. |
+| A new leader answers pulls at once, and takes no plan before a majority has pulled | *Giving up on a leader* | `Trying.p` Register | `tcHubFromStart`, `tcHubTakesPlans` | It is the best alone each time, and is named again and again. |
+| A leader whose write hangs answers no pull | *Giving up on a leader* | `Hearing.p` | `tcPullsHangEmpty`, `tcPullsHangEntries` | It is heard, and never given up. |
+| A waiting pull is answered after a quarter of `leader_timeout` at the latest | *Giving up on a leader* | `Hearing.p` | `tcPullsWholeTimeout`, `tcPullsWhenThereIs` | A quiet leader is given up. |
+| A node says if it cannot lead, and a marker that it ingests does not change that | *Choosing a leader* | `Trying.p` CannotLead | `tcHangsCan`, `tcFullLeadsCan`, `tcAbandonedCan`, `tcTermsFiveTies`, `tcTermsFiveStep` | Nodes that cannot lead are named for ever, one or two in turn. |
+| If none can lead, all are named in turn | *Choosing a leader* | `Turns.p` Turn | `tcTurnsNot`, `tcTermsNever`, `tcNobodyCanNever`, `tcTermsByPlace` | The same one is named each time, though another one is well again. |
 
 ### The SQL layer on a node: `sql`
 

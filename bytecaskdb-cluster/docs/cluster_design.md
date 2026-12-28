@@ -688,15 +688,22 @@ kept apart there, because they do not say the same:
   `Committed` is applied, one answered `NotApplied`, `Conflict` or `TooOld` never
   is, none is applied twice, and after `Unknown` the position of a later
   `catch_up()` settles whether the write is there. Under failover: every later
-  leader has every acknowledged commit. Nothing else is proven: not what a read
-  shows, not vacuum, not the operator's steps, and not that a call ever returns.
-- **Checked in every order, for a small cluster**: the other rules, with the
-  leader and one or two other nodes, and a few commits, crashes and lost disks.
+  leader has every acknowledged commit, also while members are added and removed.
+  Nothing else is proven: not what a read shows, not vacuum, not the operator's
+  steps, and not that a call ever returns.
+- **Checked in every order, for a small cluster**: the other rules, with three
+  nodes most often, five at the most, and a few commits, crashes and lost disks.
   Some checks start after a fixed series of steps. A failure that needs more than
-  that would not be found. Each model lists what it leaves out, such as how long
-  anything takes, or the size limits.
-- **Sampled**: a few larger cases, with more commits and failures, or a fourth
-  node. Samples find mistakes and prove nothing.
+  that would not be found. Timeouts have a model of their own, which counts time and
+  leaves out what is stored. Each model lists what it leaves out, such as the size
+  limits.
+- **Sampled**: a few larger cases, with more commits and failures. Samples find
+  mistakes and prove nothing.
+
+For failover there was a fourth: a simulation, written from the text alone by an
+author who had not seen the models. It ran random failures on up to six nodes, and
+found mistakes in the operator's steps that the models had left out. It is not
+kept.
 
 The rules in the models were also taken out, one at a time, to see that a check
 fails. Where none does, the model says so. The checks are about this text, not
