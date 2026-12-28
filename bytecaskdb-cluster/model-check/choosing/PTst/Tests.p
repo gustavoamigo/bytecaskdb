@@ -6,7 +6,7 @@
 fun Setup(rule: tRule, slow: int, crashes: int, restarts: int): tSetup {
   var c: tSetup;
   c.rule = rule; c.nodes = 3; c.timeout = 4; c.prompt = 1; c.gap = 3; c.slow = slow; c.most = 7;
-  c.crashes = crashes; c.restarts = restarts; c.calm = 6; c.fold = rule == AsWritten; c.broken = -1;
+  c.crashes = crashes; c.restarts = restarts; c.calm = 6; c.fold = rule == AsWritten || rule == PartsThoughAlone; c.broken = -1;
   return c;
 }
 
@@ -15,6 +15,90 @@ fun Setup(rule: tRule, slow: int, crashes: int, restarts: int): tSetup {
 fun Pulls(rule: tPullRule, delay: int): tPulls {
   var c: tPulls;
   c.rule = rule; c.timeout = 16; c.own = 16; c.delay = delay; c.call = 8; c.again = 4; c.ready = true; c.ticks = 40;
+  return c;
+}
+
+// Four nodes, so that a majority is three. The leader has just registered, and nobody has its
+// marker. The logs are modelled: node 1 has `own` and the others `rest`, 0 for nothing.
+// 1 to 9 is the marker of that term, and below 0 is an entry that only this node has.
+fun Copying(rule: tRule, own: int, rest: int): tSetup {
+  var c: tSetup; var n: int; var log: seq[int];
+  c = Setup(rule, 1, 0, 0); c.nodes = 4; c.timeout = 3; c.gap = 2; c.calm = 0; c.copy = 9;
+  while (n < 5) {
+    log = default(seq[int]);
+    if (n == 1) { log += (0, own); }
+    else if (rest != 0) { log += (0, rest); }
+    if (n == 0) { log += (sizeof(log), 9); }
+    c.logs[n] = log;
+    n = n + 1;
+  }
+  return c;
+}
+// Only node 1 reaches a majority: the others reach only that one.
+fun Star(rule: tRule, own: int, rest: int): tSetup {
+  var c: tSetup;
+  c = Copying(rule, own, rest); c.cut[2] = 0; c.cut[3] = 2; c.cut[0] = 3;
+  return c;
+}
+// A step takes less than a tick, a copy more than twice leader_timeout, and P3 allows two such
+// copies on top.
+fun Longer(c: tSetup): tSetup {
+  c.prompt = 0; c.timeout = 6; c.gap = 3; c.copy = 14; c.more = 28;
+  return c;
+}
+// Node 3 is away, and so is the link of the other two that need node 1 now.
+fun OneAway(rule: tRule): tSetup {
+  var c: tSetup;
+  c = Copying(rule, -1, 8); c.cut[2] = 0; c.cut[3] = 2; c.cut[0] = 3; c.cut[1] = 3;
+  return c;
+}
+// Five nodes. The nodes 0 and 2 have markers that nobody else has, and reach node 1 only.
+fun Two(rule: tRule): tSetup {
+  var c: tSetup;
+  c = Copying(rule, -1, 0); c.nodes = 5; c.prompt = 0; c.leaves += (0); c.leaves += (2); c.cut[2] = 0;
+  c.logs[2] += (0, 8); c.unpulled += (2);
+  return c;
+}
+// Every node has its own marker of a term in which no majority pulled from it.
+fun NobodyCan(rule: tRule): tSetup {
+  var c: tSetup; var n: int;
+  c = Copying(rule, 6, 0); c.crashes = 1;
+  while (n < 4) {
+    c.unpulled += (n);
+    if (n > 0) { c.logs[n] = default(seq[int]); c.logs[n] += (0, n + 5); }
+    n = n + 1;
+  }
+  return c;
+}
+// Node 0 is named and has not registered. It does not reach two of five, and node 1 has five times
+// its leader_timeout.
+fun Refused(rule: tRule): tSetup {
+  var c: tSetup;
+  c = Setup(rule, 1, 0, 0); c.nodes = 5; c.timeout = 3; c.gap = 2; c.own[1] = 16; c.cut[3] = 0; c.cut[4] = 0;
+  c.named = true; c.calm = 14;
+  return c;
+}
+fun Hangs(rule: tRule): tSetup {
+  var c: tSetup;
+  c = Setup(rule, 1, 0, 0); c.timeout = 4; c.gap = 2; c.broken = 1; c.hangs = true; c.asksAll = true;
+  return c;
+}
+// The leader, node 0, does not reach node 3, and node 1 is degraded.
+fun Degraded(rule: tRule): tSetup {
+  var c: tSetup;
+  c = Copying(rule, 8, 8); c.degraded += (1); c.cut[3] = 0;
+  return c;
+}
+// Three nodes, and node 2 is away.
+fun TwoLeft(rule: tRule): tSetup {
+  var c: tSetup;
+  c = Setup(rule, 1, 0, 0); c.timeout = 3; c.gap = 2; c.cut[2] = 0; c.cut[1] = 2; c.calm = 14;
+  return c;
+}
+// Four nodes, node 1 is degraded and node 3 is away.
+fun DegradedAway(rule: tRule): tSetup {
+  var c: tSetup;
+  c = Degraded(rule); c.cut[1] = 3; c.cut[2] = 3; c.calm = 14;
   return c;
 }
 
@@ -67,6 +151,26 @@ machine TestOwnTimesLoss { start state S { entry { var c: tSetup; c = Setup(AsWr
 test tcOwnTimesLoss [main=TestOwnTimesLoss]: { TestOwnTimesLoss, Trying };
 machine TestOwnTimesLinks { start state S { entry { var c: tSetup; c = Setup(AsWritten, 1, 0, 0); c.nodes = 4; c.cut[2] = 0; c.cut[3] = 0; c.timeout = 3; c.gap = 2; c.own[2] = 6; c.own[3] = 6; c.calm = 0; new Trying(c); } } }
 test tcOwnTimesLinks [main=TestOwnTimesLinks]: { TestOwnTimesLinks, Trying };
+machine TestRefused { start state S { entry { var c: tSetup; c = Refused(AsWritten); new Trying(c); } } }
+test tcRefused [main=TestRefused]: { TestRefused, Trying };
+machine TestAbandoned { start state S { entry { var c: tSetup; c = Star(AsWritten, -1, 0); new Trying(c); } } }
+test tcAbandoned [main=TestAbandoned]: { TestAbandoned, Trying };
+machine TestAbandonedShort { start state S { entry { var c: tSetup; c = Star(AsWritten, -1, 8); c.copy = 3; new Trying(c); } } }
+test tcAbandonedShort [main=TestAbandonedShort]: { TestAbandonedShort, Trying };
+machine TestAbandonedTwo { start state S { entry { var c: tSetup; c = Two(AsWritten); new Trying(c); } } }
+test tcAbandonedTwo [main=TestAbandonedTwo]: { TestAbandonedTwo, Trying };
+machine TestLinksCopied { start state S { entry { var c: tSetup; c = Copying(AsWritten, -1, 8); c.cut[2] = 0; c.cut[3] = 0; new Trying(c); } } }
+test tcLinksCopied [main=TestLinksCopied]: { TestLinksCopied, Trying };
+machine TestNobodyCan { start state S { entry { var c: tSetup; c = NobodyCan(AsWritten); new Trying(c); } } }
+test tcNobodyCan [main=TestNobodyCan]: { TestNobodyCan, Trying };
+machine TestHangs { start state S { entry { var c: tSetup; c = Hangs(AsWritten); c.bounces = 1; new Trying(c); } } }
+test tcHangs [main=TestHangs]: { TestHangs, Trying };
+machine TestHangsStops { start state S { entry { var c: tSetup; c = Hangs(AsWritten); c.crashes = 1; c.calm = 4; c.mends = true; new Trying(c); } } }
+test tcHangsStops [main=TestHangsStops]: { TestHangsStops, Trying };
+machine TestDegraded { start state S { entry { var c: tSetup; c = Degraded(AsWritten); new Trying(c); } } }
+test tcDegraded [main=TestDegraded]: { TestDegraded, Trying };
+machine TestDegradedThree { start state S { entry { var c: tSetup; c = TwoLeft(AsWritten); c.degraded += (1); new Trying(c); } } }
+test tcDegradedThree [main=TestDegradedThree]: { TestDegradedThree, Trying };
 machine TestFiveSampled { start state S { entry { var c: tSetup; c = Setup(AsWritten, 6, 2, 2); c.nodes = 5; c.bounces = 2; new Trying(c); } } }
 test tcFiveSampled [main=TestFiveSampled]: { TestFiveSampled, Trying };
 machine TestStarSampled { start state S { entry { var c: tSetup; c = Setup(AsWritten, 1, 1, 0); c.nodes = 5; c.cut[2] = 0; c.cut[3] = 0; c.timeout = 3; c.gap = 2; c.calm = 3; new Trying(c); } } }
@@ -77,6 +181,8 @@ machine TestFollowersBackSampled { start state S { entry { var c: tSetup; c = Se
 test tcFollowersBackSampled [main=TestFollowersBackSampled]: { TestFollowersBackSampled, Trying };
 machine TestAllSampled { start state S { entry { var c: tSetup; c = Setup(AsWritten, 5, 2, 2); c.nodes = 5; c.own[1] = 8; c.own[2] = 6; c.bounces = 2; c.orders = 1; c.broken = 4; c.calm = 9; new Trying(c); } } }
 test tcAllSampled [main=TestAllSampled]: { TestAllSampled, Trying };
+machine TestTogetherSampled { start state S { entry { var c: tSetup; c = Copying(AsWritten, 8, 8); c.nodes = 5; c.timeout = 5; c.degraded += (1); c.cut[3] = 0; c.broken = 4; c.hangs = true; c.asksAll = true; c.bounces = 2; c.calm = 9; new Trying(c); } } }
+test tcTogetherSampled [main=TestTogetherSampled]: { TestTogetherSampled, Trying };
 machine TestPullsAll { start state S { entry { var c: tPulls; c = Pulls(PullAsWritten, 1); c.write = 5; c.ingest = 1; c.losses = 1; c.hangs = true; new Hearing(c); } } }
 test tcPullsAll [main=TestPullsAll]: { TestPullsAll, Hearing };
 machine TestPullsReady { start state S { entry { var c: tPulls; c = Pulls(PullAsWritten, 1); c.ready = false; c.write = 5; c.ingest = 1; c.hangs = true; new Hearing(c); } } }
@@ -101,6 +207,14 @@ machine TestBrokenAlone { start state S { entry { var c: tSetup; c = Setup(AsWri
 test tcBrokenAlone [main=TestBrokenAlone]: { TestBrokenAlone, Trying };
 machine TestHeardTooLate { start state S { entry { var c: tSetup; c = Setup(AsWritten, 1, 0, 0); c.gap = 4; c.fold = false; c.only = "P2"; new Trying(c); } } }
 test tcHeardTooLate [main=TestHeardTooLate]: { TestHeardTooLate, Trying };
+machine TestAbandonedOld { start state S { entry { var c: tSetup; c = Longer(Star(AsWritten, -1, 8)); new Trying(c); } } }
+test tcAbandonedOld [main=TestAbandonedOld]: { TestAbandonedOld, Trying };
+machine TestAbandonedOneAway { start state S { entry { var c: tSetup; c = Longer(OneAway(AsWritten)); new Trying(c); } } }
+test tcAbandonedOneAway [main=TestAbandonedOneAway]: { TestAbandonedOneAway, Trying };
+machine TestDegradedAway { start state S { entry { var c: tSetup; c = DegradedAway(AsWritten); new Trying(c); } } }
+test tcDegradedAway [main=TestDegradedAway]: { TestDegradedAway, Trying };
+machine TestStuckThree { start state S { entry { var c: tSetup; c = TwoLeft(AsWritten); c.stuck += (1); new Trying(c); } } }
+test tcStuckThree [main=TestStuckThree]: { TestStuckThree, Trying };
 machine TestPullsLongTripMore { start state S { entry { var c: tPulls; c = Pulls(PullAsWritten, 6); c.call = 16; new Hearing(c); } } }
 test tcPullsLongTripMore [main=TestPullsLongTripMore]: { TestPullsLongTripMore, Hearing };
 machine TestPullsLossTrip { start state S { entry { var c: tPulls; c = Pulls(PullAsWritten, 2); c.losses = 1; new Hearing(c); } } }
@@ -109,6 +223,18 @@ machine TestPullsReadyLoss { start state S { entry { var c: tPulls; c = Pulls(Pu
 test tcPullsReadyLoss [main=TestPullsReadyLoss]: { TestPullsReadyLoss, Hearing };
 machine TestPullsSlowWrites { start state S { entry { var c: tPulls; c = Pulls(PullAsWritten, 1); c.write = 7; new Hearing(c); } } }
 test tcPullsSlowWrites [main=TestPullsSlowWrites]: { TestPullsSlowWrites, Hearing };
+
+// The four before this, with a rule that the text does not have.
+machine TestAbandonedOldParts { start state S { entry { var c: tSetup; c = Longer(Star(PartsThoughAlone, -1, 8)); new Trying(c); } } }
+test tcAbandonedOldParts [main=TestAbandonedOldParts]: { TestAbandonedOldParts, Trying };
+machine TestAbandonedOneAwayParts { start state S { entry { var c: tSetup; c = Longer(OneAway(PartsThoughAlone)); new Trying(c); } } }
+test tcAbandonedOneAwayParts [main=TestAbandonedOneAwayParts]: { TestAbandonedOneAwayParts, Trying };
+machine TestDegradedAwayTakes { start state S { entry { var c: tSetup; c = DegradedAway(OnlyIfItTakes); new Trying(c); } } }
+test tcDegradedAwayTakes [main=TestDegradedAwayTakes]: { TestDegradedAwayTakes, Trying };
+machine TestStuckThreeTakes { start state S { entry { var c: tSetup; c = TwoLeft(OnlyIfItTakes); c.stuck += (1); new Trying(c); } } }
+test tcStuckThreeTakes [main=TestStuckThreeTakes]: { TestStuckThreeTakes, Trying };
+machine TestDegradedTakes { start state S { entry { var c: tSetup; c = Degraded(OnlyIfItTakes); new Trying(c); } } }
+test tcDegradedTakes [main=TestDegradedTakes]: { TestDegradedTakes, Trying };
 
 // Without a rule that the text has.
 machine TestFixedWait { start state S { entry { var c: tSetup; c = Setup(FixedWait, 6, 1, 0); c.only = "P1"; new Trying(c); } } }
@@ -121,7 +247,7 @@ machine TestRaisesAloneFive { start state S { entry { var c: tSetup; c = Setup(R
 test tcRaisesAloneFive [main=TestRaisesAloneFive]: { TestRaisesAloneFive, Trying };
 machine TestInMemory { start state S { entry { var c: tSetup; c = Setup(CountsInMemory, 6, 1, 0); c.bounces = 1; new Trying(c); } } }
 test tcInMemory [main=TestInMemory]: { TestInMemory, Trying };
-machine TestInMemoryTerms { start state S { entry { var c: tSetup; c = Setup(CountsInMemory, 6, 1, 0); c.bounces = 2; c.only = "P1"; new Trying(c); } } }
+machine TestInMemoryTerms { start state S { entry { var c: tSetup; c = Setup(CountsInMemory, 6, 1, 0); c.bounces = 2; c.calm = 0; c.only = "P1"; new Trying(c); } } }
 test tcInMemoryTerms [main=TestInMemoryTerms]: { TestInMemoryTerms, Trying };
 machine TestSinceHeard { start state S { entry { var c: tSetup; c = Setup(WaitsSinceHeard, 6, 1, 0); c.only = "P1"; new Trying(c); } } }
 test tcSinceHeard [main=TestSinceHeard]: { TestSinceHeard, Trying };
@@ -141,24 +267,22 @@ machine TestLinksAnswers { start state S { entry { var c: tSetup; c = Setup(Answ
 test tcLinksAnswers [main=TestLinksAnswers]: { TestLinksAnswers, Trying };
 machine TestOrderNeverReads { start state S { entry { var c: tSetup; c = Setup(NeverReads, 1, 0, 0); c.orders = 1; new Trying(c); } } }
 test tcOrderNeverReads [main=TestOrderNeverReads]: { TestOrderNeverReads, Trying };
-machine TestLinksTakesPlans { start state S { entry { var c: tSetup; c = Setup(TakesPlansAlone, 1, 0, 0); c.nodes = 4; c.cut[2] = 0; c.cut[3] = 0; c.timeout = 3; c.gap = 2; c.calm = 0; new Trying(c); } } }
-test tcLinksTakesPlans [main=TestLinksTakesPlans]: { TestLinksTakesPlans, Trying };
 machine TestHubTakesPlans { start state S { entry { var c: tSetup; c = Setup(TakesPlansAlone, 1, 1, 0); c.nodes = 4; c.cut[2] = 0; c.timeout = 3; c.gap = 1; c.calm = 0; new Trying(c); } } }
 test tcHubTakesPlans [main=TestHubTakesPlans]: { TestHubTakesPlans, Trying };
+machine TestLinksTakesPlans { start state S { entry { var c: tSetup; c = Setup(TakesPlansAlone, 1, 0, 0); c.also = UnpulledCanLead; c.nodes = 4; c.cut[2] = 0; c.cut[3] = 0; c.timeout = 3; c.gap = 2; c.calm = 0; new Trying(c); } } }
+test tcLinksTakesPlans [main=TestLinksTakesPlans]: { TestLinksTakesPlans, Trying };
 machine TestOthersNever { start state S { entry { var c: tSetup; c = Setup(OthersNever, 1, 1, 0); c.bounces = 1; new Trying(c); } } }
 test tcOthersNever [main=TestOthersNever]: { TestOthersNever, Trying };
 machine TestBrokenCounts { start state S { entry { var c: tSetup; c = Setup(NotReadyCounts, 1, 0, 0); c.timeout = 3; c.gap = 2; c.bounces = 1; c.broken = 1; new Trying(c); } } }
 test tcBrokenCounts [main=TestBrokenCounts]: { TestBrokenCounts, Trying };
 machine TestLeaderBackCounts { start state S { entry { var c: tSetup; c = Setup(RestartedCounts, 1, 0, 0); c.bounces = 1; new Trying(c); } } }
 test tcLeaderBackCounts [main=TestLeaderBackCounts]: { TestLeaderBackCounts, Trying };
-machine TestLinksTie { start state S { entry { var c: tSetup; c = Setup(AnyInATie, 1, 0, 0); c.nodes = 4; c.cut[2] = 0; c.cut[3] = 0; c.timeout = 3; c.gap = 2; c.calm = 0; new Trying(c); } } }
-test tcLinksTie [main=TestLinksTie]: { TestLinksTie, Trying };
-machine TestHubTie { start state S { entry { var c: tSetup; c = Setup(AnyInATie, 1, 1, 0); c.nodes = 4; c.cut[2] = 0; c.timeout = 3; c.gap = 1; c.calm = 0; new Trying(c); } } }
-test tcHubTie [main=TestHubTie]: { TestHubTie, Trying };
-machine TestLinksFromStart { start state S { entry { var c: tSetup; c = Setup(SilentFromStart, 1, 0, 0); c.nodes = 4; c.cut[2] = 0; c.cut[3] = 0; c.timeout = 3; c.gap = 2; c.calm = 0; new Trying(c); } } }
-test tcLinksFromStart [main=TestLinksFromStart]: { TestLinksFromStart, Trying };
+machine TestLinksTieCan { start state S { entry { var c: tSetup; c = Copying(AnyInATie, 8, 8); c.also = UnpulledCanLead; c.fold = false; c.cut[2] = 0; c.cut[3] = 0; new Trying(c); } } }
+test tcLinksTieCan [main=TestLinksTieCan]: { TestLinksTieCan, Trying };
 machine TestHubFromStart { start state S { entry { var c: tSetup; c = Setup(SilentFromStart, 1, 1, 0); c.nodes = 4; c.cut[2] = 0; c.timeout = 3; c.gap = 1; c.calm = 0; new Trying(c); } } }
 test tcHubFromStart [main=TestHubFromStart]: { TestHubFromStart, Trying };
+machine TestLinksFromStart { start state S { entry { var c: tSetup; c = Setup(SilentFromStart, 1, 0, 0); c.also = UnpulledCanLead; c.nodes = 4; c.cut[2] = 0; c.cut[3] = 0; c.timeout = 3; c.gap = 2; c.calm = 0; new Trying(c); } } }
+test tcLinksFromStart [main=TestLinksFromStart]: { TestLinksFromStart, Trying };
 machine TestHubSaysItLeads { start state S { entry { var c: tSetup; c = Setup(SaysItLeads, 1, 1, 0); c.nodes = 4; c.cut[2] = 0; c.timeout = 3; c.gap = 1; c.calm = 0; new Trying(c); } } }
 test tcHubSaysItLeads [main=TestHubSaysItLeads]: { TestHubSaysItLeads, Trying };
 machine TestCopiedNoRequests { start state S { entry { var c: tSetup; c = Setup(PartsNoRequests, 1, 0, 0); c.copied += (1); c.copied += (2); c.calm = 10; c.only = "P2"; new Trying(c); } } }
@@ -169,6 +293,22 @@ machine TestBrokenAtOnce { start state S { entry { var c: tSetup; c = Setup(Name
 test tcBrokenAtOnce [main=TestBrokenAtOnce]: { TestBrokenAtOnce, Trying };
 machine TestOwnTimesOwn { start state S { entry { var c: tSetup; c = Setup(CountsByItsOwn, 1, 0, 0); c.only = "P2"; c.timeout = 3; c.gap = 2; c.nodes = 5; c.own[1] = 6; c.cut[3] = 0; c.cut[4] = 0; c.loses = true; c.calm = 14; new Trying(c); } } }
 test tcOwnTimesOwn [main=TestOwnTimesOwn]: { TestOwnTimesOwn, Trying };
+machine TestRefusedForgotten { start state S { entry { var c: tSetup; c = Refused(RefusedForgotten); new Trying(c); } } }
+test tcRefusedForgotten [main=TestRefusedForgotten]: { TestRefusedForgotten, Trying };
+machine TestAbandonedCan { start state S { entry { var c: tSetup; c = Star(UnpulledCanLead, -1, 0); new Trying(c); } } }
+test tcAbandonedCan [main=TestAbandonedCan]: { TestAbandonedCan, Trying };
+machine TestAbandonedTwoOne { start state S { entry { var c: tSetup; c = Two(LeavesOutOne); new Trying(c); } } }
+test tcAbandonedTwoOne [main=TestAbandonedTwoOne]: { TestAbandonedTwoOne, Trying };
+machine TestNobodyCanNever { start state S { entry { var c: tSetup; c = NobodyCan(NeverNamesIt); new Trying(c); } } }
+test tcNobodyCanNever [main=TestNobodyCanNever]: { TestNobodyCanNever, Trying };
+machine TestHangsCan { start state S { entry { var c: tSetup; c = Hangs(OpenCanLead); c.bounces = 1; new Trying(c); } } }
+test tcHangsCan [main=TestHangsCan]: { TestHangsCan, Trying };
+machine TestDegradedPulls { start state S { entry { var c: tSetup; c = Degraded(DegradedPulls); new Trying(c); } } }
+test tcDegradedPulls [main=TestDegradedPulls]: { TestDegradedPulls, Trying };
+machine TestDegradedPulled { start state S { entry { var c: tSetup; c = Degraded(DegradedPulled); new Trying(c); } } }
+test tcDegradedPulled [main=TestDegradedPulled]: { TestDegradedPulled, Trying };
+machine TestDegradedThreeRaises { start state S { entry { var c: tSetup; c = TwoLeft(DegradedRaises); c.degraded += (1); new Trying(c); } } }
+test tcDegradedThreeRaises [main=TestDegradedThreeRaises]: { TestDegradedThreeRaises, Trying };
 machine TestPullsHangEmpty { start state S { entry { var c: tPulls; c = Pulls(AnswersThroughHang, 1); c.hangs = true; new Hearing(c); } } }
 test tcPullsHangEmpty [main=TestPullsHangEmpty]: { TestPullsHangEmpty, Hearing };
 machine TestPullsHangEntries { start state S { entry { var c: tPulls; c = Pulls(EntriesThroughHang, 1); c.hangs = true; c.behind = 9; c.ingest = 1; new Hearing(c); } } }
@@ -205,6 +345,10 @@ machine TestAsksOnlyIfMarkedDeaf { start state S { entry { var c: tSetup; c = Se
 test tcAsksOnlyIfMarkedDeaf [main=TestAsksOnlyIfMarkedDeaf]: { TestAsksOnlyIfMarkedDeaf, Trying };
 machine TestFromTheTermUp { start state S { entry { var c: tSetup; c = Setup(WaitsFromTerm, 6, 1, 0); new Trying(c); } } }
 test tcFromTheTermUp [main=TestFromTheTermUp]: { TestFromTheTermUp, Trying };
+machine TestLinksTie { start state S { entry { var c: tSetup; c = Setup(AnyInATie, 1, 0, 0); c.nodes = 4; c.cut[2] = 0; c.cut[3] = 0; c.timeout = 3; c.gap = 2; c.calm = 0; c.fold = true; new Trying(c); } } }
+test tcLinksTie [main=TestLinksTie]: { TestLinksTie, Trying };
+machine TestHubTie { start state S { entry { var c: tSetup; c = Setup(AnyInATie, 1, 1, 0); c.nodes = 4; c.cut[2] = 0; c.timeout = 3; c.gap = 1; c.calm = 0; c.fold = true; new Trying(c); } } }
+test tcHubTie [main=TestHubTie]: { TestHubTie, Trying };
 
 // The situations that matter are reached: each run denies one.
 machine TestReachLaterTerm { start state S { entry { var c: tSetup; c = Setup(AsWritten, 6, 1, 0); c.deny = "a leader that needs long registers in a later term"; new Trying(c); } } }
@@ -243,6 +387,20 @@ machine TestReachCannotLead { start state S { entry { var c: tSetup; c = Setup(A
 test tcReachCannotLead [main=TestReachCannotLead]: { TestReachCannotLead, Trying };
 machine TestReachCannotLeadWait { start state S { entry { var c: tSetup; c = Setup(AsWritten, 1, 1, 0); c.timeout = 3; c.gap = 2; c.calm = 4; c.broken = 1; c.mends = true; c.deny = "a node that cannot lead is named after a wait for the others"; new Trying(c); } } }
 test tcReachCannotLeadWait [main=TestReachCannotLeadWait]: { TestReachCannotLeadWait, Trying };
+machine TestReachHangsAgain { start state S { entry { var c: tSetup; c = Hangs(AsWritten); c.crashes = 1; c.calm = 4; c.mends = true; c.deny = "a node that cannot lead is named after a wait for the others"; new Trying(c); } } }
+test tcReachHangsAgain [main=TestReachHangsAgain]: { TestReachHangsAgain, Trying };
+machine TestReachNobodyCan { start state S { entry { var c: tSetup; c = NobodyCan(AsWritten); c.deny = "every node that was asked has said that it cannot lead"; new Trying(c); } } }
+test tcReachNobodyCan [main=TestReachNobodyCan]: { TestReachNobodyCan, Trying };
+machine TestReachStillOpen { start state S { entry { var c: tSetup; c = Hangs(AsWritten); c.bounces = 1; c.deny = "a node promises, and its promotion of an earlier term has not ended"; new Trying(c); } } }
+test tcReachStillOpen [main=TestReachStillOpen]: { TestReachStillOpen, Trying };
+machine TestReachNotCounted { start state S { entry { var c: tSetup; c = Degraded(AsWritten); c.deny = "a leader does not count a pull"; new Trying(c); } } }
+test tcReachNotCounted [main=TestReachNotCounted]: { TestReachNotCounted, Trying };
+machine TestReachRefuses { start state S { entry { var c: tSetup; c = Refused(AsWritten); c.deny = "a leader that has not registered refuses a pull"; new Trying(c); } } }
+test tcReachRefuses [main=TestReachRefuses]: { TestReachRefuses, Trying };
+machine TestReachCopied { start state S { entry { var c: tSetup; c = Star(AsWritten, -1, 8); c.copy = 3; c.deny = "a copy is complete"; new Trying(c); } } }
+test tcReachCopied [main=TestReachCopied]: { TestReachCopied, Trying };
+machine TestReachCopyGivenUp { start state S { entry { var c: tSetup; c = Longer(Star(AsWritten, -1, 8)); c.deny = "a copy is given up"; new Trying(c); } } }
+test tcReachCopyGivenUp [main=TestReachCopyGivenUp]: { TestReachCopyGivenUp, Trying };
 machine TestReachHangFound { start state S { entry { var c: tPulls; c = Pulls(PullAsWritten, 1); c.hangs = true; c.deny = "a leader whose disk hangs is found silent"; new Hearing(c); } } }
 test tcReachHangFound [main=TestReachHangFound]: { TestReachHangFound, Hearing };
 machine TestReachCallGivenUp { start state S { entry { var c: tPulls; c = Pulls(PullAsWritten, 1); c.losses = 1; c.deny = "a call without an answer is given up"; new Hearing(c); } } }

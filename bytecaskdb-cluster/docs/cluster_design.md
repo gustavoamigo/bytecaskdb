@@ -639,11 +639,13 @@ commits that were acknowledged.
   its own, as proxies for HTTP do.
 - **A reply is the answer to that request.** A late reply to an earlier one is
   dropped. Otherwise a node could take an old copy for the one it asked for.
+- **A link works in both directions or in none.** If the answers of a peer do not
+  arrive, the requests to it do not either. A leader counts who asks it.
 - **It turns an id into an address.** The package knows ids only, so a node may
   move.
 
-The TCP transport of this package does the last three, and is for a network that
-does the first. One with TLS is another `Transport`, and changes nothing in this
+The TCP transport of this package does all but the first, and is for a network that
+does that. One with TLS is another `Transport`, and changes nothing in this
 design.
 
 ## Costs per commit away from the leader
