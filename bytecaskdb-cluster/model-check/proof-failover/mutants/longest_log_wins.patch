@@ -6,18 +6,18 @@ Only the line of the Proof that breaks is kept.
 
 --- a/PSrc/System.p
 +++ b/PSrc/System.p
-@@ -278,7 +278,7 @@
-       var better: bool;
-       if ($) { send this, ePromised, m; }
-       if (m.term == term && ranks(registry, m.log, m.len, at)) {
--        better = !found || m.log[at].term > best.term || (m.log[at].term == best.term && at > bestAt);
-+        better = !found || at > bestAt;
-         if (better) {
-           leader = m.node;
-           best = m.log[at];
+@@ -78,7 +78,7 @@
+ // Which of two ranks is higher: "Its term comes first, and then the sequence up to which the
+ // log counts."
+ pure higher(term: int, at: int, thanTerm: int, thanAt: int): bool =
+-  term > thanTerm || (term == thanTerm && at > thanAt);
++  at > thanAt;
+ 
+ pure store(): Store;
+ pure client(): World;
 --- a/PSrc/Proof.p
 +++ b/PSrc/Proof.p
-@@ -717,45 +717,7 @@
+@@ -739,45 +739,7 @@
  }
  
  Proof {

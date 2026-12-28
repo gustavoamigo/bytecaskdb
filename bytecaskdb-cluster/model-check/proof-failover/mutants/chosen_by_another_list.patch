@@ -6,7 +6,7 @@ Only the line of the Proof that breaks is kept.
 
 --- a/PSrc/System.p
 +++ b/PSrc/System.p
-@@ -260,7 +260,6 @@
+@@ -272,7 +272,6 @@
        if (!m.named) {
          term = m.term;
          registry = m.registry;
@@ -16,7 +16,7 @@ Only the line of the Proof that breaks is kept.
        }
 --- a/PSrc/Proof.p
 +++ b/PSrc/Proof.p
-@@ -717,45 +717,5 @@
+@@ -739,45 +739,5 @@
  }
  
  Proof {

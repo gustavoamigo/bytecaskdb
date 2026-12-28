@@ -6,7 +6,7 @@ Only the line of the Proof that breaks is kept.
 
 --- a/PSrc/System.p
 +++ b/PSrc/System.p
-@@ -475,7 +475,7 @@
+@@ -537,7 +537,7 @@
        }
      }
      on eCopy do (m: (term: int, node: Node, id: int)) {
@@ -17,7 +17,7 @@ Only the line of the Proof that breaks is kept.
      }
 --- a/PSrc/Proof.p
 +++ b/PSrc/Proof.p
-@@ -717,45 +717,6 @@
+@@ -739,45 +739,6 @@
  }
  
  Proof {

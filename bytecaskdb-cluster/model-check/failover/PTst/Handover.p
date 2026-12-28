@@ -54,8 +54,10 @@ machine TestHandoverMembersLeaving { start state S { entry { var c: tCfg; c = Li
 test tcHandoverMembersLeaving [main=TestHandoverMembersLeaving]: { TestHandoverMembersLeaving, World };
 machine TestHandoverPlan { start state S { entry { var c: tCfg; c = HandCfg(1, 2, 1); c.base = true; new World(c); } } }
 test tcHandoverPlan [main=TestHandoverPlan]: { TestHandoverPlan, World };
-machine TestHandoverProceeds { start state S { entry { var c: tCfg; c = HandCfg(1, 2, 1); c.restarts = 1; c.goesOn = true; new World(c); } } }
+machine TestHandoverProceeds { start state S { entry { var c: tCfg; c = HandCfg(1, 2, 1); c.restarts = 1; c.goesOn = true; c.quits = true; new World(c); } } }
 test tcHandoverProceeds [main=TestHandoverProceeds]: { TestHandoverProceeds, World };
+machine TestHandoverProceedsLeaving { start state S { entry { var c: tCfg; c = ListCfg(3, 3, 2, 2, 1); c.unsure = true; c.hands = 1; c.goesOn = true; c.quits = true; new World(c); } } }
+test tcHandoverProceedsLeaving [main=TestHandoverProceedsLeaving]: { TestHandoverProceedsLeaving, World };
 machine TestHandoverStepsOfFive { start state S { entry { var c: tCfg; c = FiveNodes(Reference, 2, 1, default(seq[tStep])); c.fold = true; c.hands = 1; new World(c); } } }
 test tcHandoverStepsOfFive [main=TestHandoverStepsOfFive]: { TestHandoverStepsOfFive, World };
 
@@ -72,6 +74,10 @@ machine TestHandoverTakesPlans { start state S { entry { var c: tCfg; c = HandVa
 test tcHandoverTakesPlans [main=TestHandoverTakesPlans]: { TestHandoverTakesPlans, World };
 machine TestHandoverTakenLate { start state S { entry { var c: tCfg; c = HandVar(HandoverTakenLate, 1, 2, 0); c.base = true; new World(c); } } }
 test tcHandoverTakenLate [main=TestHandoverTakenLate]: { TestHandoverTakenLate, World };
+machine TestHandoverToRemoved { start state S { entry { var c: tCfg; c = ListVar(HandoverToRemoved, 3, 2, 1, 2, 0); c.unsure = true; c.hands = 1; c.goesOn = true; c.quits = true; new World(c); } } }
+test tcHandoverToRemoved [main=TestHandoverToRemoved]: { TestHandoverToRemoved, World };
+machine TestHandoverLeadsAgain { start state S { entry { var c: tCfg; c = HandVar(HandoverLeadsAgain, 1, 2, 0); c.quits = true; new World(c); } } }
+test tcHandoverLeadsAgain [main=TestHandoverLeadsAgain]: { TestHandoverLeadsAgain, World };
 
 // The situations that matter are reached.
 machine TestReachHandedOver { start state S { entry { var c: tCfg; c = HandDeny(RcHandedOver, 1, 2, 1); new World(c); } } }

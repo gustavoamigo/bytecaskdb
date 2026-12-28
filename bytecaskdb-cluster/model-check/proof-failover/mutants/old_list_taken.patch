@@ -6,7 +6,7 @@ Only the line of the Proof that breaks is kept.
 
 --- a/PSrc/System.p
 +++ b/PSrc/System.p
-@@ -353,7 +353,7 @@
+@@ -375,7 +375,7 @@
          role = PROMOTING;
          send store(), eRegister, (term=term, leader=this, marker=marker);
        }
@@ -17,7 +17,7 @@ Only the line of the Proof that breaks is kept.
        }
 --- a/PSrc/Proof.p
 +++ b/PSrc/Proof.p
-@@ -717,45 +717,6 @@
+@@ -739,45 +739,6 @@
  }
  
  Proof {

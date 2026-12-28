@@ -1,8 +1,8 @@
 // SPDX-License-Identifier: MIT
 // Changing the list of members: *Adding and removing members*, and what *Vacuum under
-// failover* and *If the record is lost* say of it. Four nodes, or three where the list
-// shrinks and grows again. Two majorities without a node in common need two changes, a
-// commit and an election, so most rows start after a given run-up, as in FiveNodes.p.
+// failover* and *If the record or a majority of the disks is lost* say of it. Four nodes, or
+// three where the list shrinks and grows again. Two majorities without a node in common need two
+// changes, a commit and an election, so most rows start after a given run-up, as in FiveNodes.p.
 
 // `members` of the `nodes` are in the list, and it changes at most `changes` times.
 fun ListCfg(nodes: int, members: int, changes: int, terms: int, writes: int): tCfg {
@@ -142,7 +142,7 @@ fun RemovedAndOldLeadersTail(writes: int): seq[tStep] {
 // The text: nothing acknowledged is lost, and nothing shown.
 machine TestMembersTwoChanges { start state S { entry { var c: tCfg; c = ListCfg(4, 3, 2, 2, 1); c.unsure = true; new World(c); } } }
 test tcMembersTwoChanges [main=TestMembersTwoChanges]: { TestMembersTwoChanges, World };
-machine TestMembersRemoved { start state S { entry { var c: tCfg; c = ListCfg(4, 4, 2, 2, 1); c.unsure = true; new World(c); } } }
+machine TestMembersRemoved { start state S { entry { var c: tCfg; c = ListCfg(4, 4, 2, 2, 1); c.unsure = true; c.running = true; new World(c); } } }
 test tcMembersRemoved [main=TestMembersRemoved]: { TestMembersRemoved, World };
 machine TestMembersOfTwo { start state S { entry { var c: tCfg; c = ListCfg(4, 2, 2, 2, 1); c.unsure = true; new World(c); } } }
 test tcMembersOfTwo [main=TestMembersOfTwo]: { TestMembersOfTwo, World };
@@ -160,9 +160,9 @@ machine TestMembersRestart { start state S { entry { var c: tCfg; c = ListCfg(4,
 test tcMembersRestart [main=TestMembersRestart]: { TestMembersRestart, World };
 machine TestMembersLoss { start state S { entry { var c: tCfg; c = ListCfg(4, 3, 1, 2, 1); c.losses = 1; new World(c); } } }
 test tcMembersLoss [main=TestMembersLoss]: { TestMembersLoss, World };
-machine TestMembersLossAgain { start state S { entry { var c: tCfg; c = ListCfg(3, 3, 2, 2, 1); c.losses = 1; new World(c); } } }
+machine TestMembersLossAgain { start state S { entry { var c: tCfg; c = ListCfg(3, 3, 2, 2, 1); c.losses = 1; c.running = true; new World(c); } } }
 test tcMembersLossAgain [main=TestMembersLossAgain]: { TestMembersLossAgain, World };
-machine TestMembersReads { start state S { entry { var c: tCfg; c = ListCfg(3, 3, 2, 2, 1); c.reads = true; c.restarts = 1; new World(c); } } }
+machine TestMembersReads { start state S { entry { var c: tCfg; c = ListCfg(3, 3, 2, 2, 1); c.reads = true; c.restarts = 1; c.running = true; new World(c); } } }
 test tcMembersReads [main=TestMembersReads]: { TestMembersReads, World };
 machine TestMembersReadsJoining { start state S { entry { var c: tCfg; c = ListCfg(4, 3, 1, 2, 1); c.reads = true; c.was = true; new World(c); } } }
 test tcMembersReadsJoining [main=TestMembersReadsJoining]: { TestMembersReadsJoining, World };
@@ -180,7 +180,7 @@ machine TestMembersVacuum { start state S { entry { var c: tCfg; c = ListCfg(4, 
 test tcMembersVacuum [main=TestMembersVacuum]: { TestMembersVacuum, World };
 machine TestMembersVacuumRestart { start state S { entry { var c: tCfg; c = ListCfg(4, 3, 1, 1, 1); c.was = true; c.vacuums = 1; c.restarts = 1; c.unsure = true; new World(c); } } }
 test tcMembersVacuumRestart [main=TestMembersVacuumRestart]: { TestMembersVacuumRestart, World };
-machine TestMembersVacuumAgain { start state S { entry { var c: tCfg; c = ListCfg(3, 3, 2, 2, 1); c.vacuums = 1; new World(c); } } }
+machine TestMembersVacuumAgain { start state S { entry { var c: tCfg; c = ListCfg(3, 3, 2, 2, 1); c.vacuums = 1; c.running = true; new World(c); } } }
 test tcMembersVacuumAgain [main=TestMembersVacuumAgain]: { TestMembersVacuumAgain, World };
 
 // The text: an answer of the record that is late, a copy from before, and an addition that is ended.
@@ -230,9 +230,9 @@ machine TestMembersAgainOtherOfThree { start state S { entry { var c: tCfg; c = 
 test tcMembersAgainOtherOfThree [main=TestMembersAgainOtherOfThree]: { TestMembersAgainOtherOfThree, World };
 
 // The text, sampled: everything at once.
-machine TestSampledMembers { start state S { entry { var c: tCfg; c = ListCfg(5, 3, 4, 5, 4); c.unsure = true; c.slow = 2; c.forgets = 1; c.restarts = 2; c.losses = 1; c.cuts = true; c.late = true; c.reads = true; c.asks = 3; c.refusals = true; c.request = true; c.vacuums = 2; c.fails = 1; c.names = true; c.lands = true; new World(c); } } }
+machine TestSampledMembers { start state S { entry { var c: tCfg; c = ListCfg(5, 3, 4, 5, 4); c.unsure = true; c.running = true; c.throws = 1; c.slow = 2; c.forgets = 1; c.restarts = 2; c.losses = 1; c.cuts = true; c.late = true; c.reads = true; c.asks = 3; c.refusals = true; c.request = true; c.vacuums = 2; c.fails = 1; c.names = true; c.lands = true; new World(c); } } }
 test tcSampledMembers [main=TestSampledMembers]: { TestSampledMembers, World };
-machine TestSampledListProceeds { start state S { entry { var c: tCfg; c = ListCfg(5, 2, 5, 4, 3); c.unsure = true; c.forgets = 1; c.again = true; c.other = true; c.restarts = 2; c.losses = 1; c.cuts = true; c.goesOn = true; c.gone = true; c.lost = true; c.fails = 1; c.names = true; c.lands = true; new World(c); } } }
+machine TestSampledListProceeds { start state S { entry { var c: tCfg; c = ListCfg(5, 2, 5, 4, 3); c.unsure = true; c.running = true; c.throws = 1; c.forgets = 1; c.again = true; c.other = true; c.restarts = 2; c.losses = 1; c.cuts = true; c.goesOn = true; c.gone = true; c.lost = true; c.fails = 1; c.names = true; c.lands = true; new World(c); } } }
 test tcSampledListProceeds [main=TestSampledListProceeds]: { TestSampledListProceeds, World };
 
 // Without a rule.
@@ -300,8 +300,6 @@ machine TestLostRemovedIgnored { start state S { entry { var c: tCfg; c = ListVa
 test tcLostRemovedIgnored [main=TestLostRemovedIgnored]: { TestLostRemovedIgnored, World };
 machine TestLostChosenLeftOut { start state S { entry { var c: tCfg; c = ListVar(LostChosenLeftOut, 4, 3, 1, 2, 1); c.again = true; c.other = true; new World(c); } } }
 test tcLostChosenLeftOut [main=TestLostChosenLeftOut]: { TestLostChosenLeftOut, World };
-machine TestLostAnyOfEqual { start state S { entry { var c: tCfg; c = ListVar(LostAnyOfEqual, 3, 3, 1, 2, 2); c.unsure = true; c.losses = 1; c.again = true; c.script = RemovedAndStillCounted(); new World(c); } } }
-test tcLostAnyOfEqual [main=TestLostAnyOfEqual]: { TestLostAnyOfEqual, World };
 
 // Rules that would do as well.
 machine TestChangeByNextList { start state S { entry { var c: tCfg; c = ListVar(ChangeByNextList, 4, 3, 2, 2, 1); new World(c); } } }
@@ -340,5 +338,9 @@ machine TestReachEarlierCopy { start state S { entry { var c: tCfg; c = ListDeny
 test tcReachEarlierCopy [main=TestReachEarlierCopy]: { TestReachEarlierCopy, World };
 machine TestReachUndone { start state S { entry { var c: tCfg; c = ListDeny(RcUndone, 4, 3, 2, 1, 0); c.told = true; c.unsure = true; new World(c); } } }
 test tcReachUndone [main=TestReachUndone]: { TestReachUndone, World };
+machine TestReachUndoneRemoval { start state S { entry { var c: tCfg; c = ListDeny(RcUndoneRemoval, 3, 3, 2, 1, 0); c.told = true; c.unsure = true; new World(c); } } }
+test tcReachUndoneRemoval [main=TestReachUndoneRemoval]: { TestReachUndoneRemoval, World };
+machine TestReachAddedRunning { start state S { entry { var c: tCfg; c = ListDeny(RcAddedRunning, 3, 3, 2, 1, 0); c.running = true; new World(c); } } }
+test tcReachAddedRunning [main=TestReachAddedRunning]: { TestReachAddedRunning, World };
 machine TestReachRemovedChosen { start state S { entry { var c: tCfg; c = ListDeny(RcRemovedChosen, 3, 3, 1, 1, 1); c.unsure = true; c.losses = 1; c.again = true; c.script = RemovedAndStillCounted(); new World(c); } } }
 test tcReachRemovedChosen [main=TestReachRemovedChosen]: { TestReachRemovedChosen, World };

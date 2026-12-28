@@ -6,7 +6,7 @@ Only the line of the Proof that breaks is kept.
 
 --- a/PSrc/System.p
 +++ b/PSrc/System.p
-@@ -448,7 +448,6 @@
+@@ -510,7 +510,6 @@
      on eChangeNow do (m: (at: int, majority: int, wanted: int)) {
        if (role == LEADING && near(members, m.wanted)
            && 0 <= m.at && m.at <= len && log[m.at] == log[len]
@@ -16,7 +16,7 @@ Only the line of the Proof that breaks is kept.
                                  at=m.at, majority=m.majority);
 --- a/PSrc/Proof.p
 +++ b/PSrc/Proof.p
-@@ -717,45 +717,6 @@
+@@ -739,45 +739,6 @@
  }
  
  Proof {

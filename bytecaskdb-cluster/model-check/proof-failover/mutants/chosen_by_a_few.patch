@@ -6,9 +6,9 @@ Only the line of the Proof that breaks is kept.
 
 --- a/PSrc/System.p
 +++ b/PSrc/System.p
-@@ -291,7 +291,7 @@
-     // 3 and 4. "Wait for promises from a majority, all for this term. The majority is of the
-     // members in the record of this term". "Name the best".
+@@ -310,7 +310,7 @@
+     // 3. "Wait for promises from a majority, all for this term. The majority is of the
+     // members in the record of this term".
      on eDecide do (m: (majority: int)) {
 -      if (found && ofList(m.majority) == members && voted(m.majority, votes)) {
 +      if (found && ofList(m.majority) == members) {
@@ -17,7 +17,7 @@ Only the line of the Proof that breaks is kept.
      }
 --- a/PSrc/Proof.p
 +++ b/PSrc/Proof.p
-@@ -717,45 +717,7 @@
+@@ -739,45 +739,7 @@
  }
  
  Proof {

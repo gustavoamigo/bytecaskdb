@@ -7,18 +7,18 @@ Only the line of the Proof that breaks is kept.
 
 --- a/PSrc/System.p
 +++ b/PSrc/System.p
-@@ -389,7 +389,7 @@
-     // leader, and has nobody to pull from.
+@@ -412,7 +412,7 @@
+     // with that one.
      on ePullNow do (m: (l: Node)) {
-       if (role == FOLLOWER && hasData && !(log[len].term == term && drew(this, log[len]))) {
+       if (role == FOLLOWER && hasData) {
 -        send m.l, ePull, (term=term, node=this, at=len, marker=log[len]);
 +        send m.l, ePull, (term=log[len].term, node=this, at=len, marker=log[len]);
-         if (log[len].term == term && (!(log[len] in acked) || acked[log[len]] < len)) {
+         if (log[len].term == term && !drew(this, log[len])
+             && (!(log[len] in acked) || acked[log[len]] < len)) {
            acked[log[len]] = len;
-         }
 --- a/PSrc/Proof.p
 +++ b/PSrc/Proof.p
-@@ -717,45 +717,6 @@
+@@ -739,45 +739,6 @@
  }
  
  Proof {

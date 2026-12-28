@@ -7,20 +7,20 @@ Only the line of the Proof that breaks is kept.
 
 --- a/PSrc/System.p
 +++ b/PSrc/System.p
-@@ -207,8 +207,8 @@
-     }
+@@ -222,8 +222,8 @@
      // Register, allowed when "the caller is the leader, and the term has no marker".
      on eRegister do (m: (term: int, leader: Node, marker: tMarker)) {
+       if ($) { send this, eRegister, m; }
 -      if (m.term == term && term in leaders && leaders[term] == m.leader && !(term in markers)) {
 -        markers[term] = m.marker;
 +      if (m.term in leaders && leaders[m.term] == m.leader && !(m.term in markers)) {
 +        markers[m.term] = m.marker;
-         // Or the leader finds it in the record, after `Unknown`.
+         // Or the leader finds it in the record. Only itself changes the list in this term.
          send m.leader, eRegistered, (term=term, marker=m.marker, ver=ver, members=lists[ver]);
        }
 --- a/PSrc/Proof.p
 +++ b/PSrc/Proof.p
-@@ -719,43 +719,4 @@
+@@ -741,43 +741,4 @@
  Proof {
    prove place, senders, typed, config, unique, quorums, histories, name_fits, name_joined,
      name_ranks, name_voted, name_held, name_loses, record, clock, terms, own, registries;

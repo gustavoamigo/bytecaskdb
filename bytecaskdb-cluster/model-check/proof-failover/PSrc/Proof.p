@@ -2,10 +2,10 @@
 // What System.p keeps true. Lemmas first, then the promises (Theorems leader_complete,
 // all_below and safety).
 //
-// Proven, for any number of nodes, terms, writes, choosers, restarts, lost disks, copies,
-// member lists and changes of them, with messages lost, late, in any order and delivered
-// more than once. The message eAcknowledged stands for a position that a leader knows to be
-// committed, whether a client waits for it or not. For each of them:
+// Proven, for any number of nodes, terms, writes, choosers, restarts, lost disks, failures of
+// an engine, copies, member lists and changes of them, with messages lost, late, in any order
+// and delivered more than once. The message eAcknowledged stands for a position that a leader
+// knows to be committed, whether a client waits for it or not. For each of them:
 //   A1_before, A1_in_log      the entry there is in the log on which every later leader that
 //                             registered wrote its marker;
 //   A1_shown                  so is everything below it;
@@ -26,14 +26,17 @@
 //     and what is answered to a refused plan;
 //   - Unknown, Conflict, TooOld and NotApplied, sessions, and that a plan is applied once;
 //   - the steps of a copy: two names, renames and syncs. Here a swap is one step;
-//   - what resume() writes. A leader steps down here for an engine that fails, or for
-//     nothing, and its log stays as it is;
+//   - which node a chooser takes among those that it may name: that it can lead, that it is
+//     the best of them, or whose turn it is. Here it may be any that ranks at least as high
+//     as a majority, and those that rank higher may have promised;
 //   - what the operator does: the record lost, no majority with data, the first start, going
 //     back to a cluster without failover;
 //   - what add_member, remove_member and hand_over do besides the change of the list: a
 //     node may be added here that has no data or lacks entries, and the leader may be
 //     removed. Nothing above needs that they are not. Nor does it need that only members
-//     are asked and named: here any node may be, and only a majority of the list counts;
+//     are asked and named: here any node may be, and only a majority of the list counts. The
+//     same goes for a member without data. It promises nothing here, and does not lead, but
+//     anyone may raise a term;
 //   - that anything ends: a node is ever chosen, a commit is ever acknowledged. So the second
 //     condition for a change, that a majority of the next list holds as much as one of the
 //     present list, is not in System.p. It keeps the cluster going, and no invariant needs
@@ -59,6 +62,10 @@
 // And by the way System.p is written:
 //   - one process per node id, and a disk that keeps what was synced or loses all of it;
 //   - a restart reads the record and adopts its term in one step, before anything else;
+//   - what an engine that failed has left in its file is found by resume() or an open later,
+//     on a follower. That nothing of it appears once the node is promoted again is a rule of
+//     *Becoming the leader*, step 1, and that a leader does not go on after resume() is
+//     another. What it finds goes on from the log that the node has;
 //   - a step of the record, of a chooser or of a node is not interrupted.
 // Two things are argued and not proven:
 //   - 1 to 7 do not contradict each other. run.py shows only that the solver does not
@@ -136,7 +143,7 @@ init-condition store().term == 1
   && (forall (t: int) :: t in store().markers == (t == 0)) && store().markers[0] == origin()
   && store().ver == 0 && (forall (t: int) :: !(t in store().lost));
 init-condition forall (n: Node) :: n.len == 0 && n.log[0] == origin()
-  && n.term == 1 && n.role == FOLLOWER && n.copying == 0;
+  && n.term == 1 && n.role == FOLLOWER && !n.own && n.copying == 0;
 init-condition forall (n: Node) :: n.num == 0 && n.kept == 0 && n.copies == 0
   && n.copyTerm == 0 && (forall (m: tMarker) :: !(m in n.acked));
 init-condition forall (c: Chooser) :: c.term == 0 && !c.found
@@ -217,6 +224,7 @@ Lemma config {
   invariant to_node11: forall (e: eCommit, m: machine) :: sent e && e targets m ==> m is Node;
   invariant to_node12: forall (e: eRestart, m: machine) :: sent e && e targets m ==> m is Node;
   invariant to_node13: forall (e: eChangeNow, m: machine) :: sent e && e targets m ==> m is Node;
+  invariant to_node14: forall (e: eResume, m: machine) :: sent e && e targets m ==> m is Node;
   invariant to_client: forall (e: eAcknowledged) :: sent e ==> e targets client();
 }
 
@@ -316,7 +324,8 @@ Lemma bounds {
   invariant bound_copied: forall (e: eCopied, q: int) :: sent e && 0 <= q && q <= e.len
     && e.log[e.len].since <= q ==> e.log[q] == e.log[e.len];
   invariant bound_copied_len: forall (e: eCopied) :: sent e ==> 0 <= e.len;
-  invariant bound_slice: forall (e: eSlice) :: sent e ==> e.log[e.last].term <= e.term;
+  invariant bound_slice: forall (e: eSlice, q: int) :: sent e && 0 <= q && q <= e.last ==>
+    e.log[q].term <= e.term;
 }
 Lemma lines {
   invariant line_is: forall (n: Node, p: int) :: 0 <= p && p <= n.len ==> n.log[p] == under(n.log[n.len], p);
@@ -356,18 +365,20 @@ Lemma drawn {
     m.num <= l.num;
 }
 
-// While a node leads, or is about to, its marker is the last it drew, and nothing is longer
-// under it than its log. So the sequence it writes next is new.
+// While the log of a node ends under a marker that it wrote, that is the last it drew, and
+// nothing is longer under it than its log. So the sequence it writes next, or that resume()
+// finds, is new. It is so while the node leads, or is about to.
 Lemma longest {
-  invariant own_log: forall (l: Node) :: l.role != FOLLOWER ==>
+  invariant own_leads: forall (l: Node) :: l.role != FOLLOWER ==> l.own;
+  invariant own_log: forall (l: Node) :: l.own ==>
     drew(l, l.log[l.len]) && l.log[l.len].num == l.num;
-  invariant longest_log: forall (l: Node, n: Node, q: int) :: drew(l, n.log[q]) && l.role != FOLLOWER
+  invariant longest_log: forall (l: Node, n: Node, q: int) :: drew(l, n.log[q]) && l.own
     && 0 <= q && q <= n.len && n.log[q].num == l.num ==> q <= l.len;
   invariant longest_slice: forall (l: Node, e: eSlice, q: int) :: sent e && drew(l, e.log[q])
-    && l.role != FOLLOWER && 0 <= q && q <= e.last && e.log[q].num == l.num ==> q <= l.len;
+    && l.own && 0 <= q && q <= e.last && e.log[q].num == l.num ==> q <= l.len;
   invariant longest_copied: forall (l: Node, e: eCopied, q: int) :: sent e && drew(l, e.log[q])
-    && l.role != FOLLOWER && 0 <= q && q <= e.len && e.log[q].num == l.num ==> q <= l.len;
-  invariant longest_acked: forall (l: Node, n: Node, m: tMarker) :: drew(l, m) && l.role != FOLLOWER
+    && l.own && 0 <= q && q <= e.len && e.log[q].num == l.num ==> q <= l.len;
+  invariant longest_acked: forall (l: Node, n: Node, m: tMarker) :: drew(l, m) && l.own
     && m.num == l.num && m in n.acked ==> n.acked[m] <= l.len;
 }
 
@@ -382,6 +393,17 @@ Lemma copies {
     n.log[n.len].term <= n.copyTerm;
   invariant copying_acked: forall (n: Node, m: tMarker) :: n.copying != 0 && !n.hasData && m in n.acked ==>
     m.term <= n.copyTerm;
+  // It is not under a marker of the node's own: a node that leads has given up its copies.
+  invariant copied_other: forall (e: eCopied, n: Node) :: sent e && e targets n && e.id == n.copying ==>
+    !drew(n, e.log[e.len]);
+  // What an ingest() that threw has left: any copy in progress was begun after it.
+  invariant thrown_id: forall (e: eSlice, n: Node) :: sent e && e targets n && e.thrown != 0 ==>
+    1 <= e.thrown && e.thrown <= n.copies + 1 && (n.copying == 0 || e.thrown <= n.copying);
+  invariant thrown_term: forall (e: eSlice, n: Node) :: sent e && e targets n && e.thrown != 0 ==>
+    e.term <= n.term && (n.copying == 0 || e.term <= n.copyTerm);
+  invariant thrown_copied: forall (e: eSlice, c: eCopied, n: Node, q: int) :: sent e && sent c && e targets n
+    && c targets n && e.thrown != 0 && c.id == n.copying && 0 <= q && q <= e.last
+    && e.log[q] == c.log[c.len] ==> q <= c.len;
   invariant copied_log: forall (e: eCopied, n: Node, q: int) :: sent e && e targets n && e.id == n.copying
     && n.hasData && 0 <= q && q <= n.len && n.log[q] == e.log[e.len] ==> q <= e.len;
   invariant copied_acked: forall (e: eCopied, n: Node) :: sent e && e targets n && e.id == n.copying
@@ -404,7 +426,7 @@ Lemma ranks {
 
 // What a leader counts was acknowledged in its term.
 Lemma commits {
-  invariant pull_is: forall (e: ePull) :: sent e && e.marker.term == e.term ==>
+  invariant pull_is: forall (e: ePull) :: sent e && e.marker.term == e.term && !drew(e.node, e.marker) ==>
     e.marker in e.node.acked && e.at <= e.node.acked[e.marker];
   invariant leader_acked: forall (n: Node) :: n.role == LEADING ==>
     n.log[n.len] in n.acked && n.len <= n.acked[n.log[n.len]];

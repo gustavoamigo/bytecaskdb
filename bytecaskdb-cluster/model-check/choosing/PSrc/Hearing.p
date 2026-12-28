@@ -14,8 +14,11 @@
 //    that write is a quarter of the leader's leader_timeout, one of the node's and one message
 //    old
 // H3 a leader never counts a node as gone that reaches it: it "reaches a majority if so many
-//    members, itself counted, have pulled or asked for a part of a copy, or had a pull waiting,
-//    within the last `leader_timeout`: for each the setting that its pull carries."
+//    members, itself counted, have pulled, or had a pull waiting, within the last
+//    `leader_timeout`: for each the setting that its pull carries."
+//
+// A node that is being copied is refused until its copy is complete. The parts are not modelled: "A
+// part of a copy does not count".
 
 enum tPullRule {
   PullAsWritten,
@@ -26,7 +29,8 @@ enum tPullRule {
   AnswersByItsOwn,     // it answers after a quarter of its own leader_timeout, if longer too
   CountsByTheLeaders,  // it counts a node as gone after its own leader_timeout, not the node's
   RefusedNotCounted,   // what it refused before it had registered does not tell it the node's
-  SlicesOnly           // a refusal and a part of a copy do not count as hearing the leader
+  SlicesOnly,          // a refusal does not count as hearing the leader
+  CopiedDoesNotPull    // a node that is being copied does not go on pulling
 }
 
 type tPulls = (
@@ -44,12 +48,12 @@ type tPulls = (
   losses: int,    // messages that may be lost between two answers
   ready: bool,    // the leader has registered. If not, it may do so at any time
   behind: int,    // slices that the node needs to reach the end of the leader's log
-  copied: bool,   // it is refused first, and those are parts of a copy
+  copied: bool,   // it needs a copy, which is complete at any time
   ticks: int
 );
 
 enum tAt { ToLeader, Waits, ToNode, Refusal, Ingests, Pauses, Nowhere }
-enum tHow { HTick, HArrives, HAnswers, HRefuses, HHeard, HRefused, HIngested, HPullsAgain, HGivesUpCall, HLost, HWrites, HWritten, HRegisters }
+enum tHow { HTick, HArrives, HAnswers, HRefuses, HHeard, HRefused, HIngested, HPullsAgain, HGivesUpCall, HLost, HCopied, HWrites, HWritten, HRegisters }
 
 machine Hearing {
   var c: tPulls;
@@ -62,7 +66,7 @@ machine Hearing {
   var silent: int;     // ticks since the node has heard the leader, or since it can
   var lost: int;       // messages lost since then
   var behind: int;
-  var parts: bool;     // it has been refused, and asks for parts of a copy
+  var copied: bool;    // it is being copied
   var known: bool;     // the leader has had a pull, so it knows the node's leader_timeout
   var refused: bool;   // the refusal is of a leader that has registered
   var asked: int;      // ticks since a request of the node has arrived or was waiting, or since it can
@@ -77,7 +81,7 @@ machine Hearing {
   start state Running {
     entry (setup: tPulls) {
       c = setup;
-      ready = c.ready; known = c.ready; behind = c.behind; at = ToLeader;
+      ready = c.ready; known = c.ready; behind = c.behind; copied = c.copied; at = ToLeader;
       send this, eStep;
     }
     on eStep do {
@@ -111,8 +115,8 @@ machine Hearing {
     return c.timeout;
   }
 
-  // "In two cases it answers no pull and sends no part of a copy: while a write of its own has
-  // been in the engine for longer than a quarter of `leader_timeout`".
+  // "In two cases it answers no pull: while a write of its own has been in the engine for longer than a
+  // quarter of `leader_timeout`".
   fun Withholds(): bool {
     if (!writes || written <= c.own / 4 || Is(AnswersThroughHang)) { return false; }
     return !(Is(EntriesThroughHang) && behind > 0);
@@ -125,8 +129,8 @@ machine Hearing {
       Can(HArrives);
       if (since >= c.delay) { tick = false; }
     } else if (at == Waits) {
-      if (!ready || (c.copied && !parts && !Withholds())) { Can(HRefuses); tick = false; }
-      else if (!Withholds() && (parts || !c.copied)) {
+      if (!ready || (copied && !Withholds())) { Can(HRefuses); tick = false; }
+      else if (!Withholds()) {
         if (!Is(AnswersWhenThereIs) || behind > 0) { Can(HAnswers); }
         // What is there is sent at once, and a pull that was held back too.
         if (behind > 0 || (since >= Longest() && !Is(AnswersWhenThereIs))) { tick = false; }
@@ -147,7 +151,7 @@ machine Hearing {
       if (since >= c.again) { Can(HPullsAgain); tick = false; }
     }
     if ((at == ToLeader || at == ToNode || at == Refusal) && lost < c.losses) { Can(HLost); }
-    if (at != Ingests && at != Pauses && call >= c.call) { Can(HGivesUpCall); tick = false; }
+    if (at != Ingests && at != Pauses && call >= c.call && !(Is(CopiedDoesNotPull) && copied)) { Can(HGivesUpCall); tick = false; }
     if (ready) {
       if (!writes && (c.write > 0 || c.hangs)) { Can(HWrites); }
       if (writes && !hung) {
@@ -157,6 +161,7 @@ machine Hearing {
         }
       }
     } else { Can(HRegisters); }
+    if (copied && ready) { Can(HCopied); }
     if (tick) { Can(HTick); }
   }
 
@@ -169,22 +174,26 @@ machine Hearing {
     else if (s == HArrives) { Go(Waits); asked = 0; known = true; }
     else if (s == HAnswers) { Go(ToNode); }
     else if (s == HRefuses) { refused = ready; Go(Refusal); }
-    // "An answer to a pull counts, a refusal included, and so does a part of a copy, if the
-    // leader of the node's term gave it while it led: registered, and not stepped down."
+    // "An answer to a pull counts, a refusal included, if the leader of the node's term gave it while
+    // it led: registered, and not stepped down."
     else if (s == HHeard) {
-      if (!Is(SlicesOnly) || !c.copied || behind == 0) { silent = 0; }
-      lost = 0;
+      silent = 0; lost = 0;
       if (behind > 0) { behind = behind - 1; }
       Go(Ingests);   // an empty one takes less
     }
     else if (s == HRefused) {
       if (refused) {
         if (!Is(SlicesOnly)) { silent = 0; }
-        lost = 0; parts = true;
+        lost = 0;
         Reach("a node is told that it has to be copied");
-        Pull();
-      } else { Go(Pauses); }
+        if (Is(CopiedDoesNotPull) && copied) { Go(Nowhere); return; }
+      }
+      // "and pulls again a quarter of it after a refusal."
+      Go(Pauses);
     }
+    // After a swap it knows no committed position, so what it asks next is answered at once: "A waiting
+    // pull is answered as soon as the leader has a higher one of either".
+    else if (s == HCopied) { copied = false; behind = behind + 1; if (Is(CopiedDoesNotPull)) { Pull(); } }
     else if (s == HIngested || s == HPullsAgain) { Pull(); }
     else if (s == HGivesUpCall) { Reach("a call without an answer is given up"); Pull(); }
     else if (s == HLost) { lost = lost + 1; Go(Nowhere); }

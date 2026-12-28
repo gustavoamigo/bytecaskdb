@@ -6,10 +6,10 @@ Only the line of the Proof that breaks is kept.
 
 --- a/PSrc/System.p
 +++ b/PSrc/System.p
-@@ -350,7 +350,7 @@
-         num = num + 1;
+@@ -372,7 +372,7 @@
          len = len + 1;
          log[len] = marker;
+         own = true;
 -        role = PROMOTING;
 +        role = LEADING;
          send store(), eRegister, (term=term, leader=this, marker=marker);
@@ -17,7 +17,7 @@ Only the line of the Proof that breaks is kept.
        if (m.term == term && role == LEADING && ver < m.ver) {
 --- a/PSrc/Proof.p
 +++ b/PSrc/Proof.p
-@@ -719,43 +719,4 @@
+@@ -741,43 +741,4 @@
  Proof {
    prove place, senders, typed, config, unique, quorums, histories, name_fits, name_joined,
      name_ranks, name_voted, name_held, name_loses, record, clock, terms, own, registries;

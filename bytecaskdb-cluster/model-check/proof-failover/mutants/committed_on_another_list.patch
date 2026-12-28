@@ -6,7 +6,7 @@ Only the line of the Proof that breaks is kept.
 
 --- a/PSrc/System.p
 +++ b/PSrc/System.p
-@@ -433,7 +433,7 @@
+@@ -495,7 +495,7 @@
      // goes back. If a majority of a new list has reached less, it waits where it is."
      on eCommit do (m: (at: int, majority: int)) {
        if (role == LEADING && 0 <= m.at && m.at <= len && log[m.at] == log[len]
@@ -17,7 +17,7 @@ Only the line of the Proof that breaks is kept.
        }
 --- a/PSrc/Proof.p
 +++ b/PSrc/Proof.p
-@@ -717,45 +717,5 @@
+@@ -739,45 +739,5 @@
  }
  
  Proof {

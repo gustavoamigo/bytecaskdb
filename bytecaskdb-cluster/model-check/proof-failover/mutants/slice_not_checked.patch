@@ -5,17 +5,18 @@ Only the line of the Proof that breaks is kept.
 
 --- a/PSrc/System.p
 +++ b/PSrc/System.p
-@@ -413,7 +413,6 @@
-       var next: map[int, tMarker];
-       if ($) { send this, eSlice, m; }
-       if (role == FOLLOWER && hasData && m.term <= term && m.from <= len && len < m.last
--          && m.log[len] == log[len]
-           && joined(next, log, len, m.log, m.last)) {
-         log = next;
-         len = m.last;
+@@ -443,7 +443,7 @@
+       var upto: int;
+       var throws: bool;
+       if (role == FOLLOWER && hasData && m.term <= term && m.from <= len && len < upto
+-          && upto <= m.last && m.log[len] == log[len]
++          && upto <= m.last
+           && joined(next, log, len, m.log, upto)) {
+         if (m.thrown == 0) { copying = 0; }
+         if (m.thrown == 0 && throws) {
 --- a/PSrc/Proof.p
 +++ b/PSrc/Proof.p
-@@ -717,45 +717,6 @@
+@@ -739,45 +739,6 @@
  }
  
  Proof {

@@ -14,9 +14,10 @@
 //   No chooser knows that number.
 // - A swap answers Yes or No. An answer that is lost is a chooser that stops there.
 //
-// Where a row has no logs, any node that promised and says that it can lead may be named. Where it
-// has, the best is named, and a node on an abandoned history needs a copy. What may be lost is in the
-// failover model. checks.txt has the properties, and what is not modelled.
+// Where a row has no logs, any node that promised and says that it can lead may be named, and
+// any that cannot once no other is left. Where it has, step 4 is followed to the letter, and a node on
+// an abandoned history needs a copy. What may be lost is in the failover model. checks.txt has the
+// properties, and what is not modelled.
 
 event eStep;
 
@@ -24,6 +25,8 @@ enum tRule {
   AsWritten,
   // One rule removed or changed.
   FixedWait,         // the wait does not double
+  SinceLastMarker,   // it doubles for each term since the last marker, not for each of the last twelve
+                     // that has none
   RaisesUnnamed,     // a chooser that finds a term without a leader raises it at once
   UnnamedRunsOut,    // ... or when the wait for it is over
   RaisesAlone,       // a node raises the term without asking the others
@@ -35,8 +38,11 @@ enum tRule {
   SilentAllAlong,    // a marker that a node finds in the record does not start the silence again
   SilentAtStart,     // a node that starts says at once that it has heard no leader
   RaisesIfItFails,   // a named node whose promotion fails raises the term, and does not try again
-  OnlySlicesCount,   // a refusal and a part of a copy do not count as hearing the leader
-  AnswersThoughAlone,// a leader that has had requests of no majority goes on answering
+  RefusalsDoNotCount,// a refusal does not count as hearing the leader
+  StopsPulling,      // a node that is being copied does not go on pulling
+  PartsCount,        // a part of a copy counts as hearing the leader
+  NoPartsAlone,      // a leader that reaches no majority sends no part of a copy
+  AnswersThoughAlone,// ... or goes on answering pulls
   NeverReads,        // a leader does not read the record
   WaitsAfterRestart, // a leader that restarts waits and asks like any other node
   RestartedCounts,   // ... and its refusals count as hearing it
@@ -44,26 +50,26 @@ enum tRule {
   SaysItLeads,       // a leader that most nodes cannot reach says that it leads when it is asked
   OthersAtOnce,      // any node that sees a term without a leader goes on with it at once
   OthersNever,       // ... or only the one that raised it, at any time
-  PartsNoRequests,   // a request for a part of a copy does not count for reaching a majority
   SilentFromStart,   // a leader that registers answers nobody until a majority has pulled
   AskersTimeout,     // a node is asked for the leader_timeout of the one that asks, not its own
-  AnyInATie,         // a chooser that ties with the best names any of them, not itself
   NamesItAtOnce,     // a node that cannot lead is named before the others were asked
   CountsByItsOwn,    // a leader counts every member by its own leader_timeout
   TakesPlansAlone,   // a leader takes plans for leader_timeout after it has registered
   UnpulledCanLead,   // a node that no majority pulled from while it led says that it can lead
   OpenCanLead,       // ... and so does one whose promotion has not ended
-  DegradedPulls,     // a leader counts the pulls of a node whose engine is degraded
-  DegradedPulled,    // ... only for whether a majority pulled from it while it led
-  DegradedRaises,    // a follower whose engine is degraded raises the term
-  LeavesOutOne,      // if the best of all cannot lead, the next best is named, whether it can or not
+  BrokeCanLead,      // ... or one whose engine failed while it led
+  FailedStays,       // a node whose promotion failed says that it cannot lead until the next one ends
+  UnableCounts,      // a leader counts the pulls of a node that could not write what it was last sent
+  UnablePulled,      // ... only for whether a majority pulled from it while it led
+  AnyoneRaises,      // a node that has no data or cannot write raises the term, and is counted for it
+  AnyoneTells,       // ... it is only counted
+  BestEachTime,      // of the nodes that cannot lead, the best is named each time
   NeverNamesIt,      // a node that cannot lead is never named
   RefusedForgotten,  // a pull that was refused before the leader had registered does not count
   // Rules that the text does not have.
-  OnlyIfItTakes,     // a node whose engine is degraded or hangs raises no term, and what it answers
-                     // does not count for one
-  PartsThoughAlone   // a leader that reaches no majority sends parts of a copy. They do not count as
-                     // hearing it
+  KeepsItsSource,    // if none can lead, a chooser that got a part of a copy in the term before names the
+                     // leader of that term again
+  MarkersDoNotEnd    // a node goes on saying that it cannot lead when it has ingested nothing but markers
 }
 
 type tSetup = (
@@ -86,7 +92,8 @@ type tSetup = (
   named: bool,       // the run begins when node 0 is named, and has not registered
   crashes: int,      // nodes that stop
   restarts: int,     // of those, how many come back
-  outage: int,       // for how many ticks a majority may be down
+  outage: int,       // for how many ticks a majority may be down. With `hangs` and `mends`: for how many nobody
+                     // may be able to lead, before the promotion ends
   only: string,      // "" or the one property that is checked
   misses: int,       // how often a node hears nothing for leader_timeout, and then does again
   firm: bool,        // node 0 does not stop and does not restart
@@ -95,8 +102,15 @@ type tSetup = (
   copied: set[int],  // nodes that are being copied all the time
   broken: int,       // a node whose promotion always fails, -1 for none
   mends: bool,       // ... until it is named again, after the others have raised the term
-  hangs: bool,       // ... or never ends, so that the node pulls nothing any more
+  hangs: bool,       // ... or never ends, so that the node pulls nothing any more. With `mends` it
+                     // may end at any time
   degraded: set[int],// nodes whose engine is degraded for the whole run
+  full: set[int],    // nodes whose disk is full: a marker fits, and nothing else does. Before the run they
+                     // were sent something else, and could not write it
+  fits: bool,        // ... or they were sent nothing but markers
+  empty: set[int],   // nodes without data
+  calls: bool,       // a promotion that takes long is one call of the engine. If not, what takes long is
+                     // something else, the store for one
   asksAll: bool,     // the request for a promise reaches every member that is reached, and not only as
                      // many as are needed
   stuck: set[int],   // nodes whose disk hangs for the whole run, so they pull nothing
@@ -112,6 +126,7 @@ type tNode = (
   up: bool,
   term: int,         // the record as it read it last: the term,
   count: int,        // how many terms there are above the last one with a marker,
+  gaps: int,         // how many of the twelve terms before this one have none,
   leader: int,       // who is named, -1 for nobody,
   marked: bool,      // and whether the term has its marker
   seen: int,         // ticks since it first saw this leader, while there is no marker
@@ -125,20 +140,23 @@ type tNode = (
   busy: int,         // the named node: ticks since it began to get ready, -1 if it is not
   again: bool,       // it has restarted, and leads this term by the record
   failed: bool,      // its last promotion failed
+  broke: bool,       // its engine failed while it led
   open: int,         // ticks that a promotion of an earlier term is running, -1 if none is
-  unpulled: bool,    // no majority pulled from it while it last led, and it has ingested nothing since
+  unpulled: bool,    // no majority pulled from it while it last led
+  hasData: bool,
+  unable: bool,      // it could not write what it was last sent
   told: bool,        // the leader has refused a pull of it, and has not registered then
   log: seq[int],     // with c.logs: its markers, each the term, and entries that others lack, below 0
   source: int,       // ... the node that sends it a copy,
   parts: int,        // for how many ticks it has got parts,
-  dry: int,          // and for how many none
+  dry: int,          // for how many none,
+  got: int,          // and the term in which it got the last one
   waits: int,        // the chooser: ticks for which it has asked the members that did not promise
-  all: bool,         // it holds all that the last leader has, so no log is better
   raised: bool,      // it raised this term itself, and has not restarted
   memory: int        // CountsInMemory
 );
 
-enum tDo { DoTick, DoRead, DoAskPromise, DoName, DoRegister, DoAskSilent, DoRaise, DoPull, DoEnd, DoCrash, DoRestart, DoBounce, DoFail, DoMiss, DoOrder, DoHeal }
+enum tDo { DoTick, DoRead, DoAskPromise, DoName, DoRegister, DoAskSilent, DoRaise, DoPull, DoEnd, DoCrash, DoRestart, DoBounce, DoFail, DoMiss, DoOrder, DoHeal, DoBreak, DoMend }
 type tStep = (what: tDo, node: int, other: int);
 
 machine Trying {
@@ -148,6 +166,7 @@ machine Trying {
   // named, -1 for nobody, and whether this term has its marker.
   var term: int;
   var count: int;
+  var recent: seq[bool]; // which of the twelve terms before this one have none, the last one first
   var named: int;
   var marked: bool;
 
@@ -159,7 +178,7 @@ machine Trying {
   var pulled: bool;   // ... and a majority has
   var markers: set[int]; // the terms that have a marker in the record
   var stale: int;     // ticks since its term was raised
-  var early: bool;    // no majority reaches it in this term, so it takes no plan
+  var led: int;       // ticks since it has registered, up to leader_timeout
   var well: int;      // ticks since the pulls of a majority reach it
   var parted: bool;   // links were down, and a majority may not have heard this leader for long
   var links: bool;    // they are back
@@ -173,7 +192,7 @@ machine Trying {
   var lost: int;      // nodes that have stopped since a leader worked, without that leader
   var back: int;      // nodes that have come back since then
   var raiser: int;    // who raised the term. Kept if c.deny
-  var needed: int;    // which term without a marker the last leader registered in
+  var needed: int;    // how many terms without a marker the last leader found when it registered
   var out: int;       // ticks for which a majority was down
   var given: int;     // ticks that the named node has had to get ready
   var away: int;      // ticks since a leader worked
@@ -190,18 +209,23 @@ machine Trying {
         while (n < term) { n = n + 1; markers += (n); }
         n = 0;
       }
-      if (c.begin > 0) { term = 1 + c.begin; count = c.begin; named = -1; marked = false; leads = -1; }
+      if (c.begin > 0) { 
+        term = 1 + c.begin; count = c.begin; named = -1; marked = false; leads = -1;
+        while (n < c.begin - 1) { recent += (n, true); n = n + 1; }
+        n = 0;
+      }
       if (c.named) { term = 2; count = 1; marked = false; leads = -1; }
       while (n < c.nodes) {
         x = Fresh(n);
         if (c.named && n == 0) { x.busy = 0; }
         x.silent = 0;   // each has just heard the leader
-        if (c.begin > 0) { x.up = n > 0; x.promised[n] = true; x.silent = T(n); }
+        if (c.begin > 0) { x.up = n > 0; x.promised[n] = x.hasData; x.silent = T(n); }
         if (Logs()) { x.log = c.logs[n]; }
         x.unpulled = n in c.unpulled;
         node += (n, x);
         asked += (n, 0); known += (n, true); pulls += (n, false);
-        if (n in c.degraded && !Is(DegradedPulls)) { asked[n] = T(n); }
+        if (Is(SilentFromStart) && !pulled) { asked[n] = T(n); }
+        if (!Takes(n)) { node[n].unable = true; if (!Is(UnableCounts)) { asked[n] = T(n); } }
         n = n + 1;
       }
       send this, eStep;
@@ -268,7 +292,8 @@ machine Trying {
     var x: tNode;
     x.up = true; x.leader = -1; x.busy = -1; x.open = -1; x.source = -1;
     x.promised = Nobody(); x.cannot = Nobody(); x.agree = Nobody();
-    x.term = term; x.count = count; x.leader = named; x.marked = marked;
+    x.term = term; x.count = count; x.gaps = Gaps(); x.leader = named; x.marked = marked;
+    x.hasData = !(n in c.empty);
     if (Is(CountsInMemory) && count > 0) { x.memory = 1; }
     if (Is(SilentAtStart)) { x.silent = T(n); }
     return x;
@@ -305,26 +330,35 @@ machine Trying {
       Reach("a node that has waited long enough finds the marker");
     }
     if (marked && !(node[n].marked && node[n].term == term)) { FindsMarker(n); }
-    node[n].term = term; node[n].count = count; node[n].leader = named; node[n].marked = marked;
+    node[n].term = term; node[n].count = count; node[n].gaps = Gaps(); node[n].leader = named; node[n].marked = marked;
     if (named >= 0) { node[n].promised = Nobody(); node[n].cannot = Nobody(); node[n].waits = 0; }
-    else { node[n].promised[n] = true; }
+    else { node[n].promised[n] = node[n].hasData; }
     // "This is also how a node learns that it has been named."
     if (named == n && !marked && node[n].busy < 0) {
       node[n].busy = 0; node[n].parts = 0;
       // The disk works again, or the promotion does not fail this time.
-      if (c.mends && n == c.broken && (node[n].failed || node[n].open >= 0)) { mended = true; }
+      if (c.mends && !c.hangs && n == c.broken && (node[n].failed || node[n].open >= 0)) { mended = true; }
     }
     // A copy "is also given up when the node learns of another leader".
     if (named >= 0 && named != node[n].source) { node[n].parts = 0; node[n].source = -1; }
   }
 
-  // "If the leader has only now registered, it goes on counting from there."
+  // "It counts from the last time it heard the leader, from when it saw that leader's marker in the
+  // record, or from its own start, whichever is latest."
   fun FindsMarker(n: int) {
     node[n].seen = 0; node[n].memory = 0;
     if (!Is(SilentAllAlong)) { node[n].silent = 0; node[n].agree = Nobody(); }
   }
 
-  // "the wait is twice as long each time", "and so on to 64 times".
+  // How many of the twelve terms before the present one have no marker.
+  fun Gaps(): int {
+    var i: int; var k: int;
+    while (i < sizeof(recent)) { if (recent[i]) { k = k + 1; } i = i + 1; }
+    return k;
+  }
+
+  // "twice as long for each of the twelve terms before it that has no marker, up to 64 times." With 1
+  // for `terms` it is leader_timeout.
   fun Wait(n: int, terms: int): int {
     if (Is(FixedWait)) { return T(n); }
     return Doubled(T(n), terms);
@@ -337,17 +371,24 @@ machine Trying {
   }
   fun WaitOf(n: int): int {
     if (Is(CountsInMemory)) { return Wait(n, node[n].memory); }
-    return Wait(n, node[n].count);
+    if (Is(SinceLastMarker)) { return Wait(n, node[n].count); }
+    return Wait(n, node[n].gaps + 1);
   }
 
-  // Whether node n would give up on what it knows of. "When `leader_timeout` has passed it
-  // reads the record." In a term without a marker it waits longer: "It counts from when the
-  // chooser first saw who is named." "A term that has no leader is not raised: there is nobody
-  // to give up, and promises are as good later as at once."
+  // "It goes on to raise the term only if it is a member there, has data, and can write: its engine is
+  // not degraded, and has no call that has taken longer than a quarter of `leader_timeout`."
+  fun CanTell(n: int): bool {
+    if (Is(AnyoneRaises)) { return true; }
+    if (!node[n].hasData || n in c.degraded || Stuck(n)) { return false; }
+    return !c.calls || (4 * node[n].busy <= T(n) && 4 * node[n].open <= T(n));
+  }
+
+  // Whether node n would give up on what it knows of. In a term without a marker it waits longer: the
+  // term "is raised again, by whoever sees it first, `leader_timeout` after it first saw who is
+  // named". "A term that has no leader is not raised: there is nobody to give up, and promises are as
+  // good later as at once."
   fun GivesUp(n: int): bool {
-    // "Only a member does, a follower only while its engine is not degraded".
-    if (n in c.degraded && !Is(DegradedRaises)) { return false; }
-    if (Stuck(n) && Is(OnlyIfItTakes)) { return false; }
+    if (!CanTell(n)) { return false; }
     if (node[n].silent < T(n) || leads == n) { return false; }
     if (node[n].marked) { return true; }
     if (node[n].leader < 0) {
@@ -356,7 +397,7 @@ machine Trying {
     }
     // P5
     if (Claims("P5") && node[n].term == term && !marked) {
-      assert WaitOf(n) == Wait(n, count), "P5 the wait of a chooser is not that of its term";
+      assert WaitOf(n) == Wait(n, Gaps() + 1), "P5 the wait of a chooser is not that of its term";
     }
     return node[n].seen >= WaitOf(n);
   }
@@ -386,7 +427,7 @@ machine Trying {
   fun IsTold(n: int): bool {
     var l: int;
     l = named;
-    if (l < 0 || marked || n == l || node[n].leader != l || node[n].term != term || n in c.degraded) { return false; }
+    if (l < 0 || marked || n == l || node[n].leader != l || node[n].term != term || node[n].unable || Stuck(n)) { return false; }
     return T(n) > T(l) && node[l].up && node[l].term == term && Reaches(n, l);
   }
   // "pulls again a quarter of it after a refusal."
@@ -403,8 +444,8 @@ machine Trying {
   }
 
   // How long a leader counts node n after a pull. "A leader reaches a majority if so many
-  // members, itself counted, have pulled or asked for a part of a copy, or had a pull waiting,
-  // within the last `leader_timeout`: for each the setting that its pull carries." "A new leader
+  // members, itself counted, have pulled, or had a pull waiting, within the last
+  // `leader_timeout`: for each the setting that its pull carries." "A new leader
   // answers pulls for `leader_timeout` after it has registered": its own one, for a node that has
   // not pulled yet.
   fun Counted(n: int): int {
@@ -412,8 +453,7 @@ machine Trying {
     return T(n);
   }
 
-  // "In two cases it answers no pull and sends no part of a copy", here "while it does not
-  // reach a majority."
+  // "In two cases it answers no pull", here "while it does not reach a majority."
   fun Withholds(): bool {
     var n: int; var have: int;
     while (n < c.nodes) {
@@ -429,12 +469,16 @@ machine Trying {
     while (n < c.nodes) { if (Healthy(n) && (n == l || Reaches(n, l))) { have = have + 1; } n = n + 1; }
     return have;
   }
-  // Whether node n is up and can take what is written.
-  fun Healthy(n: int): bool { return node[n].up && !(n in c.degraded) && !Stuck(n); }
+  // Whether what node n is sent gets to its disk.
+  fun Writes(n: int): bool { return !(n in c.degraded) && !(n in c.full) && !Stuck(n); }
+  // Whether a leader's marker does.
+  fun Takes(n: int): bool { return Writes(n) || (c.fits && n in c.full); }
+  // Whether node n is up, has data and can take what is written.
+  fun Healthy(n: int): bool { return node[n].up && node[n].hasData && Writes(n); }
   // Whether a call into its engine does not return.
-  fun Stuck(n: int): bool { return n in c.stuck || (Hangs(n) && (node[n].open >= 0 || node[n].busy >= 0)); }
+  fun Stuck(n: int): bool { return n in c.stuck || (c.hangs && n == c.broken && !mended && (node[n].open >= 0 || node[n].busy >= 0)); }
   // Whether there is a leader that can commit.
-  fun Works(): bool { return leads >= 0 && !Over() && Reached(leads) >= Majority(); }
+  fun Works(): bool { return leads >= 0 && !Over() && Healthy(leads) && Reached(leads) >= Majority(); }
   fun Worked() { away = 0; lost = 0; back = 0; bounced = 0; }
   // Whether there could be one.
   fun CanGoOn(): bool {
@@ -454,8 +498,9 @@ machine Trying {
 
   fun Logs(): bool { return sizeof(c.logs) > 0; }
 
-  // "the rank is its term, and the sequence up to which the log counts": the last marker that the
-  // record has, and all after it up to one that the record does not have.
+  // "Take the newest of the node's markers that the record holds. Its term comes first, and then the
+  // sequence up to which the log counts." "The log counts up to the next marker after that one,
+  // without it".
   fun Rank(n: int): (int, int) {
     var i: int; var t: int; var upto: int; var ends: bool;
     while (i < sizeof(node[n].log)) {
@@ -481,50 +526,79 @@ machine Trying {
     return false;
   }
 
-  // The best of those that promised node n. "Of nodes that rank the same, one that can lead is
-  // named. If one that cannot lead ranks best alone, the chooser leaves its report out and names the
-  // best of a majority without it." The same again, if that one cannot lead either. Nobody if there is
-  // no majority left. With `cannot`, the best of all.
-  fun Best(n: int, cannot: bool): seq[int] {
-    var x: int; var out: bool; var left: set[int]; var top: (int, int); var who: seq[int]; var can: seq[int];
-    while (x < c.nodes) { if (node[n].promised[x]) { left += (x); } x = x + 1; }
-    while (sizeof(left) >= Majority()) {
-      top = (-1, 0); who = default(seq[int]); can = default(seq[int]);
-      foreach (x in left) { if (Better(Rank(x), top)) { top = Rank(x); } }
-      foreach (x in left) {
-        if (Rank(x) == top) {
-          who += (sizeof(who), x);
-          if (!Said(n, x)) { can += (sizeof(can), x); }
-        }
+  // Step 4 of *Choosing a leader*. "Name one that ranks at least as high as a majority": "of those that
+  // promised, itself counted, so many must not rank higher that they are a majority of the members."
+  fun High(n: int): seq[int] {
+    var x: int; var y: int; var below: int; var who: seq[int];
+    while (x < c.nodes) {
+      y = 0; below = 0;
+      while (y < c.nodes) {
+        if (node[n].promised[y] && !Better(Rank(y), Rank(x))) { below = below + 1; }
+        y = y + 1;
       }
-      if (cannot) { return who; }
-      if (sizeof(can) > 0) { return can; }
-      if (out && Is(LeavesOutOne)) { return who; }
-      foreach (x in who) { left -= (x); }
-      out = true;
+      if (node[n].promised[x] && below >= Majority()) { who += (sizeof(who), x); }
+      x = x + 1;
     }
-    return default(seq[int]);
+    return who;
   }
-  fun Holds(s: seq[int], n: int): bool { return n in s; }
+  // "Of those, take the best that can lead." "Logs that rank the same are equally good, and any of
+  // them may be named."
+  fun BestOf(who: seq[int]): seq[int] {
+    var x: int; var top: (int, int); var best: seq[int];
+    top = (-1, 0);
+    foreach (x in who) { if (Better(Rank(x), top)) { top = Rank(x); } }
+    foreach (x in who) { if (Rank(x) == top) { best += (sizeof(best), x); } }
+    return best;
+  }
+  // "If there is still none, name one that cannot, each in turn: the number of the term says whose turn
+  // it is." The members take turns, and the turn of one that may not be named goes to the next one.
+  fun Turn(n: int, who: seq[int]): seq[int] {
+    var i: int; var one: seq[int];
+    if (sizeof(who) == 0) { return who; }
+    if (Is(BestEachTime)) { return BestOf(who); }
+    if (Is(KeepsItsSource) && node[n].parts > 0 && node[n].got == term - 1 && node[n].source in who) { one += (0, node[n].source); return one; }
+    while (!(Mod(term + i, c.nodes) in who)) { i = i + 1; }
+    one += (0, Mod(term + i, c.nodes));
+    return one;
+  }
+  fun Mod(a: int, b: int): int { return a - a / b * b; }
+  // Those that may be named, of the nodes that can lead or of those that cannot.
+  fun Best(n: int, cannot: bool): seq[int] {
+    var x: int; var high: seq[int]; var can: seq[int];
+    high = High(n);
+    foreach (x in high) { if (!Said(n, x)) { can += (sizeof(can), x); } }
+    if (!cannot) { return BestOf(can); }
+    if (sizeof(can) > 0) { return default(seq[int]); }
+    return Turn(n, high);
+  }
 
   // "Its marker stays in the log and is worth nothing".
   fun MarksInVain(n: int) { if (Logs()) { node[n].log += (sizeof(node[n].log), node[n].term); } }
 
   // One tick of a copy. It "is given up if the node restarts before it is complete, is about to
-  // lead, or ingests an entry", and "when the node learns of another leader, or gets no part for
-  // `leader_timeout`". "A higher term with the same leader does not end it."
+  // lead, or ingests an entry", and "when the node learns of another leader, or gets no part from one
+  // that has registered for `leader_timeout`". "A higher term with the same leader does not end it."
+  // "All other requests are answered as always, those for a copy included."
   fun Fetches(n: int) {
-    if (Pulls(n) && Healthy(n) && NeedsCopy(n) && (!Withholds() || Is(PartsThoughAlone))) {
-      node[n].source = leads; node[n].parts = node[n].parts + 1; node[n].dry = 0;
+    if (Pulls(n) && node[n].up && Writes(n) && NeedsCopy(n) && !(Is(NoPartsAlone) && Withholds())) {
+      node[n].source = leads; node[n].parts = node[n].parts + 1; node[n].dry = 0; node[n].got = node[n].term;
+      // "A part of a copy does not count".
+      if (Is(PartsCount)) { node[n].silent = 0; node[n].agree = Nobody(); }
       if (node[n].parts >= c.copy) {
-        node[n].log = node[leads].log; node[n].unpulled = false; node[n].parts = 0;
+        node[n].log = node[leads].log; node[n].hasData = true; node[n].parts = 0;
+        CanAgain(n);
         Forgets(n);
         Reach("a copy is complete");
       }
-    } else if (node[n].parts > 0) {
+    } else if (node[n].parts > 0 && node[n].marked) {
       node[n].dry = node[n].dry + 1;
       if (node[n].dry >= T(n)) { node[n].parts = 0; node[n].dry = 0; Reach("a copy is given up"); }
     }
+  }
+  // "one of these is true and it has ingested nothing and completed no copy since".
+  fun CanAgain(n: int) {
+    node[n].unpulled = false; node[n].broke = false;
+    if (!Is(FailedStays)) { node[n].failed = false; }
   }
 
   // =========================================================================
@@ -549,6 +623,13 @@ machine Trying {
             if (Is(RaisesIfItFails)) { Can(DoFail, n, 0); }
             if (node[n].busy >= c.slow) { tick = false; }
           }
+        }
+        if (c.hangs && c.mends && Stuck(n) && !(n in c.stuck)) { Can(DoMend, n, 0); if (out >= c.outage && !CanGoOn()) { tick = false; } }
+        // Its first write does not fit. With `fits` nothing else is assumed of its engine, and "It takes no plan
+        // until a majority has" pulled.
+        if (leads == n && n in c.full && !Over() && (pulled || !c.fits)) {
+          Can(DoBreak, n, 0);
+          if (led >= T(n)) { tick = false; }
         }
         if (node[n].open >= 0 && !Hangs(n)) {
           Can(DoEnd, n, 0);
@@ -609,11 +690,12 @@ machine Trying {
   fun Hangs(n: int): bool { return n in c.stuck || (c.hangs && n == c.broken && !mended); }
 
   // "A node says with its promise if it cannot lead now: its engine is degraded, or its last
-  // promotion failed or has not ended, or it has ingested nothing since it last led and its engine
-  // failed then or no majority pulled from it."
+  // promotion has not ended, or one of these is true and it has ingested nothing and completed no copy
+  // since": "its last promotion failed", "its engine failed while it led", "no majority pulled from it
+  // while it led".
   fun CannotLead(n: int): bool {
-    return n in c.degraded || node[n].failed || (node[n].open >= 0 && !Is(OpenCanLead))
-           || (node[n].unpulled && !Is(UnpulledCanLead));
+    return n in c.degraded || node[n].failed || (node[n].broke && !Is(BrokeCanLead))
+           || (node[n].open >= 0 && !Is(OpenCanLead)) || (node[n].unpulled && !Is(UnpulledCanLead));
   }
   // What node n knows of that. It knows its own state as it is.
   fun Said(n: int, x: int): bool { if (x == n) { return CannotLead(n); } return node[n].cannot[x]; }
@@ -634,22 +716,25 @@ machine Trying {
     var good: int;
     if (node[n].leader >= 0 || node[n].term != term) { return false; }
     if (Logs()) { return Yes(node[n].promised) >= Majority() && sizeof(Best(n, false)) == 0; }
+    // The best of those that can lead ranks at least as high as all of them.
     good = sizeof(Choice(n, false));
     return good < Majority() && good + sizeof(Choice(n, true)) >= Majority();
   }
-  // "If there is no such majority, it asks the members that have not promised, for half of
-  // `leader_timeout`, and only then names that node." A node that is up and reached answers in
-  // that time.
+  // "If none can, ask the members that have not promised, for half of `leader_timeout`." A node that is
+  // up and reached answers in that time.
   fun Half(n: int): int { return (T(n) + 1) / 2; }
   fun Waits(n: int): bool {
     var x: int;
     if (!Lacks(n) || Yes(node[n].promised) == c.nodes || node[n].waits >= Half(n) || Is(NamesItAtOnce)) { return false; }
     while (x < c.nodes) {
-      if (node[x].up && Reaches(n, x) && !node[n].promised[x]) { return false; }
+      if (Promises(n, x) && !node[n].promised[x]) { return false; }
       x = x + 1;
     }
     return true;
   }
+
+  // Whether node x answers a request of node n for a promise. "One without data promises nothing".
+  fun Promises(n: int, x: int): bool { return node[x].up && node[x].hasData && Reaches(n, x); }
 
   // Steps 2 to 4, in a term that has no leader. A request in a term that is over is refused,
   // and changes nothing here.
@@ -668,24 +753,23 @@ machine Trying {
     } else { good = sizeof(Choice(n, false)); bad = sizeof(Choice(n, true)); }
     if (good >= Majority()) { Can(DoName, n, 0); return; }
     while (x < c.nodes) {
-      if (node[x].up && Reaches(n, x) && !node[n].promised[x]) {
+      if (Promises(n, x) && !node[n].promised[x]) {
         if (good + bad < Majority() || !Is(NamesItAtOnce)) { Can(DoAskPromise, n, x); more = true; }
       }
       x = x + 1;
     }
-    // "Of nodes that rank the same, one that can lead is named. If one that cannot lead ranks best
-    // alone, the chooser leaves its report out and names the best of a majority without it."
+    // Without logs it is open whether one that can lead ranks high enough.
     if (good + bad >= Majority()) {
       if (good > 0) { Can(DoName, n, 0); }
       if (bad > 0 && !more && !Waits(n) && !Is(NeverNamesIt)) { Can(DoName, n, 1); }
     }
   }
 
-  // "Then it asks the other members of the record's list. It raises the term if a majority,
-  // itself included, has heard nothing for `leader_timeout` either, each by its own setting."
+  // "It asks the other members. It raises the term if a majority, itself included, has heard nothing
+  // for `leader_timeout` either, each by its own setting."
   fun AsksAndRaises(n: int) {
     var x: int; var news: bool;
-    // "When `leader_timeout` has passed it reads the record."
+    // "A node that has not heard its leader for `leader_timeout` reads the record".
     if (Behind(n)) { Can(DoRead, n, 0); return; }
     if (Is(RaisesAlone) || (Is(AsksOnlyIfMarked) && !node[n].marked)
         || Yes(node[n].agree) >= Majority() - 1) { Can(DoRaise, n, 0); return; }
@@ -693,13 +777,12 @@ machine Trying {
       if (leads >= 0 && leads != x && node[x].up && node[x].silent < T(x)) {
         Reach("a node that does not hear the leader asks one that does");
       }
-      if (Asked(n, x) && !node[n].agree[x] && (node[x].term != node[n].term || (Counts(x) && SaysSilent(x, n)))) { news = true; }
+      if (Asked(n, x) && !node[n].agree[x] && (node[x].term != node[n].term || SaysSilent(x, n))) { news = true; }
       x = x + 1;
     }
     if (news) { Can(DoAskSilent, n, 0); }   // asking again would change nothing
   }
 
-  fun Counts(x: int): bool { return !Is(OnlyIfItTakes) || !(x in c.degraded || Stuck(x)); }
   fun Asked(n: int, x: int): bool { return x != n && node[x].up && Reaches(n, x); }
 
   // One question to all the others, and their answers. "Only the answers to the last question
@@ -712,7 +795,7 @@ machine Trying {
       if (Asked(n, x)) {
         if (node[x].term > node[n].term) { Read(n); return; }
         if (node[x].term < node[n].term) { Read(x); }
-        if (Counts(x) && SaysSilent(x, n)) { node[n].agree[x] = true; }
+        if (SaysSilent(x, n)) { node[n].agree[x] = true; }
       }
       x = x + 1;
     }
@@ -729,9 +812,10 @@ machine Trying {
     return hear;
   }
 
-  // "A node that has not been up for as long says that it cannot tell." A leader that does not
-  // reach a majority "says that it has heard no leader if it is asked."
+  // "One that has no data, cannot write, or has not been up for as long says that it cannot tell." A
+  // leader that does not reach a majority "says that it has heard no leader if it is asked."
   fun SaysSilent(x: int, asker: int): bool {
+    if (!CanTell(x) && !Is(AnyoneTells)) { return false; }
     if (leads == x) { return Withholds() && !Is(SaysItLeads); }
     if (Is(AskersTimeout)) { return node[x].silent >= T(asker); }
     return node[x].silent >= T(x);
@@ -751,8 +835,7 @@ machine Trying {
     if (s.what == DoTick) { Tick(); return; }
     if (s.what == DoOrder) { Order(); return; }
     if (s.what == DoHeal) {
-      links = true; parted = leads >= 0; well = 0; early = false;
-      while (n < c.nodes) { node[n].all = false; n = n + 1; }
+      links = true; parted = leads >= 0; well = 0;
       return;
     }
     if (s.what == DoPull) { Pull(n); return; }
@@ -775,14 +858,21 @@ machine Trying {
     // "It starts again at step 1 of *Becoming the leader*, after a restart too, until the others
     // raise it."
     else if (s.what == DoEnd) { node[n].open = -1; }
+    else if (s.what == DoMend) { mended = true; }
+    // "So any failure of the engine ends its leadership", and it raises the term at once like a leader
+    // that has restarted.
+    else if (s.what == DoBreak) {
+      Reach("the engine of a leader fails");
+      NoLeader(); node[n].broke = true; node[n].again = true; node[n].silent = 0;
+    }
     else if (s.what == DoFail) { node[n].failed = true; if (Is(RaisesIfItFails)) { node[n].busy = -1; Raise(n); } }
     else if (s.what == DoRaise) { Raise(n); }
     else if (s.what == DoCrash) {
       crashes = crashes + 1;
       if (!Works()) { lost = lost + 1; }
       if (leads == n) { NoLeader(); }
-      t = Fresh(n); t.up = false; t.term = 0; t.leader = 0; t.count = 0; t.marked = false; t.memory = 0; t.silent = 0;
-      t.log = node[n].log;
+      t = Fresh(n); t.up = false; t.term = 0; t.leader = 0; t.count = 0; t.gaps = 0; t.marked = false; t.memory = 0; t.silent = 0;
+      t.log = node[n].log; t.hasData = node[n].hasData;
       node[n] = t;
       Forgets(n);
     }
@@ -793,20 +883,25 @@ machine Trying {
   // A node that was named and has registered nothing starts again. "A leader that has registered
   // its marker does not lead again in that term after a restart".
   fun Starts(n: int) {
-    var log: seq[int];
+    var log: seq[int]; var hadData: bool;
     if (leads == n) { NoLeader(); }
-    log = node[n].log;
-    node[n] = Fresh(n); node[n].log = log;   // the log is all that it still has
+    log = node[n].log; hadData = node[n].hasData;
+    node[n] = Fresh(n); node[n].log = log; node[n].hasData = hadData;   // all that it still has
     Forgets(n);
-    if (named < 0) { node[n].promised[n] = true; }
+    if (named < 0) { node[n].promised[n] = node[n].hasData; }
     if (named == n && !marked) { node[n].busy = 0; }
     if (named == n && marked) { node[n].again = true; Reach("a leader comes back after a restart and finds that it leads"); }
   }
 
   fun NoLeader() {
     var n: int;
-    if (leads >= 0) { node[leads].unpulled = !pulled; }
-    leads = -1; early = false; stale = 0; well = 0; calm = 0; parted = false;
+    if (leads >= 0) {
+      node[leads].unpulled = !pulled;
+      if (Is(TakesPlansAlone) && !pulled && Logs()) {   // the last plan that it has taken
+        node[leads].log += (sizeof(node[leads].log), 0 - node[leads].term);
+      }
+    }
+    leads = -1; led = 0; stale = 0; well = 0; calm = 0; parted = false;
     while (n < c.nodes) { asked[n] = 0; known[n] = true; pulls[n] = false; n = n + 1; }
     pulled = false;
   }
@@ -825,16 +920,17 @@ machine Trying {
   fun Pull(n: int) {
     var silence: bool;
     node[n].due = 0;
+    if (Is(StopsPulling) && n in c.copied) { node[n].late = 0; return; }
     if (IsTold(n)) { node[n].told = true; Reach("a leader that has not registered refuses a pull"); return; }
     node[n].told = false;
     if (Refuses(n)) { node[n].late = 0; node[n].silent = 0; node[n].agree = Nobody(); return; }
     silence = Withholds();
-    // "One of a node whose engine is degraded does not, and the pull says so: that node cannot take
-    // what is written."
-    if (n in c.degraded && !Is(DegradedPulls)) {
+    // "One of a node that could not write what it was last sent, an entry or a part of a copy, does
+    // not, and the pull says so."
+    if (node[n].unable && !Is(UnableCounts)) {
       Reach("a leader does not count a pull");
-      if (Is(DegradedPulled)) { pulls[n] = true; }
-    } else if (!Is(PartsNoRequests) || !(n in c.copied)) { asked[n] = 0; known[n] = true; pulls[n] = true; }
+      if (Is(UnablePulled)) { pulls[n] = true; }
+    } else { asked[n] = 0; known[n] = true; pulls[n] = true; }
     if (!pulled && Yes(pulls) + 1 >= Majority()) { pulled = true; }
     if (pulled) { pulls = Nobody(); }
     if (Withholds()) {
@@ -843,28 +939,20 @@ machine Trying {
     }
     else if (silence) { Reach("a leader that answered nobody answers again"); }
     if (parted) { Reach("a leader works again after a majority did not reach it"); }
-    // "An answer to a pull counts, a refusal included, and so does a part of a copy".
-    if (Is(OnlySlicesCount) && n in c.copied) { return; }
+    // "An answer to a pull counts, a refusal included". "a node that is being copied, or has no data
+    // yet, goes on pulling, and is refused."
+    if (Is(RefusalsDoNotCount) && n in c.copied) { return; }
     if (!node[n].marked) { FindsMarker(n); node[n].marked = true; node[n].count = 0; }
     node[n].late = 0; node[n].silent = 0; node[n].agree = Nobody();
     if (Is(WaitsSinceHeard)) { node[n].seen = 0; }
-    // Its marker and all before it are on this node now. "It takes no plan until a majority has."
-    if (n in c.degraded) { return; }   // it takes nothing
-    if (Logs()) { if (!NeedsCopy(n)) { node[n].log = node[leads].log; node[n].unpulled = false; } }
-    else {
-      if (early && !Is(TakesPlansAlone)) { node[n].all = true; }
-      node[n].unpulled = false;
+    // Its marker and all before it are on this node now.
+    if (!Takes(n)) { node[n].unable = true; return; }
+    if (n in c.copied || !node[n].hasData) { return; }
+    if (Logs()) {
+      if (NeedsCopy(n)) { return; }
+      node[n].log = node[leads].log;
     }
-  }
-
-  // Without logs: the nodes that promised node n, rank as high as any, and can lead.
-  fun Ties(n: int): seq[int] {
-    var x: int; var who: seq[int];
-    while (x < c.nodes) {
-      if (node[n].promised[x] && node[x].all && !Said(n, x)) { who += (sizeof(who), x); }
-      x = x + 1;
-    }
-    return who;
+    if (!Is(MarkersDoNotEnd)) { CanAgain(n); }
   }
 
   // How many nodes promised node n and said that they cannot lead.
@@ -879,14 +967,6 @@ machine Trying {
     var who: seq[int];
     if (Behind(n)) { Reach("a chooser names too late"); Read(n); return; }
     who = Choice(n, cannot);
-    // "Any node may win a tie. So `hand_over` can prefer one, and otherwise a node that chooses
-    // names itself: a majority has just answered it."
-    if (!CannotLead(n) && (node[n].all || (Logs() && Holds(who, n)))) {
-      if (!Is(AnyInATie)) {
-        Reach("a chooser that ties with the best names itself");
-        who = default(seq[int]); who += (0, n);
-      } else if (!Logs()) { who = Ties(n); }
-    }
     if (c.deny != "" && !node[raiser].up) { Reach("a chooser goes on after the one that raised the term has stopped"); }
     if (cannot) { Reach("a node that cannot lead is named"); }
     if (cannot && Unable(n) == Yes(node[n].promised)) { Reach("every node that was asked has said that it cannot lead"); }
@@ -900,11 +980,10 @@ machine Trying {
     node[n].busy = -1;
     if (term != node[n].term) { Reach("a leader is ready after the term was raised"); MarksInVain(n); Read(n); return; }
     if (count > 1) { Reach("a leader that needs long registers in a later term"); }
-    marked = true; needed = count; count = 0;
+    marked = true; needed = Gaps(); count = 0;
     NoLeader();
-    leads = n; early = Reached(n) < Majority();
+    leads = n;
     while (x < c.nodes) {
-      node[x].all = x == n && early;
       // "A new leader answers pulls for `leader_timeout` after it has registered, also before a
       // majority has pulled, or its marker would never leave it."
       if (Is(SilentFromStart)) { asked[x] = T(n); }
@@ -915,7 +994,7 @@ machine Trying {
     }
     if (Works()) { Worked(); }
     Read(n);
-    node[n].silent = 0; node[n].failed = false; node[n].unpulled = false;
+    node[n].silent = 0; node[n].failed = false; node[n].broke = false; node[n].unpulled = false;
     if (Logs()) { node[n].log += (sizeof(node[n].log), term); markers += (term); }
   }
 
@@ -941,7 +1020,7 @@ machine Trying {
     if (named >= 0 && !marked && !node[named].up) { Reach("a node that stopped before it was ready is given up"); }
     // P4
     if (Claims("P4") && named >= 0 && !marked && node[named].up && !Is(RaisesIfItFails)) {
-      assert given >= Doubled(Shorter(), count) - Slack() || Is(FixedWait), format("P4 a node that was named {0} ticks ago is replaced", given);
+      assert given >= Doubled(Shorter(), Gaps() + 1) - Slack() || Is(FixedWait) || Is(SinceLastMarker), format("P4 a node that was named {0} ticks ago is replaced", given);
     }
     Raised();
     if (c.deny != "") { raiser = n; }
@@ -953,6 +1032,8 @@ machine Trying {
   fun Order() { orders = orders + 1; Raised(); }
 
   fun Raised() {
+    recent += (0, !marked);
+    if (sizeof(recent) > 12) { recent -= (12); }
     term = term + 1; count = count + 1; named = -1; marked = false; given = 0; calm = 0;
     if (count == Most()) { Reach("the last term that P1 allows"); }
     // P1
@@ -980,7 +1061,7 @@ machine Trying {
         if (node[n].open >= 0 && !Hangs(n)) { node[n].open = node[n].open + 1; }
         if (Logs()) { Fetches(n); }
         if (node[n].busy >= 0 && !Fails(n)) { node[n].busy = node[n].busy + 1; }
-        if (Pulls(n) && Healthy(n)) { pulling = pulling + 1; }
+        if (Pulls(n) && Writes(n)) { pulling = pulling + 1; }
         if (Pulls(n) || Refuses(n) || (IsTold(n) && node[n].told)) { node[n].due = node[n].due + 1; } else { node[n].due = 0; }
         if (node[n].late < c.prompt) { node[n].late = node[n].late + 1; }
         if (Waits(n)) { node[n].waits = node[n].waits + 1; }
@@ -988,6 +1069,7 @@ machine Trying {
       if (leads >= 0 && n != leads && asked[n] < Counted(n)) { asked[n] = asked[n] + 1; }
       n = n + 1;
     }
+    if (leads >= 0 && led < T(leads)) { led = led + 1; }
     if (Over() && stale < T(leads)) { stale = stale + 1; }
     if (leads < 0 || pulling + 1 < Majority()) { well = 0; }
     else if (well <= 2 * Gap(0) + c.prompt && (parted || well <= Quiet())) { well = well + 1; }
@@ -998,13 +1080,14 @@ machine Trying {
       "P6 a leader answers nobody, though the pulls of a majority reach it";
 
     if (leads >= 0 && !Over() && (Works() || !CanGoOn())) { calm = calm + 1; }
-    if (UpNow() >= Majority() && named >= 0 && !marked && given < Doubled(Longer(), count)) { given = given + 1; }
+    if (UpNow() >= Majority() && named >= 0 && !marked && given < Doubled(Longer(), Gaps() + 1)) { given = given + 1; }
     if (UpNow() < Majority()) { out = out + 1; }
     else if (Works()) { Worked(); }
     else if (CanGoOn()) {
       away = away + 1;
       assert !Claims("P3") || away <= Longest(), format("P3 no leader for {0} ticks", away);
     }
+    else if (c.hangs && c.mends && leads < 0) { out = out + 1; }
   }
 
   // =========================================================================
@@ -1026,6 +1109,8 @@ machine Trying {
   // Counted from when the chooser saw the term, naming is a part of the wait.
   fun Slack(): int { if (Is(WaitsFromTerm)) { return Naming(); } return 0; }
   fun Most(): int {
+    // It says that it cannot lead then, and so may the others. If they do, it has its turns too.
+    if (c.broken >= 0 && sizeof(c.unpulled) > 0) { return Enough() + lost + c.nodes; }
     if (c.broken >= 0) { return Enough() + lost + 1; }
     return Enough() + lost;
   }
@@ -1042,7 +1127,7 @@ machine Trying {
   // after another. Each such node may be named once more.
   fun Longest(): int {
     var t: int; var n: int; var bad: int;
-    t = Doubled(Longer(), needed) + Longer() + (Majority() + 1) * c.prompt + Rounds();
+    t = Doubled(Longer(), needed + 1) + Longer() + (Majority() + 1) * c.prompt + Rounds();
     if (orders > 0) { t = t + 2 * Longer(); }
     if (sizeof(c.cut) > 0 && c.nodes > 3) {
       while (n < c.nodes) { if (Reached(n) < Majority()) { bad = bad + 1; } n = n + 1; }
@@ -1053,7 +1138,7 @@ machine Trying {
   fun Rounds(): int {
     var k: int; var t: int;
     k = 1;
-    while (k < Most()) { t = t + Naming() + Doubled(Longer(), k) + (Majority() + 1) * c.prompt; k = k + 1; }
+    while (k < Most()) { t = t + Naming() + Doubled(Longer(), needed + k) + (Majority() + 1) * c.prompt; k = k + 1; }
     return t + Naming() + c.slow;
   }
 
@@ -1067,68 +1152,132 @@ machine Trying {
     var place: int;
     if (n == 1) { return 0; }
     place = away + calm + out;
-    place = place - place / 32 * 32;
-    if (place < 16) {
-      if (place < 8) {
-        if (place < 4) {
-          if (place < 2) {
-            if (place < 1) { return choose(n); }
+    place = place - place / 64 * 64;
+    if (place < 32) {
+      if (place < 16) {
+        if (place < 8) {
+          if (place < 4) {
+            if (place < 2) {
+              if (place < 1) { return choose(n); }
+              return choose(n);
+            }
+            if (place < 3) { return choose(n); }
             return choose(n);
           }
-          if (place < 3) { return choose(n); }
+          if (place < 6) {
+            if (place < 5) { return choose(n); }
+            return choose(n);
+          }
+          if (place < 7) { return choose(n); }
           return choose(n);
         }
-        if (place < 6) {
-          if (place < 5) { return choose(n); }
+        if (place < 12) {
+          if (place < 10) {
+            if (place < 9) { return choose(n); }
+            return choose(n);
+          }
+          if (place < 11) { return choose(n); }
           return choose(n);
         }
-        if (place < 7) { return choose(n); }
-        return choose(n);
-      }
-      if (place < 12) {
-        if (place < 10) {
-          if (place < 9) { return choose(n); }
+        if (place < 14) {
+          if (place < 13) { return choose(n); }
           return choose(n);
         }
-        if (place < 11) { return choose(n); }
+        if (place < 15) { return choose(n); }
         return choose(n);
       }
-      if (place < 14) {
-        if (place < 13) { return choose(n); }
-        return choose(n);
-      }
-      if (place < 15) { return choose(n); }
-      return choose(n);
-    }
-    if (place < 24) {
-      if (place < 20) {
-        if (place < 18) {
-          if (place < 17) { return choose(n); }
+      if (place < 24) {
+        if (place < 20) {
+          if (place < 18) {
+            if (place < 17) { return choose(n); }
+            return choose(n);
+          }
+          if (place < 19) { return choose(n); }
           return choose(n);
         }
-        if (place < 19) { return choose(n); }
+        if (place < 22) {
+          if (place < 21) { return choose(n); }
+          return choose(n);
+        }
+        if (place < 23) { return choose(n); }
         return choose(n);
       }
-      if (place < 22) {
-        if (place < 21) { return choose(n); }
+      if (place < 28) {
+        if (place < 26) {
+          if (place < 25) { return choose(n); }
+          return choose(n);
+        }
+        if (place < 27) { return choose(n); }
         return choose(n);
       }
-      if (place < 23) { return choose(n); }
-      return choose(n);
-    }
-    if (place < 28) {
-      if (place < 26) {
-        if (place < 25) { return choose(n); }
+      if (place < 30) {
+        if (place < 29) { return choose(n); }
         return choose(n);
       }
-      if (place < 27) { return choose(n); }
+      if (place < 31) { return choose(n); }
       return choose(n);
     }
-    if (place < 30) {
-      if (place < 29) { return choose(n); }
+    if (place < 48) {
+      if (place < 40) {
+        if (place < 36) {
+          if (place < 34) {
+            if (place < 33) { return choose(n); }
+            return choose(n);
+          }
+          if (place < 35) { return choose(n); }
+          return choose(n);
+        }
+        if (place < 38) {
+          if (place < 37) { return choose(n); }
+          return choose(n);
+        }
+        if (place < 39) { return choose(n); }
+        return choose(n);
+      }
+      if (place < 44) {
+        if (place < 42) {
+          if (place < 41) { return choose(n); }
+          return choose(n);
+        }
+        if (place < 43) { return choose(n); }
+        return choose(n);
+      }
+      if (place < 46) {
+        if (place < 45) { return choose(n); }
+        return choose(n);
+      }
+      if (place < 47) { return choose(n); }
       return choose(n);
     }
-    if (place < 31) { return choose(n); }
+    if (place < 56) {
+      if (place < 52) {
+        if (place < 50) {
+          if (place < 49) { return choose(n); }
+          return choose(n);
+        }
+        if (place < 51) { return choose(n); }
+        return choose(n);
+      }
+      if (place < 54) {
+        if (place < 53) { return choose(n); }
+        return choose(n);
+      }
+      if (place < 55) { return choose(n); }
+      return choose(n);
+    }
+    if (place < 60) {
+      if (place < 58) {
+        if (place < 57) { return choose(n); }
+        return choose(n);
+      }
+      if (place < 59) { return choose(n); }
+      return choose(n);
+    }
+    if (place < 62) {
+      if (place < 61) { return choose(n); }
+      return choose(n);
+    }
+    if (place < 63) { return choose(n); }
     return choose(n);
   }
 
@@ -1152,7 +1301,8 @@ machine Trying {
   fun Alike(n: int, m: int): bool {
     var x: int;
     if (n == c.broken || m == c.broken || T(n) != T(m) || (n in c.copied) != (m in c.copied)
-        || (n in c.degraded) != (m in c.degraded) || (n in c.stuck) != (m in c.stuck)) { return false; }
+        || (n in c.degraded) != (m in c.degraded) || (n in c.stuck) != (m in c.stuck)
+        || (n in c.full) != (m in c.full) || (n in c.empty) != (m in c.empty)) { return false; }
     if (c.firm && (n == 0 || m == 0)) { return false; }
     while (x < c.nodes) {
       if (x != n && x != m && Reaches(n, x) != Reaches(m, x)) { return false; }
@@ -1182,16 +1332,12 @@ machine Trying {
     if (leads == n) { k = k + 8000009; }
     if (x.again) { k = k + 16000057; }
     if (x.failed) { k = k + 64000031; }
-    if (x.all) { k = k + 32000011; }
+    if (x.broke) { k = k + 32000011; }
     if (x.unpulled) { k = k + 128000093; }
     if (x.told) { k = k + 256000043; }
     if (pulls[n]) { k = k + 512000009; }
     k = k * 3 + x.open;
     k = k * 5 + Yes(x.cannot);
-    if (Logs()) {
-      k = k * 7 + x.parts; k = k * 5 + x.dry;
-      foreach (i in x.log) { k = k * 13 + i; }
-    }
     return k * 8 + x.memory;
   }
 

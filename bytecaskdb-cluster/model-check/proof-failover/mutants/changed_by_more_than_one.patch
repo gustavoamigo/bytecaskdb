@@ -6,7 +6,7 @@ Only the line of the Proof that breaks is kept.
 
 --- a/PSrc/System.p
 +++ b/PSrc/System.p
-@@ -446,7 +446,7 @@
+@@ -508,7 +508,7 @@
      // up, does not matter here either. Nor does it whether the leader has read the record
      // just before: a swap on an old version does nothing.
      on eChangeNow do (m: (at: int, majority: int, wanted: int)) {
@@ -17,7 +17,7 @@ Only the line of the Proof that breaks is kept.
            && ofList(m.majority) == members && held(m.majority, this, reported, m.at)) {
 --- a/PSrc/Proof.p
 +++ b/PSrc/Proof.p
-@@ -717,45 +717,5 @@
+@@ -739,45 +739,5 @@
  }
  
  Proof {

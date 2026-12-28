@@ -6,8 +6,8 @@ Only the line of the Proof that breaks is kept.
 
 --- a/PSrc/System.p
 +++ b/PSrc/System.p
-@@ -333,7 +333,7 @@
-     // used." So its list never goes back: here it leaves out an older one that comes late.
+@@ -354,7 +354,7 @@
+     // an older one that comes late.
      on eRecord do (m: (term: int, named: bool, leader: Node, registered: bool, ver: int, members: int)) {
        var marker: tMarker;
 -      if (m.term > term) {
@@ -15,7 +15,7 @@ Only the line of the Proof that breaks is kept.
          term = m.term;
          role = FOLLOWER;
          reported = default(map[machine, int]);
-@@ -353,7 +353,7 @@
+@@ -375,7 +375,7 @@
          role = PROMOTING;
          send store(), eRegister, (term=term, leader=this, marker=marker);
        }
@@ -26,7 +26,7 @@ Only the line of the Proof that breaks is kept.
        }
 --- a/PSrc/Proof.p
 +++ b/PSrc/Proof.p
-@@ -717,45 +717,6 @@
+@@ -739,45 +739,6 @@
  }
  
  Proof {

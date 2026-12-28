@@ -19,7 +19,7 @@ fun BaseDeny(r: tReach, terms: int, writes: int): tCfg {
 }
 
 // Node 0 has write 1 alone, and has checked a plan on it. Node 1 leads term 2, and node 0 is
-// copied from it.
+// copied from it. The plan hangs on node 0.
 fun CheckedAndCopied(): seq[tStep] {
   var s: seq[tStep];
   s = Then(s, kWrite, 0, 0); s = Then(s, kTake, 0, 0); s = Then(s, kCheckBase, 0, 0);
@@ -43,6 +43,8 @@ machine TestBaseLoss { start state S { entry { var c: tCfg; c = BaseCfg(2, 1); c
 test tcBaseLoss [main=TestBaseLoss]: { TestBaseLoss, World };
 machine TestBaseFails { start state S { entry { var c: tCfg; c = BaseCfg(2, 1); c.fails = 1; c.late = true; new World(c); } } }
 test tcBaseFails [main=TestBaseFails]: { TestBaseFails, World };
+machine TestBaseHung { start state S { entry { var c: tCfg; c = BaseCfg(4, 1); c.script = CheckedAndCopied(); new World(c); } } }
+test tcBaseHung [main=TestBaseHung]: { TestBaseHung, World };
 machine TestBaseWait { start state S { entry { var c: tCfg; c = BaseCfg(2, 1); c.reads = true; c.lost = true; new World(c); } } }
 test tcBaseWait [main=TestBaseWait]: { TestBaseWait, World };
 machine TestBaseWaitThreeTerms { start state S { entry { var c: tCfg; c = BaseCfg(3, 1); c.reads = true; c.script = WrittenAndTaken(); new World(c); } } }
@@ -57,7 +59,7 @@ test tcBaseMembers [main=TestBaseMembers]: { TestBaseMembers, World };
 // Without a rule.
 machine TestBaseBySequence { start state S { entry { var c: tCfg; c = BaseVar(BaseBySequence, 2, 2); new World(c); } } }
 test tcBaseBySequence [main=TestBaseBySequence]: { TestBaseBySequence, World };
-machine TestBaseCheckKept { start state S { entry { var c: tCfg; c = BaseVar(BaseCheckKept, 3, 1); c.script = CheckedAndCopied(); new World(c); } } }
+machine TestBaseCheckKept { start state S { entry { var c: tCfg; c = BaseVar(PlanOutlivesTerm, 3, 1); c.script = CheckedAndCopied(); new World(c); } } }
 test tcBaseCheckKept [main=TestBaseCheckKept]: { TestBaseCheckKept, World };
 machine TestWaitOnHeld { start state S { entry { var c: tCfg; c = BaseVar(WaitOnHeld, 2, 1); c.reads = true; new World(c); } } }
 test tcWaitOnHeld [main=TestWaitOnHeld]: { TestWaitOnHeld, World };

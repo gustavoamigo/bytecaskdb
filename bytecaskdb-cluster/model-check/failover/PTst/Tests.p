@@ -164,6 +164,24 @@ fun RequestedAndNamedAgain(): seq[tStep] {
   return s;
 }
 
+// Node 1 has sent a plan to node 0, which has taken it, and it hangs there. Node 2 leads term 2.
+fun HungAndReplaced(): seq[tStep] {
+  var s: seq[tStep];
+  s = Requested(); s = Then(s, kPlanArrives, 0, 0);
+  s = Then(s, kRaise, 0, 0); s = Then(s, kPromise, 1, 0); s = Then(s, kPromise, 2, 0);
+  s = Then(s, kName, 2, 0); s = Then(s, kPromote, 2, 2);
+  return s;
+}
+
+// Node 1 is named for term 2, crashes between its marker and the record, and is promoted again.
+// Its log has two markers of that term, and the record holds the second one.
+fun PromotedTwice(): seq[tStep] {
+  var s: seq[tStep];
+  s = NamedInTermTwo(0);
+  s = Then(s, kPromoteCrash, 1, 2); s = Then(s, kPromote, 1, 2);
+  return s;
+}
+
 // One step, so that an instance starts with a write or a lost plan.
 fun Written(): seq[tStep] { var s: seq[tStep]; s += (0, Step(kWrite, 0, 0)); return s; }
 fun Requested(): seq[tStep] { var s: seq[tStep]; s += (0, Step(kSendPlan, 1, 0)); return s; }
@@ -193,7 +211,22 @@ fun CopiedFromTwice(): seq[tStep] {
   return s;
 }
 
-// The same, and the copy is complete and has the second name.
+// The same, but node 1 restarts when its copy is complete: the next open swaps it in.
+fun CopiedFromBeforeARestart(): seq[tStep] {
+  var s: seq[tStep];
+  s = NamedInTermTwo(1);
+  s = Then(s, kPromote, 1, 2); s = Then(s, kPull, 2, 1); s = Then(s, kWrite, 1, 0);
+  s = Then(s, kAdopt, 0, 2); s = Then(s, kCopy, 0, 1);
+  s = Then(s, kRaise, 0, 0); s = Then(s, kPromise, 0, 0); s = Then(s, kPromise, 2, 0);
+  s = Then(s, kName, 2, 0); s = Then(s, kPromote, 2, 3);
+  s = Then(s, kAdopt, 1, 3); s = Then(s, kCopy, 1, 2); s = Then(s, kCopyComplete, 1, 0);
+  s = Then(s, kRestart, 1, 0);
+  s = Then(s, kRaise, 0, 0); s = Then(s, kPromise, 1, 0); s = Then(s, kPromise, 2, 0);
+  s = Then(s, kName, 1, 0); s = Then(s, kPromote, 1, 4);
+  return s;
+}
+
+// CopyingInTermTwo, and the copy is complete and has the second name.
 fun CopiedInTermTwo(): seq[tStep] {
   var s: seq[tStep];
   s = CopyingInTermTwo();
@@ -257,6 +290,10 @@ machine TestSliceAfterPromise { start state S { entry { var c: tCfg; c = Cfg(3, 
 test tcSliceAfterPromise [main=TestSliceAfterPromise]: { TestSliceAfterPromise, World };
 machine TestEngineFails { start state S { entry { var c: tCfg; c = Cfg(3, 1); c.fails = 1; c.lost = true; new World(c); } } }
 test tcEngineFails [main=TestEngineFails]: { TestEngineFails, World };
+machine TestIngestThrows { start state S { entry { var c: tCfg; c = Cfg(3, 2); c.throws = 1; c.lost = true; new World(c); } } }
+test tcIngestThrows [main=TestIngestThrows]: { TestIngestThrows, World };
+machine TestIngestThrowsLate { start state S { entry { var c: tCfg; c = Cfg(3, 1); c.throws = 1; c.late = true; new World(c); } } }
+test tcIngestThrowsLate [main=TestIngestThrowsLate]: { TestIngestThrowsLate, World };
 machine TestCopyNames { start state S { entry { var c: tCfg; c = Cfg(3, 1); c.names = true; c.restarts = 1; c.lost = true; new World(c); } } }
 test tcCopyNames [main=TestCopyNames]: { TestCopyNames, World };
 machine TestCopyOfTheSameLeader { start state S { entry { var c: tCfg; c = Cfg(5, 2); c.reads = true; c.late = true; c.script = CopyOfTheSameLeader(); new World(c); } } }
@@ -273,6 +310,8 @@ machine TestReadsLateSlice { start state S { entry { var c: tCfg; c = Cfg(2, 1);
 test tcReadsLateSlice [main=TestReadsLateSlice]: { TestReadsLateSlice, World };
 machine TestReadsAndLoss { start state S { entry { var c: tCfg; c = Cfg(2, 1); c.reads = true; c.losses = 1; new World(c); } } }
 test tcReadsAndLoss [main=TestReadsAndLoss]: { TestReadsAndLoss, World };
+machine TestReadsIngestThrows { start state S { entry { var c: tCfg; c = Cfg(2, 2); c.reads = true; c.throws = 1; new World(c); } } }
+test tcReadsIngestThrows [main=TestReadsIngestThrows]: { TestReadsIngestThrows, World };
 machine TestRefusal { start state S { entry { var c: tCfg; c = Cfg(2, 1); c.reads = true; c.asks = 1; c.refusals = true; new World(c); } } }
 test tcRefusal [main=TestRefusal]: { TestRefusal, World };
 machine TestRefusalRestart { start state S { entry { var c: tCfg; c = Cfg(2, 1); c.asks = 1; c.refusals = true; c.restarts = 1; new World(c); } } }
@@ -287,6 +326,9 @@ machine TestUnknownRestart { start state S { entry { var c: tCfg; c = Cfg(2, 0);
 test tcUnknownRestart [main=TestUnknownRestart]: { TestUnknownRestart, World };
 machine TestUnknownRecordLost { start state S { entry { var c: tCfg; c = Cfg(2, 0); c.reads = true; c.asks = 1; c.request = true; c.script = Requested(); c.lost = true; new World(c); } } }
 test tcUnknownRecordLost [main=TestUnknownRecordLost]: { TestUnknownRecordLost, World };
+
+machine TestUnknownHung { start state S { entry { var c: tCfg; c = Cfg(3, 0); c.reads = true; c.asks = 1; c.request = true; c.script = HungAndReplaced(); new World(c); } } }
+test tcUnknownHung [main=TestUnknownHung]: { TestUnknownHung, World };
 
 // The text: vacuum.
 machine TestVacuum { start state S { entry { var c: tCfg; c = Cfg(3, 0); c.vacuums = 1; new World(c); } } }
@@ -320,28 +362,42 @@ test tcAgainFails [main=TestAgainFails]: { TestAgainFails, World };
 machine TestAgainReads { start state S { entry { var c: tCfg; c = Cfg(2, 1); c.again = true; c.reads = true; c.script = NamedInTermTwo(1); new World(c); } } }
 test tcAgainReads [main=TestAgainReads]: { TestAgainReads, World };
 
+// The text: going back to a cluster without failover.
+machine TestGoBack { start state S { entry { var c: tCfg; c = Cfg(3, 1); c.reads = true; c.names = true; c.back = true; new World(c); } } }
+test tcGoBack [main=TestGoBack]: { TestGoBack, World };
+machine TestGoBackRestart { start state S { entry { var c: tCfg; c = Cfg(2, 1); c.reads = true; c.names = true; c.back = true; c.restarts = 1; new World(c); } } }
+test tcGoBackRestart [main=TestGoBackRestart]: { TestGoBackRestart, World };
+
 // The text: when the failures end, two nodes that are up go on.
 machine TestProceeds { start state S { entry { var c: tCfg; c = Cfg(3, 1); c.goesOn = true; new World(c); } } }
 test tcProceeds [main=TestProceeds]: { TestProceeds, World };
 machine TestProceedsAfterLoss { start state S { entry { var c: tCfg; c = Cfg(2, 1); c.goesOn = true; c.restarts = 1; c.losses = 1; new World(c); } } }
 test tcProceedsAfterLoss [main=TestProceedsAfterLoss]: { TestProceedsAfterLoss, World };
+machine TestProceedsHung { start state S { entry { var c: tCfg; c = Cfg(2, 1); c.goesOn = true; c.request = true; new World(c); } } }
+test tcProceedsHung [main=TestProceedsHung]: { TestProceedsHung, World };
 machine TestProceedsDisksLost { start state S { entry { var c: tCfg; c = Cfg(2, 1); c.goesOn = true; c.losses = 2; c.names = true; c.disks = true; new World(c); } } }
 test tcProceedsDisksLost [main=TestProceedsDisksLost]: { TestProceedsDisksLost, World };
 machine TestProceedsFullDisk { start state S { entry { var c: tCfg; c = Cfg(2, 2); c.goesOn = true; c.fails = 1; c.full = true; new World(c); } } }
 test tcProceedsFullDisk [main=TestProceedsFullDisk]: { TestProceedsFullDisk, World };
+machine TestProceedsFails { start state S { entry { var c: tCfg; c = Cfg(2, 2); c.goesOn = true; c.fails = 1; new World(c); } } }
+test tcProceedsFails [main=TestProceedsFails]: { TestProceedsFails, World };
+machine TestProceedsIngestThrows { start state S { entry { var c: tCfg; c = Cfg(2, 1); c.goesOn = true; c.throws = 1; c.losses = 1; new World(c); } } }
+test tcProceedsIngestThrows [main=TestProceedsIngestThrows]: { TestProceedsIngestThrows, World };
 machine TestCatchUpIdle { start state S { entry { var c: tCfg; c = Cfg(2, 1); c.reads = true; c.idle = true; c.restarts = 1; new World(c); } } }
 test tcCatchUpIdle [main=TestCatchUpIdle]: { TestCatchUpIdle, World };
 machine TestCatchUpIdleLate { start state S { entry { var c: tCfg; c = Cfg(2, 1); c.reads = true; c.idle = true; c.late = true; new World(c); } } }
 test tcCatchUpIdleLate [main=TestCatchUpIdleLate]: { TestCatchUpIdleLate, World };
 machine TestCatchUpIdleLoss { start state S { entry { var c: tCfg; c = Cfg(2, 1); c.reads = true; c.idle = true; c.losses = 1; new World(c); } } }
 test tcCatchUpIdleLoss [main=TestCatchUpIdleLoss]: { TestCatchUpIdleLoss, World };
+machine TestCatchUpIdleFails { start state S { entry { var c: tCfg; c = Cfg(2, 1); c.reads = true; c.idle = true; c.throws = 1; c.fails = 1; new World(c); } } }
+test tcCatchUpIdleFails [main=TestCatchUpIdleFails]: { TestCatchUpIdleFails, World };
 machine TestBoundIdle { start state S { entry { var c: tCfg; c = Cfg(2, 0); c.reads = true; c.idle = true; c.vacuums = 1; c.restarts = 1; new World(c); } } }
 test tcBoundIdle [main=TestBoundIdle]: { TestBoundIdle, World };
 
 // The text, sampled: everything at once.
-machine TestSampledAll { start state S { entry { var c: tCfg; c = Cfg(5, 4); c.restarts = 2; c.losses = 1; c.cuts = true; c.late = true; c.reads = true; c.asks = 3; c.refusals = true; c.request = true; c.vacuums = 2; c.fails = 1; c.names = true; c.lands = true; c.again = true; new World(c); } } }
+machine TestSampledAll { start state S { entry { var c: tCfg; c = Cfg(5, 4); c.restarts = 2; c.losses = 1; c.cuts = true; c.late = true; c.reads = true; c.asks = 3; c.refusals = true; c.request = true; c.vacuums = 2; c.fails = 1; c.throws = 1; c.names = true; c.lands = true; c.again = true; c.back = true; new World(c); } } }
 test tcSampledAll [main=TestSampledAll]: { TestSampledAll, World };
-machine TestSampledProceeds { start state S { entry { var c: tCfg; c = Cfg(4, 3); c.fresh = 2; c.restarts = 2; c.losses = 1; c.cuts = true; c.goesOn = true; c.fails = 1; c.names = true; c.lands = true; c.again = true; c.unfit = true; c.disks = true; new World(c); } } }
+machine TestSampledProceeds { start state S { entry { var c: tCfg; c = Cfg(4, 3); c.fresh = 2; c.restarts = 2; c.losses = 1; c.cuts = true; c.goesOn = true; c.fails = 1; c.throws = 1; c.names = true; c.lands = true; c.again = true; c.unfit = true; c.disks = true; new World(c); } } }
 test tcSampledProceeds [main=TestSampledProceeds]: { TestSampledProceeds, World };
 
 // Without a rule of the term record.
@@ -369,6 +425,8 @@ machine TestOldReports { start state S { entry { var c: tCfg; c = Var(OldReports
 test tcOldReports [main=TestOldReports]: { TestOldReports, World };
 machine TestOnePromise { start state S { entry { var c: tCfg; c = Var(OnePromise, 2, 1); new World(c); } } }
 test tcOnePromise [main=TestOnePromise]: { TestOnePromise, World };
+machine TestAnyPromised { start state S { entry { var c: tCfg; c = Var(AnyPromised, 2, 1); new World(c); } } }
+test tcAnyPromised [main=TestAnyPromised]: { TestAnyPromised, World };
 machine TestReportShown { start state S { entry { var c: tCfg; c = Var(ReportShown, 2, 1); c.reads = true; c.restarts = 1; new World(c); } } }
 test tcReportShown [main=TestReportShown]: { TestReportShown, World };
 machine TestLongestLogWins { start state S { entry { var c: tCfg; c = Var(LongestLogWins, 3, 3); c.script = NamedInTermTwo(2); new World(c); } } }
@@ -381,10 +439,18 @@ machine TestUnknownMarkerLowest { start state S { entry { var c: tCfg; c = Var(U
 test tcUnknownMarkerLowest [main=TestUnknownMarkerLowest]: { TestUnknownMarkerLowest, World };
 machine TestUnknownMarkerHighest { start state S { entry { var c: tCfg; c = Var(UnknownMarkerHighest, 4, 1); new World(c); } } }
 test tcUnknownMarkerHighest [main=TestUnknownMarkerHighest]: { TestUnknownMarkerHighest, World };
+machine TestAnyUnknownCuts { start state S { entry { var c: tCfg; c = Var(AnyUnknownCuts, 3, 1); c.restarts = 1; c.script = PromotedTwice(); new World(c); } } }
+test tcAnyUnknownCuts [main=TestAnyUnknownCuts]: { TestAnyUnknownCuts, World };
 machine TestBlindAndExtends { start state S { entry { var c: tCfg; c = Var(BlindAndExtends, 3, 1); c.script = NamedInTermTwo(0); new World(c); } } }
 test tcBlindAndExtends [main=TestBlindAndExtends]: { TestBlindAndExtends, World };
 machine TestNameSick { start state S { entry { var c: tCfg; c = Var(NameSick, 2, 2); c.goesOn = true; c.fails = 1; c.full = true; new World(c); } } }
 test tcNameSick [main=TestNameSick]: { TestNameSick, World };
+machine TestNameHung { start state S { entry { var c: tCfg; c = Var(NameSick, 2, 1); c.goesOn = true; c.request = true; new World(c); } } }
+test tcNameHung [main=TestNameHung]: { TestNameHung, World };
+machine TestNeverNamesThem { start state S { entry { var c: tCfg; c = Var(NeverNamesThem, 2, 2); c.goesOn = true; c.fails = 1; new World(c); } } }
+test tcNeverNamesThem [main=TestNeverNamesThem]: { TestNeverNamesThem, World };
+machine TestEmptyTells { start state S { entry { var c: tCfg; c = Var(EmptyTells, 1, 0); c.goesOn = true; c.losses = 2; new World(c); } } }
+test tcEmptyTells [main=TestEmptyTells]: { TestEmptyTells, World };
 machine TestSickLeftOut { start state S { entry { var c: tCfg; c = Var(SickLeftOut, 2, 2); c.fails = 1; c.full = true; new World(c); } } }
 test tcSickLeftOut [main=TestSickLeftOut]: { TestSickLeftOut, World };
 
@@ -395,6 +461,10 @@ machine TestResumeAndLead { start state S { entry { var c: tCfg; c = Var(ResumeA
 test tcResumeAndLead [main=TestResumeAndLead]: { TestResumeAndLead, World };
 machine TestFailedLeaderAnswers { start state S { entry { var c: tCfg; c = Var(FailedLeaderAnswers, 1, 0); c.reads = true; c.asks = 1; c.request = true; c.fails = 1; new World(c); } } }
 test tcFailedLeaderAnswers [main=TestFailedLeaderAnswers]: { TestFailedLeaderAnswers, World };
+machine TestResumeByHand { start state S { entry { var c: tCfg; c = Var(ResumeByHand, 2, 2); c.goesOn = true; c.fails = 1; new World(c); } } }
+test tcResumeByHand [main=TestResumeByHand]: { TestResumeByHand, World };
+machine TestPlanOutlivesTerm { start state S { entry { var c: tCfg; c = Var(PlanOutlivesTerm, 3, 0); c.reads = true; c.asks = 1; c.request = true; c.script = HungAndReplaced(); new World(c); } } }
+test tcPlanOutlivesTerm [main=TestPlanOutlivesTerm]: { TestPlanOutlivesTerm, World };
 machine TestOpenAsLeader { start state S { entry { var c: tCfg; c = Var(OpenAsLeader, 2, 1); c.restarts = 1; new World(c); } } }
 test tcOpenAsLeader [main=TestOpenAsLeader]: { TestOpenAsLeader, World };
 machine TestAckAlone { start state S { entry { var c: tCfg; c = Var(AckAlone, 2, 1); new World(c); } } }
@@ -425,6 +495,8 @@ machine TestPullWaitsForEntries { start state S { entry { var c: tCfg; c = Var(P
 test tcPullWaitsForEntries [main=TestPullWaitsForEntries]: { TestPullWaitsForEntries, World };
 machine TestNoMarkerSnapshot { start state S { entry { var c: tCfg; c = Var(NoMarkerSnapshot, 2, 0); c.reads = true; c.idle = true; new World(c); } } }
 test tcNoMarkerSnapshot [main=TestNoMarkerSnapshot]: { TestNoMarkerSnapshot, World };
+machine TestNoResumeSnapshot { start state S { entry { var c: tCfg; c = Var(NoResumeSnapshot, 1, 1); c.reads = true; c.idle = true; c.throws = 1; new World(c); } } }
+test tcNoResumeSnapshot [main=TestNoResumeSnapshot]: { TestNoResumeSnapshot, World };
 machine TestToldOnce { start state S { entry { var c: tCfg; c = Var(ToldOnce, 1, 1); c.reads = true; c.idle = true; c.restarts = 1; new World(c); } } }
 test tcToldOnce [main=TestToldOnce]: { TestToldOnce, World };
 machine TestMovedWhileWaiting { start state S { entry { var c: tCfg; c = Var(MovedWhileWaiting, 1, 1); c.reads = true; c.idle = true; new World(c); } } }
@@ -475,12 +547,18 @@ machine TestCopyKeptOnLead { start state S { entry { var c: tCfg; c = Var(CopyKe
 test tcCopyKeptOnLead [main=TestCopyKeptOnLead]: { TestCopyKeptOnLead, World };
 machine TestCopyKeptOnIngest { start state S { entry { var c: tCfg; c = Var(CopyKeptOnIngest, 5, 2); c.late = true; c.script = CopyOfTheSameLeader(); new World(c); } } }
 test tcCopyKeptOnIngest [main=TestCopyKeptOnIngest]: { TestCopyKeptOnIngest, World };
+machine TestCopyKeptOnThrow { start state S { entry { var c: tCfg; c = Var(CopyKeptOnThrow, 5, 2); c.throws = 1; c.late = true; c.script = CopyOfTheSameLeader(); new World(c); } } }
+test tcCopyKeptOnThrow [main=TestCopyKeptOnThrow]: { TestCopyKeptOnThrow, World };
 machine TestCopyWaitsForEver { start state S { entry { var c: tCfg; c = Var(CopyWaitsForEver, 3, 1); c.goesOn = true; c.losses = 1; c.names = true; new World(c); } } }
 test tcCopyWaitsForEver [main=TestCopyWaitsForEver]: { TestCopyWaitsForEver, World };
 machine TestCopyKeptForAnother { start state S { entry { var c: tCfg; c = Cfg(3, 1); c.variant = CopyKeptForAnother; c.losses = 1; c.names = true; new World(c); } } }
 test tcCopyKeptForAnother [main=TestCopyKeptForAnother]: { TestCopyKeptForAnother, World };
 machine TestCopyOfTwoDirectories { start state S { entry { var c: tCfg; c = Var(CopyOfTwoDirectories, 4, 3); c.script = CopiedFromTwice(); new World(c); } } }
 test tcCopyOfTwoDirectories [main=TestCopyOfTwoDirectories]: { TestCopyOfTwoDirectories, World };
+machine TestCopyOfTwoDirectoriesRestart { start state S { entry { var c: tCfg; c = Var(CopyOfTwoDirectories, 4, 3); c.names = true; c.restarts = 1; c.script = CopiedFromBeforeARestart(); new World(c); } } }
+test tcCopyOfTwoDirectoriesRestart [main=TestCopyOfTwoDirectoriesRestart]: { TestCopyOfTwoDirectoriesRestart, World };
+machine TestCopyOfOneDirectoryRestart { start state S { entry { var c: tCfg; c = Cfg(5, 3); c.names = true; c.restarts = 2; c.script = CopiedFromBeforeARestart(); new World(c); } } }
+test tcCopyOfOneDirectoryRestart [main=TestCopyOfOneDirectoryRestart]: { TestCopyOfOneDirectoryRestart, World };
 machine TestCopyOfOneDirectory { start state S { entry { var c: tCfg; c = Cfg(5, 3); c.script = CopiedFromTwice(); new World(c); } } }
 test tcCopyOfOneDirectory [main=TestCopyOfOneDirectory]: { TestCopyOfOneDirectory, World };
 machine TestRenamesUnsynced { start state S { entry { var c: tCfg; c = Var(RenamesUnsynced, 3, 2); c.names = true; c.restarts = 1; c.script = CopiedInTermTwo(); new World(c); } } }
@@ -552,6 +630,10 @@ test tcLostEmptiedAtOnce [main=TestLostEmptiedAtOnce]: { TestLostEmptiedAtOnce, 
 machine TestLostBehind { start state S { entry { var c: tCfg; c = Var(LostBehind, 2, 1); c.again = true; new World(c); } } }
 test tcLostBehind [main=TestLostBehind]: { TestLostBehind, World };
 
+// Without the rule of going back.
+machine TestBackByPosition { start state S { entry { var c: tCfg; c = Var(BackByPosition, 2, 1); c.reads = true; c.back = true; new World(c); } } }
+test tcBackByPosition [main=TestBackByPosition]: { TestBackByPosition, World };
+
 // Second line of defence: a rule removed that nothing here breaks without.
 machine TestSendBeforeRegister { start state S { entry { var c: tCfg; c = Var(SendBeforeRegister, 3, 1); c.fold = true; new World(c); } } }
 test tcSendBeforeRegister [main=TestSendBeforeRegister]: { TestSendBeforeRegister, World };
@@ -575,6 +657,14 @@ test tcCarriesOverSwap [main=TestCarriesOverSwap]: { TestCarriesOverSwap, World 
 // The situations that matter are reached: each run denies one.
 machine TestReachUnregisteredSpread { start state S { entry { var c: tCfg; c = Deny(RcUnregisteredSpread, 3, 0); c.cuts = true; new World(c); } } }
 test tcReachUnregisteredSpread [main=TestReachUnregisteredSpread]: { TestReachUnregisteredSpread, World };
+machine TestReachUnknownBelow { start state S { entry { var c: tCfg; c = Deny(RcUnknownBelow, 2, 1); c.restarts = 1; new World(c); } } }
+test tcReachUnknownBelow [main=TestReachUnknownBelow]: { TestReachUnknownBelow, World };
+machine TestReachNamedBelow { start state S { entry { var c: tCfg; c = Deny(RcNamedBelow, 2, 1); new World(c); } } }
+test tcReachNamedBelow [main=TestReachNamedBelow]: { TestReachNamedBelow, World };
+machine TestReachNamedInTurn { start state S { entry { var c: tCfg; c = Deny(RcNamedInTurn, 2, 2); c.goesOn = true; c.fails = 1; new World(c); } } }
+test tcReachNamedInTurn [main=TestReachNamedInTurn]: { TestReachNamedInTurn, World };
+machine TestReachCannotTell { start state S { entry { var c: tCfg; c = Deny(RcCannotTell, 1, 0); c.goesOn = true; c.losses = 1; new World(c); } } }
+test tcReachCannotTell [main=TestReachCannotTell]: { TestReachCannotTell, World };
 machine TestReachSwappedAtOpen { start state S { entry { var c: tCfg; c = Deny(RcSwappedAtOpen, 2, 1); c.names = true; c.restarts = 1; new World(c); } } }
 test tcReachSwappedAtOpen [main=TestReachSwappedAtOpen]: { TestReachSwappedAtOpen, World };
 machine TestReachGivenUp { start state S { entry { var c: tCfg; c = Deny(RcGivenUp, 3, 1); c.names = true; new World(c); } } }
@@ -593,6 +683,8 @@ machine TestReachLanded { start state S { entry { var c: tCfg; c = Deny(RcLanded
 test tcReachLanded [main=TestReachLanded]: { TestReachLanded, World };
 machine TestReachCameBack { start state S { entry { var c: tCfg; c = Deny(RcCameBack, 2, 1); c.fails = 1; new World(c); } } }
 test tcReachCameBack [main=TestReachCameBack]: { TestReachCameBack, World };
+machine TestReachPartCameBack { start state S { entry { var c: tCfg; c = Deny(RcPartCameBack, 1, 2); c.throws = 1; new World(c); } } }
+test tcReachPartCameBack [main=TestReachPartCameBack]: { TestReachPartCameBack, World };
 machine TestReachRefused { start state S { entry { var c: tCfg; c = Deny(RcRefused, 2, 1); c.asks = 1; c.refusals = true; new World(c); } } }
 test tcReachRefused [main=TestReachRefused]: { TestReachRefused, World };
 machine TestReachRefusedStale { start state S { entry { var c: tCfg; c = Deny(RcRefusedStale, 2, 1); c.asks = 1; c.refusals = true; new World(c); } } }
@@ -605,16 +697,26 @@ machine TestReachRefusedUnknown { start state S { entry { var c: tCfg; c = Deny(
 test tcReachRefusedUnknown [main=TestReachRefusedUnknown]: { TestReachRefusedUnknown, World };
 machine TestReachAbandonedUnknown { start state S { entry { var c: tCfg; c = Deny(RcAbandonedUnknown, 2, 0); c.reads = true; c.asks = 1; c.request = true; c.script = RequestedAndNamed(); new World(c); } } }
 test tcReachAbandonedUnknown [main=TestReachAbandonedUnknown]: { TestReachAbandonedUnknown, World };
+machine TestReachHung { start state S { entry { var c: tCfg; c = Deny(RcHung, 2, 0); c.reads = true; c.asks = 1; c.request = true; new World(c); } } }
+test tcReachHung [main=TestReachHung]: { TestReachHung, World };
+machine TestReachHungLeadsAgain { start state S { entry { var c: tCfg; c = Deny(RcHungLeadsAgain, 3, 0); c.reads = true; c.asks = 1; c.request = true; c.script = HungAndReplaced(); new World(c); } } }
+test tcReachHungLeadsAgain [main=TestReachHungLeadsAgain]: { TestReachHungLeadsAgain, World };
 machine TestReachOtherHistory { start state S { entry { var c: tCfg; c = Deny(RcOtherHistory, 2, 0); c.reads = true; c.asks = 1; c.request = true; new World(c); } } }
 test tcReachOtherHistory [main=TestReachOtherHistory]: { TestReachOtherHistory, World };
 machine TestReachLostForked { start state S { entry { var c: tCfg; c = Deny(RcLostForked, 3, 2); c.restarts = 1; c.lost = true; c.script = ThreeHistories(); new World(c); } } }
 test tcReachLostForked [main=TestReachLostForked]: { TestReachLostForked, World };
 machine TestReachLostOneGone { start state S { entry { var c: tCfg; c = Deny(RcLostOneGone, 2, 1); c.lost = true; new World(c); } } }
 test tcReachLostOneGone [main=TestReachLostOneGone]: { TestReachLostOneGone, World };
+machine TestReachGoneBack { start state S { entry { var c: tCfg; c = Deny(RcGoneBack, 2, 1); c.reads = true; c.back = true; new World(c); } } }
+test tcReachGoneBack [main=TestReachGoneBack]: { TestReachGoneBack, World };
 machine TestReachAgainLed { start state S { entry { var c: tCfg; c = Deny(RcAgainLed, 2, 1); c.again = true; new World(c); } } }
 test tcReachAgainLed [main=TestReachAgainLed]: { TestReachAgainLed, World };
 machine TestReachCopyCounted { start state S { entry { var c: tCfg; c = Deny(RcCopyCounted, 2, 1); c.losses = 2; c.names = true; c.disks = true; new World(c); } } }
 test tcReachCopyCounted [main=TestReachCopyCounted]: { TestReachCopyCounted, World };
+machine TestReachCopyGoesOn { start state S { entry { var c: tCfg; c = Deny(RcCopyGoesOn, 3, 1); new World(c); } } }
+test tcReachCopyGoesOn [main=TestReachCopyGoesOn]: { TestReachCopyGoesOn, World };
+machine TestReachCopyOfAnother { start state S { entry { var c: tCfg; c = Deny(RcCopyOfAnother, 3, 1); new World(c); } } }
+test tcReachCopyOfAnother [main=TestReachCopyOfAnother]: { TestReachCopyOfAnother, World };
 
 // One node's directories, step by step (PSrc/Dirs.p).
 machine TestDirsSteps { start state S { entry { new Dirs((rule = DirText, writes = 3, copies = 2, crashes = 3, empties = 1)); } } }
@@ -649,7 +751,3 @@ machine TestDirsWithoutStoreSwaps { start state S { entry { new Dirs((rule = Wit
 test tcDirsWithoutStoreSwaps [main=TestDirsWithoutStoreSwaps]: { TestDirsWithoutStoreSwaps, Dirs };
 machine TestDirsReached { start state S { entry { new Dirs((rule = DirReached, writes = 1, copies = 1, crashes = 1, empties = 0)); } } }
 test tcDirsReached [main=TestDirsReached]: { TestDirsReached, Dirs };
-machine TestReachCopyGoesOn { start state S { entry { var c: tCfg; c = Deny(RcCopyGoesOn, 3, 1); new World(c); } } }
-test tcReachCopyGoesOn [main=TestReachCopyGoesOn]: { TestReachCopyGoesOn, World };
-machine TestReachCopyOfAnother { start state S { entry { var c: tCfg; c = Deny(RcCopyOfAnother, 3, 1); new World(c); } } }
-test tcReachCopyOfAnother [main=TestReachCopyOfAnother]: { TestReachCopyOfAnother, World };

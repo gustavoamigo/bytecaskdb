@@ -6,17 +6,17 @@ Only the line of the Proof that breaks is kept.
 
 --- a/PSrc/System.p
 +++ b/PSrc/System.p
-@@ -417,7 +417,6 @@
-           && joined(next, log, len, m.log, m.last)) {
-         log = next;
-         len = m.last;
--        copying = 0;
-       }
-     }
-     on eWrite do {
+@@ -445,7 +445,6 @@
+       if (role == FOLLOWER && hasData && m.term <= term && m.from <= len && len < upto
+           && upto <= m.last && m.log[len] == log[len]
+           && joined(next, log, len, m.log, upto)) {
+-        if (m.thrown == 0) { copying = 0; }
+         if (m.thrown == 0 && throws) {
+           send this, eSlice, (term=m.term, from=m.from, last=m.last, log=m.log, thrown=copies + 1);
+         } else {
 --- a/PSrc/Proof.p
 +++ b/PSrc/Proof.p
-@@ -717,45 +717,6 @@
+@@ -739,45 +739,6 @@
  }
  
  Proof {
