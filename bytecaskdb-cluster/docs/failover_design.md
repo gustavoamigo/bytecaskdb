@@ -242,7 +242,8 @@ nothing that matters and may stop between any two steps.
    failed, or its engine failed while it last led and it has ingested nothing
    since. Of nodes that rank the same, one that can lead is named. If one that
    cannot lead ranks best alone, the chooser leaves its report out and names the
-   best of a majority without it. If there is no such majority, it names that
+   best of a majority without it. If there is no such majority, it asks the members
+   that have not promised, for half of `leader_timeout`, and only then names that
    node. Otherwise a node with a full disk and a long log would be named for ever:
    a marker still fits where a write does not.
 
@@ -263,8 +264,10 @@ term of their last **registered** marker first, and then by sequence:
   crash between the two leaves one that no term knows. Ranking it lowest or
   highest loses acknowledged commits. So does skipping only the marker, if a
   leader could be named without a compare-and-swap.
-- The term is compared first, then the sequence. Any node may win a tie, so the
-  chooser can prefer one.
+- The term is compared first, then the sequence. Any node may win a tie. So
+  `hand_over` can prefer one, and otherwise a node that chooses names itself: a
+  majority has just answered it. With links down, another one that ties may reach
+  no majority, and would be named again and again.
 
 This is Raft's comparison of two logs [3, §5.4.1], with a registered marker in the
 place of an entry's term.
@@ -326,10 +329,15 @@ while it led: registered, and not stepped down.
   its own has been in the engine for longer than a quarter of `leader_timeout`, and
   while it does not reach a majority. A leader whose disk hangs, or that most nodes
   cannot reach, must be given up by those that still reach it too.
-- **A leader reaches a majority** if a pull of so many members, itself counted, has
-  arrived or was waiting within the last `leader_timeout`. While it does not, it
-  refuses new plans with `NotApplied`. Safety does not need that. It bounds what a
-  failover abandons. All other requests are answered as always.
+- **A leader reaches a majority** if so many members, itself counted, have pulled
+  or asked for a part of a copy, or had a pull waiting, within the last
+  `leader_timeout`: for each the setting that its pull carries. While it does not,
+  it refuses new plans with `NotApplied`, and says that it has heard no leader if
+  it is asked. All other requests are answered as always.
+- **A new leader** answers pulls for `leader_timeout` after it has registered, also
+  before a majority has pulled, or its marker would never leave it. It takes no plan
+  until a majority has. No commit is safer for this, but with links down no leader
+  may stay without it: the one with the longest log would be named again and again.
 - A node gives up a pull that has no answer after half of `leader_timeout`, and
   pulls again a quarter of it after a refusal.
 - **A pull, its answer and `ingest()` must take less than a quarter of
@@ -345,10 +353,10 @@ counted.
 - When `leader_timeout` has passed it reads the record. If the leader has only now
   registered, it goes on counting from there.
 - Then it asks the other members of the record's list. It raises the term if a
-  majority, itself included, has heard nothing for `leader_timeout` either. A node
-  that has not been up for as long says that it cannot tell. Only the answers to the
-  last question count. Otherwise one node that cannot reach the leader would stop
-  all the others again and again.
+  majority, itself included, has heard nothing for `leader_timeout` either, each
+  by its own setting. A node that has not been up for as long says that it cannot
+  tell. Only the answers to the last question count. Otherwise one node that
+  cannot reach the leader would stop all the others again and again.
 - A leader that steps down after a failure of its engine, or that finds after a
   restart that it leads the present term, raises it at once and asks nobody. It
   tries again until the record has a higher term.
