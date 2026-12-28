@@ -61,6 +61,55 @@ fun AddedAndReplaced(): seq[tStep] {
   return s;
 }
 
+// Node 0 is adding node 3, which has not completed its copy, and restarts.
+fun CopyingFromTheRestarted(): seq[tStep] {
+  var s: seq[tStep];
+  s = Then(s, kAdd, 3, 0); s = Then(s, kCopy, 3, 0); s = Then(s, kRestart, 0, 0);
+  return s;
+}
+
+// Then it leads term 2, and vacuums to what the members have reported there: its marker.
+fun CopyFromBefore(): seq[tStep] {
+  var s: seq[tStep];
+  s = Then(CopyingFromTheRestarted(), kRaise, 0, 0);
+  s = Then(s, kPromise, 0, 0); s = Then(s, kPromise, 1, 0);
+  s = Then(s, kName, 0, 0); s = Then(s, kPromote, 0, 2);
+  s = Then(s, kPull, 1, 0); s = Then(s, kHearPull, 1, 2);
+  s = Then(s, kAdopt, 2, 2); s = Then(s, kPull, 2, 0); s = Then(s, kHearPull, 2, 2);
+  s = Then(s, kVacuum, 0, 0);
+  return s;
+}
+
+// The same in one term: the addition is ended, and node 0 vacuums past a write.
+fun CopyFromBeforeTheEnd(): seq[tStep] {
+  var s: seq[tStep];
+  s = Then(s, kAdd, 3, 0); s = Then(s, kCopy, 3, 0); s = Then(s, kForget, 3, 0);
+  s = Then(s, kWrite, 0, 0);
+  s = Then(s, kPull, 1, 0); s = Then(s, kHearPull, 1, 1);
+  s = Then(s, kPull, 2, 0); s = Then(s, kHearPull, 2, 1);
+  s = Then(s, kVacuum, 0, 0);
+  return s;
+}
+
+// Node 3 has its copy, and the swap that adds it is open.
+fun JoinedAndSent(): seq[tStep] { return Then(Joined(default(seq[tStep])), kChangeSent, 0, 3); }
+
+// Node 2 is removed, and node 0 does not know it yet. Its commit is on nodes 0 and 2.
+fun RemovedAndStillCounted(): seq[tStep] {
+  var s: seq[tStep];
+  s = Then(s, kChangeSent, 0, 2); s = Then(s, kChangeLands, 2, 0);
+  s = Then(s, kWrite, 0, 0); s = Then(s, kPull, 2, 0); s = Then(s, kHearPull, 2, 1);
+  return s;
+}
+
+// What the operator does before a run-up in which node 3 is added.
+fun CalledFor(n: int, s: seq[tStep]): seq[tStep] {
+  var r: seq[tStep]; var k: tStep;
+  r = Then(r, kCall, n, 0);
+  foreach (k in s) { r = Then(r, k.what, k.node, k.arg); }
+  return r;
+}
+
 // Node 1 leads term 2, and write 1 is acknowledged there. Node 0 leads term 1 in its own
 // mind, and is adding node 3.
 fun JoiningAnOldLeader(): seq[tStep] {
@@ -134,6 +183,18 @@ test tcMembersVacuumRestart [main=TestMembersVacuumRestart]: { TestMembersVacuum
 machine TestMembersVacuumAgain { start state S { entry { var c: tCfg; c = ListCfg(3, 3, 2, 2, 1); c.vacuums = 1; new World(c); } } }
 test tcMembersVacuumAgain [main=TestMembersVacuumAgain]: { TestMembersVacuumAgain, World };
 
+// The text: an answer of the record that is late, a copy from before, and an addition that is ended.
+machine TestMembersSlow { start state S { entry { var c: tCfg; c = ListCfg(4, 3, 2, 2, 1); c.slow = 1; c.unsure = true; c.script = Joined(default(seq[tStep])); new World(c); } } }
+test tcMembersSlow [main=TestMembersSlow]: { TestMembersSlow, World };
+machine TestMembersSlowOfThree { start state S { entry { var c: tCfg; c = ListCfg(3, 3, 2, 2, 1); c.slow = 1; c.unsure = true; new World(c); } } }
+test tcMembersSlowOfThree [main=TestMembersSlowOfThree]: { TestMembersSlowOfThree, World };
+machine TestMembersCopyFromBefore { start state S { entry { var c: tCfg; c = ListCfg(4, 3, 1, 2, 0); c.vacuums = 1; c.restarts = 1; c.script = CopyingFromTheRestarted(); new World(c); } } }
+test tcMembersCopyFromBefore [main=TestMembersCopyFromBefore]: { TestMembersCopyFromBefore, World };
+machine TestMembersEnded { start state S { entry { var c: tCfg; c = ListCfg(4, 3, 1, 1, 1); c.vacuums = 1; c.unsure = true; c.forgets = 1; new World(c); } } }
+test tcMembersEnded [main=TestMembersEnded]: { TestMembersEnded, World };
+machine TestMembersEndedTwoTerms { start state S { entry { var c: tCfg; c = ListCfg(4, 3, 1, 2, 0); c.vacuums = 1; c.forgets = 1; c.script = Joined(default(seq[tStep])); new World(c); } } }
+test tcMembersEndedTwoTerms [main=TestMembersEndedTwoTerms]: { TestMembersEndedTwoTerms, World };
+
 // The text: a majority of the members that is up goes on.
 machine TestMembersProceed { start state S { entry { var c: tCfg; c = ListCfg(4, 3, 1, 2, 1); c.unsure = true; c.goesOn = true; new World(c); } } }
 test tcMembersProceed [main=TestMembersProceed]: { TestMembersProceed, World };
@@ -156,10 +217,22 @@ test tcMembersLostTail [main=TestMembersLostTail]: { TestMembersLostTail, World 
 machine TestMembersLostTailOfThree { start state S { entry { var c: tCfg; c = ListCfg(3, 3, 2, 2, 4); c.unsure = true; c.lost = true; c.script = OldLeadersTail(3); new World(c); } } }
 test tcMembersLostTailOfThree [main=TestMembersLostTailOfThree]: { TestMembersLostTailOfThree, World };
 
+// The text: the operator goes by what his calls answered, or starts failover again.
+machine TestMembersTold { start state S { entry { var c: tCfg; c = ListCfg(4, 3, 2, 2, 1); c.unsure = true; c.told = true; c.lost = true; new World(c); } } }
+test tcMembersTold [main=TestMembersTold]: { TestMembersTold, World };
+machine TestMembersToldTail { start state S { entry { var c: tCfg; c = ListCfg(3, 3, 2, 2, 3); c.unsure = true; c.told = true; c.lost = true; c.script = OldLeadersTail(2); new World(c); } } }
+test tcMembersToldTail [main=TestMembersToldTail]: { TestMembersToldTail, World };
+machine TestMembersAgain { start state S { entry { var c: tCfg; c = ListCfg(3, 3, 1, 2, 2); c.unsure = true; c.losses = 1; c.again = true; c.script = RemovedAndStillCounted(); new World(c); } } }
+test tcMembersAgain [main=TestMembersAgain]: { TestMembersAgain, World };
+machine TestMembersAgainOther { start state S { entry { var c: tCfg; c = ListCfg(4, 3, 1, 2, 2); c.unsure = true; c.again = true; c.other = true; c.script = Then(AddedUnknown(), kStartAgain, 4, 0); new World(c); } } }
+test tcMembersAgainOther [main=TestMembersAgainOther]: { TestMembersAgainOther, World };
+machine TestMembersAgainOtherOfThree { start state S { entry { var c: tCfg; c = ListCfg(3, 3, 1, 2, 1); c.unsure = true; c.again = true; c.other = true; new World(c); } } }
+test tcMembersAgainOtherOfThree [main=TestMembersAgainOtherOfThree]: { TestMembersAgainOtherOfThree, World };
+
 // The text, sampled: everything at once.
-machine TestSampledMembers { start state S { entry { var c: tCfg; c = ListCfg(5, 3, 4, 5, 4); c.unsure = true; c.restarts = 2; c.losses = 1; c.cuts = true; c.late = true; c.reads = true; c.asks = 3; c.refusals = true; c.request = true; c.vacuums = 2; c.fails = 1; c.names = true; c.lands = true; new World(c); } } }
+machine TestSampledMembers { start state S { entry { var c: tCfg; c = ListCfg(5, 3, 4, 5, 4); c.unsure = true; c.slow = 2; c.forgets = 1; c.restarts = 2; c.losses = 1; c.cuts = true; c.late = true; c.reads = true; c.asks = 3; c.refusals = true; c.request = true; c.vacuums = 2; c.fails = 1; c.names = true; c.lands = true; new World(c); } } }
 test tcSampledMembers [main=TestSampledMembers]: { TestSampledMembers, World };
-machine TestSampledListProceeds { start state S { entry { var c: tCfg; c = ListCfg(5, 2, 5, 4, 3); c.unsure = true; c.restarts = 2; c.losses = 1; c.cuts = true; c.goesOn = true; c.gone = true; c.lost = true; c.fails = 1; c.names = true; c.lands = true; new World(c); } } }
+machine TestSampledListProceeds { start state S { entry { var c: tCfg; c = ListCfg(5, 2, 5, 4, 3); c.unsure = true; c.forgets = 1; c.again = true; c.other = true; c.restarts = 2; c.losses = 1; c.cuts = true; c.goesOn = true; c.gone = true; c.lost = true; c.fails = 1; c.names = true; c.lands = true; new World(c); } } }
 test tcSampledListProceeds [main=TestSampledListProceeds]: { TestSampledListProceeds, World };
 
 // Without a rule.
@@ -199,6 +272,14 @@ machine TestJoinerBelowCopy { start state S { entry { var c: tCfg; c = ListVar(J
 test tcJoinerBelowCopy [main=TestJoinerBelowCopy]: { TestJoinerBelowCopy, World };
 machine TestJoinerUnbounded { start state S { entry { var c: tCfg; c = ListVar(JoinerUnbounded, 4, 3, 1, 1, 1); c.vacuums = 1; new World(c); } } }
 test tcJoinerUnbounded [main=TestJoinerUnbounded]: { TestJoinerUnbounded, World };
+machine TestOldAnswerUsed { start state S { entry { var c: tCfg; c = ListVar(OldAnswerUsed, 4, 3, 2, 2, 1); c.slow = 1; c.script = Joined(default(seq[tStep])); new World(c); } } }
+test tcOldAnswerUsed [main=TestOldAnswerUsed]: { TestOldAnswerUsed, World };
+machine TestEarlierCopyCounts { start state S { entry { var c: tCfg; c = ListVar(EarlierCopyCounts, 4, 3, 1, 2, 0); c.vacuums = 1; c.restarts = 1; c.script = CopyFromBefore(); new World(c); } } }
+test tcEarlierCopyCounts [main=TestEarlierCopyCounts]: { TestEarlierCopyCounts, World };
+machine TestEarlierCopyCountsAgain { start state S { entry { var c: tCfg; c = ListVar(EarlierCopyCounts, 4, 3, 1, 1, 1); c.vacuums = 1; c.forgets = 1; c.script = CopyFromBeforeTheEnd(); new World(c); } } }
+test tcEarlierCopyCountsAgain [main=TestEarlierCopyCountsAgain]: { TestEarlierCopyCountsAgain, World };
+machine TestForgetsAtOnce { start state S { entry { var c: tCfg; c = ListVar(ForgetsAtOnce, 4, 3, 1, 1, 1); c.vacuums = 1; c.unsure = true; c.forgets = 1; c.script = JoinedAndSent(); new World(c); } } }
+test tcForgetsAtOnce [main=TestForgetsAtOnce]: { TestForgetsAtOnce, World };
 machine TestAddedWithoutData { start state S { entry { var c: tCfg; c = ListVar(AddedWithoutData, 4, 3, 1, 1, 1); c.goesOn = true; new World(c); } } }
 test tcAddedWithoutData [main=TestAddedWithoutData]: { TestAddedWithoutData, World };
 machine TestWithoutNext { start state S { entry { var c: tCfg; c = ListVar(WithoutNext, 3, 3, 1, 1, 1); c.gone = true; new World(c); } } }
@@ -213,6 +294,14 @@ machine TestLostListBefore { start state S { entry { var c: tCfg; c = ListVar(Lo
 test tcLostListBefore [main=TestLostListBefore]: { TestLostListBefore, World };
 machine TestLostOlderList { start state S { entry { var c: tCfg; c = ListVar(LostOlderList, 4, 3, 2, 2, 2); c.lost = true; new World(c); } } }
 test tcLostOlderList [main=TestLostOlderList]: { TestLostOlderList, World };
+machine TestDoneAtOnce { start state S { entry { var c: tCfg; c = ListVar(DoneAtOnce, 4, 3, 2, 2, 1); c.told = true; c.lost = true; c.script = CalledFor(3, JoinedAndWritten()); new World(c); } } }
+test tcDoneAtOnce [main=TestDoneAtOnce]: { TestDoneAtOnce, World };
+machine TestLostRemovedIgnored { start state S { entry { var c: tCfg; c = ListVar(LostRemovedIgnored, 3, 3, 1, 1, 1); c.unsure = true; c.losses = 1; c.lost = true; c.script = RemovedAndStillCounted(); new World(c); } } }
+test tcLostRemovedIgnored [main=TestLostRemovedIgnored]: { TestLostRemovedIgnored, World };
+machine TestLostChosenLeftOut { start state S { entry { var c: tCfg; c = ListVar(LostChosenLeftOut, 4, 3, 1, 2, 1); c.again = true; c.other = true; new World(c); } } }
+test tcLostChosenLeftOut [main=TestLostChosenLeftOut]: { TestLostChosenLeftOut, World };
+machine TestLostAnyOfEqual { start state S { entry { var c: tCfg; c = ListVar(LostAnyOfEqual, 3, 3, 1, 2, 2); c.unsure = true; c.losses = 1; c.again = true; c.script = RemovedAndStillCounted(); new World(c); } } }
+test tcLostAnyOfEqual [main=TestLostAnyOfEqual]: { TestLostAnyOfEqual, World };
 
 // Rules that would do as well.
 machine TestChangeByNextList { start state S { entry { var c: tCfg; c = ListVar(ChangeByNextList, 4, 3, 2, 2, 1); new World(c); } } }
@@ -245,3 +334,11 @@ machine TestReachOverlappingLists { start state S { entry { var c: tCfg; c = Lis
 test tcReachOverlappingLists [main=TestReachOverlappingLists]: { TestReachOverlappingLists, World };
 machine TestReachListLostOneGone { start state S { entry { var c: tCfg; c = ListDeny(RcLostOneGone, 4, 3, 1, 2, 1); c.lost = true; new World(c); } } }
 test tcReachListLostOneGone [main=TestReachListLostOneGone]: { TestReachListLostOneGone, World };
+machine TestReachOldAnswer { start state S { entry { var c: tCfg; c = ListDeny(RcOldAnswer, 4, 3, 1, 1, 1); c.slow = 1; c.unsure = true; new World(c); } } }
+test tcReachOldAnswer [main=TestReachOldAnswer]: { TestReachOldAnswer, World };
+machine TestReachEarlierCopy { start state S { entry { var c: tCfg; c = ListDeny(RcEarlierCopy, 4, 3, 1, 1, 0); c.forgets = 1; new World(c); } } }
+test tcReachEarlierCopy [main=TestReachEarlierCopy]: { TestReachEarlierCopy, World };
+machine TestReachUndone { start state S { entry { var c: tCfg; c = ListDeny(RcUndone, 4, 3, 2, 1, 0); c.told = true; c.unsure = true; new World(c); } } }
+test tcReachUndone [main=TestReachUndone]: { TestReachUndone, World };
+machine TestReachRemovedChosen { start state S { entry { var c: tCfg; c = ListDeny(RcRemovedChosen, 3, 3, 1, 1, 1); c.unsure = true; c.losses = 1; c.again = true; c.script = RemovedAndStillCounted(); new World(c); } } }
+test tcReachRemovedChosen [main=TestReachRemovedChosen]: { TestReachRemovedChosen, World };

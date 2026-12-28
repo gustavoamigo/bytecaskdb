@@ -30,13 +30,17 @@ enum tDo {
   // Crashes and failures.
   kRestart, kPowerCut, kLoseDisk, kWriteThrows, kPlanThrows, kResume, kRegistrationLands,
   // Changing the members: the leader, and the store when an answer is late or lost.
-  kAdd, kChange, kChangeSent, kChangeLands, kReadList,
+  kAdd, kChange, kChangeSent, kChangeLands, kReadList, kForget,
+  // The same where the record answers late: a read is asked for, and its answer is used.
+  kAskList, kUseList,
   // Handing over: the leader.
   kHandBegin, kHandNotYet, kHandRaise,
   // A message is delivered a second time: which one, and when.
   kKeepPull, kKeepSlice, kKeepCopy, kPullAgain, kSliceAgain, kCopyAgain,
   // The operator.
   kRecordLost, kStartAgain, kDisksLost,
+  // ... who changes the members and goes by what his calls answer.
+  kCall, kUndo, kDone,
   // The failures end. Do commits go on, does catch_up() return, and can a leader hand over?
   kGoOn, kGoIdle, kGoAlone, kGoHandOver,
   // What the text forbids. Variants only.
@@ -62,6 +66,7 @@ enum tVariant {
   RegisterAfterAck,       // the leader registers its marker after it acknowledges
   MarkersPruned,          // the record keeps the last marker only
   RecordRestored,         // the record of term 1 comes back from a backup
+  OldAnswerUsed,          // a leader has two calls to the record at a time, and uses an old answer late
 
   // Terms, promises, and naming a leader.
   ReportWithoutPromise,   // a node reports its position and stays in the old term
@@ -145,6 +150,9 @@ enum tVariant {
   PartialCopyCounts,      // a node being copied counts from its first slice
   CopyKeptOnLead,         // a node leads and keeps its copy, which replaces the directory later
   CopyKeptOnIngest,       // ... a node ingests an entry and keeps it
+  CopyKeptForAnother,     // ... a node learns of another leader and keeps it
+  CopyWaitsForEver,       // ... and waits for the rest of it, which the old leader does not send
+  CopyOfTwoDirectories,   // a copy goes on though its leader has swapped its own directory meanwhile
   RenamesUnsynced,        // renames are synced only before something is removed
   GivenUpUnsynced,        // ... the rename of a copy that is given up
   RemoveForked,           // a forked directory is removed before the copy
@@ -204,6 +212,8 @@ enum tVariant {
   JoinerBelowCopy,        // its pulls are accepted below the end of the copy it was given
   JoinerUnbounded,        // vacuum does not count it
   JoinerRaised,           // a further copy raises the position that vacuum counts it at
+  EarlierCopyCounts,      // a copy begun before the call and finished after it is the one it is given
+  ForgetsAtOnce,          // an addition is ended while its swap is open
   WithoutNext,            // a change is made though no majority of the next list holds what is committed
   NextAtCall,             // ... though it holds only what was committed when the call was made
   ChangeByNextList,       // the leader changes the list when the next one has no majority without what it asks for
@@ -213,6 +223,10 @@ enum tVariant {
   LostLastList,           // ... the last one, odd or even
   LostOlderList,          // ... the first one, two changes ago
   LostSettledList,        // ... the last one, if its leader had all it acknowledged on a majority of it
+  DoneAtOnce,             // a call answers Done as soon as the leader has read the new list
+  LostRemovedIgnored,     // the operator looks for the longest log among the nodes of the last list only
+  LostAnyOfEqual,         // of equal logs he takes any, that of a removed node too
+  LostChosenLeftOut,      // the new record does not have the chosen node among the members
 
   // Second line of defence: what is removed here breaks nothing by itself.
   SendBeforeRegister,     // slices leave before the marker is registered
@@ -256,6 +270,12 @@ enum tReach {
   RcAlone,             // a leader is the only member left, and acknowledges
   RcRestartedJoining,  // a node restarts while it is being added, and its copy is given up
   RcOverlappingLists,  // two leaders count on lists that are not the same
+  RcOldAnswer,         // an answer of the record is used, and the list has changed since
+  RcEarlierCopy,       // a node that is being added swaps in a copy that was begun before that
+  RcUndone,            // an addition that was never Done is removed, and that is Done
+  RcRemovedChosen,     // the only node with a commit is one that is not in the last list
+  RcCopyGoesOn,        // a copy that was begun in an earlier term, from the same leader, is swapped in
+  RcCopyOfAnother,     // a copy is given up because the node learns of another leader
   RcBaseRefused,       // a plan is refused for the marker of its base alone
   RcBaseLater,         // a plan is Committed, and nothing of the last writes in its base was when it was taken
   RcBaseReached,       // wait() returns Reached for such a snapshot
@@ -290,6 +310,8 @@ type tCfg = (
   changes: int,    // of the list of members
   hands: int,      // handovers begun
   repeats: int,    // messages that are delivered a second time
+  forgets: int,    // additions that remove_member ends
+  slow: int,       // reads of the record whose answer comes at any later moment
 
   // What.
   cuts: bool,      // a slice may end after one entry
@@ -303,6 +325,7 @@ type tCfg = (
   lands: bool,     // a leader may crash with its registration still on its way
   unsure: bool,    // the answer to a change of the list may be lost, and the change lands later or never
   was: bool,       // a node outside the list was a member: it has its directory, and a pull on its way
+  told: bool,      // the operator knows of the lists what his calls answered, and nothing else
 
   // From where, and to what end.
   fresh: int,      // start as in *Starting to use failover*: 1 all equal, 2 node 2 empty
@@ -314,6 +337,7 @@ type tCfg = (
   lost: bool,      // from any state the record may be lost, and the operator chooses. The run ends there
   again: bool,     // the same once, and he goes on to start failover again with a new record
   unfit: bool,     // ... and the node he chose may not be fit to be promoted, or to be started as leader
+  other: bool,     // ... and he may want any other list from then on
   disks: bool,     // when fewer than two nodes have data, the operator goes on by *Restarting a node*
 
   fold: bool       // merge states that differ only in the nodes' names; no trace
@@ -339,8 +363,9 @@ type tSlice = (entries: seq[int], committed: int, bound: int);
 
 // A directory beside the node's own. complete: it has the second name. undone: a
 // rename that is not on the disk yet has put it out of use, and a power cut brings
-// it back; never so by the text, which syncs every rename at once.
-type tCopy = (entries: seq[int], dropped: int, complete: bool, undone: bool);
+// it back; never so by the text, which syncs every rename at once. from: the leader it is
+// a copy of.
+type tCopy = (entries: seq[int], dropped: int, complete: bool, undone: bool, from: int);
 
 // The question in progress: catch_up(), or a plan that is refused or wrote
 // nothing, which is answered in the same way.
