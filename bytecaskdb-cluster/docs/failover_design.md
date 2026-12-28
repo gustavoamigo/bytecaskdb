@@ -238,14 +238,15 @@ nothing that matters and may stop between any two steps.
    members in the record of this term, and only they are asked and named. Only
    nodes with data count. Reports made for a lower term are never used.
 4. **Name the best of them**, by *Which log is the best*. A node says with its
-   promise if it cannot lead now: its engine is degraded, its last promotion
-   failed, or its engine failed while it last led and it has ingested nothing
-   since. Of nodes that rank the same, one that can lead is named. If one that
-   cannot lead ranks best alone, the chooser leaves its report out and names the
-   best of a majority without it. If there is no such majority, it asks the members
-   that have not promised, for half of `leader_timeout`, and only then names that
-   node. Otherwise a node with a full disk and a long log would be named for ever:
-   a marker still fits where a write does not.
+   promise if it cannot lead now: its engine is degraded, or its last promotion
+   failed or has not ended, or it has ingested nothing since it last led and its
+   engine failed then or no majority pulled from it. Of nodes that rank the same,
+   one that can lead is named. If one that cannot lead ranks best alone, the
+   chooser leaves its report out and names the best of a majority without it. If
+   there is no such majority, it asks the members that have not promised, for half
+   of `leader_timeout`, and only then names that node. Otherwise a node with a
+   full disk and a long log would be named for ever: a marker still fits where a
+   write does not.
 
 Viewstamped Replication changes its leader in this order too: a majority stops the
 old view, each says what it holds, and the best of those logs is taken [7, §4.2].
@@ -331,9 +332,12 @@ while it led: registered, and not stepped down.
   cannot reach, must be given up by those that still reach it too.
 - **A leader reaches a majority** if so many members, itself counted, have pulled
   or asked for a part of a copy, or had a pull waiting, within the last
-  `leader_timeout`: for each the setting that its pull carries. While it does not,
-  it refuses new plans with `NotApplied`, and says that it has heard no leader if
-  it is asked. All other requests are answered as always.
+  `leader_timeout`: for each the setting that its pull carries. A pull that it
+  refused before it had registered counts too. One of a node whose engine is
+  degraded does not, and the pull says so: that node cannot take what is written.
+  While the leader does not reach a majority, it refuses new plans with
+  `NotApplied`, and says that it has heard no leader if it is asked. All other
+  requests are answered as always.
 - **A new leader** answers pulls for `leader_timeout` after it has registered, also
   before a majority has pulled, or its marker would never leave it. It takes no plan
   until a majority has. No commit is safer for this, but with links down no leader
@@ -341,11 +345,12 @@ while it led: registered, and not stepped down.
 - A node gives up a pull that has no answer after half of `leader_timeout`, and
   pulls again a quarter of it after a refusal.
 - **A pull, its answer and `ingest()` must take less than a quarter of
-  `leader_timeout`** together, for a plan of `max_plan_bytes` as well. On a slow
-  network one of the two is set to fit.
+  `leader_timeout`** together, for a plan of `max_plan_bytes` as well, and so must
+  one `apply_batch` on the leader, with every key that the guards of a plan read. If
+  not, a healthy leader is replaced. `leader_timeout` is set to fit.
 
-**When a node raises the term.** Only a member does, and only members are asked and
-counted.
+**When a node raises the term.** Only a member does, a follower only while its
+engine is not degraded, and only members are asked and counted.
 
 - It counts from the last time it heard the leader, from when it saw that leader's
   marker in the record, or from its own start, whichever is latest. A new leader
@@ -383,7 +388,9 @@ term.
 ## Becoming the leader
 
 1. Read the record again: the term is this one, this node is named, and there is
-   no marker. The node has data. If it is degraded, it calls `resume()` first.
+   no marker. The node has data. **Every plan that it took in an earlier term has
+   ended**, or a write that hung could still be made after a read has shown that it
+   never was. If the node is degraded, it calls `resume()` first.
 2. `set_mode(Mode::Leader)`. The engine appends its marker and syncs it.
 3. **Register the marker.** Only then does the node lead. If the record has moved
    on, the node steps down. Its marker stays in the log and is worth nothing, and

@@ -248,8 +248,9 @@ snapshot with its state by sequence alone. An application can still hold a
 snapshot of a database that this node has since replaced, and there the same
 sequence may be another write: the plan would pass as if nothing had changed. So
 `commit()` compares the base's sequence and marker with the leader's log before
-`apply_batch`, and answers `TooOld` if they differ. The node does not step down or
-replace its database between the two.
+`apply_batch`, and answers `TooOld` if they differ. With failover, *Becoming the
+leader* in `failover_design.md` makes sure that no other leader comes between the
+two.
 
 **A plan with no base stays without one.** Adding a base would make a blind
 write conflict on a hot key, and would check the application's guards against a
