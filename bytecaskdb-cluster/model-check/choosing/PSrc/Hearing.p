@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: MIT
-// *Giving up on a leader*, its first point: how long a node may be without an answer from
-// a leader that is well, and how soon it notices one whose disk hangs.
+// *Giving up on a leader*, its first list: how long a node may be without an answer from a
+// leader that is well, how soon it notices one whose disk hangs, and how long that leader may
+// be without a request of the node.
 //
 // One leader, and the pull loop of one node. Time is a step, the tick. The order and the
 // length of everything are free within what the row sets: a message is on its way for up to
@@ -10,22 +11,28 @@
 // H1 a node that reaches a leader that is well never finds it silent for leader_timeout,
 //    not even just after the leader has registered its marker
 // H2 a leader whose write does not return is found silent by this node, at the latest when
-//    that write is leader_timeout, a quarter of it and one message old
-//
-// T6 and T7, which the text does not say clearly, are in checks.txt.
+//    that write is a quarter of the leader's leader_timeout, one of the node's and one message
+//    old
+// H3 a leader never counts a node as gone that reaches it: a request of it "has arrived or was
+//    waiting within the last `leader_timeout`"
 
 enum tPullRule {
   PullAsWritten,
   AnswersThroughHang,  // it answers a waiting pull with nothing in it while its write hangs
   EntriesThroughHang,  // while its write hangs it still answers a pull when it has entries for it
   AnswersWhenThereIs,  // it answers a waiting pull only when there is something
-  AnswersAtTimeout     // it answers a waiting pull after leader_timeout, not a quarter of it
+  AnswersAtTimeout,    // it answers a waiting pull after leader_timeout, not a quarter of it
+  AnswersByItsOwn,     // it answers after a quarter of its own leader_timeout, if longer too
+  CountsByTheNodes,    // it counts a node as gone after the node's leader_timeout, not its own
+  SlicesOnly           // a refusal and a part of a copy do not count as hearing the leader
 }
 
 type tPulls = (
   rule: tPullRule,
   deny: string,   // a situation the run must not reach, to show that it does
-  timeout: int,   // leader_timeout
+  only: string,   // "" or the one property that is checked
+  timeout: int,   // leader_timeout of the node
+  own: int,       // of the leader
   delay: int,
   ingest: int,
   write: int,     // the longest that a write of the leader takes, 0 for no writes
@@ -35,6 +42,7 @@ type tPulls = (
   losses: int,    // messages that may be lost between two answers
   ready: bool,    // the leader has registered. If not, it may do so at any time
   behind: int,    // slices that the node needs to reach the end of the leader's log
+  copied: bool,   // it is refused first, and those are parts of a copy
   ticks: int
 );
 
@@ -52,6 +60,9 @@ machine Hearing {
   var silent: int;     // ticks since the node has heard the leader, or since it can
   var lost: int;       // messages lost since then
   var behind: int;
+  var parts: bool;     // it has been refused, and asks for parts of a copy
+  var refused: bool;   // the refusal is of a leader that has registered
+  var asked: int;      // ticks since a request of the node has arrived or was waiting, or since it can
   // The leader.
   var ready: bool;
   var writes: bool;
@@ -76,20 +87,23 @@ machine Hearing {
   }
 
   fun Is(r: tPullRule): bool { return c.rule == r; }
+  fun Claims(p: string): bool { return c.only == "" || c.only == p; }
   fun Reach(what: string) { assert c.deny != what, what; }
   fun Can(s: tHow) { todo += (sizeof(todo), s); }
 
-  // "It answers a waiting pull after a quarter of `leader_timeout` at the latest, with
-  // nothing in it if there is nothing."
+  // "The leader answers a waiting pull after a quarter of `leader_timeout` at the latest, with
+  // nothing in it if there is nothing. The pull carries the setting of its node, and the shorter
+  // one of the two is used."
   fun Longest(): int {
     if (Is(AnswersAtTimeout)) { return c.timeout; }
+    if (Is(AnswersByItsOwn) || c.own < c.timeout) { return c.own / 4; }
     return c.timeout / 4;
   }
 
-  // T6. "It does not while a write of its own has been in the engine for longer than that: a
-  // leader whose disk hangs must be given up too."
+  // "In two cases it answers no pull and sends no part of a copy: while a write of its own has
+  // been in the engine for longer than a quarter of `leader_timeout`".
   fun Withholds(): bool {
-    if (!writes || written <= c.timeout / 4 || Is(AnswersThroughHang)) { return false; }
+    if (!writes || written <= c.own / 4 || Is(AnswersThroughHang)) { return false; }
     return !(Is(EntriesThroughHang) && behind > 0);
   }
 
@@ -100,8 +114,8 @@ machine Hearing {
       Can(HArrives);
       if (since >= c.delay) { tick = false; }
     } else if (at == Waits) {
-      if (!ready) { Can(HRefuses); tick = false; }
-      else if (!Withholds()) {
+      if (!ready || (c.copied && !parts && !Withholds())) { Can(HRefuses); tick = false; }
+      else if (!Withholds() && (parts || !c.copied)) {
         if (!Is(AnswersWhenThereIs) || behind > 0) { Can(HAnswers); }
         // What is there is sent at once, and a pull that was held back too.
         if (behind > 0 || (since >= Longest() && !Is(AnswersWhenThereIs))) { tick = false; }
@@ -138,19 +152,28 @@ machine Hearing {
   fun Go(where: tAt) { at = where; since = 0; }
 
   fun Take(s: tHow) {
-    print format("STEP {0} tick {1} | pull {2} for {3}, call {4} | silent {5} | leader ready {6}, writes {7} for {8}, hung {9}",
-                 s, clock, at, since, call, silent, ready, writes, written, hung);
+    print format("STEP {0} tick {1} | pull {2} for {3}, call {4} | silent {5}, asked {10} | leader ready {6}, writes {7} for {8}, hung {9}",
+                 s, clock, at, since, call, silent, ready, writes, written, hung, asked);
     if (s == HTick) { Tick(); }
-    else if (s == HArrives) { Go(Waits); }
+    else if (s == HArrives) { Go(Waits); asked = 0; }
     else if (s == HAnswers) { Go(ToNode); }
-    else if (s == HRefuses) { Go(Refusal); }
-    // "A leader is heard in every answer to a pull."
+    else if (s == HRefuses) { refused = ready; Go(Refusal); }
+    // "An answer to a pull counts, a refusal included, and so does a part of a copy, if the
+    // leader of the node's term gave it while it led: registered, and not stepped down."
     else if (s == HHeard) {
-      silent = 0; lost = 0;
+      if (!Is(SlicesOnly) || !c.copied || behind == 0) { silent = 0; }
+      lost = 0;
       if (behind > 0) { behind = behind - 1; }
       Go(Ingests);   // an empty one takes less
     }
-    else if (s == HRefused) { Go(Pauses); }
+    else if (s == HRefused) {
+      if (refused) {
+        if (!Is(SlicesOnly)) { silent = 0; }
+        lost = 0; parts = true;
+        Reach("a node is told that it has to be copied");
+        Pull();
+      } else { Go(Pauses); }
+    }
     else if (s == HIngested || s == HPullsAgain) { Pull(); }
     else if (s == HGivesUpCall) { Reach("a call without an answer is given up"); Pull(); }
     else if (s == HLost) { lost = lost + 1; Go(Nowhere); }
@@ -161,7 +184,7 @@ machine Hearing {
       // Its entry is there for the pull that waits.
       if (at == Waits) { Go(ToNode); }
     }
-    else { ready = true; silent = 0; }
+    else { ready = true; silent = 0; asked = 0; }
   }
 
   fun Pull() { Go(ToLeader); call = 0; }
@@ -171,14 +194,17 @@ machine Hearing {
     since = since + 1;
     if (at != Ingests && at != Pauses) { call = call + 1; }
     if (writes) { written = written + 1; }
-    if (ready) { silent = silent + 1; }
+    if (ready) { silent = silent + 1; asked = asked + 1; }
     if (silent >= c.timeout) {
-      assert hung, "H1 a leader that is well is found silent";
+      assert !Claims("H1") || hung, "H1 a leader that is well is found silent";
       Reach("a leader whose disk hangs is found silent");
       over = true;
       return;
     }
-    if (hung) { assert written < c.timeout + c.timeout / 4 + c.delay, "H2 a leader whose disk hangs is still heard"; }
+    if (at == Waits) { asked = 0; }
+    if (Is(CountsByTheNodes)) { assert !Claims("H3") || asked < c.timeout, "H3 a leader counts a node as gone that reaches it"; }
+    else { assert !Claims("H3") || asked < c.own, "H3 a leader counts a node as gone that reaches it"; }
+    if (hung) { assert !Claims("H2") || written < c.timeout + c.own / 4 + c.delay, "H2 a leader whose disk hangs is still heard"; }
   }
 
   // The checker allows 250 options for one place in the source along a schedule.
