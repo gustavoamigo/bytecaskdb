@@ -510,6 +510,9 @@ ranks by its last registered marker, so it is counted for what it holds.
    also given up when the node learns of another leader, or gets no part for
    `leader_timeout`, and begins again from the leader of its term. A higher term
    with the same leader does not end it. The node goes on pulling meanwhile.
+   **A copy is of one directory:** a leader that has restarted, or replaced its own
+   directory, since the copy began does not go on with it. Files of two histories
+   would make a log that no check finds wrong.
 3. The node closes its database and swaps the directories by renaming. The copy
    has one name while it is fetched and another once it is complete and synced. At
    the next open, with the store or without it, a directory under the first name
@@ -765,8 +768,7 @@ does instead:
 3. Any node of that majority holds every acknowledged commit. An acknowledged
    commit is on a majority, and shares a node with this one. So either this one
    agrees past the commit, or that other majority would agree further. Choose the
-   longest log of this majority, and of equal ones one that is in the last list.
-   The only node with a commit may be one that was just removed.
+   longest log of this majority. It may be that of a node which was just removed.
 
 **This needs the data of every member.** If a minority has none, it is still safe
 when all the others are on one history: the longest of them holds every
