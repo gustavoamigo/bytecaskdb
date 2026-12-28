@@ -13,8 +13,9 @@
 // H2 a leader whose write does not return is found silent by this node, at the latest when
 //    that write is a quarter of the leader's leader_timeout, one of the node's and one message
 //    old
-// H3 a leader never counts a node as gone that reaches it: a request of it "has arrived or was
-//    waiting within the last `leader_timeout`"
+// H3 a leader never counts a node as gone that reaches it: it "reaches a majority if so many
+//    members, itself counted, have pulled or asked for a part of a copy, or had a pull waiting,
+//    within the last `leader_timeout`: for each the setting that its pull carries."
 
 enum tPullRule {
   PullAsWritten,
@@ -23,7 +24,8 @@ enum tPullRule {
   AnswersWhenThereIs,  // it answers a waiting pull only when there is something
   AnswersAtTimeout,    // it answers a waiting pull after leader_timeout, not a quarter of it
   AnswersByItsOwn,     // it answers after a quarter of its own leader_timeout, if longer too
-  CountsByTheNodes,    // it counts a node as gone after the node's leader_timeout, not its own
+  CountsByTheLeaders,  // it counts a node as gone after its own leader_timeout, not the node's
+  RefusedNotCounted,   // what it refused before it had registered does not tell it the node's
   SlicesOnly           // a refusal and a part of a copy do not count as hearing the leader
 }
 
@@ -61,6 +63,7 @@ machine Hearing {
   var lost: int;       // messages lost since then
   var behind: int;
   var parts: bool;     // it has been refused, and asks for parts of a copy
+  var known: bool;     // the leader has had a pull, so it knows the node's leader_timeout
   var refused: bool;   // the refusal is of a leader that has registered
   var asked: int;      // ticks since a request of the node has arrived or was waiting, or since it can
   // The leader.
@@ -74,7 +77,7 @@ machine Hearing {
   start state Running {
     entry (setup: tPulls) {
       c = setup;
-      ready = c.ready; behind = c.behind; at = ToLeader;
+      ready = c.ready; known = c.ready; behind = c.behind; at = ToLeader;
       send this, eStep;
     }
     on eStep do {
@@ -98,6 +101,14 @@ machine Hearing {
     if (Is(AnswersAtTimeout)) { return c.timeout; }
     if (Is(AnswersByItsOwn) || c.own < c.timeout) { return c.own / 4; }
     return c.timeout / 4;
+  }
+
+  // For how long the leader counts the node. "A new leader answers pulls for `leader_timeout`
+  // after it has registered, also before a majority has pulled": by its own setting, for a node
+  // that has not pulled yet.
+  fun Counted(): int {
+    if (Is(CountsByTheLeaders) || !known) { return c.own; }
+    return c.timeout;
   }
 
   // "In two cases it answers no pull and sends no part of a copy: while a write of its own has
@@ -155,7 +166,7 @@ machine Hearing {
     print format("STEP {0} tick {1} | pull {2} for {3}, call {4} | silent {5}, asked {10} | leader ready {6}, writes {7} for {8}, hung {9}",
                  s, clock, at, since, call, silent, ready, writes, written, hung, asked);
     if (s == HTick) { Tick(); }
-    else if (s == HArrives) { Go(Waits); asked = 0; }
+    else if (s == HArrives) { Go(Waits); asked = 0; known = true; }
     else if (s == HAnswers) { Go(ToNode); }
     else if (s == HRefuses) { refused = ready; Go(Refusal); }
     // "An answer to a pull counts, a refusal included, and so does a part of a copy, if the
@@ -184,7 +195,7 @@ machine Hearing {
       // Its entry is there for the pull that waits.
       if (at == Waits) { Go(ToNode); }
     }
-    else { ready = true; silent = 0; asked = 0; }
+    else { ready = true; silent = 0; asked = 0; if (Is(RefusedNotCounted)) { known = false; } }
   }
 
   fun Pull() { Go(ToLeader); call = 0; }
@@ -202,8 +213,7 @@ machine Hearing {
       return;
     }
     if (at == Waits) { asked = 0; }
-    if (Is(CountsByTheNodes)) { assert !Claims("H3") || asked < c.timeout, "H3 a leader counts a node as gone that reaches it"; }
-    else { assert !Claims("H3") || asked < c.own, "H3 a leader counts a node as gone that reaches it"; }
+    assert !Claims("H3") || asked < Counted(), "H3 a leader counts a node as gone that reaches it";
     if (hung) { assert !Claims("H2") || written < c.timeout + c.own / 4 + c.delay, "H2 a leader whose disk hangs is still heard"; }
   }
 

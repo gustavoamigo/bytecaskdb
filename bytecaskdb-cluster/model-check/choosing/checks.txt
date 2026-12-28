@@ -9,7 +9,8 @@
 #
 # P1 with a majority up, the first term whose wait is longer than what a named node needs to
 #    learn of it and to be ready gets a marker. Each node that stops meanwhile costs one
-#    term at the most, and so does one whose promotion always fails: the function Most()
+#    term at the most, and so does one whose promotion always fails, if a majority without it
+#    is up: the function Most()
 # P2 a leader that a majority hears is not replaced. If links were down and a majority has
 #    only just come to reach it again it may be, until its answers have arrived. The next
 #    leader may not
@@ -35,27 +36,17 @@
 #   promotion does not always fail.
 # - A node that pulls from a new leader has all that the leader took over before that leader
 #   falls silent.
+# - A node that is up and reached answers a request for a promise within half of leader_timeout,
+#   so a chooser that waits for that long has all the promises that it can get.
 # - A run ends some ticks after a leader that works has registered, the pull loop after 40.
 #
 # The answer `correct for any depth` covers every behaviour of that small instance and no
 # other. A row of `check` is a sample and proves nothing.
 #
-# The model has six rules that the text does not say, or not clearly. U1 to U6 are the rows
-# without them:
-# U1 in a tie a chooser that is a node names itself: a majority has just answered it
-# U2 for leader_timeout after it has registered a leader answers pulls though no majority has
-#    pulled yet. It takes no plans, so its own marker is all that it can have alone, and one
-#    pull makes a tie
-# U3 a leader that does not reach a majority says that it has heard nothing either, when a
-#    member asks
-# U4 a request for a part of a copy counts like a pull for reaching a majority
-# U5 a node says that it has heard nothing after its own leader_timeout, not that of the one
-#    that asks
-# U6 a node that says it cannot lead is named only after all others were asked
-#
 # Not modelled:
-# - Which log is the best: any that promised and can lead may be named, but for the tie of
-#   U1. A node without data.
+# - Which log is the best: any that promised and can lead may be named, but a chooser that ties
+#   with the best names itself, and a node that cannot lead may rank best alone or not. A node
+#   without data.
 # - hand_over, and any other chooser that is not a node. An orchestrator raises the term once
 #   and does nothing else. A leader that steps down after a failure of its engine: it does
 #   what one does that restarts. A change of the members.
@@ -65,7 +56,7 @@
 #   the leader's answers for leader_timeout.
 # - Opening the copy once it is complete. A node hears nobody for that time.
 
-# == The text as it is meant, above: each must hold. ==
+# == The text: each must hold. ==
 tcStops | ok | pex | 300 | the leader stops, and the next one is ready at once: one term is enough
 tcSlow | ok | pex | 300 | the next one needs three and a half times leader_timeout to be ready: the third term is long enough
 tcComesBack | ok | pex | 900 | the old leader comes back, so that three nodes choose, and the next one is slow
@@ -80,6 +71,7 @@ tcMissing | ok | pex | 600 | one of five never hears it, and two others miss it 
 tcCopied | ok | pex | 300 | both other nodes are being copied for longer than leader_timeout, and the leader keeps its place
 tcOrder | ok | pex | 1200 | an orchestrator raises the term at any time and does nothing else, and a node stops
 tcBroken | ok | pex | 600 | the promotion of one node always fails. It costs one term
+tcBrokenStops | ok | pex | 600 | any node stops, and one promotion of another fails. A chooser asks for the third promise for half of leader_timeout before it names that one again
 tcLinks | ok | pex | 1200 | four nodes, and the leader reaches one other. The three that reach each other go on
 tcHub | ok | pex | 600 | four nodes, one link is down, and one node stops at any time. Only one of the other three reaches a majority then, and it comes to lead
 tcFollowersBack | ok | pex | 300 | both followers stop, long enough for the leader to fall silent, and come back at any time: it keeps its place
@@ -87,6 +79,8 @@ tcLinksBack | ok | pex | 600 | nobody reaches the leader, and at any time the li
 tcOwnTimes | ok | pex | 300 | the followers have twice the leader_timeout of the leader
 tcOwnTimesDeaf | ok | pex | 300 | one does not hear the leader, and the other two have twice its leader_timeout
 tcOwnTimesStops | ok | pex | 300 | the leader stops, one of the others has twice the leader_timeout, and the next one is slow
+tcOwnTimesLoss | ok | pex | 300 | two of five do not hear the leader, one of the others has twice its leader_timeout and, since messages are lost at times, pulls less often: the leader counts that one for twice its own
+tcOwnTimesLinks | ok | pex | 1200 | tcLinks, and the two that do not reach the leader have twice its leader_timeout: it counts them for that long, and falls silent later
 tcFiveSampled | ok | check | 3000 | five nodes, two stop and come back, and two restarts
 tcStarSampled | ok | check | 3000 | five nodes, the leader does not reach two of the others, and one of the five stops at any time
 tcLinksBackSampled | ok | check | 3000 | the same, that one comes back, and at any time so do the links
@@ -98,17 +92,17 @@ tcPullsBehind | ok | pex | 300 | a node far behind, and a leader whose disk hang
 tcPullsLongTrip | ok | pex | 300 | nothing is lost and a pull is not given up before leader_timeout: a pull, its answer and ingest() may take 11
 tcPullsCopied | ok | pex | 600 | tcPullsAll with a node that is refused and then fetches a copy
 tcPullsLongerLeader | ok | pex | 300 | the leader has 64, and the node 16
-tcPullsShorterLeader | ok | pex | 300 | the leader has 8, and the node 16, and nothing is lost
+tcPullsShorterLeader | ok | pex | 300 | the leader has 8, and the node 16: the leader counts the node for 16 after each pull
+tcPullsShorterLeaderReady | ok | pex | 300 | the leader has 8, the node 32, and nothing is lost: the node was refused just before the leader registered, and that pull counts too
 
-# == What it does not stand: the text as it is meant, and an assumption not met. ==
+# == What it does not stand: the text, and an assumption not met. ==
 tcNeverReady | bug:P1 | pex | 300 | a leader that needs longer than the longest wait is replaced for ever. The wait doubles twice here, six times in the text
+tcBrokenAlone | bug:P1 | pex | 300 | tcBrokenStops, but the promotion of that node always fails. It is named again and again while the third node is away: only it may have some commit
 tcHeardTooLate | bug:P2 | pex | 300 | answers of a healthy leader may be leader_timeout apart
 tcPullsLongTripMore | bug:H1 | pex | 300 | a pull and its answer take 12, three quarters of leader_timeout
 tcPullsLossTrip | bug:H1 | pex | 300 | one is lost, and the two take 4, a quarter of it
 tcPullsReadyLoss | bug:H1 | pex | 300 | a message is lost just after the leader has registered
 tcPullsSlowWrites | bug:H1 | pex | 300 | writes of 7, one after another
-tcPullsShorterLeaderLoss | bug:H3 | pex | 300 | the leader has 8, the node 16, and a message is lost. The leader no longer counts the node, and may refuse plans until the next pull
-tcPullsShorterLeaderReady | bug:H3 | pex | 300 | the leader has 8, the node 32, and nothing is lost: the node was refused just before the leader registered
 
 # == Without a rule that the text has. ==
 tcFixedWait | bug:P1 | pex | 300 | the wait does not double: a leader that needs longer is replaced for ever
@@ -131,6 +125,15 @@ tcHubTakesPlans | bug:P3 | pex | 600 | the same in tcHub
 tcOthersNever | bug:P3 | pex | 300 | only the node that raised a term goes on with it: it restarts, and nobody does
 tcBrokenCounts | bug:P3 | pex | 600 | the refusals of a named node that never gets ready count as hearing the leader, so it is never given up
 tcLeaderBackCounts | bug:P3 | pex | 300 | so do those of a leader that has restarted, and it does not raise the term at once: it is never given up
+tcLinksTie | bug:P3 | pex | 600 | tcLinks. The one node that reaches the old leader ties with it, and names it again and again
+tcHubTie | bug:P3 | pex | 600 | the same in tcHub
+tcLinksFromStart | bug:P3 | pex | 600 | tcLinks. A leader answers nobody until a majority has pulled. So nobody gets its marker, it is the best for ever, and is named again and again
+tcHubFromStart | bug:P3 | pex | 600 | the same in tcHub
+tcHubSaysItLeads | bug:P3 | pex | 600 | tcHub. The leader and one node that does not reach it are not counted together, so it is never given up, though the node between them could lead
+tcCopiedNoRequests | bug:P2 | pex | 300 | both followers are being copied and ask only for parts. The leader finds that it reaches no majority, sends no part any more, and is replaced during every long copy
+tcOwnTimesAskers | bug:P2 | pex | 300 | a node that does not hear the leader asks one that has twice the leader_timeout and hears it less often. That replaces a healthy leader
+tcBrokenAtOnce | bug:P1 | pex | 300 | the first majority has a node in it that cannot be promoted, and it is named each time, though the third node is up
+tcOwnTimesOwn | bug:P2 | pex | 300 | tcOwnTimesLoss. A leader counts every member by its own leader_timeout: for a moment it has no majority and does not answer another node, and a healthy leader is replaced
 tcPullsHangEmpty | bug:H2 | pex | 300 | a leader whose disk hangs answers with nothing in it, and is not given up
 tcPullsHangEntries | bug:H2 | pex | 300 | ... or answers a pull when it has entries for it: it is heard until the slowest node has caught up
 tcPullsWhenThereIs | bug:H1 | pex | 300 | a waiting pull is answered only when there is something: a quiet leader is given up
@@ -139,16 +142,9 @@ tcPullsCallWhole | bug:H1 | pex | 300 | a node waits for the answer to a pull fo
 tcPullsAgainWhole | bug:H1 | pex | 300 | a node that was refused by a leader that is not ready pulls again after leader_timeout
 tcPullsCopiedSlices | bug:H1 | pex | 300 | only slices count, and a node fetches a copy for leader_timeout
 tcPullsLongerLeaderOwn | bug:H1 | pex | 300 | a pull does not carry the setting of its node: a leader with 64 answers after 16, and the node has 16
-
-# == Without a rule that the text does not say, or not clearly. Until it does, these rows are the text. ==
-tcLinksTie | bug:P3 | pex | 600 | U1: tcLinks. The one node that reaches the old leader ties with it, and names it again and again
-tcHubTie | bug:P3 | pex | 600 | U1: the same in tcHub
-tcLinksFromStart | bug:P3 | pex | 600 | U2: tcLinks. A leader answers nobody until a majority has pulled. So nobody gets its marker, it is the best for ever, and is named again and again
-tcHubFromStart | bug:P3 | pex | 600 | U2: the same in tcHub
-tcHubSaysItLeads | bug:P3 | pex | 600 | U3: tcHub. The leader and one node that does not reach it are not counted together, so it is never given up, though the node between them could lead
-tcCopiedNoRequests | bug:P2 | pex | 300 | U4: both followers are being copied and ask only for parts. The leader finds that it reaches no majority, sends no part any more, and is replaced during every long copy
-tcOwnTimesAskers | bug:P2 | pex | 300 | U5: a node that does not hear the leader asks one that has twice the leader_timeout and hears it less often. That replaces a healthy leader
-tcBrokenAtOnce | bug:P1 | pex | 300 | U6: the first majority has a node in it that cannot be promoted, and it is named each time, though the third node is up
+tcPullsShorterLeaderOwn | bug:H3 | pex | 300 | a leader counts a node by its own leader_timeout: it has 8, the node 16, and a message is lost. It no longer counts the node, and may refuse plans until the next pull
+tcPullsShorterLeaderReadyOwn | bug:H3 | pex | 300 | the same in tcPullsShorterLeaderReady, where nothing is lost
+tcPullsShorterLeaderReadyRefused | bug:H3 | pex | 300 | a pull that was refused before the leader registered does not count, nor the setting that it carried
 
 # == Second line of defence: a rule removed that nothing here breaks without. ==
 # These rows do not detect the rule.
@@ -158,8 +154,6 @@ tcUnnamedRunsOut | ok | pex | 1200 | a term without a leader may be raised once 
 tcAsksOnlyIfMarked | ok | pex | 300 | in a term without a marker a node need not ask the others: the record says that nobody can have heard its leader
 tcAsksOnlyIfMarkedDeaf | ok | pex | 300 | the same with a node that does not hear a healthy leader
 tcFromTheTermUp | ok | pex | 300 | the wait may be counted from the term as long as a majority stays up, if naming is counted in
-tcPullsShorterLeaderNodes | ok | pex | 300 | a leader may count a node by the leader_timeout of that node. Then tcPullsShorterLeaderLoss holds
-tcPullsShorterLeaderReadyNodes | ok | pex | 300 | and so does tcPullsShorterLeaderReady
 
 # == The situations that matter are reached: each run denies one. ==
 tcReachLaterTerm | bug:a leader that needs long registers in a later term | pex | 300 | that can happen
@@ -179,6 +173,7 @@ tcReachLeaderBack | bug:a leader comes back after a restart and finds that it le
 tcReachFindsRaised | bug:a leader finds in the record that its term is over | pex | 300 | tcOrder: that can happen
 tcReachNamesItself | bug:a chooser that ties with the best names itself | pex | 300 | tcHub: that can happen
 tcReachCannotLead | bug:a node that cannot lead is named | pex | 300 | tcBroken, and the leader stops: that can happen
+tcReachCannotLeadWait | bug:a node that cannot lead is named after a wait for the others | pex | 300 | tcBrokenStops: that can happen
 tcReachHangFound | bug:a leader whose disk hangs is found silent | pex | 300 | that can happen
 tcReachCallGivenUp | bug:a call without an answer is given up | pex | 300 | that can happen
 tcReachSlowWrite | bug:a slow write ends in time | pex | 300 | that can happen
