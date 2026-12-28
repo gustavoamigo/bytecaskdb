@@ -17,12 +17,13 @@ with it: its comments quote the sentences it follows.
 | `outcomes` | What `commit()` and `catch_up()` answer when messages are lost or late and processes restart | small instances, every order |
 | `proof-outcomes` | Of the same: the outcomes of `commit()` are true, no plan is applied twice, and the position of a `catch_up()` is conclusive. For one leader that is not replaced | proof, any size |
 | `following` | Pulling from the leader, vacuum, `members`, and replacing the leader by hand | small instances, every order |
-| `failover` | Automatic failover: terms, choosing a leader, reads, copies, lost disks, a lost record | small instances, every order |
-| `proof-failover` | Every later leader has every acknowledged commit | proof, any size |
+| `failover` | Automatic failover: terms, naming a leader, reads, copies, adding and removing members, handing over, lost disks, a lost record, and going back to a cluster without failover | small instances, every order |
+| `choosing` | Whether trying to find a leader ends: when a leader is given up, how long a named one is waited for, and nodes that cannot lead. Time is counted here, and nowhere else | small instances, every order |
+| `proof-failover` | Every later leader has every commit that a leader knew to be committed, also while members are added and removed | proof, any size |
 | `sql` | What a SQL connection sees, outdated reads when a client asks for them, the catalog, hidden row ids | small instances, every order |
 
 The properties, what is assumed and what is not modelled are in the first comment of
-`checks.txt` for `following` and `failover`, and of `Proof.p` for the proofs. For
+`checks.txt` for `following`, `failover` and `choosing`, and of `Proof.p` for the proofs. For
 `outcomes` they are in `PSrc/Cluster.p`, at its head and its end. For `sql` they are at
 the head of each file in `PSrc/`, and `checks.txt` adds what is not modelled.
 
@@ -59,7 +60,7 @@ such list.
 ## The rules, and what fails without each
 
 These are the ones that matter most. `checks.txt` has every rule that is
-modelled. "proof" marks a patch in the `mutants/` directory of the proof.
+modelled; those for members, handing over and `choosing` are only there so far. "proof" marks a patch in the `mutants/` directory of the proof.
 
 ### Commit outcomes: `outcomes` and `proof-outcomes`
 
@@ -122,8 +123,8 @@ request.
 | Each rename is synced before the node does anything else | *A node on an abandoned history* | `World.p` PutInPlace; Dirs.p | `tcRenamesUnsynced` | A power cut brings the old log back after the node has reported a write that was acknowledged. |
 | The bound for vacuum is 0 again after a swap | *Vacuum under failover* | `World.p` PutInPlace | `tcBoundKept` | With five nodes, a node vacuums by a bound of another history, leads, and a node below it misses a delete. |
 | The leader uses only positions reported in this term | *Vacuum under failover* | `World.p` StepDown and RetainAfter | `tcReportsKept` | With five nodes, a leader that leads again vacuums past a node that was copied to another history since. |
-| Take the majority of logs that agree the furthest | *If the record is lost* | `World.p` BestMajorities | `tcLostAnyMajority` | The operator promotes a node that lacks an acknowledged commit. |
-| A chosen node that cannot lead: take the same majority, not a list | *If the record is lost* | `World.p` CannotLead | `tcLostByList` | Its list has a marker nobody followed. The node with the commit does not count and is emptied. |
+| Take the majority of logs that agree the furthest | *If the record or a majority of the disks is lost* | `World.p` BestMajorities | `tcLostAnyMajority` | The operator promotes a node that lacks an acknowledged commit. |
+| A chosen node that cannot lead: take the same majority, not a list | *If the record or a majority of the disks is lost* | `World.p` CannotLead | `tcLostByList` | Its list has a marker nobody followed. The node with the commit does not count and is emptied. |
 
 ### The SQL layer on a node: `sql`
 
@@ -155,8 +156,9 @@ bytecaskdb-cluster/model-check/run.py failover tcCommits # one check, with its o
 ```
 
 It exits with 1 if any row is not as expected. It builds in
-`build/cluster-model-check/` and leaves nothing here. On 16
-cores the four models took 22 minutes and the two proofs 35.
+`build/cluster-model-check/` and leaves nothing here. `failover` alone takes about two
+and a half hours. One exhaustive check may use 4 GB, and one runs for every four cores, so
+limit the memory of the whole run on a machine that does other work.
 
 CI does not run it. It needs:
 
