@@ -84,7 +84,7 @@ enum tVariant {
   HandoverEarly,          // the leader does not wait for the node it hands over to
   HandoverUncommitted,    // it waits for that node only, not until its whole log is committed
   HandoverTakesPlans,     // it goes on taking plans
-  HandoverNotYetLate,     // it gives up, and takes plans again, after it tried to raise the term
+  HandoverTakenLate,      // it does not wait for a plan that it has taken and not applied yet
 
   // Leading and committing.
   EmptyNodeLeads,         // a named node leads though its data is gone
@@ -193,7 +193,7 @@ enum tVariant {
   TwoAtOnce,              // one change removes a node and adds another
   LeaderRemovesItself,    // the leader takes itself out, and goes on
   OldListForEver,         // a leader goes on with the list that it began with
-  ReadsOnce,              // a leader that reaches no majority does not read the record again
+  ReadsOnce,              // a leader does not read the record again after a lost answer
   ElectOnFirstList,       // a chooser goes by the first list
   OutsidersPromise,       // a node outside the list, or one that is being added, promises and is counted
   OutsidersConfirm,       // ... confirms the term and is counted
@@ -203,12 +203,14 @@ enum tVariant {
   JoinerKeepsDirectory,   // a node that is being added is not copied if its directory is on the history
   JoinerBelowCopy,        // its pulls are accepted below the end of the copy it was given
   JoinerUnbounded,        // vacuum does not count it
-  GoneInAnyOrder,         // nodes that are gone are removed in any order, not the one that reported least first
+  JoinerRaised,           // a further copy raises the position that vacuum counts it at
+  WithoutNext,            // a change is made though no majority of the next list holds what is committed
+  NextAtCall,             // ... though it holds only what was committed when the call was made
   ChangeByNextList,       // the leader changes the list when the next one has no majority without what it asks for
   AddedWithoutData,       // it is made a member at once, and copied after that
   CommittedGoesBack,      // the committed position falls when a new list has reached less
-  LostListBefore,         // the record is lost: only the list before the last change is used
-  LostLastList,           // ... only the last one
+  LostListBefore,         // the record is lost: the list before the last change is used, odd or even
+  LostLastList,           // ... the last one, odd or even
   LostOlderList,          // ... the first one, two changes ago
   LostSettledList,        // ... the last one, if its leader had all it acknowledged on a majority of it
 
@@ -261,6 +263,8 @@ enum tReach {
   RcHandedOver,        // a leader hands over, and the chosen node leads next
   RcHandedToAnother,   // ... another node does
   RcHandedLater,       // ... it had given up before, and taken a plan since
+  RcTakenBefore,       // ... a plan that it had taken before is written while it waits
+  RcTakenAfter,        // ... it takes a plan again after it tried to raise the term
   RcHandedAway,        // ... to a node that is not a member any more
   RcPullAgain,         // a pull that is delivered again raises a report
   RcSliceAgain,        // a slice that is delivered again brings entries

@@ -360,9 +360,9 @@ machine Cluster {
         closed[n] = NOT_A_MEMBER;
         return;
       }
-      // "Every `OPEN` and every pull carries a digest of the limits, the list of
-      // members and the protocol version, and the leader refuses one that differs
-      // from its own."
+      // "Every `OPEN` and every pull carries the limits, a digest of the list of
+      // members, and the protocol version." The leader refuses a node "whose list
+      // differs".
       if (members[n] != members[l] && !ListsCompared(n)) {
         rep[l][n] = p;  // PullDoesSomething lets this happen under REFUSED_COUNTS only
         return;

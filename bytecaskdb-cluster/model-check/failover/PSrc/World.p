@@ -80,7 +80,7 @@ machine World {
 
   // Of a leader that hands over: the node it has chosen.
   var handing: map[int, int];
-  // For the properties: who raised the term to hand over, to whom, and all commits it had.
+  // For the properties: who raised the term to hand over, to whom, and the log it had.
   var handedTerm: int; var handedTo: int; var handed: seq[int];
 
   // Messages that will be delivered a second time.
@@ -322,9 +322,9 @@ machine World {
     NewRecord(0);
   }
 
-  // "Stop every node." "Make the record: term 1, the present leader's name, the
-  // members, no marker." "Start the nodes with the store." A pull of an earlier
-  // process may still arrive.
+  // "Stop every node." "Make the record with Node::make_record: the present leader, and the
+  // members." "Start the nodes with the store." A pull of an earlier process may still
+  // arrive.
   fun NewRecord(leader: int) {
     var n: int; var i: int;
     recTerm = 1;
@@ -506,8 +506,8 @@ machine World {
   }
 
   // "Read the record again: the term is this one, this node is named, and there is
-  // no marker. The node has data and is not degraded." The record may have moved on
-  // since the node read it.
+  // no marker. The node has data. If it is degraded, it calls resume() first." The record
+  // may have moved on since the node read it.
   fun MayPromote(n: int, t: int): bool {
     return named[t] == n && t >= term[n] && tried[n] < t && role[n] == Following
         && (has[n] || Is(EmptyNodeLeads)) && !(n in hidden)
@@ -535,8 +535,8 @@ machine World {
   }
 
   // "Register the marker. Only then does the node lead. If the record has moved on,
-  // the node steps down." "The leader takes the list from the record when it registers
-  // its marker": it is not in `behind`.
+  // the node steps down." "A leader takes the list from the record when it registers its
+  // marker": it is not in `behind`.
   fun Register(x: int) {
     var t: int;
     t = leads[x];
@@ -614,8 +614,8 @@ machine World {
     if (Committed(x) > 0) { Acknowledge(x, Min(Committed(x), sizeof(log[x]))); }
   }
 
-  // The furthest position that a majority has reached, the leader x included. "A commit
-  // and a confirmation are counted on the leader's list only."
+  // The furthest position that a majority has reached, the leader x included. "Commits,
+  // confirmations and leader_timeout are counted on the leader's list only."
   fun Reaches(x: int): int {
     var l: seq[bool]; var i: int; var o: int; var p: int;
     var need: int; var have: int; var far: int;
@@ -639,7 +639,8 @@ machine World {
 
   // How far x knows its log to be committed: "once a majority holds it, the leader
   // included, and that majority also holds the leader's own marker". 0 until then.
-  // "If a new list has reached less, the committed position waits where it is."
+  // "A committed position never goes back. If a majority of a new list has reached less, it
+  // waits where it is."
   fun Committed(x: int): int {
     var p: int;
     if (role[x] == Following) { return 0; }
@@ -752,12 +753,15 @@ machine World {
     if (changes >= c.changes || !Holds(x, n)) { return false; }
     if (Is(OldListForEver)) { return n != x && (In(members, n) || Ready(x, n)); }
     if (x in behind) { return false; }
+    // The second condition is for the rows that look at what it is for. The others hold
+    // without it, so nothing safe rests on it.
+    if (c.gone && !HoldsNext(x, n)) { return false; }
     if (In(members, n)) { return n != x || Is(LeaderRemovesItself); }
     return Ready(x, n);
   }
 
   // "The leader changes the list only when a majority of the present one holds its own
-  // marker and everything it has acknowledged."
+  // marker and everything up to its committed position."
   fun MayCount(x: int): bool {
     if (!Is(ChangeBeforeAcked) && x in kept) { return false; }
     return Is(ChangeBeforeMarker) || Reaches(x) >= LastMarkerPosition(log[x]);
@@ -776,6 +780,24 @@ machine World {
       i = i + 1;
     }
     return without < MajorityOf(next);
+  }
+
+  // "A majority of the *next* list holds the same", counted when the change is made: a call may
+  // have waited for the first condition, or for the node that is added, and more may be
+  // committed by then. NextAtCall counts what was committed when the call was made, and that
+  // was no more than the marker.
+  fun HoldsNext(x: int, n: int): bool {
+    var i: int; var have: int; var need: int; var next: seq[bool];
+    if (Is(ChangeByNextList) || Is(WithoutNext)) { return true; }
+    next = ListOf(x);
+    next[n] = !next[n];
+    need = LastMarkerPosition(log[x]);
+    if (!Is(NextAtCall)) { need = Max(need, Committed(x)); }
+    while (i < c.nodes) {
+      if (next[i] && (i == x || reported[x][i] >= need)) { have = have + 1; }
+      i = i + 1;
+    }
+    return have >= MajorityOf(next);
   }
 
   // What the leader could tell the operator after a change.
@@ -803,8 +825,9 @@ machine World {
   }
 
   // The swap on the record: n is added or removed. `by` is the leader that knows of it, -1
-  // if the answer is lost. "A change is a compare-and-swap on the record that was read, so
-  // one that arrives after another was made does nothing."
+  // if the answer is lost. The leader swaps "on the version that it read". After Unknown "it
+  // sends the same swap again until the answer is Yes or No: one of them has settled it then,
+  // and a late copy does nothing": the change lands once, at any moment, if the term allows.
   fun ChangeList(n: int, by: int) {
     var y: int; var was: int; var old: seq[bool];
     if (Is(OldListForEver)) { by = -1; }
@@ -823,8 +846,8 @@ machine World {
     if (by >= 0) { TakeList(by, was); }
   }
 
-  // "After No or Unknown it reads the record again and takes the list it finds." It may at
-  // any moment, or never.
+  // "Then it reads the record again", and it does so "every leader_timeout and before each
+  // change of the members. It takes the list it finds." It may at any moment, or never.
   fun ReadList(x: int) {
     var was: int;
     was = Committed(x);
@@ -847,7 +870,7 @@ machine World {
     if (Committed(x) > 0) { Acknowledge(x, Min(Committed(x), sizeof(log[x]))); }
   }
 
-  // The list that x counts on: "it may count on a list that is one change behind".
+  // The list that x counts on: it "may count on a list that is one change behind".
   fun ListOf(x: int): seq[bool] {
     if (x in behind) { return behind[x]; }
     return members;
@@ -857,8 +880,8 @@ machine World {
   fun Alone(x: int): bool { return c.changes > 0 && MajorityOf(ListOf(x)) == 1; }
 
   // Whether x serves n, which is at this position, and takes its pull for a report. "The
-  // leader refuses its pulls until it has given it a copy in this term, and then any below
-  // the end of that copy."
+  // leader refuses its pulls until it has given it a copy that was begun after step 1, and
+  // then any below the end of the first such copy." Here a copy is noted when it begins.
   fun Served(x: int, n: int, position: int): bool {
     var k: int;
     k = Of(n, x);
@@ -898,11 +921,11 @@ machine World {
   }
 
   // =========================================================================
-  // The leader hands over: *Handing over to a chosen node*. Everything else goes on
-  // meanwhile. The leader that has raised the term takes no plan any more in its own: the
-  // text does not say so, and HandoverNotYetLate is the variant without that. When the term
-  // is raised, choosing is what it always is, for any chooser. "The chosen node is taken in
-  // the tie" only if this chooser is the one that names, so here any of the best may be.
+  // The leader hands over: *Handing over to a chosen node*, from its second step on. The first
+  // one, that it "waits until the chosen node is close", saves time. Everything else goes on
+  // meanwhile. When the term is raised, choosing is what it always is, for any chooser. "Is
+  // taken in the tie" holds for this chooser only, so here any of the best may be named, the
+  // old leader too.
   // =========================================================================
 
   fun HandoverSteps() {
@@ -914,40 +937,43 @@ machine World {
         while (n < c.nodes) { if (n != x && In(ListOf(x), n)) { Can(kHandBegin, n, x); } n = n + 1; }
       }
       if (x in handing) {
-        if (handedTerm != leads[x] || Is(HandoverNotYetLate)) { Can(kHandNotYet, x, 0); }
+        Can(kHandNotYet, x, 0);
         if (leads[x] == recTerm && recTerm < c.terms && MayRaise(x)) { Can(kHandRaise, x, 0); }
       }
       x = x + 1;
     }
   }
 
-  // "The leader refuses new plans with NotApplied. Those it has taken go on."
+  // "It refuses new plans with NotApplied."
   fun TakesPlans(x: int): bool { return !(x in handing) || Is(HandoverTakesPlans); }
 
-  // "It waits until its whole log is committed, every commit in it is answered, and the
-  // chosen node has reported the leader's own position." A commit is answered as soon as it
-  // is committed.
+  // It "waits until every plan it has taken is answered, its whole log is committed, and the
+  // chosen node has reported the leader's own position". A plan in the log is answered as soon
+  // as it is committed. One that was taken and is not in the log yet is the plan on `base`.
   fun MayRaise(x: int): bool {
     if (Is(HandoverEarly)) { return true; }
+    if (baseAt == Checked && baseBy == x && !Is(HandoverTakenLate)) { return false; }
     return reported[x][handing[x]] >= sizeof(log[x])
         && (Committed(x) >= sizeof(log[x]) || Is(HandoverUncommitted));
   }
 
-  // "If that takes longer than the timeout, it takes plans again: NotYet."
+  // "If the timeout comes before the leader knows of a higher term, it takes plans again and
+  // answers NotYet. A raise that arrives after that is one like any other": what it takes from
+  // now on may be lost.
   fun NotYet(x: int) {
     handing -= (x);
     if (c.deny == RcHandedLater) { ghost = 1; }
   }
 
-  // "It raises the term and chooses as in *Choosing a leader*. The chosen node ranks as high
-  // as any, and is taken in the tie. If it cannot lead, another is." It cannot if it has lost
-  // its disk since, or was removed.
+  // "It raises the term and chooses as in *Choosing a leader*", and the chosen node "ranks as
+  // high as any". It does not if it has lost its disk since, or was removed. The leader steps
+  // down when it promises or hears of the next one. Until then its raise may be on its way.
   fun RaiseToHandOver(x: int) {
     var i: int; var n: int;
     n = handing[x];
     handedTerm = leads[x];
     handedTo = n;
-    handed = Commits(log[x], sizeof(log[x]));
+    handed = log[x];
     if (ghost == 2) { Reach(RcHandedLater); }
     if (!In(members, n)) { Reach(RcHandedAway); }
     Raise();
@@ -958,13 +984,16 @@ machine World {
     }
   }
 
-  // The leader x has taken a plan.
+  // The leader x has taken a plan. While it hands over it should not have.
   fun TookPlan(x: int) {
-    if (handedTerm > 0 && leads[x] == handedTerm) { handed = Commits(log[x], sizeof(log[x])); }
+    if (x in handing && handedTerm > 0 && leads[x] == handedTerm) { handed = log[x]; }
+    if (x in handing) { Reach(RcTakenBefore); }
     if (c.deny == RcHandedLater && ghost == 1) { ghost = 2; }
+    if (!(x in handing) && handedTerm > 0 && leads[x] == handedTerm) { Reach(RcTakenAfter); }
   }
 
-  // "Nothing is lost, whoever leads next, not even a write whose client got no answer."
+  // "Nothing is lost, whoever leads next, not even a write whose client got no answer." And the
+  // old leader "need not be copied either": the next one has its whole log, the marker too.
   fun LeadsAfterHandover(x: int, t: int) {
     if (handedTerm == 0 || t <= handedTerm) { return; }
     assert IsPrefix(handed, log[x]),
@@ -1133,8 +1162,7 @@ machine World {
 
   // "The node fetches the leader's files into a second directory beside its own",
   // because it has no data, or was told that it has forked. The leader's position
-  // came with that refusal, and "what came with a refusal does not count". Of a node that
-  // is being added the leader notes the end of the copy.
+  // came with that refusal, and "what came with a refusal does not count".
   fun FetchCopy(n: int, x: int) {
     GiveCopy(n, x);
     if (has[n]) {
@@ -1146,11 +1174,16 @@ machine World {
   }
 
   // The leader's part of it. "A member that is copied again counts as new" (cluster_design.md),
-  // and what was acknowledged stays so.
+  // and "a committed position never goes back". Of a node that is being added the leader
+  // notes the end of the copy, once: "a further copy does not raise it".
   fun GiveCopy(n: int, x: int) {
-    var was: int;
+    var was: int; var k: int;
+    k = Of(n, x);
+    if (k in joining) {
+      if (joining[k] == 0 || Is(JoinerRaised)) { joining[k] = sizeof(log[x]); reported[x][n] = 0; }
+      return;
+    }
     was = Committed(x);
-    if (Of(n, x) in joining) { joining[Of(n, x)] = sizeof(log[x]); }
     reported[x][n] = 0;
     if (Reaches(x) < was) { kept[x] = was; }
   }
@@ -1295,7 +1328,7 @@ machine World {
     q.confirmed = default(map[int, bool]);
   }
 
-  // "Counted on the leader's list only."
+  // "Counted on the leader's list only", whoever confirms.
   fun Confirmations(): int {
     var n: int; var r: int;
     foreach (n in keys(q.confirmed)) {
@@ -1603,8 +1636,8 @@ machine World {
   }
 
   // apply_batch throws on the leader. The write may be in the file; it is not in
-  // durable_sequence(), and nobody sees it before resume(). "After any failure of
-  // the engine the leader steps down."
+  // durable_sequence(), and nobody sees it before resume(). "Any failure of
+  // the engine ends its leadership."
   fun WriteThrows(x: int, ofPlan: bool) {
     fails = fails + 1;
     if (ofPlan) { hidden[x] = 100; plan.at = Applied; plan.position = 99; }   // Unknown, without a position
@@ -1769,8 +1802,7 @@ machine World {
 
   fun Next(n: int): int { if (n == 2) { return 0; } return n + 1; }
 
-  // The same with a list that was changed: ListsToTry() has the ones he goes by, and every
-  // majority of each is looked at.
+  // The same with a list that was changed: ListsToTry() has the one he goes by.
   fun ChooseWithLists() {
     var lists: seq[seq[bool]]; var l: seq[bool]; var majorities: seq[seq[int]]; var m: seq[int];
     var n: int; var o: int; var most: int;
@@ -1792,17 +1824,24 @@ machine World {
     }
   }
 
-  // The leader may count on the list before the last change, and until the next change what it
-  // acknowledged may be on a majority of that one only. Until a new list has it too, the last
-  // one alone may not do either: so both.
+  // The members here are those of the last list, or of the list before the last change: "of
+  // these two, the one with an odd number of nodes."
   fun ListsToTry(): seq[seq[bool]] {
     var r: seq[seq[bool]];
     if (Is(LostOlderList)) { r += (0, FirstList()); return r; }
     if (Is(LostListBefore) && sizeof(earlier) > 0) { r += (0, earlier); return r; }
-    r += (0, members);
-    if (Is(LostLastList) || (Is(LostSettledList) && settled)) { return r; }
-    if (sizeof(earlier) > 0) { r += (1, earlier); }
+    if (sizeof(earlier) == 0 || Is(LostLastList) || Odd(members) || (Is(LostSettledList) && settled)) {
+      r += (0, members);
+      return r;
+    }
+    r += (0, earlier);
     return r;
+  }
+
+  fun Odd(l: seq[bool]): bool {
+    var m: bool; var k: int;
+    foreach (m in l) { if (m) { k = k + 1; } }
+    return k / 2 * 2 != k;
   }
 
   // "If a minority has none, it is still safe when all the others are on one history: the
@@ -1963,9 +2002,9 @@ machine World {
     promises = default(map[int, bool]);
   }
 
-  // *Restarting a node*: "If a majority of the nodes has lost its disks and no leader
-  // is left, the cluster stops, and only the operator can go on." He may think that
-  // there is none.
+  // *Restarting a node*: "If no majority of the members has its data any more and no leader
+  // is left, the cluster stops, and only the operator can go on." He may think that there is
+  // none.
   fun DisksLostSteps() {
     var n: int;
     if (Is(DisksLostRunning)) {
@@ -2099,8 +2138,10 @@ machine World {
   // The leader "uses the lowest position the other members have reported in this
   // term. One not heard from counts as 0." Another node "uses the highest value any
   // leader has sent it since it started, and 0 before the first", and again after a swap.
-  // "A node that is being added counts as a member here, from the end of the copy that the
-  // leader gave it."
+  // "A node that is being added counts here too, at 0 until the leader has given it a copy
+  // that was begun after the call, then at the end of that copy, and then at what it reports in
+  // pulls that the leader accepts." And "a leader that is the only member, and adds nobody, is held back by
+  // nothing".
   fun RetainAfter(n: int): int {
     var i: int; var lo: int; var hi: int; var heard: int;
     if (c.vacuums == 0) { return 0; }
@@ -2168,8 +2209,8 @@ machine World {
   }
 
   // The leader there is, or one that is chosen now. One that counts on the list before may
-  // wait for a node that was removed, though a majority of the members is up. Its change came
-  // after it had read the record, so the text must send it there again: tcReadsOnce.
+  // wait for a node that was removed, though a majority of the members is up: "a leader reads
+  // the record every leader_timeout".
   fun LeaderNow(away: int): int {
     var x: int;
     x = LeaderOf(recTerm);
@@ -2180,8 +2221,8 @@ machine World {
   }
 
   // The chooser hears every node that is up. "A node says with its promise if it
-  // cannot lead now": its engine is degraded. "If that one ranks best, the chooser
-  // leaves its report out and names the best of a majority without it."
+  // cannot lead now": its engine is degraded. "If one that cannot lead ranks best
+  // alone, the chooser leaves its report out and names the best of a majority without it."
   fun Elect(away: int): int {
     var n: int; var best: int; var well: int; var votes: int;
     Raise();
@@ -2243,7 +2284,7 @@ machine World {
     if (!Is(HandoverEarly) && !Is(HandoverUncommitted)) {
       while (Committed(x) < sizeof(log[x])) { if (i != x) { CatchUp(i, x); } i = i + 1; }
     }
-    assert MayRaise(x), "A7 the leader waits, and every node has all that it has";
+    assert MayRaise(x) || baseAt == Checked, "A7 the leader waits, and every node has all that it has";
     RaiseToHandOver(x);
     i = 0;
     while (i < c.nodes) { if (has[i]) { PromiseTerm(i); } i = i + 1; }
@@ -2267,39 +2308,47 @@ machine World {
     assert 200 in acked, format("A5 no commit, node {0} is away", away);
   }
 
-  // "Nodes that are gone can be removed one after another, even when no majority is left, as
-  // long as the leader still leads and what they had reported covers all it has
-  // acknowledged." All but the leader x are gone. The one that had reported least goes first:
-  // after another one, the rest may not cover it.
+  // "Several nodes that are gone are removed one after another, the one that is furthest
+  // behind first. In another order the second condition can answer NotYet. This works even
+  // when no majority is left, if the leader still leads and had its marker on a majority
+  // before." All but the leader x are gone, and it takes any order that the conditions allow.
   fun GoAlone(x: int) {
     var n: int; var left: seq[int];
     over = true;
     changing = default(map[int, bool]);
     if (x in behind) { ReadList(x); }
+    // "If it had not, NotYet does not end."
     if (!Is(ChangeByNextList) && !MayCount(x)) { return; }
     while (!Alone(x)) {
       left = Leaving(x);
+      assert sizeof(left) > 0, format("A5 all but node {0} are gone, and none of {1} can be removed", x, members);
+      assert Is(ChangeByNextList) || FurthestBehind(x) in left,
+        format("A5 node {0} is furthest behind, and cannot be removed", FurthestBehind(x));
       n = left[OneOf(sizeof(left))];
-      assert Holds(x, n), format("A5 node {0} is gone, and cannot be removed", n);
       ChangeList(n, x);
     }
     log[x] += (sizeof(log[x]), 200);
     Acknowledge(x, sizeof(log[x]));
   }
 
-  // The members that may be removed next: any of those that had reported least.
+  // The members that may be removed next.
   fun Leaving(x: int): seq[int] {
-    var n: int; var least: int; var r: seq[int];
-    least = 99;
-    while (n < c.nodes) { if (n != x && members[n]) { least = Min(least, reported[x][n]); } n = n + 1; }
-    n = 0;
+    var n: int; var r: seq[int];
     while (n < c.nodes) {
-      if (n != x && members[n] && (reported[x][n] == least || Is(GoneInAnyOrder) || Is(ChangeByNextList))) {
-        r += (sizeof(r), n);
-      }
+      if (n != x && members[n] && Holds(x, n) && HoldsNext(x, n)) { r += (sizeof(r), n); }
       n = n + 1;
     }
     return r;
+  }
+
+  fun FurthestBehind(x: int): int {
+    var n: int; var least: int;
+    least = -1;
+    while (n < c.nodes) {
+      if (n != x && members[n] && (least < 0 || reported[x][n] < reported[x][least])) { least = n; }
+      n = n + 1;
+    }
+    return least;
   }
 
   // The same without another write. Pulls are answered only when they have news.
@@ -2379,6 +2428,7 @@ machine World {
     while (i < sizeof(log[n])) { k = k * 7 + log[n][i] - log[n][i] / 10 * 10; i = i + 1; }
     k = k * 7 + shows[n] * 3 + sizeof(snaps[n]);
     if (n in hidden) { k = k + 300000; }
+    if (n in kept) { k = k + 90001 * kept[n]; }
     if (n in copy) { k = k + 500000; if (copy[n].complete) { k = k + 57000; } }
     if (q.at != NoQuestion && q.node == n) { k = k + 700000; }
     if (plan.at != NotSent && plan.node == n) { k = k + 900000; }
@@ -2406,7 +2456,6 @@ machine World {
     if (sizeof(earlier) > 0 && earlier[n]) { k = k + 190027; }
     if (n in stopped) { k = k + 370009; }
     if (n in changing) { k = k + 710009; }
-    if (n in kept) { k = k + 90001 * kept[n]; }
     if (n in behind) { k = k + 1300021; }
     foreach (x in keys(behind)) { if (behind[x][n]) { k = k + 170003; } }
     foreach (x in keys(joining)) { if (NodeOf(x) == n) { k = k + (joining[x] + 1) * 230003; } }
@@ -2445,7 +2494,6 @@ machine World {
     stopped = st;
     foreach (k in keys(changing)) { ch[Other(k, a, b)] = true; }
     changing = ch;
-    kept = SwapKeys(kept, a, b);
   }
 
   fun SwapKeys(m: map[int, int], a: int, b: int): map[int, int] {
@@ -2472,6 +2520,7 @@ machine World {
     bound = SwapInts(bound, a, b); carries = SwapInts(carries, a, b);
     foreach (k in keys(named)) { named[k] = Other(named[k], a, b); }
     hidden = SwapKeys(hidden, a, b);
+    kept = SwapKeys(kept, a, b);
     foreach (k in keys(copy)) { cs[Other(k, a, b)] = copy[k]; }
     copy = cs;
     foreach (t in keys(pulls)) { ps[Of(Other(NodeOf(t), a, b), TermOf(t))] = pulls[t]; }

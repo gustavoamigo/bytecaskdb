@@ -198,7 +198,7 @@ public:
   virtual ~Transport() = default;
   enum class Sent { Answered, NotSent, Lost };  // Lost: it may have arrived
   struct Answer { Sent sent; Bytes reply; };
-  // Delivers a request at most once.
+  // Delivers a request at most once, and returns the reply to that very request.
   virtual auto call(std::string_view node, BytesView request,
                     std::chrono::milliseconds timeout) -> Answer = 0;
 };
@@ -248,7 +248,8 @@ snapshot with its state by sequence alone. An application can still hold a
 snapshot of a database that this node has since replaced, and there the same
 sequence may be another write: the plan would pass as if nothing had changed. So
 `commit()` compares the base's sequence and marker with the leader's log before
-`apply_batch`, and answers `TooOld` if they differ.
+`apply_batch`, and answers `TooOld` if they differ. The node does not step down or
+replace its database between the two.
 
 **A plan with no base stays without one.** Adding a base would make a blind
 write conflict on a hot key, and would check the application's guards against a
@@ -635,11 +636,14 @@ commits that were acknowledged.
   identity is one that never arrived, so a certificate that has run out stops
   commits and loses none. What sits between two nodes must not repeat a request on
   its own, as proxies for HTTP do.
+- **A reply is the answer to that request.** A late reply to an earlier one is
+  dropped. Otherwise a node could take an old copy for the one it asked for.
 - **It turns an id into an address.** The package knows ids only, so a node may
   move.
 
-The TCP transport of this package does the last two, and is for a network that does
-the first. One with TLS is another `Transport`, and changes nothing in this design.
+The TCP transport of this package does the last three, and is for a network that
+does the first. One with TLS is another `Transport`, and changes nothing in this
+design.
 
 ## Costs per commit away from the leader
 

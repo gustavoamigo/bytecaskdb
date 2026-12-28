@@ -580,11 +580,11 @@ same reason, and needs an entry of the leader's own term committed first as well
 [8, §4.1; 9]. There the list is an entry of the log, and is in force where that
 is. Here it is in the record.
 
-**A second condition keeps the cluster going:** a majority of the *next* list
-holds the leader's marker and what was committed when the call was made. Otherwise
-a removal could leave a leader that can neither commit nor change the list again:
-with A and B holding everything and C far behind, removing B leaves two nodes of
-which one lacks a commit, and if that one is gone it never catches up.
+**A second condition keeps the cluster going:** a majority of the *next* list holds
+the same. Otherwise a removal could leave a leader that can neither commit nor
+change the list again: with A and B holding everything and C far behind, removing B
+leaves two nodes of which one lacks a commit, and if that one is gone it never
+catches up.
 
 The steps of a change. One runs at a time, and it ends only when its swap is
 settled. So a call first waits for the change before it, and then looks whether
@@ -592,7 +592,12 @@ its own is there already:
 
 1. The leader reads the record, and takes the list in it as its own. If the term is
    higher, it steps down.
-2. It waits until both conditions hold, counted on that list and the next.
+2. It waits until both conditions hold, counted on that list and the next. Under
+   load a node that stays may always be a little behind. So once a majority of the
+   next list holds what was committed when the call was made, the leader takes no
+   new plan until that majority has the rest, for a quarter of `leader_timeout` at
+   most. If that is not enough, it takes plans again, and tries again after as
+   long.
 3. It swaps, on the version that it read. After `Unknown` it sends the same swap
    again until the answer is `Yes` or `No`: one of them has settled it then, and a
    late copy does nothing. Then it reads the record again. The timeout of a call

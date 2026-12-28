@@ -201,8 +201,10 @@ machine TestJoinerUnbounded { start state S { entry { var c: tCfg; c = ListVar(J
 test tcJoinerUnbounded [main=TestJoinerUnbounded]: { TestJoinerUnbounded, World };
 machine TestAddedWithoutData { start state S { entry { var c: tCfg; c = ListVar(AddedWithoutData, 4, 3, 1, 1, 1); c.goesOn = true; new World(c); } } }
 test tcAddedWithoutData [main=TestAddedWithoutData]: { TestAddedWithoutData, World };
-machine TestGoneInAnyOrder { start state S { entry { var c: tCfg; c = ListVar(GoneInAnyOrder, 3, 3, 1, 1, 1); c.gone = true; new World(c); } } }
-test tcGoneInAnyOrder [main=TestGoneInAnyOrder]: { TestGoneInAnyOrder, World };
+machine TestWithoutNext { start state S { entry { var c: tCfg; c = ListVar(WithoutNext, 3, 3, 1, 1, 1); c.gone = true; new World(c); } } }
+test tcWithoutNext [main=TestWithoutNext]: { TestWithoutNext, World };
+machine TestNextAtCall { start state S { entry { var c: tCfg; c = ListVar(NextAtCall, 3, 3, 1, 1, 2); c.gone = true; new World(c); } } }
+test tcNextAtCall [main=TestNextAtCall]: { TestNextAtCall, World };
 
 // Without a rule of a lost record.
 machine TestLostLastList { start state S { entry { var c: tCfg; c = ListVar(LostLastList, 3, 3, 1, 2, 4); c.lost = true; c.script = OldLeadersTail(3); new World(c); } } }
