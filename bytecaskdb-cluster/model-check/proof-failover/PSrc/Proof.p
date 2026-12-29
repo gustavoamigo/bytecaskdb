@@ -117,7 +117,13 @@ pure loses_is(): bool = forall (next: map[int, int], by: map[int, int], over: ma
     && (forall (t: int) :: t in markers && t > best ==> t in next && next[t] == markers[t].since)
     && (forall (t: int) :: t in lost && t <= best ==> t in next && next[t] <= lost[t])
     && best in next && next[best] <= at + 1;
-init-condition fits_is() && joined_is() && ranks_is() && voted_is() && held_is() && loses_is();
+pure pruned_registry_is(): bool =
+  forall (reg: map[int, tMarker], markers: map[int, tMarker], floor: int, t: int) ::
+    pruned_registry(reg, markers, floor) ==>
+      (t in reg == (t in markers && (t == 0 || t >= floor)))
+      && (t in reg ==> reg[t] == markers[t]);
+init-condition fits_is() && joined_is() && ranks_is() && voted_is() && held_is() && loses_is()
+  && pruned_registry_is();
 
 // A marker stands for a finite history: the origin alone, or an id on top of a history, at
 // a later sequence than its last marker and of the same term or a higher one. These are
@@ -141,12 +147,13 @@ init-condition origin().term == 0 && origin().since == 0 && origin().num == 0;
 init-condition store().term == 1
   && (forall (t: int) :: t in store().leaders == (t == 1)) && store().leaders[1] == first()
   && (forall (t: int) :: t in store().markers == (t == 0)) && store().markers[0] == origin()
+  && store().prunedBefore == 0
   && store().ver == 0 && (forall (t: int) :: !(t in store().lost));
 init-condition forall (n: Node) :: n.len == 0 && n.log[0] == origin()
   && n.term == 1 && n.role == FOLLOWER && !n.own && n.copying == 0;
 init-condition forall (n: Node) :: n.num == 0 && n.kept == 0 && n.copies == 0
   && n.copyTerm == 0 && (forall (m: tMarker) :: !(m in n.acked));
-init-condition forall (c: Chooser) :: c.term == 0 && !c.found
+init-condition forall (c: Chooser) :: c.term == 0 && c.pruned == 0 && !c.found
   && (forall (n: machine) :: !(n in c.votes)) && (forall (t: int) :: !(t in c.registry));
 
 // ---------------------------------------------------------------------------
@@ -175,7 +182,7 @@ pure stands(n: Node, t: int, m: tMarker, p: int): bool =
 // What n acknowledged in term s < t ranks at most (best, at). It is final once n has
 // promised t. Once t has a leader that registered, nobody asks.
 pure outranks(n: Node, t: int, best: int, at: int, s: int): bool =
-  !(t in store().markers) && s in store().markers && s < t && store().markers[s] in n.acked ==>
+  !(t in store().markers) && 1 <= s && s in store().markers && s < t && store().markers[s] in n.acked ==>
     s < best || (s == best && n.acked[store().markers[s]] <= at);
 
 // ---------------------------------------------------------------------------
@@ -194,6 +201,7 @@ Lemma typed {
   invariant is_name: forall (e: eName) :: sent e ==> e.leader is Node;
   invariant is_register: forall (e: eRegister) :: sent e ==> e.leader is Node;
   invariant is_change: forall (e: eChange) :: sent e ==> e.leader is Node;
+  invariant is_prune: forall (e: ePrune) :: sent e ==> e.leader is Node;
   invariant is_promise: forall (e: ePromise) :: sent e ==> e.c is Chooser;
   invariant is_leader: forall (t: int) :: t in store().leaders ==> store().leaders[t] is Node;
   invariant is_voter: forall (c: Chooser, n: machine) :: n in c.votes ==> n is Node;
@@ -207,6 +215,7 @@ Lemma config {
   invariant to_store4: forall (e: eName) :: sent e ==> e targets store();
   invariant to_store5: forall (e: eRegister) :: sent e ==> e targets store();
   invariant to_store6: forall (e: eChange) :: sent e ==> e targets store();
+  invariant to_store7: forall (e: ePrune) :: sent e ==> e targets store();
   invariant to_chooser1: forall (e: eOpenTerm, m: machine) :: sent e && e targets m ==> m is Chooser;
   invariant to_chooser2: forall (e: ePromised, m: machine) :: sent e && e targets m ==> m is Chooser;
   invariant to_chooser3: forall (e: eAsk, m: machine) :: sent e && e targets m ==> m is Chooser && e.n is Node;
@@ -225,6 +234,7 @@ Lemma config {
   invariant to_node12: forall (e: eRestart, m: machine) :: sent e && e targets m ==> m is Node;
   invariant to_node13: forall (e: eChangeNow, m: machine) :: sent e && e targets m ==> m is Node;
   invariant to_node14: forall (e: eResume, m: machine) :: sent e && e targets m ==> m is Node;
+  invariant to_node15: forall (e: ePruneNow, m: machine) :: sent e && e targets m ==> m is Node;
   invariant to_client: forall (e: eAcknowledged) :: sent e ==> e targets client();
 }
 
@@ -242,6 +252,7 @@ Lemma name_ranks { invariant ranks_all: ranks_is(); }
 Lemma name_voted { invariant voted_all: voted_is(); }
 Lemma name_held { invariant held_all: held_is(); }
 Lemma name_loses { invariant loses_all: loses_is(); }
+Lemma name_pruned_registry { invariant pruned_registry_all: pruned_registry_is(); }
 
 // The record.
 Lemma record {
@@ -253,6 +264,8 @@ Lemma record {
   invariant first_leader: 1 in store().leaders;
   invariant marker_now: store().term in store().markers ==> store().term in store().leaders;
   invariant marker_0: 0 in store().markers && store().markers[0] == origin();
+  invariant pruned_le: 0 <= store().prunedBefore && store().prunedBefore <= store().term
+    && (store().prunedBefore > 0 ==> store().prunedBefore in store().markers);
 }
 Lemma clock {
   invariant node_term: forall (n: Node) :: 1 <= n.term && n.term <= store().term;
@@ -456,6 +469,10 @@ Lemma versions {
     near(store().lists[j], store().lists[k]);
   invariant change_list: forall (e: eChange) :: sent e ==> 0 <= e.ver && e.ver <= store().ver
     && near(store().lists[e.ver], e.wanted) && ofList(e.majority) == store().lists[e.ver];
+  invariant prune_list: forall (e: ePrune) :: sent e ==> 0 <= e.ver && e.ver <= store().ver
+    && ofList(e.majority) == store().lists[e.ver];
+  invariant pruned_ver: store().prunedBefore > 0 ==> 0 <= store().pruneVer
+    && store().pruneVer <= store().ver && ofList(store().pruneBy) == store().lists[store().pruneVer];
   invariant registered_list: forall (e: eRegistered) :: sent e ==> 0 <= e.ver && e.ver <= store().ver
     && e.members == store().lists[e.ver];
   invariant record_list: forall (e: eRecord) :: sent e ==> 0 <= e.ver && e.ver <= store().ver
@@ -476,17 +493,26 @@ Lemma choosers_lists {
   invariant name_list: forall (e: eName) :: sent e && unled(e.term) ==>
     ofList(e.majority) == store().lists[store().ver];
 }
-// What let a change through is in its leader's term, and is held like a commit.
+// What let a change or prune through is in its leader's term, and is held like a commit.
 Lemma changes {
   invariant change_is: forall (e: eChange) :: sent e ==>
     registered(e.marker) && e.marker.term == e.term && 1 <= e.term && e.marker.since <= e.at;
+  invariant prune_is: forall (e: ePrune) :: sent e ==>
+    registered(e.marker) && e.marker.term == e.term && 1 <= e.term && e.marker.since <= e.at;
   invariant base_is: forall (k: int) :: 1 <= k && k <= store().ver ==>
     1 <= store().baseTerm[k] && store().baseTerm[k] in store().markers;
+  invariant base_after_prune: forall (k: int) :: store().prunedBefore > 0
+    && store().pruneVer < k && k <= store().ver ==> store().prunedBefore <= store().baseTerm[k];
 }
 Lemma grounds {
   invariant change_node: forall (e: eChange, n: machine) :: sent e && isIn(e.majority, n) ==> n is Node;
   invariant change_held: forall (e: eChange, n: Node) :: sent e && isIn(e.majority, n) ==>
     e.marker in n.acked && e.at <= n.acked[e.marker];
+  invariant prune_node: forall (e: ePrune, n: machine) :: sent e && isIn(e.majority, n) ==> n is Node;
+  invariant prune_held: forall (e: ePrune, n: Node) :: sent e && isIn(e.majority, n) ==>
+    e.marker in n.acked && e.at <= n.acked[e.marker];
+  invariant pruned_node: forall (n: machine) :: store().prunedBefore > 0
+    && isIn(store().pruneBy, n) ==> n is Node;
   invariant base_node: forall (k: int, n: machine) :: 1 <= k && k <= store().ver
     && isIn(store().baseBy[k], n) ==> n is Node;
 }
@@ -494,6 +520,9 @@ Lemma held_on {
   invariant base_held: forall (k: int, n: Node) :: 1 <= k && k <= store().ver
     && isIn(store().baseBy[k], n) ==> store().markers[store().baseTerm[k]] in n.acked
       && store().baseAt[k] <= n.acked[store().markers[store().baseTerm[k]]];
+  invariant pruned_held: forall (n: Node) :: store().prunedBefore > 0
+    && isIn(store().pruneBy, n) ==> store().markers[store().prunedBefore] in n.acked
+      && store().pruneAt <= n.acked[store().markers[store().prunedBefore]];
 }
 // A leader that is not leading yet has asked for no change and acknowledged nothing.
 Lemma fresh {
@@ -576,14 +605,16 @@ Lemma standing {
     && live(e.log[q]) && e.log[q].term < e.term ==> stands(e.node, e.term, e.log[q], q);
 }
 
-// The markers read for a term are final below it.
+// The live markers read for a term are final below it (terms >= pruned).
 Lemma registries {
   invariant open_registry: forall (e: eOpenTerm, t: int) :: sent e && !e.named ==>
-    (t in e.registry) == (t in store().markers && t < e.term)
-    && (t in e.registry ==> e.registry[t] == store().markers[t]);
+    (t in e.registry) == (t in store().markers && t < e.term && (t == 0 || t >= e.pruned))
+    && (t in e.registry ==> e.registry[t] == store().markers[t])
+    && 0 <= e.pruned && e.pruned <= store().prunedBefore && e.pruned < e.term;
   invariant chooser_registry: forall (c: Chooser, t: int) ::
-    (t in c.registry) == (t in store().markers && t < c.term)
-    && (t in c.registry ==> c.registry[t] == store().markers[t]);
+    (t in c.registry) == (t in store().markers && t < c.term && (t == 0 || t >= c.pruned))
+    && (t in c.registry ==> c.registry[t] == store().markers[t])
+    && 0 <= c.pruned && c.pruned <= store().prunedBefore && (c.term > 0 ==> c.pruned < c.term);
 }
 
 // Second, a leader is chosen by a majority, none of which outranks it. The winner has, and
@@ -607,16 +638,41 @@ Lemma winners {
     && store().best.since <= store().bestAt;
   invariant won_stands: elected() ==> stands(store().leaders[store().term], store().term, store().best, store().bestAt);
 }
-// And nobody who chose it has acknowledged more.
+// And nobody who chose it has acknowledged more above c.pruned; once a majority votes
+// for the open term, it meets pruneBy (or baseBy with baseTerm >= prunedBefore), forcing
+// best.term >= prunedBefore and making outranks hold for every term s (including pruned
+// terms < e.pruned).
 Lemma chooser_voters {
   invariant chooser_promised: forall (c: Chooser, n: Node) :: n in c.votes ==> n.term >= c.term && c.found;
-  invariant chooser_votes: forall (c: Chooser, n: Node, s: int) :: n in c.votes ==>
-    outranks(n, c.term, c.best.term, c.bestAt, s);
+  invariant chooser_votes: forall (c: Chooser, n: Node, s: int) :: n in c.votes
+    && c.pruned <= s ==> outranks(n, c.term, c.best.term, c.bestAt, s);
 }
 Lemma name_voters {
+  invariant name_pruned_le: forall (e: eName) :: sent e ==>
+    0 <= e.pruned && e.pruned <= store().prunedBefore && e.pruned < e.term;
   invariant name_promised: forall (e: eName, n: Node) :: sent e && isIn(e.majority, n) ==> n.term >= e.term;
-  invariant name_votes: forall (e: eName, n: Node, s: int) :: sent e && isIn(e.majority, n) ==>
-    outranks(n, e.term, e.best.term, e.at, s);
+  invariant name_votes_above: forall (e: eName, n: Node, s: int) :: sent e && isIn(e.majority, n)
+    && e.pruned <= s ==> outranks(n, e.term, e.best.term, e.at, s);
+}
+Lemma prune_over_shared {
+  invariant prune_shared_same: forall (e: eName) :: sent e && unled(e.term)
+    && store().prunedBefore > 0 && store().pruneVer == store().ver
+    && isIn(store().pruneBy, meet(store().pruneBy, e.majority))
+    && isIn(e.majority, meet(store().pruneBy, e.majority)) ==>
+    store().prunedBefore <= e.best.term;
+  invariant prune_shared_later: forall (e: eName) :: sent e && unled(e.term)
+    && store().prunedBefore > 0 && store().pruneVer < store().ver
+    && isIn(store().baseBy[store().ver], meet(store().baseBy[store().ver], e.majority))
+    && isIn(e.majority, meet(store().baseBy[store().ver], e.majority)) ==>
+    store().prunedBefore <= e.best.term;
+}
+Lemma prune_over {
+  invariant name_above_pruned: forall (e: eName) :: sent e && unled(e.term)
+    && store().prunedBefore > 0 ==> store().prunedBefore <= e.best.term;
+}
+Lemma name_all_votes {
+  invariant name_votes: forall (e: eName, n: Node, s: int) :: sent e && unled(e.term)
+    && isIn(e.majority, n) ==> outranks(n, e.term, e.best.term, e.at, s);
 }
 // What the majority had acknowledged above the winner's rank is nothing, and never will be.
 Lemma losses {
@@ -740,7 +796,7 @@ Theorem safety {
 
 Proof {
   prove place, senders, typed, config, unique, quorums, histories, name_fits, name_joined,
-    name_ranks, name_voted, name_held, name_loses, record, clock, terms, own, registries;
+    name_ranks, name_voted, name_held, name_loses, name_pruned_registry, record, clock, terms, own, registries;
   prove placed, logs, within using histories, name_fits, name_joined, place, senders, config,
     record, clock, terms, own;
   prove bounds, lines, rising, topped using histories, own, logs, within;
@@ -755,11 +811,16 @@ Proof {
     senders, record, clock, own, within, bounds, versions, shipped, acks, acknowledged, copies,
     changes, fresh, leads, waited;
   prove chosen, named, winners, chooser_voters, name_voters, won, ranked using name_joined,
-    name_ranks, name_voted, name_loses, place, senders, record, clock, own, within, rising,
-    topped, registries, swaps, standing, carried;
-  prove losses using name_loses, place, senders, record, clock, own, named, name_voters;
+    name_ranks, name_voted, name_loses, name_pruned_registry, place, senders, record, clock, own,
+    within, rising, topped, registries, swaps, standing, carried;
+  prove prune_over_shared using place, record, versions, choosers_lists, changes, grounds, held_on,
+    name_voters;
+  prove prune_over using quorums, place, record, versions, choosers_lists, prune_over_shared;
+  prove name_all_votes using place, record, name_voters, prune_over;
+  prove losses using name_loses, place, senders, record, clock, own, acks, named, name_voters,
+    name_all_votes;
   prove lost_versions, over_shared using name_loses, place, senders, record, clock, own,
-    versions, choosers_lists, changes, grounds, held_on, named, name_voters;
+    versions, choosers_lists, changes, grounds, held_on, named, name_all_votes;
   prove over, shared_near, ready using place, quorums, record, placed, within, bounds, lines,
     versions, choosers_lists, acknowledged, committed, won, ranked, losses, over_shared;
   prove lost_over using name_loses, place, record, versions, changes, lost_versions, over;
@@ -772,12 +833,12 @@ Proof {
   prove tops, safety using quorums, record, own, placed, within, bounds, lines, longest,
     acknowledged, committed, leader_complete;
   prove default using place, senders, typed, config, unique, quorums, histories, name_fits,
-    name_joined, name_ranks, name_voted, name_held, name_loses, record, clock, terms, own,
-    registries, placed, logs, within, bounds, lines, rising, topped, versions, choosers_lists,
-    shipped, acks, drawn, acknowledged, longest, copies, commits, committed, changes, grounds,
-    held_on, fresh, leads, waited, behind, covered, swaps, ranks, standing, promised, carried,
-    chosen, named, winners, chooser_voters, name_voters, won, ranked, losses, lost_versions,
-    over_shared, over, lost_over, shared_near, shared_far, shared,
-    ready, waits, choosable, leader_complete,
+    name_joined, name_ranks, name_voted, name_held, name_loses, name_pruned_registry, record, clock,
+    terms, own, registries, placed, logs, within, bounds, lines, rising, topped, versions,
+    choosers_lists, shipped, acks, drawn, acknowledged, longest, copies, commits, committed, changes,
+    grounds, held_on, fresh, leads, waited, behind, covered, swaps, ranks, standing, promised,
+    carried, chosen, named, winners, chooser_voters, name_voters, prune_over_shared, prune_over,
+    name_all_votes, won, ranked, losses, lost_versions, over_shared, over, lost_over,
+    shared_near, shared_far, shared, ready, waits, choosable, leader_complete,
     all_below, tops, safety;
 }

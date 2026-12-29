@@ -54,7 +54,7 @@
 // server has not read when its connection breaks, a third attempt of an autocommit
 // statement, a Database that is closed and opened again on a Node that stays open, and that
 // "in the server such a wait holds no worker": here nothing ever waits for a free worker.
-// Transactions of several statements are in OutdatedReads.p.
+// What a connection sees on a cluster with automatic failover.
 
 enum tConnRule {
   ConnAsWritten,
@@ -84,7 +84,6 @@ enum tConnRule {
   ConnNotHereIsError,         // Committed with here = false is reported as "nothing written"
   ConnLockLeaves,             // a commit that wrote nothing leaves its position
   ConnCatchUpForPosition,     // a caller's position is dropped when the database is opened again
-  ConnOutdatedTakesPosition,  // an outdated read counts as the snapshot that the position is for
   ConnLostIsReached,          // OtherHistory lets the call go on, also for a commit
   ConnLostIsNoLeader,         // OtherHistory is a wait that ran out, and the position stays
   ConnRefusalSaidLost,        // OtherHistory for a refusal is reported as a lost commit
@@ -94,13 +93,12 @@ enum tConnRule {
   ConnNewAsksBetween,         // only commits that run when it asks, not a statement between two
   ConnNewPositionFirst,       // the position is looked up before the statements have ended
   ConnNewSettlesAtOpen,       // it is settled when the connection is opened
+  ConnNewWaitsForHealthy,     // also healthy running statements on other live connections
   ConnNewWaitsForLater,       // also statements that begin a commit later
   ConnNewFollowsKept,         // the position the node keeps now, not the one it kept then
-  ConnOutdatedEndsNew,        // an outdated read counts as its first snapshot
-  // The position the node keeps for new connections.
+  // The position the node keeps for new connections (orphaned commits).
   ConnKeepsNothing,           // none
   ConnKeepsNotTheGone,        // none of a commit whose connection is gone
-  ConnKeepsOnlyTheGone,       // only of such a commit
   ConnKeepsTheLast,           // the last one to return, not the highest
   ConnKeepsForOne,            // the first new connection takes it
   ConnKeepsLock,              // also of a commit that wrote nothing
@@ -122,11 +120,11 @@ type tConnConfig = (
   inserts: int,          // INSERTs, one row each, with the second attempts
   updates: int,          // UPDATEs of the row another node writes once
   locks: int,            // SELECT ... FOR UPDATE of that row and COMMIT: a plan of guards only
-  outdated: int,         // reads that ask for outdated data
   breaks: int,           // it loses its connections with an INSERT running, and opens others
   breaksOne: bool,       // only the connection of that INSERT; the others stay open
   breaksEarly: bool,     // also while no commit of that INSERT runs
   others: int,           // commits of another client of this node
+  otherOrphan: bool,     // those commits disconnect before returning (orphaned)
   // What goes wrong.
   leads: bool,           // this node is the leader at first
   // INSERTs refused by the leader and run again. On another node the leader has forgotten
@@ -208,7 +206,7 @@ enum tConnStep {
   GoneCommitReturns, GoneCommitUnknown, GoneStatementRunsAgain, GoneStatementFails,
   OtherClientCommits, OtherClientReturns,
   // The client
-  ClientSelects, ClientInserts, ClientUpdates, ClientLocks, ClientReadsOutdated,
+  ClientSelects, ClientInserts, ClientUpdates, ClientLocks,
   ClientLosesConnection, ClientOpensConnection, ClientReconnects, ClientCancels,
   // Crashes and the operator
   LeaderCrashes, LeaderStarts, LeaderWriteThrows, LeaderResumes, NodeRestarts,
@@ -281,7 +279,6 @@ machine Connection {
   var updates: int;
   var locks: int;
   var reads: int;
-  var outdated: int;
   var breaks: int;
   var reconnects: int;
   var others: int;
@@ -372,16 +369,15 @@ machine Connection {
     kept = (at = position, epoch = epoch);
   }
 
-  // "A new connection, before its first snapshot, waits for every statement of the node
-  // whose commit is running, or was refused and is run again, to end. Those that begin a
-  // commit later do not hold it back." So this is settled once, as its first call begins,
+  // "A new connection waits only on orphaned commits, not on healthy running
+  // statements of other live connections." Settled once, as its first call begins,
   // and stays if that call is refused.
   fun settleWhatItWaitsFor(c: int) {
     if (!conns[c].isNew || conns[c].settled) return;
     conns[c].settled = true;
     conns[c].waitsGone = goneStatementCommits();
     if (ruleIs(ConnNewAsksBetween)) conns[c].waitsGone = closed != 0;
-    conns[c].waitsOther = otherRuns;
+    conns[c].waitsOther = ruleIs(ConnNewWaitsForHealthy) && otherRuns;
     if (gone && !goneSent) conns[c].missed = HadNotReachedCommit;
     if (ruleIs(ConnNewPositionFirst)) conns[c].waitsKept = kept;
     if (!conns[c].waitsGone && !conns[c].waitsOther) statementsHaveEnded(c);
@@ -670,7 +666,7 @@ machine Connection {
       otherRuns = false;
       if (!healthy()) return;
       append(-2);
-      returnsSuccess(sizeof(log), false);
+      returnsSuccess(sizeof(log), cfg.otherOrphan);
     }
   }
 
@@ -709,7 +705,7 @@ machine Connection {
     } else if (waitsForStatement(via)) {
       reach("R26 a new connection was refused a read while a commit of another runs");
       if (healthy() && gone) reach("R27 a new connection was refused a read while a refused statement is run again, with a healthy leader");
-      assert conns[via].waitsGone || conns[via].waitsOther, "S16 refused for a statement that began its commit later";
+      assert conns[via].waitsGone, "S16 refused for a healthy commit or one that began its commit later";
     } else if (conns[via].must.at > 0) {
       assert leaderUp || conns[via].left != LeftByLock, "S12 a call refused for a commit that wrote nothing";
       if (!leaderUp && conns[via].left == LeftByRefusal) {
@@ -811,12 +807,13 @@ machine Connection {
     commitIsDone();
   }
 
-  // A commit that wrote something has returned success on this node.
+  // A commit that wrote something has returned success on this node. Only orphaned
+  // commits (whose client connection disconnected) are kept for new connections.
   fun returnsSuccess(position: int, connectionGone: bool) {
     if (applied >= position) return;
+    if (!connectionGone) return;
     if (position > returned.at) returned = (at = position, epoch = epoch);
-    if (ruleIs(ConnKeepsNotTheGone) && connectionGone) return;
-    if (ruleIs(ConnKeepsOnlyTheGone) && !connectionGone) return;
+    if (ruleIs(ConnKeepsNotTheGone)) return;
     nodeKeeps(position);
   }
 
@@ -929,15 +926,8 @@ machine Connection {
         if (belief != Unsure && locks < cfg.locks) may(ClientLocks, c);
         // A client that does not know reads; one that has its row may read once more.
         if (belief == Unsure || (belief == HasRow && reads < 1)) may(ClientSelects, c);
-        if (outdated < cfg.outdated && outdatedReadTells(c)) may(ClientReadsOutdated, c);
       }
     }
-  }
-
-  // One that shows no row changes nothing for a client that knows what it asked for.
-  fun outdatedReadTells(c: int): bool {
-    return (belief == Unsure && copies(applied) > 0) || (ruleIs(ConnOutdatedEndsNew) && conns[c].isNew) ||
-        (ruleIs(ConnOutdatedTakesPosition) && conns[c].must.at > 0);
   }
 
   fun clientDoes(s: tConnStep, c: int) {
@@ -950,13 +940,6 @@ machine Connection {
       callBegins(CallUpdate, c);
     } else if (s == ClientLocks) {
       callBegins(CallLock, c);
-    } else if (s == ClientReadsOutdated) {
-      // "The transaction waits for nothing, and leaves what the connection must wait for, as
-      // a new one too, to the next snapshot that does not ask."
-      outdated = outdated + 1;
-      if (belief == Unsure && copies(applied) > 0) belief = HasRow;
-      if (ruleIs(ConnOutdatedTakesPosition)) dropPosition(c);
-      if (ruleIs(ConnOutdatedEndsNew)) conns[c].isNew = false;
     } else if (s == ClientLosesConnection) {
       clientLosesConnection();
     } else if (s == ClientReconnects) {
@@ -1002,7 +985,12 @@ machine Connection {
     noCommitRuns();
     belief = Unsure;
     foreach (c in keys(conns)) {
-      if (c == via || !cfg.breaksOne) conns[c] = default(tConn);
+      if (c == via || !cfg.breaksOne) {
+        if (conns[c].left == LeftByCommit && conns[c].must.at > 0) {
+          returnsSuccess(conns[c].must.at, true);
+        }
+        conns[c] = default(tConn);
+      }
       // One that has not been used is as good as a new one.
       else if (!conns[c].isNew || conns[c].settled) conns[c].missed = WasOpenAlready;
     }

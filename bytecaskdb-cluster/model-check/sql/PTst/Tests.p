@@ -4,17 +4,17 @@
 
 // What a connection must see (PSrc/Connection.p)
 // The text as it is. Each row lets other things go wrong.
-machine TestConnReference { start state S { entry { var c: tConnConfig; c = quiet(ConnAsWritten, "", 2, 2); c.conclusive = true; c.outdated = 1; c.crashes = 1; c.throws = 1; c.restarts = 1; c.otherWaits = true; new Connection(c); } } }
+machine TestConnReference { start state S { entry { var c: tConnConfig; c = quiet(ConnAsWritten, "", 2, 2); c.conclusive = true; c.crashes = 1; c.throws = 1; c.restarts = 1; c.otherWaits = true; new Connection(c); } } }
 test tcConnReference [main=TestConnReference]: { TestConnReference, Connection };
-machine TestConnThree { start state S { entry { var c: tConnConfig; c = quiet(ConnAsWritten, "", 1, 3); c.conclusive = true; c.outdated = 1; c.crashes = 1; c.restarts = 1; c.otherWaits = true; new Connection(c); } } }
+machine TestConnThree { start state S { entry { var c: tConnConfig; c = quiet(ConnAsWritten, "", 1, 3); c.conclusive = true; c.crashes = 1; c.restarts = 1; c.otherWaits = true; new Connection(c); } } }
 test tcConnThree [main=TestConnThree]: { TestConnThree, Connection };
 machine TestConnReplaced { start state S { entry { var c: tConnConfig; c = quiet(ConnAsWritten, "", 2, 2); c.conclusive = true; c.crashes = 1; c.throws = 1; c.replacements = 1; c.otherWaits = true; new Connection(c); } } }
 test tcConnReplaced [main=TestConnReplaced]: { TestConnReplaced, Connection };
 machine TestConnNotCounted { start state S { entry { var c: tConnConfig; c = quiet(ConnAsWritten, "", 2, 2); c.conclusive = true; c.crashes = 1; c.restarts = 1; c.replacements = 1; c.counts = false; new Connection(c); } } }
 test tcConnNotCounted [main=TestConnNotCounted]: { TestConnNotCounted, Connection };
-machine TestConnEmbedded { start state S { entry { var c: tConnConfig; c = quiet(ConnAsWritten, "", 1, 2); c.conclusive = true; c.embedded = true; c.outdated = 1; c.crashes = 1; c.restarts = 1; c.replacements = 1; c.otherWaits = true; new Connection(c); } } }
+machine TestConnEmbedded { start state S { entry { var c: tConnConfig; c = quiet(ConnAsWritten, "", 1, 2); c.conclusive = true; c.embedded = true; c.crashes = 1; c.restarts = 1; c.replacements = 1; c.otherWaits = true; new Connection(c); } } }
 test tcConnEmbedded [main=TestConnEmbedded]: { TestConnEmbedded, Connection };
-machine TestConnEmbeddedNotCounted { start state S { entry { var c: tConnConfig; c = quiet(ConnAsWritten, "", 1, 2); c.conclusive = true; c.embedded = true; c.outdated = 1; c.restarts = 1; c.replacements = 1; c.counts = false; new Connection(c); } } }
+machine TestConnEmbeddedNotCounted { start state S { entry { var c: tConnConfig; c = quiet(ConnAsWritten, "", 1, 2); c.conclusive = true; c.embedded = true; c.restarts = 1; c.replacements = 1; c.counts = false; new Connection(c); } } }
 test tcConnEmbeddedNotCounted [main=TestConnEmbeddedNotCounted]: { TestConnEmbeddedNotCounted, Connection };
 machine TestConnUpdate { start state S { entry { var c: tConnConfig; c = quiet(ConnAsWritten, "", 1, 0); c.conclusive = true; c.updates = 2; c.crashes = 1; c.restarts = 1; c.otherWaits = true; new Connection(c); } } }
 test tcConnUpdate [main=TestConnUpdate]: { TestConnUpdate, Connection };
@@ -55,19 +55,17 @@ machine TestConnBackNotCounted { start state S { entry { var c: tConnConfig; c =
 test tcConnBackNotCounted [main=TestConnBackNotCounted]: { TestConnBackNotCounted, Connection };
 machine TestConnBackPool { start state S { entry { var c: tConnConfig; c = quiet(ConnAsWritten, "", 2, 2); c.conclusive = true; c.breaks = 1; c.breaksEarly = true; c.tooOld = 1; c.breaksOne = true; c.others = 1; new Connection(c); } } }
 test tcConnBackPool [main=TestConnBackPool]: { TestConnBackPool, Connection };
-machine TestConnBackOutdated { start state S { entry { var c: tConnConfig; c = quiet(ConnAsWritten, "", 1, 2); c.conclusive = true; c.breaks = 1; c.breaksEarly = true; c.tooOld = 1; c.outdated = 1; c.crashes = 1; new Connection(c); } } }
-test tcConnBackOutdated [main=TestConnBackOutdated]: { TestConnBackOutdated, Connection };
 machine TestConnBackLock { start state S { entry { var c: tConnConfig; c = quiet(ConnAsWritten, "", 1, 1); c.conclusive = true; c.breaks = 1; c.locks = 1; c.crashes = 1; new Connection(c); } } }
 test tcConnBackLock [main=TestConnBackLock]: { TestConnBackLock, Connection };
 machine TestConnBackTwice { start state S { entry { var c: tConnConfig; c = quiet(ConnAsWritten, "", 1, 3); c.conclusive = true; c.breaks = 2; c.breaksEarly = true; c.tooOld = 1; c.crashes = 1; new Connection(c); } } }
 test tcConnBackTwice [main=TestConnBackTwice]: { TestConnBackTwice, Connection };
 
 // The two together, larger (PSrc/Connection.p): sampled
-machine TestConnSampledServer { start state S { entry { var c: tConnConfig; c = quiet(ConnAsWritten, "", 3, 4); c.conclusive = true; c.updates = 2; c.locks = 1; c.outdated = 2; c.crashes = 2; c.throws = 2; c.restarts = 2; c.replacements = 1; c.otherWaits = true; c.waits = 3; new Connection(c); } } }
+machine TestConnSampledServer { start state S { entry { var c: tConnConfig; c = quiet(ConnAsWritten, "", 3, 4); c.conclusive = true; c.updates = 2; c.locks = 1; c.crashes = 2; c.throws = 2; c.restarts = 2; c.replacements = 1; c.otherWaits = true; c.waits = 3; new Connection(c); } } }
 test tcConnSampledServer [main=TestConnSampledServer]: { TestConnSampledServer, Connection };
-machine TestConnSampledEmbedded { start state S { entry { var c: tConnConfig; c = quiet(ConnAsWritten, "", 2, 4); c.conclusive = true; c.embedded = true; c.updates = 2; c.locks = 1; c.outdated = 2; c.crashes = 2; c.throws = 2; c.restarts = 2; c.replacements = 1; c.otherWaits = true; c.waits = 3; new Connection(c); } } }
+machine TestConnSampledEmbedded { start state S { entry { var c: tConnConfig; c = quiet(ConnAsWritten, "", 2, 4); c.conclusive = true; c.embedded = true; c.updates = 2; c.locks = 1; c.crashes = 2; c.throws = 2; c.restarts = 2; c.replacements = 1; c.otherWaits = true; c.waits = 3; new Connection(c); } } }
 test tcConnSampledEmbedded [main=TestConnSampledEmbedded]: { TestConnSampledEmbedded, Connection };
-machine TestConnSampledBack { start state S { entry { var c: tConnConfig; c = quiet(ConnAsWritten, "", 2, 5); c.conclusive = true; c.updates = 1; c.locks = 1; c.outdated = 2; c.crashes = 2; c.throws = 2; c.restarts = 2; c.replacements = 1; c.tooOld = 2; c.others = 2; c.breaks = 2; c.breaksOne = true; c.breaksEarly = true; c.otherWaits = true; c.waits = 3; new Connection(c); } } }
+machine TestConnSampledBack { start state S { entry { var c: tConnConfig; c = quiet(ConnAsWritten, "", 2, 5); c.conclusive = true; c.updates = 1; c.locks = 1; c.crashes = 2; c.throws = 2; c.restarts = 2; c.replacements = 1; c.tooOld = 2; c.others = 2; c.breaks = 2; c.breaksOne = true; c.breaksEarly = true; c.otherWaits = true; c.waits = 3; new Connection(c); } } }
 test tcConnSampledBack [main=TestConnSampledBack]: { TestConnSampledBack, Connection };
 
 // Situations that the rows above reach (PSrc/Connection.p)
@@ -135,7 +133,7 @@ machine TestConnLimitUntold { start state S { entry { var c: tConnConfig; c = qu
 test tcConnLimitUntold [main=TestConnLimitUntold]: { TestConnLimitUntold, Connection };
 machine TestConnLimitHeldBack { start state S { entry { var c: tConnConfig; c = quiet(ConnAsWritten, "R27 a new connection was refused a read while a refused statement is run again, with a healthy leader", 1, 1); c.breaks = 1; c.tooOld = 1; new Connection(c); } } }
 test tcConnLimitHeldBack [main=TestConnLimitHeldBack]: { TestConnLimitHeldBack, Connection };
-machine TestConnLimitReconnects { start state S { entry { var c: tConnConfig; c = quiet(ConnAsWritten, "R31 a client that opens a connection for each call is refused again, for a later commit, though the node has reached the first", 2, 1); c.updates = 1; c.others = 2; c.waits = 2; c.reconnects = 1; new Connection(c); } } }
+machine TestConnLimitReconnects { start state S { entry { var c: tConnConfig; c = quiet(ConnAsWritten, "R31 a client that opens a connection for each call is refused again, for a later commit, though the node has reached the first", 2, 1); c.updates = 1; c.others = 2; c.otherOrphan = true; c.waits = 2; c.reconnects = 1; new Connection(c); } } }
 test tcConnLimitReconnects [main=TestConnLimitReconnects]: { TestConnLimitReconnects, Connection };
 
 // After an Unknown and after a start: one rule removed (PSrc/Connection.p)
@@ -189,8 +187,6 @@ machine TestConnLockLeavesLost { start state S { entry { var c: tConnConfig; c =
 test tcConnLockLeavesLost [main=TestConnLockLeavesLost]: { TestConnLockLeavesLost, Connection };
 machine TestConnCatchUpForPosition { start state S { entry { var c: tConnConfig; c = quiet(ConnCatchUpForPosition, "", 1, 2); c.replacements = 1; c.embedded = true; new Connection(c); } } }
 test tcConnCatchUpForPosition [main=TestConnCatchUpForPosition]: { TestConnCatchUpForPosition, Connection };
-machine TestConnOutdatedTakesPosition { start state S { entry { var c: tConnConfig; c = quiet(ConnOutdatedTakesPosition, "", 1, 2); c.outdated = 1; new Connection(c); } } }
-test tcConnOutdatedTakesPosition [main=TestConnOutdatedTakesPosition]: { TestConnOutdatedTakesPosition, Connection };
 machine TestConnLostIsReached { start state S { entry { var c: tConnConfig; c = quiet(ConnLostIsReached, "", 1, 2); c.replacements = 1; c.embedded = true; new Connection(c); } } }
 test tcConnLostIsReached [main=TestConnLostIsReached]: { TestConnLostIsReached, Connection };
 machine TestConnLostIsNoLeader { start state S { entry { var c: tConnConfig; c = quiet(ConnLostIsNoLeader, "", 1, 2); c.updates = 1; c.replacements = 1; c.embedded = true; new Connection(c); } } }
@@ -210,27 +206,19 @@ machine TestConnNewAsksBetween { start state S { entry { var c: tConnConfig; c =
 test tcConnNewAsksBetween [main=TestConnNewAsksBetween]: { TestConnNewAsksBetween, Connection };
 machine TestConnNewPositionFirst { start state S { entry { var c: tConnConfig; c = quiet(ConnNewPositionFirst, "", 1, 2); c.breaks = 1; new Connection(c); } } }
 test tcConnNewPositionFirst [main=TestConnNewPositionFirst]: { TestConnNewPositionFirst, Connection };
-machine TestConnNewSettlesAtOpen { start state S { entry { var c: tConnConfig; c = quiet(ConnNewSettlesAtOpen, "", 1, 2); c.others = 1; c.conclusive = true; c.breaks = 1; new Connection(c); } } }
-test tcConnNewSettlesAtOpen [main=TestConnNewSettlesAtOpen]: { TestConnNewSettlesAtOpen, Connection };
+machine TestConnNewWaitsForHealthy { start state S { entry { var c: tConnConfig; c = quiet(ConnNewWaitsForHealthy, "", 1, 2); c.others = 1; c.breaks = 1; new Connection(c); } } }
+test tcConnNewWaitsForHealthy [main=TestConnNewWaitsForHealthy]: { TestConnNewWaitsForHealthy, Connection };
 machine TestConnNewWaitsForLater { start state S { entry { var c: tConnConfig; c = quiet(ConnNewWaitsForLater, "", 1, 2); c.others = 1; c.breaks = 1; new Connection(c); } } }
 test tcConnNewWaitsForLater [main=TestConnNewWaitsForLater]: { TestConnNewWaitsForLater, Connection };
-machine TestConnNewFollowsKept { start state S { entry { var c: tConnConfig; c = quiet(ConnNewFollowsKept, "", 1, 2); c.others = 1; c.breaks = 1; new Connection(c); } } }
+machine TestConnNewFollowsKept { start state S { entry { var c: tConnConfig; c = quiet(ConnNewFollowsKept, "", 1, 2); c.others = 1; c.otherOrphan = true; c.breaks = 2; new Connection(c); } } }
 test tcConnNewFollowsKept [main=TestConnNewFollowsKept]: { TestConnNewFollowsKept, Connection };
-machine TestConnOutdatedEndsNew { start state S { entry { var c: tConnConfig; c = quiet(ConnOutdatedEndsNew, "", 1, 2); c.outdated = 1; c.breaks = 1; new Connection(c); } } }
-test tcConnOutdatedEndsNew [main=TestConnOutdatedEndsNew]: { TestConnOutdatedEndsNew, Connection };
 machine TestConnKeepsNothing { start state S { entry { var c: tConnConfig; c = quiet(ConnKeepsNothing, "", 1, 2); c.breaks = 1; new Connection(c); } } }
 test tcConnKeepsNothing [main=TestConnKeepsNothing]: { TestConnKeepsNothing, Connection };
 machine TestConnKeepsNotTheGone { start state S { entry { var c: tConnConfig; c = quiet(ConnKeepsNotTheGone, "", 1, 2); c.breaks = 1; new Connection(c); } } }
 test tcConnKeepsNotTheGone [main=TestConnKeepsNotTheGone]: { TestConnKeepsNotTheGone, Connection };
-machine TestConnKeepsOnlyTheGone { start state S { entry { var c: tConnConfig; c = quiet(ConnKeepsOnlyTheGone, "", 1, 2); c.others = 1; c.conclusive = true; c.breaks = 1; new Connection(c); } } }
-test tcConnKeepsOnlyTheGone [main=TestConnKeepsOnlyTheGone]: { TestConnKeepsOnlyTheGone, Connection };
-machine TestConnKeepsTheLast { start state S { entry { var c: tConnConfig; c = quiet(ConnKeepsTheLast, "", 1, 2); c.others = 1; c.conclusive = true; c.breaks = 1; new Connection(c); } } }
-test tcConnKeepsTheLast [main=TestConnKeepsTheLast]: { TestConnKeepsTheLast, Connection };
-machine TestConnKeepsForOne { start state S { entry { var c: tConnConfig; c = quiet(ConnKeepsForOne, "", 2, 2); c.others = 1; c.conclusive = true; c.breaks = 1; new Connection(c); } } }
-test tcConnKeepsForOne [main=TestConnKeepsForOne]: { TestConnKeepsForOne, Connection };
 machine TestConnKeepsLock { start state S { entry { var c: tConnConfig; c = quiet(ConnKeepsLock, "", 1, 2); c.locks = 1; c.crashes = 1; c.breaks = 1; new Connection(c); } } }
 test tcConnKeepsLock [main=TestConnKeepsLock]: { TestConnKeepsLock, Connection };
-machine TestConnKeptOutlives { start state S { entry { var c: tConnConfig; c = quiet(ConnKeptOutlives, "", 1, 2); c.others = 1; c.replacements = 1; new Connection(c); } } }
+machine TestConnKeptOutlives { start state S { entry { var c: tConnConfig; c = quiet(ConnKeptOutlives, "", 1, 2); c.others = 1; c.otherOrphan = true; c.replacements = 1; new Connection(c); } } }
 test tcConnKeptOutlives [main=TestConnKeptOutlives]: { TestConnKeptOutlives, Connection };
 
 // That every call returns (PSrc/Connection.p)
@@ -258,55 +246,6 @@ machine TestConnCloseDoesNotEndWaits { start state S { entry { var c: tConnConfi
 test tcConnCloseDoesNotEndWaits [main=TestConnCloseDoesNotEndWaits]: { TestConnCloseDoesNotEndWaits, Connection };
 machine TestConnStopDoesNotEndWaits { start state S { entry { var c: tConnConfig; c = quiet(ConnOnlyCloseEndsWaits, "", 1, 2); c.closes = true; c.crashes = 1; c.away = true; c.calls = 3; c.noLimit = true; new Connection(c); } } }
 test tcConnStopDoesNotEndWaits [main=TestConnStopDoesNotEndWaits]: { TestConnStopDoesNotEndWaits, Connection };
-
-// Outdated reads (PSrc/OutdatedReads.p)
-// The text as it is.
-machine TestOutReference { start state S { entry { new OutdatedReads((rule = OutAsWritten, deny = "", claim = "", pool = 1, inserts = 2, txns = 3, kills = 1, crashes = 1, replacements = 1, unknowns = 1)); } } }
-test tcOutReference [main=TestOutReference]: { TestOutReference, OutdatedReads };
-machine TestOutPool { start state S { entry { new OutdatedReads((rule = OutAsWritten, deny = "", claim = "", pool = 2, inserts = 2, txns = 2, kills = 1, crashes = 1, replacements = 0, unknowns = 1)); } } }
-test tcOutPool [main=TestOutPool]: { TestOutPool, OutdatedReads };
-machine TestOutLarger { start state S { entry { new OutdatedReads((rule = OutAsWritten, deny = "", claim = "", pool = 3, inserts = 3, txns = 5, kills = 2, crashes = 2, replacements = 1, unknowns = 2)); } } }
-test tcOutLarger [main=TestOutLarger]: { TestOutLarger, OutdatedReads };
-machine TestOutReach1 { start state S { entry { new OutdatedReads((rule = OutAsWritten, deny = "R1 a node that has started serves an outdated read with no leader", claim = "", pool = 1, inserts = 2, txns = 2, kills = 1, crashes = 1, replacements = 0, unknowns = 0)); } } }
-test tcOutReach1 [main=TestOutReach1]: { TestOutReach1, OutdatedReads };
-machine TestOutReach2 { start state S { entry { new OutdatedReads((rule = OutAsWritten, deny = "R2 an outdated read missed a row whose outcome is unknown", claim = "", pool = 1, inserts = 2, txns = 2, kills = 0, crashes = 0, replacements = 0, unknowns = 1)); } } }
-test tcOutReach2 [main=TestOutReach2]: { TestOutReach2, OutdatedReads };
-machine TestOutReach3 { start state S { entry { new OutdatedReads((rule = OutAsWritten, deny = "R3 an outdated read missed a commit that had returned success", claim = "", pool = 1, inserts = 2, txns = 2, kills = 1, crashes = 0, replacements = 0, unknowns = 1)); } } }
-test tcOutReach3 [main=TestOutReach3]: { TestOutReach3, OutdatedReads };
-machine TestOutReach4 { start state S { entry { new OutdatedReads((rule = OutAsWritten, deny = "R4 an outdated read showed a row that a replacement of the leader drops", claim = "", pool = 1, inserts = 2, txns = 2, kills = 0, crashes = 1, replacements = 1, unknowns = 1)); } } }
-test tcOutReach4 [main=TestOutReach4]: { TestOutReach4, OutdatedReads };
-machine TestOutReach5 { start state S { entry { new OutdatedReads((rule = OutAsWritten, deny = "R5 a transaction that does not ask showed the row absent after its outcome was lost", claim = "", pool = 1, inserts = 2, txns = 2, kills = 0, crashes = 0, replacements = 0, unknowns = 1)); } } }
-test tcOutReach5 [main=TestOutReach5]: { TestOutReach5, OutdatedReads };
-machine TestOutReach6 { start state S { entry { new OutdatedReads((rule = OutAsWritten, deny = "R6 a savepoint is taken in a transaction that reads outdated data", claim = "", pool = 1, inserts = 2, txns = 2, kills = 0, crashes = 0, replacements = 0, unknowns = 1)); } } }
-test tcOutReach6 [main=TestOutReach6]: { TestOutReach6, OutdatedReads };
-machine TestOutLimitClientWrites { start state S { entry { new OutdatedReads((rule = OutClientWrites, deny = "", claim = "", pool = 1, inserts = 2, txns = 2, kills = 0, crashes = 0, replacements = 0, unknowns = 1)); } } }
-test tcOutLimitClientWrites [main=TestOutLimitClientWrites]: { TestOutLimitClientWrites, OutdatedReads };
-
-// Outdated reads: one rule removed (PSrc/OutdatedReads.p)
-machine TestOutSavepointWrites { start state S { entry { new OutdatedReads((rule = OutSavepointOpen, deny = "", claim = "S13", pool = 1, inserts = 2, txns = 2, kills = 0, crashes = 0, replacements = 0, unknowns = 1)); } } }
-test tcOutSavepointWrites [main=TestOutSavepointWrites]: { TestOutSavepointWrites, OutdatedReads };
-machine TestOutSavepointReads { start state S { entry { new OutdatedReads((rule = OutSavepointOpen, deny = "", claim = "S14", pool = 1, inserts = 2, txns = 2, kills = 0, crashes = 0, replacements = 0, unknowns = 1)); } } }
-test tcOutSavepointReads [main=TestOutSavepointReads]: { TestOutSavepointReads, OutdatedReads };
-machine TestOutSavepointTwice { start state S { entry { new OutdatedReads((rule = OutSavepointOpen, deny = "", claim = "S2", pool = 1, inserts = 2, txns = 2, kills = 0, crashes = 0, replacements = 0, unknowns = 1)); } } }
-test tcOutSavepointTwice [main=TestOutSavepointTwice]: { TestOutSavepointTwice, OutdatedReads };
-machine TestOutForWriter { start state S { entry { new OutdatedReads((rule = OutForWriter, deny = "", claim = "S13", pool = 1, inserts = 2, txns = 2, kills = 0, crashes = 0, replacements = 0, unknowns = 1)); } } }
-test tcOutForWriter [main=TestOutForWriter]: { TestOutForWriter, OutdatedReads };
-machine TestOutForWriterTwice { start state S { entry { new OutdatedReads((rule = OutForWriter, deny = "", claim = "S2", pool = 1, inserts = 2, txns = 2, kills = 0, crashes = 0, replacements = 0, unknowns = 1)); } } }
-test tcOutForWriterTwice [main=TestOutForWriterTwice]: { TestOutForWriterTwice, OutdatedReads };
-machine TestOutForSession { start state S { entry { new OutdatedReads((rule = OutForSession, deny = "", claim = "S14", pool = 1, inserts = 2, txns = 2, kills = 0, crashes = 0, replacements = 0, unknowns = 1)); } } }
-test tcOutForSession [main=TestOutForSession]: { TestOutForSession, OutdatedReads };
-machine TestOutForSessionTwice { start state S { entry { new OutdatedReads((rule = OutForSession, deny = "", claim = "S2", pool = 1, inserts = 2, txns = 2, kills = 0, crashes = 0, replacements = 0, unknowns = 1)); } } }
-test tcOutForSessionTwice [main=TestOutForSessionTwice]: { TestOutForSessionTwice, OutdatedReads };
-machine TestOutWriterAfter { start state S { entry { new OutdatedReads((rule = OutWriterAfter, deny = "", claim = "S13", pool = 1, inserts = 2, txns = 2, kills = 0, crashes = 0, replacements = 0, unknowns = 1)); } } }
-test tcOutWriterAfter [main=TestOutWriterAfter]: { TestOutWriterAfter, OutdatedReads };
-machine TestOutOffAfter { start state S { entry { new OutdatedReads((rule = OutOffAfter, deny = "", claim = "S14", pool = 1, inserts = 2, txns = 2, kills = 0, crashes = 0, replacements = 0, unknowns = 1)); } } }
-test tcOutOffAfter [main=TestOutOffAfter]: { TestOutOffAfter, OutdatedReads };
-machine TestOutHoldsCursor { start state S { entry { new OutdatedReads((rule = OutHoldsCursor, deny = "", claim = "S14", pool = 1, inserts = 2, txns = 2, kills = 0, crashes = 0, replacements = 0, unknowns = 1)); } } }
-test tcOutHoldsCursor [main=TestOutHoldsCursor]: { TestOutHoldsCursor, OutdatedReads };
-machine TestOutWritesReadOnly { start state S { entry { new OutdatedReads((rule = OutWritesReadOnly, deny = "", claim = "S13", pool = 1, inserts = 2, txns = 2, kills = 1, crashes = 1, replacements = 0, unknowns = 1)); } } }
-test tcOutWritesReadOnly [main=TestOutWritesReadOnly]: { TestOutWritesReadOnly, OutdatedReads };
-machine TestOutSettles { start state S { entry { new OutdatedReads((rule = OutSettles, deny = "", claim = "S14", pool = 1, inserts = 2, txns = 3, kills = 1, crashes = 1, replacements = 1, unknowns = 1)); } } }
-test tcOutSettles [main=TestOutSettles]: { TestOutSettles, OutdatedReads };
 
 // The published catalog (PSrc/Catalog.p)
 // The text as it is.
@@ -425,8 +364,6 @@ machine TestIdSameNumberNoCheck { start state S { entry { new RowIds((rule = IdN
 test tcIdSameNumberNoCheck [main=TestIdSameNumberNoCheck]: { TestIdSameNumberNoCheck, RowIds };
 
 // Second line of defence: a rule removed, and nothing fails
-machine TestOutAfterQuery { start state S { entry { new OutdatedReads((rule = OutAfterQuery, deny = "", claim = "", pool = 1, inserts = 2, txns = 2, kills = 1, crashes = 1, replacements = 0, unknowns = 1)); } } }
-test tcOutAfterQuery [main=TestOutAfterQuery]: { TestOutAfterQuery, OutdatedReads };
 machine TestCatCommitNeverPublishes { start state S { entry { new Catalog((rule = CatCommitNeverPublishes, deny = "", statements = 2, ddls = 1, others = 1, alone = false)); } } }
 test tcCatCommitNeverPublishes [main=TestCatCommitNeverPublishes]: { TestCatCommitNeverPublishes, Catalog };
 machine TestCatNoBaseCheck { start state S { entry { new Catalog((rule = CatNoBaseCheck, deny = "", statements = 1, ddls = 1, others = 2, alone = false)); } } }

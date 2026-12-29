@@ -10,10 +10,7 @@
 //
 // There is one history: a leader keeps its log over a restart, and one that is
 // replaced had all of it copied. So a node never holds what its leader never
-// had, and the rule that tells it so ("send this node's position with the
-// question") is checked in ../following, with the replacement of a leader. A wait()
-// that answers OtherHistory is not here either: ../following has the operator's, ../sql
-// the one for a position that a commit or a catch_up() left.
+// had; history checks and OtherHistory are in ../failover and ../sql.
 //
 // A catch_up() that has its position and runs out of time returns it, and wait()
 // for it "completes the call". That is a call that has its position and goes on
@@ -59,12 +56,12 @@ machine Cluster {
   var lateSettle: map[int, bool];
   var unsettled: map[int, bool];       // on the node's list of Unknown commits
   var done: map[int, bool];            // the node has the outcome
-  var carries: map[int, int];          // the lowest number its plan carries, while it is in the network
   var cut: map[int, bool];             // its process ended inside commit()
   var memory: map[int, tRequest];      // the leader's
   var result: map[int, tOutcome];      // the leader's, once memory is Ended
   var resultAt: map[int, int];
   var letGo: map[int, bool];           // the leader dropped the outcome, not the number
+  var evicted: map[int, bool];         // the leader evicted this request from its bounded cache
   var lostTo: map[int, int];           // Conflict: the plan whose write refused it
   var early: map[int, int];            // ConflictPositionFirst only: the position before the check
   var tookDegraded: map[int, bool];    // DegradedTakesPlan only: apply_batch was called on a degraded leader
@@ -78,7 +75,7 @@ machine Cluster {
   var lateOpen: map[int, bool];
   var sessionMemory: map[int, tMemory];  // the leader's
   var sessionLost: map[int, bool];       // a leader that knew it has died
-  var lowest: map[int, int];             // the highest lowest number the leader has received
+  var minAccepted: map[int, int];        // monotonic leader-side eviction watermark per session
   var openWaits: map[int, set[int]];     // running requests its OPEN waits for
   var replaces: map[int, int];           // the session its OPEN names, 0 for none
   var refusedFor: map[int, int];         // refused: the session that is open, or -1 for "not the leader"
@@ -195,7 +192,6 @@ machine Cluster {
     lateSettle[p] = false;
     unsettled[p] = false;
     done[p] = false;
-    carries[p] = 0;
     cut[p] = false;
     lostTo[p] = 0;
     early[p] = 0;
@@ -203,6 +199,7 @@ machine Cluster {
     result[p] = NoOutcome;
     resultAt[p] = 0;
     letGo[p] = false;
+    evicted[p] = false;
     tookDegraded[p] = false;
     threw[p] = false;
     verdict[p] = NoVerdict;
@@ -215,7 +212,7 @@ machine Cluster {
     lateOpen[s] = false;
     sessionMemory[s] = NotKnown;
     sessionLost[s] = false;
-    lowest[s] = 1;
+    minAccepted[s] = 1;
     openWaits[s] = default(set[int]);
     replaces[s] = known[n];
     refusedFor[s] = 0;
@@ -352,15 +349,8 @@ machine Cluster {
   }
 
   // A request whose caller has gone may still arrive, at any later time or
-  // never. So may the word that the node has an outcome, which is a step only
-  // while the leader could still be asked about that request: later it changes
-  // nothing.
-  //
-  // A plan brings the lowest number it was sent with, so a late one brings an
-  // older number. For every other request, those of commits that are not in the
-  // model included, there is the step "leader hears": the leader may receive any
-  // value the lowest number has had, at any later time, or never. An older one
-  // changes nothing, so of those it is a step only with a plan.
+  // never. The leader may also evict any non-running entry from its bounded
+  // per-session cache, advancing minAccepted past it.
   fun Late(acts: seq[tAct]): seq[tAct] {
     var p: int;
     var s: int;
@@ -370,10 +360,9 @@ machine Cluster {
       if (done[p] && !letGo[p] && (memory[p] == Ended || memory[p] == Refused) && MayStillAsk(p)) {
         acts += (sizeof(acts), ("leader is told the node has the outcome of plan", p));
       }
-    }
-    foreach (s in keys(lowest)) {
-      if (sessionMemory[s] == Open && lowest[s] < HighestSent(s) && LowestMatters(s)) {
-        acts += (sizeof(acts), ("leader hears that the lowest number is higher, session", s));
+      if (sessionOf[p] != 0 && sessionMemory[sessionOf[p]] == Open &&
+          (memory[p] == Ended || memory[p] == Refused) && !IsLower(p)) {
+        acts += (sizeof(acts), ("leader evicts through plan", p));
       }
     }
     foreach (s in keys(lateOpen)) {
@@ -390,48 +379,6 @@ machine Cluster {
     return latePlan[p] || unsettled[p] || thread[p] == Sent || thread[p] == Settling;
   }
 
-  // "The lowest number in its session whose commit() is still running, or the
-  // next one to be used."
-  fun Lowest(s: int): int {
-    var p: int;
-    var number: int;
-    p = 1;
-    number = 1;
-    while (p <= sizeof(thread)) {
-      if (sessionOf[p] == s) {
-        if (HoldsLowest(p)) { return number; }
-        number = number + 1;
-      }
-      p = p + 1;
-    }
-    return number;
-  }
-
-  fun HoldsLowest(p: int): bool {
-    // A plan that is just being sent has no call yet, and counts itself.
-    if (Broken(InFlightIsDone) && call[p] != NoCall) { return false; }
-    if (Broken(UnsentLeftOut) && thread[p] == Sent && call[p] == Flying) { return false; }
-    if (Broken(UnknownHoldsLowest) && unsettled[p]) { return true; }
-    return !HasReturned(p);
-  }
-
-  // A process that has ended sends nothing more, so a commit() it was in holds
-  // the lowest number of its session where it was.
-  fun HasReturned(p: int): bool { return thread[p] == Returned && !cut[p]; }
-
-  // The highest lowest number that a request of this session has carried.
-  fun HighestSent(s: int): int {
-    var i: int;
-    var highest: int;
-    highest = Lowest(s);
-    if (Broken(OtherSessionsNumber)) {
-      foreach (i in keys(lowest)) {
-        if (sessionNode[i] == sessionNode[s] && Lowest(i) > highest) { highest = Lowest(i); }
-      }
-    }
-    return highest;
-  }
-
   // The request number of a plan that has started: 1, 2, ... in its session.
   fun Number(p: int): int {
     var q: int;
@@ -445,18 +392,7 @@ machine Cluster {
   }
 
   fun IsLower(p: int): bool {
-    return sessionOf[p] != 0 && Number(p) < lowest[sessionOf[p]];
-  }
-
-  // A higher lowest number changes something only while a request may still come
-  // for one that it passes, or if what the leader remembers is counted.
-  fun LowestMatters(s: int): bool {
-    var p: int;
-    foreach (p in keys(thread)) {
-      if (sessionOf[p] == s && !IsLower(p) &&
-          (MayStillAsk(p) || ("O10" in cfg.promises && memory[p] != Unseen))) { return true; }
-    }
-    return false;
+    return sessionOf[p] != 0 && Number(p) < minAccepted[sessionOf[p]];
   }
 
   fun Losses(acts: seq[tAct]): seq[tAct] {
@@ -557,7 +493,7 @@ machine Cluster {
     else if (what == "leader syncs and publishes") { visible = sizeof(file); }
     else if (what == "apply_batch ends for plan") { FinishPlan(p); }
     else if (what == "leader is told the node has the outcome of plan") { LetGo(p); }
-    else if (what == "leader hears that the lowest number is higher, session") { HearLowest(p, lowest[p] + 1); }
+    else if (what == "leader evicts through plan") { EvictThrough(sessionOf[p], Number(p)); }
     else { return false; }
     return true;
   }
@@ -618,7 +554,6 @@ machine Cluster {
     thread[p] = Sent;
     if (home[p] != 0) {
       sessionOf[p] = UsableSession(home[p]);
-      carries[p] = Lowest(sessionOf[p]);
       call[p] = Flying;
     } else {
       call[p] = AtLeader;
@@ -650,7 +585,6 @@ machine Cluster {
     } else if (Broken(PlanSentAgain) && memory[p] == Ended) {
       // A new request for the same plan, with a number of its own.
       memory[p] = Unseen;
-      carries[p] = Lowest(sessionOf[p]);
       call[p] = Flying;
       answer[p] = default(tAnswer);
     } else {
@@ -669,7 +603,6 @@ machine Cluster {
   fun NotSent(p: int) {
     losses = losses - 1;
     done[p] = true;
-    carries[p] = 0;
     Return(p, NotApplied, 0);
   }
 
@@ -684,8 +617,8 @@ machine Cluster {
     }
     if (thread[p] == Settling && a.outcome == Committed) { Reached("lost reply of a write that was applied"); }
     if (a.outcome == Unknown) {
-      Promise("O7", sessionLost[sessionOf[p]] || threw[p], p,
-        "is Unknown, though the leader never died and no apply_batch it had to call threw");
+      Promise("O7", sessionLost[sessionOf[p]] || threw[p] || evicted[p], p,
+        "is Unknown, though the leader never died, no apply_batch threw, and it was not evicted");
     }
     done[p] = !a.refused;
     Return(p, a.outcome, a.at);
@@ -739,16 +672,14 @@ machine Cluster {
     if (memory[p] == Refused) { Reached("plan after its SETTLE"); }
     if (s == Closed) { Reached("plan after a newer session"); }
     if (s == NotKnown) { Reached("plan after a leader restart"); }
-    if (s == Open) { HearLowest(sessionOf[p], carries[p]); }
-    if (!latePlan[p]) { carries[p] = 0; }
 
     if (s == Closed || (s == NotKnown && !Broken(UnknownSessionTakesPlan))) {
       // "A session the leader does not know, or has ended, gets no new work: a
       // plan in it is NotApplied, since a plan is sent once."
       if (awaited) { Answer(p, (outcome = NotApplied, at = 0, refused = true)); }
     } else if (IsLower(p) && !Broken(LowerNumberTaken)) {
-      // "It refuses every plan below it."
-      Reached("plan below the lowest number");
+      // "Any arriving plan with request < min_accepted is refused (NotApplied)."
+      Reached("plan below min_accepted");
       if (awaited) { Answer(p, (outcome = NotApplied, at = 0, refused = false)); }
     } else if (memory[p] != Unseen && !(Broken(RunningNumberTaken) && IsRunning(p))) {
       // "The leader refuses a plan whose number is running, or that it has
@@ -854,8 +785,13 @@ machine Cluster {
         if (sizeof(openWaits[i]) == 0 && openCall[i] == AtLeader) { AnswerOpen(i); }
       }
     }
-    // The lowest number passed it while it ran.
-    if (IsLower(p) && !Broken(PassedWhileRunningIsKept)) { Forget(p); }
+    // min_accepted passed it while it ran.
+    if (IsLower(p) && !Broken(PassedWhileRunningIsKept)) {
+      evicted[p] = true;
+      Forget(p);
+    } else if ("O10" in cfg.promises && sessionOf[p] != 0 && sessionMemory[sessionOf[p]] == Open) {
+      EnforceCacheBound(sessionOf[p]);
+    }
   }
 
   // "What reached the file is kept; what did not is cut" (CONTRACT.md).
@@ -908,7 +844,7 @@ machine Cluster {
     foreach (i in keys(openCall)) {
       sessionLost[i] = sessionLost[i] || sessionMemory[i] != NotKnown;
       sessionMemory[i] = NotKnown;
-      lowest[i] = 1;
+      minAccepted[i] = 1;
       openWaits[i] = default(set[int]);
       if (openCall[i] == AtLeader) { openCall[i] = Dead; }
     }
@@ -948,10 +884,10 @@ machine Cluster {
       }
       return (waits = false, answer = (outcome = Unknown, at = 0, refused = true));
     }
-    if (IsRunning(p) && !(Broken(LowestBeforeRunning) && IsLower(p))) {
-      // "A SETTLE for a request that is running waits for it, also below that
-      // number."
-      if (IsLower(p)) { Reached("SETTLE below the lowest number finds the request running"); }
+    if (IsRunning(p) && !(Broken(EvictedBeforeRunning) && IsLower(p))) {
+      // "A SETTLE for a request that is still running waits for it, even if its
+      // number is below min_accepted."
+      if (IsLower(p)) { Reached("SETTLE below min_accepted finds the request running"); }
       else { Reached("SETTLE finds the request running"); }
       if (Broken(SettleIgnoresRunning)) {
         return (waits = false, answer = (outcome = NotApplied, at = 0, refused = false));
@@ -959,8 +895,8 @@ machine Cluster {
       return (waits = true, answer = default(tAnswer));
     }
     if (letGo[p] || IsLower(p)) {
-      // "One for an outcome already let go of is Unknown."
-      if (IsLower(p)) { Reached("SETTLE below the lowest number"); }
+      // "A SETTLE for a non-running request below min_accepted returns Unknown."
+      if (IsLower(p)) { Reached("SETTLE below min_accepted"); }
       else { Reached("SETTLE after its outcome was let go"); }
       if (Broken(LetGoSaysNotApplied)) {
         return (waits = false, answer = (outcome = NotApplied, at = 0, refused = false));
@@ -968,22 +904,24 @@ machine Cluster {
       return (waits = false, answer = (outcome = Unknown, at = 0, refused = false));
     }
     if (memory[p] == Ended) {
-      // "If the leader has the outcome, it answers with it."
+      // "If the leader holds the outcome, it returns it."
       return (waits = false, answer = (outcome = result[p], at = resultAt[p], refused = false));
     }
-    // "If the request never arrived, the leader records that it must be refused
-    // if it does, and answers NotApplied."
-    if (memory[p] == Unseen && !Broken(SettleForgets)) { memory[p] = Refused; }
+    // "If the request never arrived (and is at or above min_accepted), the
+    // leader records a NotApplied tombstone and returns NotApplied."
+    if (memory[p] == Unseen && !Broken(SettleForgets)) {
+      memory[p] = Refused;
+      if ("O10" in cfg.promises && sessionOf[p] != 0 && sessionMemory[sessionOf[p]] == Open) {
+        EnforceCacheBound(sessionOf[p]);
+      }
+    }
     return (waits = false, answer = (outcome = NotApplied, at = 0, refused = false));
   }
 
-  // The outcome is kept "until the lowest number the node sends has passed it".
-  // Here the leader may also let go of it as soon as the node has it, which is a
-  // step more and none less than the text has. "Letting go of an outcome does not
-  // let go of its number."
+  // Letting go of an outcome once the node has it does not let go of its
+  // number until eviction advances min_accepted past it.
   fun LetGo(p: int) {
-    if ((Broken(NumberAboveLowestForgotten) && memory[p] == Refused) ||
-        (Broken(AnsweredNumberReleased) && memory[p] == Ended)) {
+    if (Broken(AnsweredNumberReleased) && memory[p] == Ended) {
       Forget(p);
     } else {
       letGo[p] = true;
@@ -992,18 +930,38 @@ machine Cluster {
     }
   }
 
-  // "Requests arrive in any order, so the leader goes by the highest such number
-  // it has received in that session. It refuses every plan below it, and forgets
-  // the numbers and outcomes there."
-  fun HearLowest(s: int, number: int) {
+  // "When the cache exceeds max_session_outcomes, the leader evicts the
+  // lowest-numbered non-running entry k and sets min_accepted = max(min_accepted, k + 1)."
+  fun EvictThrough(s: int, num: int) {
     var p: int;
-    if (number < lowest[s]) {
-      Reached("a lowest number older than one received before");
-      if (!Broken(OlderNumberLowers)) { return; }
-    }
-    lowest[s] = number;
+    var next: int;
+    next = num + 1;
+    if (next <= minAccepted[s]) { return; }
+    if (!Broken(EvictForgetsNumber)) { minAccepted[s] = next; }
     foreach (p in keys(thread)) {
-      if (sessionOf[p] == s && IsLower(p) && !IsRunning(p)) { Forget(p); }
+      if (sessionOf[p] == s && Number(p) < next) {
+        evicted[p] = true;
+        if (!IsRunning(p)) { Forget(p); }
+      }
+    }
+  }
+
+  fun EnforceCacheBound(s: int) {
+    var p: int;
+    var kept: int;
+    var oldest: int;
+    kept = 0;
+    oldest = 0;
+    p = 1;
+    while (p <= sizeof(thread)) {
+      if (sessionOf[p] == s && memory[p] != Unseen && !IsRunning(p)) {
+        kept = kept + 1;
+        if (oldest == 0) { oldest = Number(p); }
+      }
+      p = p + 1;
+    }
+    if (kept > cfg.mayKeep && oldest != 0) {
+      EvictThrough(s, oldest);
     }
   }
 
@@ -1121,7 +1079,7 @@ machine Cluster {
     foreach (i in keys(openCall)) {
       if (i != s && SameId(sessionNode[i], sessionNode[s]) && sessionMemory[i] == Open) {
         sessionMemory[i] = Closed;
-        lowest[i] = 1;
+        minAccepted[i] = 1;
       }
     }
   }
@@ -1476,15 +1434,13 @@ machine Cluster {
     var s: int;
     var p: int;
     var kept: int;
-    foreach (s in keys(lowest)) {
-      if (sessionMemory[s] == Open && lowest[s] >= Lowest(s)) {
+    foreach (s in keys(minAccepted)) {
+      if (sessionMemory[s] == Open) {
         kept = 0;
-        p = 1;
-        while (p <= sizeof(thread) && (sessionOf[p] != s || HasReturned(p))) {
+        foreach (p in keys(thread)) {
           if (sessionOf[p] == s && memory[p] != Unseen && !IsRunning(p)) { kept = kept + 1; }
-          p = p + 1;
         }
-        assert kept <= cfg.mayKeep, format("O10 the leader remembers {0} requests it has no use for", kept);
+        assert kept <= cfg.mayKeep, format("O10 the leader remembers {0} non-running entries past its bound", kept);
       }
     }
   }

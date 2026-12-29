@@ -1,8 +1,8 @@
 // SPDX-License-Identifier: MIT
 // "Commit outcomes and lost replies" of bytecaskdb-cluster/docs/cluster_design.md:
-// sessions, request numbers and the lowest one still running, SETTLE, the named OPEN,
-// catch_up, a leader that restarts and one that degrades. Any number of nodes, sessions,
-// requests and restarts.
+// sessions, bounded leader-side outcome cache with monotonic min_accepted watermark,
+// SETTLE, the named OPEN, catch_up, a leader that restarts and one that degrades.
+// Any number of nodes, sessions, requests and restarts.
 //
 // "An id belongs to one running process": a Node is one id, and its restart ends the old
 // process before the new one starts. Messages of the old one may still arrive.
@@ -27,10 +27,6 @@ event ePlan: (q: tReq);
 event eSettle: (q: tReq);
 event eGot: (q: tReq);  // the node has the outcome
 event ePosition: (s: tSession, owed: set[tReq]);
-// "Every plan and SETTLE carries the lowest number in its session whose commit() is still
-// running, or the next one to be used." Here it travels by itself, at any time and in any
-// order: one carried by a request is the case where it arrives just before that request.
-event eLowest: (s: tSession, low: int);
 
 // Leader to node. `at` is the leader's durable sequence when it answered, `refused` that
 // the session is not open there. `owed` is a ghost: every request whose commit() had
@@ -44,6 +40,9 @@ event ePositionRefused: (s: tSession);
 
 // The leader to itself: healthy, and the position still to be taken.
 event eTakePosition: (s: tSession, owed: set[tReq]);
+// Leader-side bounded cache eviction: evicts non-running closed entries through q.num,
+// advancing minAccepted[q.node] to max(minAccepted[q.node], q.num + 1).
+event eEvict: (q: tReq);
 
 // The node to itself: a catch_up() that waits until all of `todo` is settled.
 event eCatchUp: (node: Node, todo: set[tReq], owed: set[tReq]);
@@ -58,7 +57,6 @@ event eStartCommit;
 event eStartSettle: (q: tReq);
 event eGiveUp: (q: tReq);
 event eStartCatchUp;
-event eStartLowest;
 event eNodeRestart;
 
 pure leader(): Leader;
@@ -73,6 +71,7 @@ machine LeaderEvent {
       var how: tEnd;
       if ($) { send leader(), eEnd, (q=q, how=how); }
       else if ($) { send leader(), eAnswerOpen, (s=s,); }
+      else if ($) { send leader(), eEvict, (q=q,); }
       else if ($) { send leader(), eResume; }
       else { send leader(), eRestart; }
     }
@@ -90,7 +89,6 @@ machine NodeEvent {
         else if ($) { send n, eStartSettle, (q=q,); }
         else if ($) { send n, eGiveUp, (q=q,); }
         else if ($) { send n, eStartCatchUp; }
-        else if ($) { send n, eStartLowest; }
         else { send n, eNodeRestart; }
       }
     }
@@ -209,17 +207,6 @@ machine Node {
         send this, eCatchUp, m;
       }
     }
-    // `of` is any session it was given, since a SETTLE may be for a replaced one. `low` is
-    // arbitrary: sent if no commit() of that session with a lower number is running, and
-    // in the session in use it is not above the next number.
-    on eStartLowest do {
-      var of: int;
-      var low: int;
-      if (of in ready && ((hasSession && of == session) ==> low <= num) && (forall (q: tReq) ::
-            (q in waiting && q.session == of) ==> low <= q.num)) {
-        send leader(), eLowest, (s=(node=this, session=of), low=low);
-      }
-    }
     on ePositionRefused do (m: (s: tSession)) {
       if (hasSession && m.s.session == session) {
         hasSession = false;
@@ -253,7 +240,7 @@ machine Leader {
   var running: set[tReq];
   var outcomes: map[tReq, tOutcome];
   var closed: set[tReq];          // numbers settled or answered
-  var lowest: map[Node, int];     // the highest `low` received in the open session
+  var minAccepted: map[Node, int]; // monotonic leader-side eviction watermark per open session
 
   // Ghosts.
   var opened: set[tSession];  // sessions opened since the leader started
@@ -264,6 +251,7 @@ machine Leader {
   var settled: set[tReq];     // requests a SETTLE was answered for
   var threw: set[tReq];       // requests whose apply_batch threw
   var left: set[tReq];        // and those that were undecided for a time
+  var evicted: set[tReq];     // requests passed by minAccepted eviction
 
   start state Serving {
     // "If the leader has another one open for that node, it refuses and answers with that
@@ -273,7 +261,7 @@ machine Leader {
         send m.s.node, eOpenRefused, (s=m.s, other=latest[m.s.node]);
       } else {
         latest[m.s.node] = m.s.session;
-        lowest[m.s.node] = 0;
+        minAccepted[m.s.node] = 0;
         unanswered += (m.s);
         opened += (m.s);
         ever += (m.s);
@@ -288,21 +276,20 @@ machine Leader {
         told += (m.s);
       }
     }
-    // "The leader goes by the highest such number it has received in that session. It
-    // refuses every plan below it, and forgets the numbers and outcomes there." The same
-    // number may come again: a request below it that was still running may have ended since.
-    on eLowest do (m: (s: tSession, low: int)) {
+    // "When the cache exceeds max_session_outcomes, the leader evicts the lowest-numbered
+    // non-running entry k and sets min_accepted = max(min_accepted, k + 1)."
+    on eEvict do (m: (q: tReq)) {
       var kept: set[tReq];
       var keptOutcomes: map[tReq, tOutcome];
-      if (m.s.node in latest && latest[m.s.node] == m.s.session && lowest[m.s.node] <= m.low &&
-          (forall (q: tReq) :: q in kept ==> q in closed) &&
-          (forall (q: tReq) :: (q in closed && !(q in kept)) ==>
-            (q.node == m.s.node && q.session == m.s.session && q.num < m.low)) &&
-          (forall (q: tReq) :: q in keptOutcomes ==>
-            (q in kept && q in outcomes && keptOutcomes[q] == outcomes[q])) &&
-          (forall (q: tReq) :: (q in outcomes && !(q in keptOutcomes)) ==>
-            (q.node == m.s.node && q.session == m.s.session && q.num < m.low))) {
-        lowest[m.s.node] = m.low;
+      var next: int;
+      next = m.q.num + 1;
+      if (m.q in closed && m.q.node in latest && latest[m.q.node] == m.q.session &&
+          minAccepted[m.q.node] <= next &&
+          (forall (q: tReq) :: q in kept == (q in closed &&
+            !(q.node == m.q.node && q.session == m.q.session && q.num < next))) &&
+          (forall (q: tReq) :: q in keptOutcomes == (q in kept && q in outcomes)) &&
+          (forall (q: tReq) :: q in keptOutcomes ==> keptOutcomes[q] == outcomes[q])) {
+        minAccepted[m.q.node] = next;
         closed = kept;
         outcomes = keptOutcomes;
       }
@@ -311,9 +298,9 @@ machine Leader {
       if (!(m.q.node in latest && latest[m.q.node] == m.q.session)) {
         // "A session the leader does not know, or has ended, gets no new work."
         send m.q.node, eReply, (q=m.q, outcome=NOT_APPLIED, at=tip, refused=true);
-      } else if (m.q in closed || m.q in running || m.q.num < lowest[m.q.node]) {
-        // "The leader refuses a plan whose number is running, or that it has settled or
-        // answered", and "every plan below" the lowest number.
+      } else if (m.q in closed || m.q in running || m.q.num < minAccepted[m.q.node]) {
+        // "Any arriving plan with request < min_accepted, or whose number is already
+        // running, settled, or answered, is refused (NotApplied)."
         send m.q.node, eReply, (q=m.q, outcome=NOT_APPLIED, at=tip, refused=false);
       } else if (undecided != default(set[tReq])) {
         // "A leader that is degraded answers NotApplied without calling apply_batch."
@@ -354,18 +341,19 @@ machine Leader {
         settled += (m.q);
         send m.q.node, eSettled, (q=m.q, outcome=UNKNOWN, at=tip, refused=true);
       } else if (m.q in running) {
-        // "A SETTLE for a request that is running waits for it, also below that number":
-        // it is in flight until then.
+        // "A SETTLE for a request that is still running waits for it, even if its
+        // number is below min_accepted."
         send this, eSettle, (q=m.q,);
       } else {
         settled += (m.q);
         if (m.q in outcomes) {
           send m.q.node, eSettled, (q=m.q, outcome=outcomes[m.q], at=tip, refused=false);
-        } else if (m.q in closed || m.q.num < lowest[m.q.node]) {
-          // "One for an outcome already let go of is Unknown."
+        } else if (m.q in closed || m.q.num < minAccepted[m.q.node]) {
+          // "A SETTLE for a non-running request below min_accepted returns Unknown."
+          if (m.q.num < minAccepted[m.q.node]) { evicted += (m.q); }
           send m.q.node, eSettled, (q=m.q, outcome=UNKNOWN, at=tip, refused=false);
         } else {
-          // "The leader records that it must be refused if it does [arrive]."
+          // "The leader records a NotApplied tombstone for that request number."
           closed += (m.q);
           outcomes[m.q] = NOT_APPLIED;
           send m.q.node, eSettled, (q=m.q, outcome=NOT_APPLIED, at=tip, refused=false);
@@ -421,7 +409,7 @@ machine Leader {
         running = default(set[tReq]);
         outcomes = default(map[tReq, tOutcome]);
         closed = default(set[tReq]);
-        lowest = default(map[Node, int]);
+        minAccepted = default(map[Node, int]);
         opened = default(set[tSession]);
       }
     }

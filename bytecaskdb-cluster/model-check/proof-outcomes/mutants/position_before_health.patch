@@ -6,16 +6,16 @@ Only the group of goals that breaks is kept.
 
 --- a/PSrc/System.p
 +++ b/PSrc/System.p
-@@ -43,7 +43,7 @@
+@@ -40,7 +40,7 @@
  event ePositionRefused: (s: tSession);
  
  // The leader to itself: healthy, and the position still to be taken.
 -event eTakePosition: (s: tSession, owed: set[tReq]);
 +event eTakePosition: (s: tSession, at: int, owed: set[tReq]);
- 
- // The node to itself: a catch_up() that waits until all of `todo` is settled.
- event eCatchUp: (node: Node, todo: set[tReq], owed: set[tReq]);
-@@ -381,14 +381,16 @@
+ // Leader-side bounded cache eviction: evicts non-running closed entries through q.num,
+ // advancing minAccepted[q.node] to max(minAccepted[q.node], q.num + 1).
+ event eEvict: (q: tReq);
+@@ -361,14 +361,16 @@
      on ePosition do (m: (s: tSession, owed: set[tReq])) {
        if (!(m.s.node in latest && latest[m.s.node] == m.s.session)) {
          send m.s.node, ePositionRefused, (s=m.s,);
@@ -38,7 +38,7 @@ Only the group of goals that breaks is kept.
      // arbitrary, and nothing happens unless they are such a log.
 --- a/PSrc/Proof.p
 +++ b/PSrc/Proof.p
-@@ -329,7 +329,5 @@
+@@ -283,7 +283,5 @@
  // `No longer proven` says that the solver could not close a goal, not that a promise can
  // be broken: a run that breaks one is what the outcomes model shows.
  Proof {

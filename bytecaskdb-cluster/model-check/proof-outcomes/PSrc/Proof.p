@@ -16,46 +16,17 @@
 //       after the call ran out of time and gave the position to its caller, whatever has
 //       restarted in between. It is about the requests that had returned Unknown when
 //       catch_up() was called, and no later one;
-//   P7  while a commit() is running, its SETTLE is Unknown only if apply_batch threw or
-//       the leader restarted.
-// All of it holds while the leader forgets what is below its bound, the highest of the
-// lowest numbers it has received in the session. A request whose commit() has returned
-// Unknown does not hold the bound down: the SETTLE of a catch_up() may be Unknown where
-// the leader once knew, and P6 needs an answer, not the outcome.
+//   P7  while a commit() is running, its SETTLE is Unknown only if apply_batch threw,
+//       the leader restarted, or the leader evicted that entry from its bounded cache.
+// All of it holds while the leader evicts non-running entries from its bounded per-session
+// cache and advances its monotonic min_accepted watermark.
 //
 // Assumed, by the way System.p is written:
 //   - one process per node id: a restart ends the old one before the new one starts;
 //   - a plan is sent once, and a message is delivered at most once;
-//   - a number is taken and its plan sent in one step. A node that does it in two has to
-//     count the number as running from the moment it is taken;
 //   - a step of the leader, or of a node, is not interrupted: apply_batch, taking the
 //     position and waiting are steps of their own, the rest of a handler is one;
 //   - there is one leader and one log.
-//
-// Not proven:
-//   - that anything ends: a commit(), a catch_up(), or that the lowest number ever rises.
-//     So nothing is said about how much the leader remembers, only that it may forget;
-//   - two processes under one node id, a plan that is sent again or delivered twice;
-//   - a replaced leader, a node that does not lead and answers, a fork;
-//   - that the node waits for `at`, in catch_up() or in wait(), and that a read there
-//     shows what the log has up to it;
-//   - that catch_up() leaves a running commit() alone ("and no other"). Here any request
-//     in use may be settled at any time, and P1 to P7 hold;
-//   - commits made on the leader itself, and what the guards of a plan decide.
-// The outcomes model checks some of these on small instances, ../following the replacement
-// of a leader and the reads.
-//
-// Second line of defence: rules without which the proof still closes. That was checked by
-// hand; run.py does not repeat it. Nothing changes without these:
-//   - a plan whose number is running is refused: it guards against a transport that
-//     delivers twice, or a node that sends twice;
-//   - a degraded leader does not call apply_batch: it only spares an Unknown;
-//   - the question is refused in a session that is not open: a node settles its list
-//     first, and only a later process of it ends a session in use. Without this rule
-//     the proof needs stronger lemmas than the ones below.
-// Without this one an answer changes that no caller gets. It has a mutant:
-//   - a SETTLE in a session the leader knows it has ended is Unknown. A process that has
-//     stopped may otherwise be told NotApplied of a write that is applied, P1.
 //
 // Read it with run.py's unsound_uses(): `using` assumes a lemma after the step as well
 // as before it, so each line of the Proof names only what is proven above it.
@@ -73,27 +44,28 @@ init-condition leader().log == default(map[tReq, int]) && leader().tip == 0
   && leader().undecided == default(set[tReq]);
 init-condition leader().latest == default(map[Node, int]) && leader().unanswered == default(set[tSession])
   && leader().running == default(set[tReq]) && leader().outcomes == default(map[tReq, tOutcome])
-  && leader().closed == default(set[tReq]) && leader().lowest == default(map[Node, int]);
+  && leader().closed == default(set[tReq]) && leader().minAccepted == default(map[Node, int]);
 init-condition leader().opened == default(set[tSession]) && leader().ever == default(set[tSession])
   && leader().told == default(set[tSession]) && leader().given == default(set[tReq])
   && leader().twice == default(set[tReq]) && leader().settled == default(set[tReq])
-  && leader().threw == default(set[tReq]) && leader().left == default(set[tReq]);
+  && leader().threw == default(set[tReq]) && leader().left == default(set[tReq])
+  && leader().evicted == default(set[tReq]);
 
 // The leader has the session open.
 pure open(s: tSession): bool = s.node in leader().latest && leader().latest[s.node] == s.session;
 pure active(q: tReq): bool = open((node=q.node, session=q.session));
-// The leader refuses its number for being below the lowest one it has heard.
-pure below(q: tReq): bool = active(q) && q.num < leader().lowest[q.node];
+// The leader refuses its number for being below min_accepted.
+pure below(q: tReq): bool = active(q) && q.num < leader().minAccepted[q.node];
 
 // A session the leader has lost, for one a node had an answer for: it restarted since.
 pure lost(s: tSession): bool = !(s in leader().opened);
 // Or the node did.
 pure prior(s: tSession): bool = s.session <= s.node.since;
 
-// Why a SETTLE may be Unknown: apply_batch threw, the leader has restarted, or the
-// commit() is over, with its outcome, with Unknown or with the process.
+// Why a SETTLE may be Unknown: apply_batch threw, the leader has restarted, the
+// entry was evicted from the bounded cache, or the commit() is over.
 pure excused(q: tReq): bool = q in leader().threw || lost((node=q.node, session=q.session))
-  || !(q in q.node.waiting);
+  || q in leader().evicted || !(q in q.node.waiting);
 
 Lemma config {
   invariant one_leader: leader() is Leader;
@@ -108,7 +80,7 @@ Lemma config {
   invariant to_l8: forall (e: eResume) :: sent e ==> e targets leader();
   invariant to_l9: forall (e: eRestart) :: sent e ==> e targets leader();
   invariant to_l10: forall (e: eTakePosition) :: sent e ==> e targets leader() && e.s.node is Node;
-  invariant to_l11: forall (e: eLowest) :: sent e ==> e targets leader() && e.s.node is Node;
+  invariant to_l11: forall (e: eEvict) :: sent e ==> e targets leader();
   invariant to_n1: forall (e: eOpened) :: sent e ==> e targets e.s.node && e.s.node is Node;
   invariant to_n2: forall (e: eReply) :: sent e ==> e targets e.q.node && e.q.node is Node;
   invariant to_n3: forall (e: eSettled) :: sent e ==> e targets e.q.node && e.q.node is Node;
@@ -121,7 +93,6 @@ Lemma config {
   invariant to_n10: forall (e: eOpenRefused) :: sent e ==> e targets e.s.node && e.s.node is Node;
   invariant to_n11: forall (e: ePositionRefused) :: sent e ==> e targets e.s.node && e.s.node is Node;
   invariant to_n12: forall (e: eGiveUp, m: machine) :: sent e && e targets m ==> m is Node;
-  invariant to_n13: forall (e: eStartLowest, m: machine) :: sent e && e targets m ==> m is Node;
   invariant to_n14: forall (e: eCatchUp) :: sent e ==> e targets e.node && e.node is Node;
   invariant unanswered_node: forall (s: tSession) :: s in leader().unanswered ==> s.node is Node;
   invariant running_node: forall (q: tReq) :: q in leader().running ==> q.node is Node;
@@ -260,18 +231,12 @@ Lemma answers {
     sent e && q in e.owed ==> q.node == e.s.node && !(q in leader().running) && !(q in leader().undecided);
 }
 
-// The numbers whose commit() is over, and what the leader may forget.
+// The leader-side eviction watermark never exceeds the node's next request number.
 Lemma numbers {
-  invariant lowest_key: forall (n: Node) :: n in leader().latest ==> n in leader().lowest;
-  invariant low_excused: forall (e: eLowest, q: tReq) :: sent e && q in e.s.node.mine
-    && q.session == e.s.session && q.num < e.low ==> excused(q);
-  invariant low_next: forall (e: eLowest) :: sent e && e.s.node.hasSession
-    && e.s.node.session == e.s.session ==> e.low <= e.s.node.num;
-  invariant low_ready: forall (e: eLowest) :: sent e ==> e.s.session in e.s.node.ready;
-  invariant below_excused: forall (q: tReq) :: q in q.node.mine && below(q) ==> excused(q);
-  invariant lowest_next: forall (n: Node) :: n.hasSession && open((node=n, session=n.session)) ==>
-    leader().lowest[n] <= n.num;
-  invariant lowest_ready: forall (n: Node) :: n in leader().latest && leader().lowest[n] > 0 ==>
+  invariant min_accepted_key: forall (n: Node) :: n in leader().latest ==> n in leader().minAccepted;
+  invariant min_accepted_next: forall (n: Node) :: n.hasSession && open((node=n, session=n.session)) ==>
+    leader().minAccepted[n] <= n.num;
+  invariant min_accepted_ready: forall (n: Node) :: n in leader().latest && leader().minAccepted[n] > 0 ==>
     leader().latest[n] in n.ready;
 }
 
@@ -319,10 +284,12 @@ Theorem safety {
     && q.session < e.s.session && q in leader().log ==> leader().log[q] <= e.at;
 
   // P7: the SETTLE of a commit() that is still running is Unknown only if apply_batch
-  // threw or the leader has restarted since it opened the session.
+  // threw, the leader has restarted since it opened the session, or the entry was
+  // evicted from the leader's bounded cache.
   invariant P7_known: forall (r: eSettled) :: sent r && r.outcome == UNKNOWN
     && r.q in r.q.node.waiting ==>
-    r.q in leader().threw || !((node=r.q.node, session=r.q.session) in leader().opened);
+    r.q in leader().threw || !((node=r.q.node, session=r.q.session) in leader().opened)
+    || r.q in leader().evicted;
 }
 
 // Each line costs one verifier run per handler, about five seconds, most of it parsing.

@@ -225,51 +225,27 @@ machine TConflictWithUnpublished {
 }
 test tcConflictWithUnpublished [main=TConflictWithUnpublished]: { TConflictWithUnpublished, Cluster };
 
-// Mutants: SETTLE and the numbers
+// Mutants: SETTLE and bounded session cache eviction
 machine TSettleForgets {
   start state S { entry { new Cluster(Break(Only(Faults(AsDesigned(), 1, 0, 0, 0), "O1"), SettleForgets)); } }
 }
 test tcSettleForgets [main=TSettleForgets]: { TSettleForgets, Cluster };
-machine TNumberAboveLowestForgotten {
-  start state S { entry { new Cluster(Break(Only(Faults(AsDesigned(), 1, 0, 0, 0), "O1"), NumberAboveLowestForgotten)); } }
+machine TEvictForgetsNumber {
+  start state S { entry { new Cluster(Break(Only(Faults(AsDesigned(), 1, 0, 0, 0), "O1"), EvictForgetsNumber)); } }
 }
-test tcNumberAboveLowestForgotten [main=TNumberAboveLowestForgotten]: { TNumberAboveLowestForgotten, Cluster };
-machine TNumberAboveLowestForgottenTwo {
-  start state S { entry { new Cluster(Break(Only(Faults(AlsoCommit(AsDesigned(), 1), 2, 0, 0, 0), "O1"), NumberAboveLowestForgotten)); } }
-}
-test tcNumberAboveLowestForgottenTwo [main=TNumberAboveLowestForgottenTwo]: { TNumberAboveLowestForgottenTwo, Cluster };
+test tcEvictForgetsNumber [main=TEvictForgetsNumber]: { TEvictForgetsNumber, Cluster };
 machine TLowerNumberTaken {
   start state S { entry { new Cluster(Break(Only(Faults(AsDesigned(), 1, 0, 0, 0), "O1"), LowerNumberTaken)); } }
 }
 test tcLowerNumberTaken [main=TLowerNumberTaken]: { TLowerNumberTaken, Cluster };
-machine TOlderNumberLowers {
-  start state S { entry { new Cluster(Break(Only(Faults(AsDesigned(), 1, 0, 0, 0), "O1"), OlderNumberLowers)); } }
+machine TEvictedBeforeRunning {
+  start state S { entry { new Cluster(Break(Only(Faults(AlsoCommit(AsDesigned(), 1), 1, 0, 0, 0), "O4"), EvictedBeforeRunning)); } }
 }
-test tcOlderNumberLowers [main=TOlderNumberLowers]: { TOlderNumberLowers, Cluster };
-machine TOtherSessionsNumber {
-  start state S { entry { new Cluster(Break(Only(Faults(AlsoCommit(AsDesigned(), 1), 2, 0, 1, 0), "O7"), OtherSessionsNumber)); } }
-}
-test tcOtherSessionsNumber [main=TOtherSessionsNumber]: { TOtherSessionsNumber, Cluster };
-machine TLowestBeforeRunning {
-  start state S { entry { new Cluster(Break(Only(Faults(AsDesigned(), 1, 0, 0, 0), "O4"), LowestBeforeRunning)); } }
-}
-test tcLowestBeforeRunning [main=TLowestBeforeRunning]: { TLowestBeforeRunning, Cluster };
-machine TUnknownHoldsLowest {
-  start state S { entry { new Cluster(Break(Forgets(Only(Faults(CatchUpNowhere(AlsoCommit(AlsoCommit(AsDesigned(), 1), 1)), 1, 0, 0, 0), "O10"), 2), UnknownHoldsLowest)); } }
-}
-test tcUnknownHoldsLowest [main=TUnknownHoldsLowest]: { TUnknownHoldsLowest, Cluster };
+test tcEvictedBeforeRunning [main=TEvictedBeforeRunning]: { TEvictedBeforeRunning, Cluster };
 machine TPassedWhileRunningIsKept {
-  start state S { entry { new Cluster(Break(Forgets(Only(Faults(AsDesigned(), 1, 0, 0, 0), "O10"), 0), PassedWhileRunningIsKept)); } }
+  start state S { entry { new Cluster(Break(Forgets(Only(Faults(AlsoCommit(AsDesigned(), 1), 1, 0, 0, 0), "O10"), 0), PassedWhileRunningIsKept)); } }
 }
 test tcPassedWhileRunningIsKept [main=TPassedWhileRunningIsKept]: { TPassedWhileRunningIsKept, Cluster };
-machine TInFlightIsDone {
-  start state S { entry { new Cluster(Break(Only(Faults(AlsoCommit(AsDesigned(), 1), 1, 0, 0, 0), "O7"), InFlightIsDone)); } }
-}
-test tcInFlightIsDone [main=TInFlightIsDone]: { TInFlightIsDone, Cluster };
-machine TUnsentLeftOut {
-  start state S { entry { new Cluster(Break(Only(Faults(AlsoCommit(AsDesigned(), 1), 1, 0, 0, 0), "O7"), UnsentLeftOut)); } }
-}
-test tcUnsentLeftOut [main=TUnsentLeftOut]: { TUnsentLeftOut, Cluster };
 machine TOutcomeDroppedWhenAnswered {
   start state S { entry { new Cluster(Break(Only(Faults(AsDesigned(), 1, 0, 0, 0), "O7"), OutcomeDroppedWhenAnswered)); } }
 }
@@ -425,13 +401,9 @@ machine TRunningNumberTakenTransportDeliversTwice {
 }
 test tcRunningNumberTakenTransportDeliversTwice [main=TRunningNumberTakenTransportDeliversTwice]: { TRunningNumberTakenTransportDeliversTwice, Cluster };
 machine TLetGoSaysNotApplied {
-  start state S { entry { new Cluster(Break(AlsoCatchUp(Faults(AsDesigned(), 2, 0, 0, 0), 1), LetGoSaysNotApplied)); } }
+  start state S { entry { new Cluster(Break(Only(Faults(AsDesigned(), 2, 0, 0, 0), "O1"), LetGoSaysNotApplied)); } }
 }
 test tcLetGoSaysNotApplied [main=TLetGoSaysNotApplied]: { TLetGoSaysNotApplied, Cluster };
-machine TLetGoSaysNotAppliedCatchUpSettlesAll {
-  start state S { entry { new Cluster(Break(Break(Only(Faults(AsDesigned(), 2, 0, 0, 0), "O1"), LetGoSaysNotApplied), CatchUpSettlesAll)); } }
-}
-test tcLetGoSaysNotAppliedCatchUpSettlesAll [main=TLetGoSaysNotAppliedCatchUpSettlesAll]: { TLetGoSaysNotAppliedCatchUpSettlesAll, Cluster };
 
 // The operator breaks "an id belongs to one running process": nodes 1 and 2 are two processes under one id
 machine TOneIdNeedlessUnknown {
@@ -452,14 +424,10 @@ machine TReachPlanAfterSettle {
   start state S { entry { new Cluster(Deny(Faults(AsDesigned(), 1, 0, 0, 0), "plan after its SETTLE")); } }
 }
 test tcReachPlanAfterSettle [main=TReachPlanAfterSettle]: { TReachPlanAfterSettle, Cluster };
-machine TReachPlanBelowLowest {
-  start state S { entry { new Cluster(Deny(Faults(AsDesigned(), 1, 0, 0, 0), "plan below the lowest number")); } }
+machine TReachPlanBelowMinAccepted {
+  start state S { entry { new Cluster(Deny(Faults(AsDesigned(), 1, 0, 0, 0), "plan below min_accepted")); } }
 }
-test tcReachPlanBelowLowest [main=TReachPlanBelowLowest]: { TReachPlanBelowLowest, Cluster };
-machine TReachOlderNumber {
-  start state S { entry { new Cluster(Deny(Faults(AsDesigned(), 1, 0, 0, 0), "a lowest number older than one received before")); } }
-}
-test tcReachOlderNumber [main=TReachOlderNumber]: { TReachOlderNumber, Cluster };
+test tcReachPlanBelowMinAccepted [main=TReachPlanBelowMinAccepted]: { TReachPlanBelowMinAccepted, Cluster };
 machine TReachPlanRunning {
   start state S { entry { new Cluster(Deny(Break(Faults(AsDesigned(), 0, 0, 0, 0), TransportDeliversTwice), "plan whose number is running")); } }
 }
@@ -508,14 +476,14 @@ machine TReachSettleAfterLetGo {
   start state S { entry { new Cluster(Deny(AlsoCatchUp(Faults(AsDesigned(), 1, 0, 0, 0), 1), "SETTLE after its outcome was let go")); } }
 }
 test tcReachSettleAfterLetGo [main=TReachSettleAfterLetGo]: { TReachSettleAfterLetGo, Cluster };
-machine TReachSettleBelowLowest {
-  start state S { entry { new Cluster(Deny(Faults(AsDesigned(), 1, 0, 0, 0), "SETTLE below the lowest number")); } }
+machine TReachSettleBelowMinAccepted {
+  start state S { entry { new Cluster(Deny(Faults(AsDesigned(), 1, 0, 0, 0), "SETTLE below min_accepted")); } }
 }
-test tcReachSettleBelowLowest [main=TReachSettleBelowLowest]: { TReachSettleBelowLowest, Cluster };
-machine TReachSettleBelowLowestRunning {
-  start state S { entry { new Cluster(Deny(Faults(AsDesigned(), 1, 0, 0, 0), "SETTLE below the lowest number finds the request running")); } }
+test tcReachSettleBelowMinAccepted [main=TReachSettleBelowMinAccepted]: { TReachSettleBelowMinAccepted, Cluster };
+machine TReachSettleBelowMinAcceptedRunning {
+  start state S { entry { new Cluster(Deny(Faults(AlsoCommit(AsDesigned(), 1), 1, 0, 0, 0), "SETTLE below min_accepted finds the request running")); } }
 }
-test tcReachSettleBelowLowestRunning [main=TReachSettleBelowLowestRunning]: { TReachSettleBelowLowestRunning, Cluster };
+test tcReachSettleBelowMinAcceptedRunning [main=TReachSettleBelowMinAcceptedRunning]: { TReachSettleBelowMinAcceptedRunning, Cluster };
 machine TReachSettleClosed {
   start state S { entry { new Cluster(Deny(Faults(AsDesigned(), 2, 1, 0, 0), "SETTLE in a closed session")); } }
 }

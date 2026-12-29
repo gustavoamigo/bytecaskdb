@@ -1,8 +1,8 @@
 // SPDX-License-Identifier: MIT
-// bytecaskdb-cluster/docs/failover_design.md, for any number of nodes, terms, writes,
-// member lists and changes of them, choosers, restarts, lost disks and copies. ../failover
-// checks more of the text, on a few nodes. Quotes are from the text, and *so* are the names
-// of its sections.
+// bytecaskdb-cluster/docs/cluster_design.md, for any number of nodes, terms, writes,
+// member lists and changes of them, marker pruning, controllers (choosers), restarts,
+// lost disks and copies. ../failover checks more of the text, on a few nodes. Quotes
+// are from the text, and *so* are the names of its sections.
 //
 // The verifier delivers any message in flight, in any order, or never. What goes between
 // the store, the choosers and the nodes may also arrive again, any number of times. An
@@ -29,15 +29,16 @@ type tMarker = (num: int, term: int, since: int, kept: int, past: int);
 
 enum tRole { FOLLOWER, PROMOTING, LEADING }
 
-// The record: Raise, Name, Register, Change, and two readers. In eChange, `at` and
-// `majority` are ghosts.
+// The record: Raise, Name, Register, Change, Prune, and two readers. In eChange and
+// ePrune, `at` and `majority` are ghosts.
 event eRaise;
 event eChooserReads: (c: Chooser);
 event eNodeReads: (n: Node);
-event eName: (term: int, leader: Node, majority: int, best: tMarker, at: int);
+event eName: (term: int, leader: Node, majority: int, best: tMarker, at: int, pruned: int);
 event eRegister: (term: int, leader: Node, marker: tMarker);
 event eChange: (term: int, leader: Node, marker: tMarker, ver: int, wanted: int, at: int, majority: int);
-event eOpenTerm: (term: int, named: bool, registry: map[int, tMarker], members: int);
+event ePrune: (term: int, leader: Node, marker: tMarker, ver: int, at: int, majority: int);
+event eOpenTerm: (term: int, named: bool, registry: map[int, tMarker], pruned: int, members: int);
 event eRecord: (term: int, named: bool, leader: Node, registered: bool, ver: int, members: int);
 event eRegistered: (term: int, marker: tMarker, ver: int, members: int);
 
@@ -69,6 +70,7 @@ event eWrite;
 event eResume;
 event eCommit: (at: int, majority: int);
 event eChangeNow: (at: int, majority: int, wanted: int);
+event ePruneNow: (at: int, majority: int);
 event eRestart: (disk: bool);
 
 // The registered markers go by term. The one of term T has T as its own (marker_le).
@@ -118,6 +120,8 @@ pure ranks(registry: map[int, tMarker], log: map[int, tMarker], len: int, at: in
 pure voted(q: int, votes: set[machine]): bool;
 // All of majority q but `self` has reported `at` or more.
 pure held(q: int, self: machine, reported: map[machine, int], at: int): bool;
+// The live TermRecord::markers registry after pruning terms 0 < t < floor.
+pure pruned_registry(reg: map[int, tMarker], markers: map[int, tMarker], floor: int): bool;
 // The ghosts `lost`, `lostBy` and `lostVer` after majority q of the list of version ver
 // chose a leader for the rank (best, at).
 pure loses(next: map[int, int], by: map[int, int], over: map[int, int],
@@ -161,6 +165,7 @@ machine NodeWorld {
         else if ($) { send n, eResume; }
         else if ($) { send n, eCommit, (at=i, majority=q); }
         else if ($) { send n, eChangeNow, (at=i, majority=q, wanted=j); }
+        else if ($) { send n, ePruneNow, (at=i, majority=q); }
         else { send n, eRestart, (disk=d,); }
       }
     }
@@ -176,11 +181,18 @@ machine NodeWorld {
 machine Store {
   var term: int;
   var leaders: map[int, Node];     // the record's leader is leaders[term]; the rest is history
-  // The registered markers, and the origin for term 0.
+  // The registered markers (ghost history), and the origin for term 0.
+  // The live record keeps term 0 and all terms >= prunedBefore.
   var markers: map[int, tMarker];
+  var prunedBefore: int;
   var ver: int;
   var lists: map[int, int];        // the record's list is lists[ver]; the rest is history
 
+  // Ghosts. What let the last Prune through: majority pruneBy of lists[pruneVer] held
+  // markers[prunedBefore] up to pruneAt.
+  var pruneAt: int;
+  var pruneBy: int;
+  var pruneVer: int;
   // Ghosts. What let the change to version v through: in term baseTerm[v], majority
   // baseBy[v] of the list before held its leader's marker and all up to baseAt[v].
   var baseTerm: map[int, int];
@@ -203,7 +215,7 @@ machine Store {
       term = term + 1;
     }
     // Name, allowed when "the term has no leader": "sets the leader".
-    on eName do (m: (term: int, leader: Node, majority: int, best: tMarker, at: int)) {
+    on eName do (m: (term: int, leader: Node, majority: int, best: tMarker, at: int, pruned: int)) {
       var next: map[int, int];
       var by: map[int, int];
       var over: map[int, int];
@@ -243,9 +255,25 @@ machine Store {
         baseBy[ver] = m.majority;
       }
     }
+    // Prune, allowed when "the caller is the leader, markers[term] is committed on a
+    // majority of members, no Change in flight" (m.ver == ver). Removes markers with
+    // term < term from the live record.
+    on ePrune do (m: (term: int, leader: Node, marker: tMarker, ver: int, at: int, majority: int)) {
+      if ($) { send this, ePrune, m; }
+      if (m.term == term && term in leaders && leaders[term] == m.leader && term in markers
+          && m.ver == ver && prunedBefore < term) {
+        prunedBefore = term;
+        pruneAt = m.at;
+        pruneBy = m.majority;
+        pruneVer = ver;
+      }
+    }
     on eChooserReads do (m: (c: Chooser)) {
-      send m.c, eOpenTerm, (term=term, named=(term in leaders), registry=markers,
-                            members=lists[ver]);
+      var reg: map[int, tMarker];
+      if (pruned_registry(reg, markers, prunedBefore)) {
+        send m.c, eOpenTerm, (term=term, named=(term in leaders), registry=reg,
+                              pruned=prunedBefore, members=lists[ver]);
+      }
     }
     on eNodeReads do (m: (n: Node)) {
       send m.n, eRecord, (term=term, named=(term in leaders), leader=leaders[term],
@@ -258,6 +286,7 @@ machine Store {
 machine Chooser {
   var term: int;
   var registry: map[int, tMarker];
+  var pruned: int;
   var members: int;
   var votes: set[machine];
   var found: bool;
@@ -266,12 +295,13 @@ machine Chooser {
   var bestAt: int;
 
   start state Choosing {
-    // 1. It raised the term, or found one with no leader, and has the markers of then.
-    on eOpenTerm do (m: (term: int, named: bool, registry: map[int, tMarker], members: int)) {
+    // 1. It raised the term, or found one with no leader, and has the live markers of then.
+    on eOpenTerm do (m: (term: int, named: bool, registry: map[int, tMarker], pruned: int, members: int)) {
       if ($) { send this, eOpenTerm, m; }
       if (!m.named) {
         term = m.term;
         registry = m.registry;
+        pruned = m.pruned;
         members = m.members;
         votes = default(set[machine]);
         found = false;
@@ -311,7 +341,8 @@ machine Chooser {
     // members in the record of this term".
     on eDecide do (m: (majority: int)) {
       if (found && ofList(m.majority) == members && voted(m.majority, votes)) {
-        send store(), eName, (term=term, leader=leader, majority=m.majority, best=best, at=bestAt);
+        send store(), eName, (term=term, leader=leader, majority=m.majority, best=best, at=bestAt,
+                              pruned=pruned);
       }
     }
   }
@@ -514,6 +545,15 @@ machine Node {
           && ofList(m.majority) == members && held(m.majority, this, reported, m.at)) {
         send store(), eChange, (term=term, leader=this, marker=log[len], ver=ver, wanted=m.wanted,
                                 at=m.at, majority=m.majority);
+      }
+    }
+    // *The term record* (Prune): once the leader's own marker is committed on a majority
+    // of members, it may prune markers with term < term from the live record.
+    on ePruneNow do (m: (at: int, majority: int)) {
+      if (role == LEADING && 0 <= m.at && m.at <= len && log[m.at] == log[len]
+          && ofList(m.majority) == members && held(m.majority, this, reported, m.at)) {
+        send store(), ePrune, (term=term, leader=this, marker=log[len], ver=ver,
+                               at=m.at, majority=m.majority);
       }
     }
     // *A node on an abandoned history*: "The copy comes from the leader of the term the node

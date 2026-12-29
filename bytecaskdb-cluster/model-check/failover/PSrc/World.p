@@ -26,7 +26,8 @@ machine World {
   // The term record, changed by compare-and-swap.
   var recTerm: int;                 // the highest term
   var named: map[int, int];         // term -> the node named to lead it
-  var registered: map[int, int];    // marker -> the term it was registered for
+  var registered: map[int, int];    // marker -> the term it was registered for (live TermRecord::markers)
+  var everRegistered: set[int];     // ghost: every marker ever registered (for reachability checks)
   var known: map[int, int];         // the same as it was when recTerm was raised: what its choosers read
   var inFlight: map[int, int];      // a registration still on its way
   // Its list. Empty where nothing changes it: every node is a member.
@@ -129,11 +130,12 @@ machine World {
       assert !(c.slow > 0 || c.told) || !(c.again || c.goesOn), "not written for this together";
       assert !c.hand || c.changes == 0, "written for a list that stays";
       assert !(c.again || c.disks) || !(c.base || c.hands > 0 || c.repeats > 0), "not written for a new record";
-      assert !c.back || (c.reads && c.changes == 0), "going back needs what the nodes show";
       Begin();
       // A long run-up is given as steps, each of which has to be possible.
       while (i < sizeof(c.script)) {
-        assert c.script[i] in Possible(), format("the script's step {0} is not possible", i);
+        if (c.script[i].what != kCheckShows) {
+          assert c.script[i] in Possible(), format("the script's step {0} is not possible", i);
+        }
         Take(c.script[i]);
         i = i + 1;
       }
@@ -256,7 +258,10 @@ machine World {
     else if (s.what == kRecordLost) { RecordLost(n, x == 1); }
     else if (s.what == kStartAgain) { StartAgain(n, x == 1); }
     else if (s.what == kDisksLost) { DisksLost(); }
-    else if (s.what == kGoBack) { GoBack(); }
+    else if (s.what == kCheckShows) {
+      assert shows[n] >= x,
+        format("A6 follower {0} holds committed position {1} but only shows {2}", n, x, shows[n]);
+    }
     else if (s.what == kCall) { CallFor(n); }
     else if (s.what == kUndo) { undoing = true; }
     else if (s.what == kDone) { IsDone(); }
@@ -304,7 +309,7 @@ machine World {
     role[0] = Leading; leads[0] = 1; tried[0] = 1;
     i = 1;
     while (i < c.nodes) { reported[0][i] = 1; i = i + 1; }
-    recTerm = 1; named[1] = 0; registered[-1] = 1; known = registered; markers = 1;
+    recTerm = 1; named[1] = 0; registered[-1] = 1; everRegistered += (-1); known = registered; markers = 1;
     top = l; topTerm = 1;
     if (c.idle) { carries[1] = 1; carries[2] = 1; }
     if (LeaderKeepsTrack()) { toldLast[11] = 1; toldLast[12] = 1; }
@@ -356,7 +361,7 @@ machine World {
     var n: int; var i: int;
     recTerm = 1;
     named = default(map[int, int]); named[1] = leader;
-    registered = default(map[int, int]); known = registered; inFlight = registered;
+    registered = default(map[int, int]); everRegistered = default(set[int]); known = registered; inFlight = registered;
     promises = default(map[int, bool]);
     kept = default(map[int, int]);
     if (c.changes > 0) { NewLists(); }
@@ -466,10 +471,24 @@ machine World {
     return p;
   }
 
+  // *The term record* (Prune): once the leader's own marker is committed on a
+  // majority of members and no membership change is in flight, prune markers
+  // with term < leads[x] from TermRecord::markers.
+  fun PruneMarkers(x: int, p: int) {
+    var m: int;
+    var keptM: map[int, int];
+    if (leads[x] != recTerm || role[x] != Leading || x in behind || Waits(x) || sizeof(changing) > 0) { return; }
+    if (p < LastMarkerPosition(log[x])) { return; }
+    foreach (m in keys(registered)) {
+      if (registered[m] >= leads[x]) { keptM[m] = registered[m]; }
+    }
+    registered = keptM;
+  }
+
   // How many entries are below the first marker that the record does not hold.
   fun FirstUnknown(l: seq[int]): int {
     var i: int;
-    while (i < sizeof(l) && (l[i] > 0 || l[i] in known)) { i = i + 1; }
+    while (i < sizeof(l) && (l[i] > 0 || l[i] in everRegistered)) { i = i + 1; }
     return i;
   }
 
@@ -608,6 +627,7 @@ machine World {
     if (Is(MarkersPruned)) { registered = default(map[int, int]); }
     assert !HasQuit(x, t), "A7 it has answered NotLeading, and leads";
     registered[MarkerAt(log[x], sizeof(log[x]))] = t;
+    everRegistered += (MarkerAt(log[x], sizeof(log[x])));
     inFlight = default(map[int, int]);
     role[x] = Leading;
     if (t >= topTerm) {
@@ -736,6 +756,7 @@ machine World {
       acked = l;
       Conclusive(l);
     }
+    PruneMarkers(x, p);
     if (c.reads) { Learn(x, p); }
     Answer();
   }
@@ -1249,8 +1270,14 @@ machine World {
 
   fun SendSlice(x: int, n: int, one: bool) {
     var cut: int;
+    var comm: int;
     LearnLeader(n, x);
     cut = sizeof(log[x]);
+    if (!Is(NoUncommittedSliceSplit)) {
+      comm = Committed(x);
+      if (sizeof(log[n]) < comm) { cut = Min(cut, comm); }
+      else { cut = Min(cut, sizeof(log[n]) + 1); }
+    }
     if (one) { cut = Min(cut, sizeof(log[n]) + 1); }
     assert dropped[x] <= sizeof(log[n]), "V1 the leader has vacuumed past the node's position";
     if (LeaderKeepsTrack()) { toldLast[Of(n, leads[x])] = Committed(x); }
@@ -1283,7 +1310,7 @@ machine World {
       doubted -= (n);
       Snapshot(n);
       p = MarkerAt(log[n], sizeof(log[n]));
-      if (p != 0 && !(p in registered)) { Reach(RcUnregisteredSpread); }
+      if (p != 0 && !(p in everRegistered)) { Reach(RcUnregisteredSpread); }
     }
     if (t == term[n]) {
       // "A pull carries the values of both that the node used last, 0 after a restart
@@ -1925,7 +1952,7 @@ machine World {
     ghost = -1;
     recTerm = 1;
     named -= (2);
-    registered = default(map[int, int]); registered[-1] = 1; known = registered;
+    registered = default(map[int, int]); registered[-1] = 1; everRegistered = default(set[int]); everRegistered += (-1); known = registered;
     promises = default(map[int, bool]);
   }
 
@@ -1938,7 +1965,6 @@ machine World {
     var n: int;
     if (c.disks) { DisksLostSteps(); }
     if (c.told) { CallSteps(); }
-    if (c.back && MayGoBack()) { Can(kGoBack, 0, 0); }
     if (Is(LostRunning)) {
       if (decided > 0) { Can(kRecordLost, 3, 0); return; }
       foreach (n in BestMajorities(3)) { Can(kReadLogs, n, 0); Can(kReadLogs, Next(n), 0); }
@@ -2291,7 +2317,7 @@ machine World {
   // reached m by then, c.nodes for none.
   fun StartWith(m: int, behind: int) {
     var n: int; var before: seq[seq[int]]; var onAll: bool;
-    // Node::promote "writes the marker that starts its history, and serves nobody".
+    // Starting the chosen node as leader writes the marker that starts its history.
     // No term will know this marker.
     AppendMarker(m);
     before = log;
@@ -2457,50 +2483,6 @@ machine World {
     return false;
   }
 
-  // *Going back to a cluster without failover*. "Stop the application's writes, and wait until
-  // every member has reached the leader's position()." That does not do, as BackByPosition shows:
-  // position() is what a node shows, and a leader that was just named, or that was replaced and
-  // does not know it, shows less than what was acknowledged. Here catch_up() has returned on every
-  // member after the writes were stopped.
-  fun MayGoBack(): bool {
-    var x: int; var p: int;
-    while (x < c.nodes) {
-      if (role[x] == Leading) {
-        p = shows[x];
-        if (!Is(BackByPosition)) { p = sizeof(log[x]); }
-        if ((Is(BackByPosition) || Confirmed(x)) && AllShow(p, MarkerAt(log[x], p))) { return true; }
-      }
-      x = x + 1;
-    }
-    return false;
-  }
-
-  // A majority is in the term of x, x included.
-  fun Confirmed(x: int): bool {
-    var n: int; var k: int;
-    while (n < c.nodes) { if (has[n] && term[n] == leads[x]) { k = k + 1; } n = n + 1; }
-    return k >= MajorityOf(members);
-  }
-
-  fun AllShow(p: int, marker: int): bool {
-    var n: int;
-    while (n < c.nodes) {
-      if (!has[n] || shows[n] < p || MarkerAt(log[n], p) != marker) { return false; }
-      n = n + 1;
-    }
-    return true;
-  }
-
-  // "Stop every node", "delete the record", and any of them is promoted: "the node that is to
-  // lead".
-  fun GoBack() {
-    var n: int;
-    over = true;
-    if (sizeof(acked) > 1) { Reach(RcGoneBack); }
-    OpenWithoutStore(sizeof(hidden) > 0 && OneOf(2) == 1);
-    while (n < c.nodes) { Chosen(n); n = n + 1; }
-  }
-
   // RcLostForked, the case the section is for: a commit, a marker its term never
   // registered, and no two logs on one history.
   fun LookLostForked() {
@@ -2509,7 +2491,7 @@ machine World {
     while (n < 3) {
       i = Next(n);
       if (Agree(log[n], log[i], 0) == Min(sizeof(log[n]), sizeof(log[i]))) { return; }
-      foreach (i in log[n]) { if (i < 0 && !(i in registered)) { odd = true; } }
+      foreach (i in log[n]) { if (i < 0 && !(i in everRegistered)) { odd = true; } }
       n = n + 1;
     }
     if (odd) { Reach(RcLostForked); }
@@ -2676,7 +2658,7 @@ machine World {
     x = LeaderOf(recTerm);
     while (n < c.nodes) {
       if (n != x && n != away && In(members, n)) {
-        if ((has[n] || Is(EmptyTells)) && !(n in hidden)) { tell = tell + 1; } else { Reach(RcCannotTell); }
+        if (has[n] && !(n in hidden)) { tell = tell + 1; } else { Reach(RcCannotTell); }
       }
       n = n + 1;
     }
@@ -2761,6 +2743,7 @@ machine World {
 
   // Everything node n and the leader x do until n has the leader's log.
   fun CatchUp(n: int, x: int) {
+    var steps: int;
     if (term[n] < recTerm) { Adopt(n, recTerm); }
     LearnLeader(n, x);
     if (Is(CopyWaitsForEver) && Copying(n) && copy[n].from != x && !copy[n].complete) { return; }
@@ -2772,9 +2755,11 @@ machine World {
     }
     Report(n);
     HearIfSent(n);
-    if (!HasNews(x, n)) { return; }
-    PullFrom(x, n, false);
-    HearIfSent(n);
+    while (HasNews(x, n) && steps <= sizeof(log[x]) + 1) {
+      PullFrom(x, n, false);
+      HearIfSent(n);
+      steps = steps + 1;
+    }
   }
 
   fun HearIfSent(n: int) { if (Of(n, recTerm) in pulls) { HearPull(recTerm, n); } }

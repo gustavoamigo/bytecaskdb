@@ -48,7 +48,9 @@ fun TwoNamedInTermTwo(): seq[tStep] {
   s += (7, Step(kWrite, 1, 0));
   s += (8, Step(kPull, 0, 1));
   s += (9, Step(kHearPull, 0, 2));
-  s += (10, Step(kPromote, 2, 2));
+  s += (10, Step(kPull, 0, 1));
+  s += (11, Step(kHearPull, 0, 2));
+  s += (12, Step(kPromote, 2, 2));
   return s;
 }
 
@@ -362,12 +364,6 @@ test tcAgainFails [main=TestAgainFails]: { TestAgainFails, World };
 machine TestAgainReads { start state S { entry { var c: tCfg; c = Cfg(2, 1); c.again = true; c.reads = true; c.script = NamedInTermTwo(1); new World(c); } } }
 test tcAgainReads [main=TestAgainReads]: { TestAgainReads, World };
 
-// The text: going back to a cluster without failover.
-machine TestGoBack { start state S { entry { var c: tCfg; c = Cfg(3, 1); c.reads = true; c.names = true; c.back = true; new World(c); } } }
-test tcGoBack [main=TestGoBack]: { TestGoBack, World };
-machine TestGoBackRestart { start state S { entry { var c: tCfg; c = Cfg(2, 1); c.reads = true; c.names = true; c.back = true; c.restarts = 1; new World(c); } } }
-test tcGoBackRestart [main=TestGoBackRestart]: { TestGoBackRestart, World };
-
 // The text: when the failures end, two nodes that are up go on.
 machine TestProceeds { start state S { entry { var c: tCfg; c = Cfg(3, 1); c.goesOn = true; new World(c); } } }
 test tcProceeds [main=TestProceeds]: { TestProceeds, World };
@@ -395,7 +391,7 @@ machine TestBoundIdle { start state S { entry { var c: tCfg; c = Cfg(2, 0); c.re
 test tcBoundIdle [main=TestBoundIdle]: { TestBoundIdle, World };
 
 // The text, sampled: everything at once.
-machine TestSampledAll { start state S { entry { var c: tCfg; c = Cfg(5, 4); c.restarts = 2; c.losses = 1; c.cuts = true; c.late = true; c.reads = true; c.asks = 3; c.refusals = true; c.request = true; c.vacuums = 2; c.fails = 1; c.throws = 1; c.names = true; c.lands = true; c.again = true; c.back = true; new World(c); } } }
+machine TestSampledAll { start state S { entry { var c: tCfg; c = Cfg(5, 4); c.restarts = 2; c.losses = 1; c.cuts = true; c.late = true; c.reads = true; c.asks = 3; c.refusals = true; c.request = true; c.vacuums = 2; c.fails = 1; c.throws = 1; c.names = true; c.lands = true; c.again = true; new World(c); } } }
 test tcSampledAll [main=TestSampledAll]: { TestSampledAll, World };
 machine TestSampledProceeds { start state S { entry { var c: tCfg; c = Cfg(4, 3); c.fresh = 2; c.restarts = 2; c.losses = 1; c.cuts = true; c.goesOn = true; c.fails = 1; c.throws = 1; c.names = true; c.lands = true; c.again = true; c.unfit = true; c.disks = true; new World(c); } } }
 test tcSampledProceeds [main=TestSampledProceeds]: { TestSampledProceeds, World };
@@ -449,8 +445,6 @@ machine TestNameHung { start state S { entry { var c: tCfg; c = Var(NameSick, 2,
 test tcNameHung [main=TestNameHung]: { TestNameHung, World };
 machine TestNeverNamesThem { start state S { entry { var c: tCfg; c = Var(NeverNamesThem, 2, 2); c.goesOn = true; c.fails = 1; new World(c); } } }
 test tcNeverNamesThem [main=TestNeverNamesThem]: { TestNeverNamesThem, World };
-machine TestEmptyTells { start state S { entry { var c: tCfg; c = Var(EmptyTells, 1, 0); c.goesOn = true; c.losses = 2; new World(c); } } }
-test tcEmptyTells [main=TestEmptyTells]: { TestEmptyTells, World };
 machine TestSickLeftOut { start state S { entry { var c: tCfg; c = Var(SickLeftOut, 2, 2); c.fails = 1; c.full = true; new World(c); } } }
 test tcSickLeftOut [main=TestSickLeftOut]: { TestSickLeftOut, World };
 
@@ -630,10 +624,6 @@ test tcLostEmptiedAtOnce [main=TestLostEmptiedAtOnce]: { TestLostEmptiedAtOnce, 
 machine TestLostBehind { start state S { entry { var c: tCfg; c = Var(LostBehind, 2, 1); c.again = true; new World(c); } } }
 test tcLostBehind [main=TestLostBehind]: { TestLostBehind, World };
 
-// Without the rule of going back.
-machine TestBackByPosition { start state S { entry { var c: tCfg; c = Var(BackByPosition, 2, 1); c.reads = true; c.back = true; new World(c); } } }
-test tcBackByPosition [main=TestBackByPosition]: { TestBackByPosition, World };
-
 // Second line of defence: a rule removed that nothing here breaks without.
 machine TestSendBeforeRegister { start state S { entry { var c: tCfg; c = Var(SendBeforeRegister, 3, 1); c.fold = true; new World(c); } } }
 test tcSendBeforeRegister [main=TestSendBeforeRegister]: { TestSendBeforeRegister, World };
@@ -707,8 +697,6 @@ machine TestReachLostForked { start state S { entry { var c: tCfg; c = Deny(RcLo
 test tcReachLostForked [main=TestReachLostForked]: { TestReachLostForked, World };
 machine TestReachLostOneGone { start state S { entry { var c: tCfg; c = Deny(RcLostOneGone, 2, 1); c.lost = true; new World(c); } } }
 test tcReachLostOneGone [main=TestReachLostOneGone]: { TestReachLostOneGone, World };
-machine TestReachGoneBack { start state S { entry { var c: tCfg; c = Deny(RcGoneBack, 2, 1); c.reads = true; c.back = true; new World(c); } } }
-test tcReachGoneBack [main=TestReachGoneBack]: { TestReachGoneBack, World };
 machine TestReachAgainLed { start state S { entry { var c: tCfg; c = Deny(RcAgainLed, 2, 1); c.again = true; new World(c); } } }
 test tcReachAgainLed [main=TestReachAgainLed]: { TestReachAgainLed, World };
 machine TestReachCopyCounted { start state S { entry { var c: tCfg; c = Deny(RcCopyCounted, 2, 1); c.losses = 2; c.names = true; c.disks = true; new World(c); } } }

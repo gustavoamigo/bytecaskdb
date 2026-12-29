@@ -28,9 +28,9 @@ enum tMutant {
   LostIsConflict, PlanSentAgain, ThrowIsNotApplied, HereWithoutWait, HereFalseIsNotApplied,
   DegradedTakesPlan, AnswerBeforeSync,
   ConflictWithoutWait, ConflictPositionFirst, ConflictWithUnpublished,
-  SettleForgets, NumberAboveLowestForgotten, AnsweredNumberReleased, RunningNumberTaken,
-  LowerNumberTaken, OlderNumberLowers, OtherSessionsNumber, LowestBeforeRunning,
-  UnknownHoldsLowest, PassedWhileRunningIsKept, InFlightIsDone, UnsentLeftOut,
+  SettleForgets, EvictForgetsNumber, AnsweredNumberReleased, RunningNumberTaken,
+  LowerNumberTaken, EvictedBeforeRunning,
+  PassedWhileRunningIsKept,
   OutcomeDroppedWhenAnswered, LetGoSaysNotApplied,
   SettleIgnoresRunning, AcceptInTwoSteps, WaitersForgotten,
   OpenEndsNothing, OpenAnswersAtOnce, OpenEndsWhenAnswered, OpenWaitsForLastOnly,
@@ -62,7 +62,7 @@ type tConfig = (
   replacements: int,    // the leader comes back as a follower, and nodes still ask it
   maxOpens: int,        // 0: no limit. After that many OPENs the calls that wait for one time out
   promises: set[string],  // the ones that are checked: O1 to O9, but where a row says so
-  mayKeep: int,         // O10: requests the leader may remember and should have forgotten. 0 is the design
+  mayKeep: int,         // O10: max non-running entries cached per open session when O10 is checked
   broken: set[tMutant],
   deny: string          // a situation claimed never to happen
 );

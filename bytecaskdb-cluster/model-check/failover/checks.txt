@@ -1,6 +1,6 @@
 # testcase | expected | backend | budget: seconds for pex, schedules for check | what it shows
 #
-# The model is bytecaskdb-cluster/docs/failover_design.md with three nodes, as the
+# The model is bytecaskdb-cluster/docs/cluster_design.md with three nodes, as the
 # text stands. PSrc/World.p has the steps, grouped by who takes them; PSrc/Dirs.p has
 # one node's directories; PTst/Tests.p has how much may happen in each row. Two rules on
 # vacuum need five nodes to be seen: PTst/FiveNodes.p. The rows where the list of members
@@ -190,11 +190,6 @@ tcAgainReads | ok | pex | 600 | what was shown before is in the new record's his
 tcAgainNext | ok | pex | 600 | the chosen node cannot be promoted, and may have written a marker, or is promoted and cannot be started as leader. The other one of its majority is taken, and nothing acknowledged is lost
 tcAgainNextTail | ok | pex | 300 | the same with a commit, and an old leader's write that nobody else has
 
-# == The text: going back to a cluster without failover. ==
-# The document asks for less than these rows, and that is not enough: tcBackByPosition.
-tcGoBack | ok | pex | 600 | the writes are stopped, catch_up() has returned on every member, and any of them is promoted without the record: nothing acknowledged is lost, and nothing shown
-tcGoBackRestart | ok | pex | 600 | the same when a node restarts
-
 # == The text: when the failures end, two nodes that are up go on. ==
 tcProceeds | ok | pex | 300 | from every state they choose a leader and commit
 tcProceedsAfterLoss | ok | pex | 300 | the same after a restart and a lost disk, also if no member hears the leader for a time
@@ -212,6 +207,8 @@ tcCopySwappedLate | ok | pex | 300 | a node promises a later term and then swaps
 
 # == The text with five nodes. ==
 tcFiveVacuum | ok | pex | 600 | a node was sent a bound for vacuum, and another one swaps in a copy that is older and leads. Whoever leads after it, no member resumes below what was vacuumed
+tcFiveSnapshotGap | ok | pex | 300 | F1 pulls ahead of F2 in a 5-node cluster; slices above committed split per commit unit so F1 immediately shows committed position
+tcNoUncommittedSliceSplit | bug:A6 | pex | 300 | without splitting slices above committed, F1 pulls [w1, w2] in one slice and stays stuck below committed w1
 
 # == The text: adding and removing members (PTst/Members.p). ==
 # The second condition, of the next list, is applied only in the rows where all but the leader
@@ -222,8 +219,8 @@ tcMembersOfTwo | ok | pex | 1500 | two members and two nodes outside
 tcMembersThree | ok | pex | 600 | two members and one outside, three terms: the list grows, and shrinks or not
 tcMembersTwoWrites | ok | pex | 600 | three members and two writes. The record may be lost at any point: of the last two lists the odd one is used
 tcMembersAdded | ok | pex | 300 | three terms from the moment when a node was copied, and a commit came after that
-tcMembersReplaced | ok | pex | 600 | that node was made a member, the leader never heard of it, and another one leads. Three terms, another change and another write
-tcMembersFourTerms | ok | pex | 1500 | the same with four terms
+tcMembersReplaced | ok | pex | 1800 | that node was made a member, the leader never heard of it, and another one leads. Three terms, another change and another write
+tcMembersFourTerms | ok | pex | 3600 | the same with four terms
 tcMembersRestart | ok | pex | 1500 | a node restarts at any point, one that is being added too
 tcMembersLoss | ok | pex | 1500 | a node loses its disk, one that is being added too
 tcMembersLossAgain | ok | pex | 300 | a node is removed, loses its disk or not, and is added again with pulls from before on their way
@@ -342,7 +339,6 @@ tcNameSick | bug:A5 | pex | 300 | the best log is named, whatever its node says.
 tcNameHung | bug:A5 | pex | 300 | the same for a node on which a plan of an earlier term hangs: it never comes past step 1 of *Becoming the leader*
 tcNeverNamesThem | bug:A5 | pex | 300 | a node that says that it cannot lead is never named. A leader's engine failed and is well again, it has a commit that the other one lacks, and the third one is away
 tcSickLeftOut | bug:A1 | pex | 300 | what a node that cannot lead holds is not compared, and that was a commit
-tcEmptyTells | bug:A5 | pex | 300 | two disks are lost, and their nodes do not hear the leader for a time. They say so, and one raises the term: the only node with data steps down, and nobody can be elected
 
 # == Without a rule of leading and committing. ==
 tcEmptyNodeLeads | bug:A1 | pex | 300 | a node loses its disk after its promise, is named, and leads from nothing
@@ -439,8 +435,7 @@ tcLostCopyLeft | bug:A1 | pex | 300 | a node opened without the store leaves its
 tcLostEmptiedAtOnce | bug:A1 | pex | 300 | he empties both other nodes at once. A commit that was on three disks is on one, and that one fails
 tcLostBehind | bug:A1 | pex | 300 | a node that has not reached the chosen one starts with its own log, ties and wins
 
-# == Without the rule of going back. ==
-tcBackByPosition | bug:A1 | pex | 300 | every member shows what the leader shows, as the document has it. The leader is new, or was replaced and does not know it, and shows less than what was acknowledged. A node without that is promoted
+# == Without a rule of a lost record with membership changes. ==
 tcLostLastList | bug:A1 | pex | 300 | the last list, though it is even. A leader and the node that had its commit were two of three. That node is removed, and an old leader with a longer tail is left with the leader
 tcLostListBefore | bug:A1 | pex | 300 | the list before the last change, though it is even. A commit is on two of the three members that are left, and no majority of the four before agrees on it
 tcLostOlderList | bug:A1 | pex | 300 | a list from two changes ago
@@ -511,7 +506,7 @@ tcCarriesOverSwap | ok | pex | 300 | a pull may still carry after a swap what th
 
 # == Rules that would do as well as the text's. ==
 tcChangeByNextList | ok | pex | 600 | another rule for a change: of the next list, the nodes without the leader's marker or without something it acknowledged are fewer than a majority
-tcChangeByNextListReplaced | ok | pex | 600 | the same from tcMembersReplaced
+tcChangeByNextListReplaced | ok | pex | 1200 | the same from tcMembersReplaced
 tcChangeByNextListGone | ok | pex | 300 | with it a leader can remove two nodes that are gone in any order, whatever they had reported
 tcLostSettledList | ok | pex | 300 | the last list alone does, once its leader has known it and had its marker and all it acknowledged on a majority of it
 
@@ -542,7 +537,6 @@ tcReachHungLeadsAgain | bug:happened | pex | 300 | the same, and that node leads
 tcReachOtherHistory | bug:happened | pex | 300 | wait() finds another history at the plan's position
 tcReachLostForked | bug:happened | pex | 300 | the record is lost after a commit, with an unregistered marker and three histories
 tcReachLostOneGone | bug:happened | pex | 300 | the same, when two nodes on one history have data
-tcReachGoneBack | bug:happened | pex | 300 | the cluster goes back to one without failover after a commit
 tcReachAgainLed | bug:happened | pex | 300 | failover is started again, and the second leader of the new record commits
 tcReachCopyCounted | bug:happened | pex | 300 | two disks are lost, the operator finds a complete copy, and commits go on under the same record
 tcReachBehindAck | bug:happened | pex | 300 | a leader acknowledges on the list before

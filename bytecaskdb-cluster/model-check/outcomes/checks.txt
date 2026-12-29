@@ -43,19 +43,14 @@ tcConflictWithoutWait | bug:O9 | pex | 60 | commit() does not wait for what refu
 tcConflictPositionFirst | bug:O9 | pex | 60 | the leader takes the position of a refusal before the check
 tcConflictWithUnpublished | bug:O9 | pex | 60 | apply_batch refuses a plan for a write not yet published
 
-# Mutants: SETTLE and the numbers
+# Mutants: SETTLE and bounded session cache eviction
 tcSettleForgets | bug:O1 | pex | 60 | SETTLE answers NotApplied and does not refuse the number
-tcNumberAboveLowestForgotten | bug:O1 | pex | 60 | the number goes with the outcome, though the lowest has not passed it
-tcNumberAboveLowestForgottenTwo | bug:O1 | pex | 60 | the same, while an earlier request holds the lowest number back
-tcLowerNumberTaken | bug:O1 | pex | 60 | the leader forgets the numbers below the lowest and takes a plan with one
-tcOlderNumberLowers | bug:O1 | pex | 60 | a late plan with an older number lowers the lowest number
-tcOtherSessionsNumber | bug:O7 | pex | 300 | the leader goes by the highest number of the node, whatever the session
-tcLowestBeforeRunning | bug:O4 | pex | 60 | SETTLE looks at the lowest number before it looks whether the request runs, and does not wait
-tcUnknownHoldsLowest | bug:O10 | pex | 200 | an Unknown that nobody settles holds the lowest number: the leader remembers it and every later request, here three
-tcPassedWhileRunningIsKept | bug:O10 | pex | 60 | a request that the lowest number passes while it runs is not forgotten when it ends
-tcInFlightIsDone | bug:O7 | pex | 60 | the node counts a request in flight as done: Unknown, where the leader had the outcome
-tcUnsentLeftOut | bug:O7 | pex | 120 | the lowest number leaves out one that is taken and has not reached the leader
-tcOutcomeDroppedWhenAnswered | bug:O7 | pex | 60 | the leader drops an outcome once it has answered with it, though the lowest number has not passed it
+tcEvictForgetsNumber | bug:O1 | pex | 60 | evicting drops the entry without advancing min_accepted
+tcLetGoSaysNotApplied | bug:O1 | pex | 60 | SETTLE for an evicted outcome answers NotApplied instead of Unknown
+tcLowerNumberTaken | bug:O1 | pex | 60 | the leader forgets the numbers below min_accepted and takes a plan with one
+tcEvictedBeforeRunning | bug:O4 | pex | 60 | SETTLE checks min_accepted before checking whether the request runs, and does not wait
+tcPassedWhileRunningIsKept | bug:O10 | pex | 60 | a request that min_accepted passes while it runs is not forgotten when it ends
+tcOutcomeDroppedWhenAnswered | bug:O7 | pex | 60 | the leader drops an outcome once it has answered without evicting it
 tcSettleIgnoresRunning | bug:O1 | pex | 60 | SETTLE does not wait for a running request
 tcAcceptInTwoSteps | bug:O1 | pex | 60 | the leader checks a request, and marks it as running later
 tcWaitersForgotten | bug:O6 | pex | 60 | nobody tells the SETTLE and the OPEN that wait: a stuck state
@@ -98,8 +93,6 @@ tcEndedSessionSaysNotApplied | ok | pex | 400 | a SETTLE in a session the leader
 tcEndedSessionSaysNotAppliedOpenNamesNothing | bug:O1 | pex | 60 | until an OPEN names nothing
 tcRunningNumberTaken | ok | pex | 120 | the leader takes a plan whose number is running
 tcRunningNumberTakenTransportDeliversTwice | bug:O2 | pex | 60 | until the transport delivers twice: the plan is applied twice
-tcLetGoSaysNotApplied | ok | pex | 400 | a SETTLE for an outcome already let go of is answered NotApplied
-tcLetGoSaysNotAppliedCatchUpSettlesAll | bug:O1 | pex | 60 | until catch_up() settles a commit that still runs
 
 # The operator breaks "an id belongs to one running process": nodes 1 and 2 are two processes under one id
 tcOneIdNeedlessUnknown | bug:O7 | pex | 60 | a commit whose reply is lost is Unknown, since the other process ended its session
@@ -108,8 +101,7 @@ tcOneIdSafe | ok | pex | 400 | what does not break, up to three OPENs: every pro
 
 # The model reaches each situation: these deny it
 tcReachPlanAfterSettle | bug:reach plan after its SETTLE | pex | 60 | reached
-tcReachPlanBelowLowest | bug:reach plan below the lowest number | pex | 60 | reached
-tcReachOlderNumber | bug:reach a lowest number older than one received before | pex | 60 | reached
+tcReachPlanBelowMinAccepted | bug:reach plan below min_accepted | pex | 60 | reached
 tcReachPlanRunning | bug:reach plan whose number is running | pex | 60 | reached
 tcReachPlanAfterNewerSession | bug:reach plan after a newer session | pex | 60 | reached
 tcReachPlanAfterRestart | bug:reach plan after a leader restart | pex | 60 | reached
@@ -122,8 +114,8 @@ tcReachSettleAgain | bug:reach SETTLE sent again | pex | 60 | reached
 tcReachSettleAfterRestart | bug:reach SETTLE after a leader restart | pex | 60 | reached
 tcReachSettleAfterReplaced | bug:reach SETTLE at a leader that was replaced | pex | 60 | reached
 tcReachSettleAfterLetGo | bug:reach SETTLE after its outcome was let go | pex | 60 | reached
-tcReachSettleBelowLowest | bug:reach SETTLE below the lowest number | pex | 60 | reached
-tcReachSettleBelowLowestRunning | bug:reach SETTLE below the lowest number finds the request running | pex | 60 | reached
+tcReachSettleBelowMinAccepted | bug:reach SETTLE below min_accepted | pex | 60 | reached
+tcReachSettleBelowMinAcceptedRunning | bug:reach SETTLE below min_accepted finds the request running | pex | 60 | reached
 tcReachSettleClosed | bug:reach SETTLE in a closed session | pex | 60 | reached
 tcReachOpenRunning | bug:reach OPEN finds a request running | pex | 60 | reached
 tcReachOpenLost | bug:reach answer to an OPEN lost | pex | 60 | reached

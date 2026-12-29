@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: MIT
 // Automatic failover for bytecaskdb-cluster, as bytecaskdb-cluster/docs/
-// failover_design.md describes it: three nodes, the term record, and whatever
-// chooses the leader. The list of members changes in the rows of PTst/Members.p only.
+// cluster_design.md describes it: three nodes, the term record, and the external
+// controller. The list of members changes in the rows of PTst/Members.p only.
 //
 // Read checks.txt first: it says what each check shows, what the properties A1 to
 // D1 are, and what is not modelled. Then World.p, which has every step of the
@@ -42,7 +42,9 @@ enum tDo {
   // A message is delivered a second time: which one, and when.
   kKeepPull, kKeepSlice, kKeepCopy, kPullAgain, kSliceAgain, kCopyAgain,
   // The operator.
-  kRecordLost, kStartAgain, kDisksLost, kGoBack,
+  kRecordLost, kStartAgain, kDisksLost,
+  // Assert a follower shows a committed position it already holds (5-node snapshot gap check).
+  kCheckShows,
   // ... who changes the members and goes by what his calls answer.
   kCall, kUndo, kDone,
   // The failures end. Do commits go on, also when the leader is not heard for a time, does
@@ -92,7 +94,7 @@ enum tVariant {
   SickLeftOut,            // what a node that cannot lead holds is not compared
   NameSick,               // the best log is named, also if its node says that it cannot lead
   NeverNamesThem,         // a node that says so is never named
-  EmptyTells,             // a node without data says that it has not heard the leader
+  NoUncommittedSliceSplit,// leader ships multiple uncommitted writes in one slice (5-node snapshot gap)
 
   // Handing over.
   HandoverEarly,          // the leader does not wait for the node it hands over to
@@ -190,9 +192,6 @@ enum tVariant {
   StartAlone,             // only the leader has data
   StartRunning,           // the old leader is not stopped before the record is used
 
-  // Going back to a cluster without failover.
-  BackByPosition,         // every member shows what the leader shows, and nobody calls catch_up()
-
   // A majority of the disks is lost.
   DisksLostRunning,       // the nodes go on after the operator has read the logs
   DisksLostCopyMissed,    // a node with a lost disk is not opened, so its complete copy does not count
@@ -282,7 +281,6 @@ enum tReach {
   RcLanded,            // a marker is registered after its node crashed
   RcLostForked,        // the record is lost after a commit, with an unregistered marker and three histories
   RcLostOneGone,       // ... with one node's data, and the others on one history
-  RcGoneBack,          // the cluster goes back to one without failover, after a commit
   RcAgainLed,          // failover is started again, and a second leader of the new record acknowledges
   RcCopyCounted,       // two disks are lost, a complete copy is found, and a leader of the same record acknowledges
   RcBehindAck,         // a leader acknowledges on a list that is not the record's any more
@@ -368,7 +366,6 @@ type tCfg = (
   unfit: bool,     // ... and the node he chose may not be fit to be promoted, or to be started as leader
   other: bool,     // ... and he may want any other list from then on
   disks: bool,     // when fewer than two nodes have data, the operator goes on. The record is there
-  back: bool,      // the cluster may go back to one without failover. The run ends there
 
   fold: bool       // merge states that differ only in the nodes' names; no trace
 );

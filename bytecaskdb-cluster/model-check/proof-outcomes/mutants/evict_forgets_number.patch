@@ -1,0 +1,25 @@
+Breaks: settled_closed
+
+Evicting an entry from the bounded cache drops it from closed without advancing
+min_accepted. A settled NotApplied request can then arrive late and be applied.
+Only the group of goals that breaks is kept.
+
+--- a/PSrc/System.p
++++ b/PSrc/System.p
+@@ -289,6 +289,5 @@
+           (forall (q: tReq) :: q in keptOutcomes == (q in kept && q in outcomes)) &&
+           (forall (q: tReq) :: q in keptOutcomes ==> keptOutcomes[q] == outcomes[q])) {
+-        minAccepted[m.q.node] = next;
+         closed = kept;
+         outcomes = keptOutcomes;
+       }
+--- a/PSrc/Proof.p
++++ b/PSrc/Proof.p
+@@ -296,7 +296,5 @@
+ // `No longer proven` says that the solver could not close a goal, not that a promise can
+ // be broken: a run that breaks one is what the outcomes model shows.
+ Proof {
+-  prove config, sessions;
+   prove in_use, requests, answers, numbers, the_list, safety using config, sessions;
+-  prove default using config, sessions, in_use, requests, answers, numbers, the_list, safety;
+ }
