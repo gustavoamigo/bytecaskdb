@@ -10458,7 +10458,7 @@ TEST_CASE("read point: one read on another history is refused as TooOld",
   // A sequence names a state only within one history. Two copies of one
   // database stand in for a crash or a failover: each starts its own
   // history at its first write, and writes other things under the same sequences
-  // (CONTRACT.md, "A plan on a read point that cannot be checked").
+  // (CONTRACT.md, "A plan whose base cannot be checked is refused as TooOld").
   TempDir td;
   const auto dir_a = td.path / "a";
   const auto dir_b = td.path / "b";
@@ -10514,7 +10514,8 @@ TEST_CASE("read point: one read on another history is refused as TooOld",
 TEST_CASE("snapshot plan: one read on another history is refused as TooOld",
           "[apply_batch][read_sequence]") {
   // SnapshotCheck::admit() verifies the snapshot's sequence and marker against
-  // the head, on both the prepared/checked-puts fast path and the guarded path.
+  // the head before checking guards or write sets
+  // (CONTRACT.md, "A plan whose base cannot be checked is refused as TooOld").
   TempDir td;
   const auto dir_a = td.path / "a";
   const auto dir_b = td.path / "b";
@@ -10534,8 +10535,8 @@ TEST_CASE("snapshot plan: one read on another history is refused as TooOld",
     b.put({}, to_bytes("x"), to_bytes("b2"));
     REQUIRE(b.snapshot().sequence() >= snap_a.sequence());
 
-    // Single put without explicit guards exercises the checked-puts /
-    // prepare_validation fast path.
+    // Unguarded put-only snapshot plan (implicit W-W check through
+    // check_preconditions() -> SnapshotCheck::admit()).
     bytecask::WritePlan put_plan{snap_a.clone()};
     put_plan.put(to_bytes("k"), to_bytes("lost update"));
     const auto r1 = b.apply_batch({}, std::move(put_plan));
@@ -10543,7 +10544,7 @@ TEST_CASE("snapshot plan: one read on another history is refused as TooOld",
     CHECK(r1.error() == bytecask::PlanRefusal::TooOld);
     CHECK(to_string(*get_val(b, to_bytes("k"))) == "b1");
 
-    // Guarded plan exercises the general validate_preconditions path.
+    // Explicitly guarded snapshot plan.
     bytecask::WritePlan guarded_plan{std::move(snap_a)};
     guarded_plan.ensure_unchanged(to_bytes("k"));
     guarded_plan.put(to_bytes("y"), to_bytes("v"));

@@ -110,8 +110,10 @@ public:
   [[nodiscard]] static auto admit() noexcept -> Verdict { return Verdict::Holds; }
 };
 
-// A plan built from a snapshot: a key changed if the snapshot and the head
-// disagree on its entry's sequence, absent in both being agreement.
+// A plan built from a snapshot: it must have been read on this history
+// (snap's marker matches head's at snap_seq, and snap_seq is below head's
+// next sequence). Then a key changed if the snapshot and the head disagree on
+// its entry's sequence, absent in both being agreement.
 template <typename KeyDir>
 class TransientEngineState::SnapshotCheck {
 public:
@@ -464,18 +466,13 @@ void WritePlan::prepare_validation(const EngineState &p,
   // descents that apply them.
   const auto defer = TransientEngineState::can_apply_puts_checked(*this);
   c.writes_checked = !has_base() || !defer;
-  // A plan with no guard and no write-write check left to make (no
-  // snapshot, or puts the descents check) has nothing to probe; a snapshot
-  // plan still checks that its snapshot belongs to this history.
+  // A plan with no guard and no write-write check left to make (no base, or
+  // puts the descents check — which requires resolve_entries() to have seen
+  // same_open, guaranteeing the snapshot is an ancestor on this open DB) has
+  // nothing to read: it holds whatever happens, so no check is made and
+  // nothing is probed.
   const auto checks_writes_at_p = has_base() && !defer;
   if (guards_.empty() && range_guards_.empty() && !checks_writes_at_p) {
-    if (const auto *snap = std::get_if<SnapshotBase>(&base_)) {
-      const auto &s = *snap->snap.state_;
-      const auto snap_seq = s.next_seq - 1;
-      if (snap_seq >= p.next_seq ||
-          marker_at(p.change_markers.get(), snap_seq) != s.marker_at(snap_seq))
-        return;
-    }
     c.held = true;
     return;
   }

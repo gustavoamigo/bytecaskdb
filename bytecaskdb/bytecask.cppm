@@ -248,11 +248,11 @@ export enum class PlanRefusal {
   // A guard failed, or a key the plan writes changed since its snapshot or
   // read sequence. Retry from a fresh snapshot.
   Conflict,
-  // Plans on a read point only: it cannot be checked here. Read on another
-  // history (before a crash, across a failover), past the latest sequence,
-  // or needing deletes the engine no longer tracks (from before a restart,
-  // a promotion, an ingest or a failed append resume() replayed, or beyond
-  // max_delete_log_bytes since). Take a fresh
+  // The plan's base (Snapshot or read point) cannot be checked here: read on
+  // another history (before a crash, across a failover), past the latest
+  // sequence, or — for a read point — needing deletes the engine no longer
+  // tracks (from before a restart, a promotion, an ingest or a failed append
+  // resume() replayed, or beyond max_delete_log_bytes since). Take a fresh
   // snapshot.
   TooOld,
 };
@@ -1346,8 +1346,9 @@ public:
   // Applies plan atomically iff all guards pass and no written key changed
   // since the plan's base. Returns PlanRefusal::Conflict when a guard failed
   // or the implicit W-W check found a change, and PlanRefusal::TooOld when
-  // a read point cannot be checked: read on another history, at or past the
-  // next sequence, or needing deletes the log no longer holds. Nothing is
+  // the plan's base (Snapshot or read point) cannot be checked: read on
+  // another history, at or past the next sequence, or (for a read point)
+  // needing deletes the log no longer holds. Nothing is
   // written either way. A guardless plan without a base always commits. An
   // empty plan commits as a no-op, returning {sequence = 0, durable = true}.
   // Throws std::system_error on I/O failure or lock contention (try_lock).

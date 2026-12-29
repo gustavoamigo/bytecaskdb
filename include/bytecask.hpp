@@ -132,11 +132,11 @@ enum class PlanRefusal {
   // A guard failed, or a key the plan writes changed since its snapshot
   // or read sequence. Retry from a fresh snapshot.
   Conflict,
-  // Plans on a read point only: it cannot be checked here. Read on another
-  // history (before a crash, across a failover), past the latest sequence,
-  // or needing deletes the engine no longer tracks (from before a reopen,
-  // an ingest or a failed append resume() replayed, or more than
-  // Options::max_delete_log_bytes holds).
+  // The plan's base (Snapshot or read point) cannot be checked here: read on
+  // another history (before a crash, across a failover), past the latest
+  // sequence, or — for a read point — needing deletes the engine no longer
+  // tracks (from before a reopen, an ingest or a failed append resume()
+  // replayed, or more than Options::max_delete_log_bytes holds).
   // Take a fresh snapshot.
   TooOld,
 };
