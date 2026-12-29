@@ -120,7 +120,13 @@ public:
                 const EngineState &snap) noexcept
       : head_{head}, plan_{plan}, snap_{snap} {}
 
-  [[nodiscard]] static auto admit() noexcept -> Verdict { return Verdict::Holds; }
+  [[nodiscard]] auto admit() const -> Verdict {
+    const auto snap_seq = snap_.next_seq - 1;
+    if (snap_seq >= head_.next_seq) return Verdict::TooOld;
+    if (marker_at(head_.change_markers, snap_seq) != snap_.marker_at(snap_seq))
+      return Verdict::TooOld;
+    return Verdict::Holds;
+  }
 
   // write_index is the key's write in the plan, or kGuard for a guard's key.
   [[nodiscard]] auto changed(std::span<const std::byte> key,
@@ -459,10 +465,17 @@ void WritePlan::prepare_validation(const EngineState &p,
   const auto defer = TransientEngineState::can_apply_puts_checked(*this);
   c.writes_checked = !has_base() || !defer;
   // A plan with no guard and no write-write check left to make (no
-  // snapshot, or puts the descents check) has nothing to read: it holds
-  // whatever happens, so no check is made and nothing is probed.
+  // snapshot, or puts the descents check) has nothing to probe; a snapshot
+  // plan still checks that its snapshot belongs to this history.
   const auto checks_writes_at_p = has_base() && !defer;
   if (guards_.empty() && range_guards_.empty() && !checks_writes_at_p) {
+    if (const auto *snap = std::get_if<SnapshotBase>(&base_)) {
+      const auto &s = *snap->snap.state_;
+      const auto snap_seq = s.next_seq - 1;
+      if (snap_seq >= p.next_seq ||
+          marker_at(p.change_markers.get(), snap_seq) != s.marker_at(snap_seq))
+        return;
+    }
     c.held = true;
     return;
   }

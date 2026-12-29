@@ -635,8 +635,10 @@ public:
   // ensure_present / ensure_absent hold against this state. A plan with a
   // base also needs every unchanged guard, range guard and written key
   // unchanged since that base, by the base's rules:
-  //   a snapshot  its entry for the key equals this state's (absent in both
-  //               counts as equal);
+  //   a snapshot  TooOld unless the snapshot's sequence is below this state's
+  //               next sequence and its marker matches this state's marker
+  //               there; otherwise its entry for the key equals this state's
+  //               (absent in both counts as equal);
   //   a read point (R, M)  TooOld unless R is below this state's next
   //               sequence and its marker at R is M. Then a present key's
   //               entry is at or below R, exactly, at any age; an absent

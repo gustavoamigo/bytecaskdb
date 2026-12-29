@@ -554,8 +554,10 @@ public:
             SizeLimits limits = {});
   // A plan checked against snap itself, which it holds until apply_batch
   // returns. A key absent in snap and absent now is unchanged, even if
-  // written and deleted again between; never refused as TooOld. A
-  // moved-from snap throws std::invalid_argument.
+  // written and deleted again between; never refused as TooOld for the
+  // delete log's horizon, though a snapshot from another history or past
+  // the latest sequence is refused as TooOld. A moved-from snap throws
+  // std::invalid_argument.
   explicit WritePlan(Snapshot snap);
   ~WritePlan();
   WritePlan(const WritePlan&) = delete;
