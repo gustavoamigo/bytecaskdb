@@ -218,9 +218,9 @@ public:
 
     // Atomically applies all operations in plan. PlanRefusal::Conflict on a
     // guard failure or the implicit W-W check, PlanRefusal::TooOld when a
-    // plan on a read point cannot be checked here (read on another history,
-    // past the latest, or needing deletes the log no longer holds) —
-    // nothing was written either way. An empty or
+    // plan with a base cannot be checked here (read on another history,
+    // past the latest, or for a read-point plan needing deletes the log no
+    // longer holds) — nothing was written either way. An empty or
     // guard-only plan that passes writes nothing and returns {sequence = 0,
     // durable = true}. With sync it first makes every earlier write durable, so
     // apply_batch({.sync = true}, WritePlan{}) flushes earlier sync=false writes.
@@ -406,8 +406,8 @@ struct FileManifest {
 // Why apply_batch refused a plan. Nothing was written either way.
 enum class PlanRefusal {
     Conflict,  // a guard failed, or a written key changed since the plan's base
-    TooOld,    // read-point plans only: read on another history, past the latest,
-               // or needing deletes the engine no longer tracks
+    TooOld,    // read on another history, past the latest, or (for read-point
+               // plans) needing deletes the engine no longer tracks
 };
 
 // apply_batch's outcome, shaped like std::expected<CommitResult, PlanRefusal>

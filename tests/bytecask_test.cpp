@@ -10458,7 +10458,7 @@ TEST_CASE("read point: one read on another history is refused as TooOld",
   // A sequence names a state only within one history. Two copies of one
   // database stand in for a crash or a failover: each starts its own
   // history at its first write, and writes other things under the same sequences
-  // (CONTRACT.md, "A plan on a read point that cannot be checked").
+  // (CONTRACT.md, "A plan whose base cannot be checked is refused as TooOld").
   TempDir td;
   const auto dir_a = td.path / "a";
   const auto dir_b = td.path / "b";
@@ -10508,6 +10508,69 @@ TEST_CASE("read point: one read on another history is refused as TooOld",
     auto plan = plan_at(shared);
     plan.put(to_bytes("k"), to_bytes("v1"));
     CHECK(b.apply_batch({}, std::move(plan)).has_value());
+  }
+}
+
+TEST_CASE("snapshot plan: one read on another history is refused as TooOld",
+          "[apply_batch][read_sequence]") {
+  // SnapshotCheck::admit() verifies the snapshot's sequence and marker against
+  // the head before checking guards or write sets
+  // (CONTRACT.md, "A plan whose base cannot be checked is refused as TooOld").
+  TempDir td;
+  const auto dir_a = td.path / "a";
+  const auto dir_b = td.path / "b";
+  {
+    auto db = bytecask::DB::open(dir_a);
+    db.put({}, to_bytes("k"), to_bytes("v0"));
+    db.close();
+  }
+  std::filesystem::copy(dir_a, dir_b);
+  auto a = bytecask::DB::open(dir_a);
+  auto b = bytecask::DB::open(dir_b);
+
+  SECTION("snapshot on the other copy, under sequences both reached") {
+    a.put({}, to_bytes("k"), to_bytes("a1"));
+    auto snap_a = a.snapshot();
+    b.put({}, to_bytes("k"), to_bytes("b1"));
+    b.put({}, to_bytes("x"), to_bytes("b2"));
+    REQUIRE(b.snapshot().sequence() >= snap_a.sequence());
+
+    // Unguarded put-only snapshot plan (implicit W-W check through
+    // check_preconditions() -> SnapshotCheck::admit()).
+    bytecask::WritePlan put_plan{snap_a.clone()};
+    put_plan.put(to_bytes("k"), to_bytes("lost update"));
+    const auto r1 = b.apply_batch({}, std::move(put_plan));
+    REQUIRE_FALSE(r1.has_value());
+    CHECK(r1.error() == bytecask::PlanRefusal::TooOld);
+    CHECK(to_string(*get_val(b, to_bytes("k"))) == "b1");
+
+    // Explicitly guarded snapshot plan.
+    bytecask::WritePlan guarded_plan{std::move(snap_a)};
+    guarded_plan.ensure_unchanged(to_bytes("k"));
+    guarded_plan.put(to_bytes("y"), to_bytes("v"));
+    const auto r2 = b.apply_batch({}, std::move(guarded_plan));
+    REQUIRE_FALSE(r2.has_value());
+    CHECK(r2.error() == bytecask::PlanRefusal::TooOld);
+    CHECK_FALSE(get_val(b, to_bytes("y")).has_value());
+  }
+  SECTION("snapshot past the latest sequence") {
+    a.put({}, to_bytes("k"), to_bytes("a1"));
+    a.put({}, to_bytes("k"), to_bytes("a2"));
+    auto snap_a = a.snapshot();
+    REQUIRE(b.snapshot().sequence() < snap_a.sequence());
+
+    bytecask::WritePlan plan{std::move(snap_a)};
+    plan.put(to_bytes("k"), to_bytes("v"));
+    const auto r = b.apply_batch({}, std::move(plan));
+    REQUIRE_FALSE(r.has_value());
+    CHECK(r.error() == bytecask::PlanRefusal::TooOld);
+  }
+  SECTION("snapshot below both opens: shared history checks as usual") {
+    auto shared_snap = a.snapshot();
+    bytecask::WritePlan plan{std::move(shared_snap)};
+    plan.put(to_bytes("k"), to_bytes("v1"));
+    CHECK(b.apply_batch({}, std::move(plan)).has_value());
+    CHECK(to_string(*get_val(b, to_bytes("k"))) == "v1");
   }
 }
 
