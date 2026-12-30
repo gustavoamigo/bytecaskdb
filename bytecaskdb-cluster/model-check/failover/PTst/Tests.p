@@ -739,3 +739,17 @@ machine TestDirsOldNotCleared { start state S { entry { new Dirs((rule = OldNotC
 test tcDirsOldNotCleared [main=TestDirsOldNotCleared]: { TestDirsOldNotCleared, Dirs };
 machine TestDirsReached { start state S { entry { new Dirs((rule = DirReached, writes = 1, copies = 1, crashes = 1, empties = 0)); } } }
 test tcDirsReached [main=TestDirsReached]: { TestDirsReached, Dirs };
+
+// Offline tail rewind via DB::truncate_after (PSrc/World.p).
+machine TestRewind { start state S { entry { var c: tCfg; c = Cfg(3, 2); c.rewind = true; c.restarts = 1; new World(c); } } }
+test tcRewind [main=TestRewind]: { TestRewind, World };
+machine TestRewindReads { start state S { entry { var c: tCfg; c = Cfg(2, 1); c.rewind = true; c.reads = true; c.asks = 1; new World(c); } } }
+test tcRewindReads [main=TestRewindReads]: { TestRewindReads, World };
+machine TestRewindVacuum { start state S { entry { var c: tCfg; c = Cfg(2, 1); c.rewind = true; c.vacuums = 1; c.restarts = 1; new World(c); } } }
+test tcRewindVacuum [main=TestRewindVacuum]: { TestRewindVacuum, World };
+machine TestRewindUnregistered { start state S { entry { var c: tCfg; c = Var(RewindUnregistered, 3, 2); c.rewind = true; new World(c); } } }
+test tcRewindUnregistered [main=TestRewindUnregistered]: { TestRewindUnregistered, World };
+machine TestRewindPastVacuum { start state S { entry { var c: tCfg; c = Var(RewindPastVacuum, 2, 1); c.rewind = true; c.vacuums = 1; new World(c); } } }
+test tcRewindPastVacuum [main=TestRewindPastVacuum]: { TestRewindPastVacuum, World };
+machine TestReachRewound { start state S { entry { var c: tCfg; c = Deny(RcRewound, 2, 1); c.rewind = true; new World(c); } } }
+test tcReachRewound [main=TestReachRewound]: { TestReachRewound, World };

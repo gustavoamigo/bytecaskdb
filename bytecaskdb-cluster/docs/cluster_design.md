@@ -4,22 +4,26 @@ Status: **proposed**. No code yet.
 
 `bytecaskdb-cluster` is a library around the engine. Every node holds a full
 copy of the database. Any node can build a `WritePlan` from its own snapshot
-and commit it; the package sends the plan to the leader, which checks it,
-commits it to a majority of nodes, and replies. The node that sent it returns
-once it shows the write itself.
+and commit it; the package sends the plan to the leader, which validates it,
+orders it, and acknowledges it at the requested durability level:
+**`Ack::Caller` (default)** — synced on the leader and the calling node for
+low-latency, locally consistent sessions — or **`Ack::Majority`** — synced on a
+majority of voting members so no failover can undo it.
 
 It works for any application of the engine: a key-value service, a job queue,
 the SQL layer. It rests on two things the engine already has: plans on a read
 point (`docs/bytecask_design.md`, *Checking a plan by its read sequence*) and
-the replication primitives (`docs/replication_primitives_design.md`). It is MIT
-and includes only `include/bytecask.hpp`.
+the replication primitives (`docs/replication_primitives_design.md`), plus a
+small set of engine additions listed under *What the design rests on*. It is
+MIT and includes only `include/bytecask.hpp`.
 
 **Automatic failover is the only mode.** Every cluster uses a small external
 compare-and-swap store (`TermStore`, such as etcd or Kubernetes) to hold the
-term, the current leader, the registered markers and the member list. A 1-node
-cluster in development or tests uses a 1-member `TermRecord`. A cluster with
-three or more nodes tolerates losing any minority without losing an
-acknowledged commit.
+term, the current leader, the registered markers and the voting member list
+(typically 3 or 5 nodes; non-voting read replicas for >5-node read scaling are
+a non-breaking v2 extension). A 1-node cluster in development or tests uses a
+1-member `TermRecord`. A cluster with three or more voting nodes tolerates
+losing any minority without losing any majority-committed write.
 
 **Safety and liveness are split** (Vertical Paxos [4]):
 
@@ -37,33 +41,49 @@ acknowledged commit.
 
 - **One order of commits.** One leader commits writes per term. Every node
   applies the same log in the same order.
-- **Acknowledged commits survive failover.** A commit is acknowledged only
-  once a majority holds it and the leader's own marker. Every later leader has
-  every acknowledged commit.
+- **Selectable commit durability (`Ack::Caller` default, `Ack::Majority` opt-in).**
+  - `Ack::Caller` (default): synced on the leader and the calling node (2
+    durable copies when called from a follower, 1 local sync on the leader),
+    immediately visible in the calling node's local `db()->snapshot()`. On a
+    3-node cluster, leader + follower is already a full majority; on a 5-node
+    cluster, leader + follower survives any single-node crash (including the
+    leader) and can only be lost if both leader and caller fail or partition
+    together before another node pulls the write.
+  - `Ack::Majority`: acknowledged only once a majority of voting members holds
+    the write and the leader's own marker. Every later leader has every
+    majority-committed write, and any later `Ack::Majority` write automatically
+    promotes all earlier `Ack::Caller` writes in the log to majority-committed.
 - **The same call everywhere.** `commit()` means the same on the leader and on
   any other node, with one difference: away from the leader a plan built from a
   `Snapshot` is checked by its read point, which refuses more (*How a plan
   crosses to the leader*).
 - **Read your own writes.** When `commit()` returns `Committed` with
-  `here = true`, every later `snapshot()` on that node sees the write.
-- **Reads show only committed writes.** `snapshot()` never shows a write that
-  a failover can lose, never shows part of a plan, and never goes back.
+  `here = true`, every later `db()->snapshot()` on that node (and `snapshot()`
+  for `Ack::Majority`) sees the write.
+- **Committed reads never roll back.** `node.snapshot()` shows only
+  majority-committed writes, never shows part of a plan, and never goes back.
+  `node.db()->snapshot()` exposes the latest local durable state (including
+  `Ack::Caller` writes synced here).
 - **An honest outcome.** A commit whose fate is not known is reported as
   `Unknown`, never as a conflict or a failure.
 
 What it does not hide:
 
-- **Commit latency.** Every commit waits for `fdatasync` on a majority (the
-  leader and enough followers) and, when called away from the leader, for the
-  sending node to show it.
+- **Commit latency.** Under `Ack::Caller`, a commit waits for `fdatasync` on
+  the leader and (when called from a follower) on the calling follower — never
+  on other followers. Under `Ack::Majority`, it waits for `fdatasync` on a
+  majority of voting members and for the sending node to show it.
 - **Contention.** After a write to a key commits, another node can build a valid
   plan on that key only once it has ingested the write. Writers of one hot key
   belong on one node.
 - **Moving between nodes.** A client that switches nodes may read older data,
   unless it carries a `Position` (*Positions, and reading from more than one
   node*).
-- **No majority, no commits.** If fewer than a majority of members are up and
-  reachable, commits stop until a majority returns. Nothing committed is lost.
+- **No majority, no new majority commits or failovers.** If fewer than a
+  majority of voting members are up and reachable, `Ack::Majority` commits and
+  elections wait until a majority returns (and `Ack::Caller` commits cap at
+  `max_uncommitted_writes` / `max_uncommitted_bytes` above `committed`).
+  Nothing majority-committed is ever lost.
 
 ## Isolation across nodes
 
@@ -81,6 +101,15 @@ sends nothing to the leader, and its node may be behind.
 Reads and the work of building plans scale: both run on the local copy.
 Commits per second do not. Every node appends, syncs and applies every write,
 and the leader's serial section still runs one commit at a time.
+
+**Voting cluster size is 3 or 5 nodes.** Because elections, `Ack::Majority`
+commits, and `catch_up()` require a majority of `TermRecord::members` (so the
+commit quorum intersects every future election quorum), `members` stays small
+(3 or 5 voting nodes, quorum 2 or 3). The `32,767` ceiling on
+`TermRecord::next_node_number` is the *lifetime* slot budget across node
+replacements, not a simultaneous voting quorum size. Scaling reads beyond 5
+nodes uses non-voting read replicas (learners) — a non-breaking v2 extension
+that leaves voting `members` at 3 or 5.
 
 So the package helps an application that does much work per commit, or mostly
 reads. It does not help one that is limited by small writes. The SQL layer on
@@ -165,21 +194,35 @@ struct Position {
   ChangeMarker marker{};
 };
 
+enum class Ack {
+  // Default: leader synced + calling node synced (2 durable copies from a
+  // follower, 1 local sync on the leader; no wait for other followers).
+  // Immediately visible in calling node's db()->snapshot().
+  Caller,
+  // Synced on a majority of voting members + leader's marker; survives every
+  // failover and visible in node.snapshot().
+  Majority,
+};
+
 enum class Outcome {
-  Committed,   // a majority holds it; no failover undoes it
-  Conflict,    // refused on a committed state, nothing written
-  TooOld,      // refused on a committed state, nothing written; plan with base
+  Committed,   // satisfied the requested Ack level (Caller or Majority)
+  Conflict,    // refused (majority-confirmed for Majority, local for Caller)
+  TooOld,      // refused, plan with base (majority-confirmed for Majority, local for Caller)
   NotApplied,  // nothing was written, and nothing will be
   Unknown,     // applied once or not at all; may carry position if leader gave one
 };
 
 struct CommitReply {
   Outcome outcome;
-  // Committed: where the write is. Conflict, TooOld: a committed state of the
-  // leader that holds what refused the plan. Unknown: optional position if the
-  // leader assigned one before stepping down or timing out. Otherwise empty.
+  Ack ack{Ack::Caller};  // for Committed: which durability level was satisfied
+  // Committed: where the write is. Conflict, TooOld: a state of the leader
+  // that holds what refused the plan (committed for Majority, local for
+  // Caller). Unknown: optional position if the leader assigned one before
+  // stepping down or timing out. Otherwise empty.
   std::optional<Position> at;
-  bool here{false};  // this node shows `at`
+  // Majority: node.snapshot() (committed) shows `at`.
+  // Caller: node.db()->snapshot() (local durable state) holds `at`.
+  bool here{false};
 };
 
 struct TermRecord {
@@ -309,18 +352,27 @@ public:
   // DB then throws DbClosed. Throws while no DB is open or in NodeState::Refused.
   [[nodiscard]] auto db() const -> std::shared_ptr<const bytecask::DB>;
 
-  // Always synced on a majority. Never sent twice. Throws std::invalid_argument,
-  // with nothing written, for a plan over max_plan_bytes or the engine's limits.
-  [[nodiscard]] auto commit(bytecask::WritePlan, std::chrono::milliseconds timeout)
-      -> CommitReply;
+  // Commits `plan` at the requested Ack level (default Ack::Caller: leader +
+  // calling node; Ack::Majority: majority of voting members + leader's marker).
+  // Never sent twice. Throws std::invalid_argument, with nothing written, for
+  // a plan over max_plan_bytes or the engine's limits.
+  [[nodiscard]] auto commit(bytecask::WritePlan, std::chrono::milliseconds timeout,
+                            Ack = Ack::Caller) -> CommitReply;
 
-  // Waits until this node shows `p` (comparing strictly against committed
-  // snapshots, never uncommitted durable_sequence()). OtherHistory: this node's
-  // committed history has diverged past `p` and will never show it.
+  // Waits until this node shows `p` in committed snapshot() (comparing strictly
+  // against committed snapshots, never uncommitted durable_sequence()).
+  // OtherHistory: this node's committed history has diverged past `p` and will
+  // never show it (e.g. an un-replicated Ack::Caller write abandoned on a
+  // double-fault failover).
   enum class Wait { Reached, TimedOut, OtherHistory };
   // A stop ends it as the timeout does.
   [[nodiscard]] auto wait(const Position& p, std::chrono::milliseconds timeout,
                           std::stop_token = {}) const -> Wait;
+  // Waits until this node's local db()->durable_sequence() holds `p` (used by
+  // Ack::Caller sessions when a reply returned here = false). Returns
+  // OtherHistory if this node rewound or copied onto a history without `p`.
+  [[nodiscard]] auto wait_local(const Position& p, std::chrono::milliseconds timeout,
+                                std::stop_token = {}) const -> Wait;
 
   // Asks the leader for its current end of log, confirms the term on a majority,
   // waits until that position is committed and shown here, and ensures this
@@ -669,18 +721,32 @@ ships only durable entries.
 `sync = true`, and waits until the write is committed on a majority (including
 the leader's own marker).
 
+**On the leader:**
+
+- With `Ack::Caller` (default): `apply_batch` with `sync = true` and return
+  immediately (`here = true`) once the leader's own `fdatasync` completes — no
+  wait for followers.
+- With `Ack::Majority`: `apply_batch` with `sync = true`, then wait until a
+  majority of voting `members` holds the write and the leader's own marker.
+
 **On another node:**
 
-1. Encode the plan and send it in the node's open session.
-2. The leader applies it with `sync = true`, waits until a majority holds it
-   and the leader's marker, and replies with the outcome and a position.
-3. The node waits until it **shows** that position (`snapshot()` has reached
-   it), then returns.
+1. Encode the plan (including the requested `Ack`) and send it in the node's
+   open session.
+2. The leader applies it with `sync = true`:
+   - Under `Ack::Caller`, the leader replies immediately after its own
+     `fdatasync` and streams the slice to the calling follower (without waiting
+     for any other follower).
+   - Under `Ack::Majority`, the leader waits until a majority holds it and the
+     leader's own marker, then replies.
+3. The calling node waits until it holds `at` (`db()->durable_sequence()` for
+   `Ack::Caller`, `node.snapshot()` for `Ack::Majority`), then returns.
 
 | Outcome | When |
 |---|---|
-| `Committed` | A majority holds it and the leader's marker. No failover undoes it. `at` is the write's sequence and marker. `here = true` means this node shows `at`. If the deadline passes before this node shows `at`, or if this node detects it has forked (marker mismatch on its local `durable_sequence()`, before waiting on `shows`), `commit()` returns early with `Committed` and `here = false` — the commit is durable on a majority, and a subsequent `wait(at)` waits for the local copy to catch up and show `at` (never returning `OtherHistory` under normal failover). A plan that wrote nothing is answered as `catch_up()` is (confirmed on a majority), and the call does not wait for `here`. |
-| `Conflict`, `TooOld` | The leader refused it on a committed state and confirmed it still led (takes end of log after the check, confirms the term on a majority, waits until that position is committed). The sending node waits until it shows `at` so a fresh snapshot holds what refused the plan; `here = false` says the wait ran out. If confirmation or commit fails before the deadline, the answer is `NotApplied`. |
+| `Committed` (`Ack::Caller`) | Synced on the leader and (when `here = true`) ingested and synced on the calling node (`db()->durable_sequence() >= at.sequence`), visible immediately in `db()->snapshot()`. On 3 nodes, leader + follower is already a full majority; on 5 nodes, leader + follower survives any single-node crash (including the leader) and can only be lost if both leader and caller fail or partition together before a third node pulls `at`. Any later `Ack::Majority` commit promotes `at` to majority-committed. If the wait on the calling node times out or the node forked, `here = false` (use `wait_local(at)` or `wait(at)`). |
+| `Committed` (`Ack::Majority`) | A majority of voting members holds it and the leader's marker. No failover undoes it. `at` is the write's sequence and marker. `here = true` means `node.snapshot()` shows `at`. If the deadline passes before `node.snapshot()` shows `at`, or if this node detects it has forked (marker mismatch on its local `durable_sequence()`, before waiting on `shows`), `commit()` returns early with `Committed` and `here = false` — the commit is durable on a majority, and a subsequent `wait(at)` waits for local rewind/copy to catch up and show `at` (never returning `OtherHistory` under normal failover). A plan that wrote nothing is answered as `catch_up()` is (confirmed on a majority), and the call does not wait for `here`. |
+| `Conflict`, `TooOld` | Under `Ack::Majority`, the leader refused it on a committed state and confirmed it still led (takes end of log after the check, confirms the term on a majority, waits until that position is committed), and the sending node waits until `node.snapshot()` shows `at`. Under `Ack::Caller`, the leader replies immediately with its local head `at` (no majority `CONFIRM` barrier) and the sending node waits for `db()->durable_sequence()` to hold `at`; `here = false` says the wait ran out. If confirmation or commit fails before the deadline under `Ack::Majority`, the answer is `NotApplied`. |
 | `NotApplied` | Nothing was written, and nothing will be: no leader took it, the leader was degraded or at `max_uncommitted_writes` / `max_uncommitted_bytes`, or a refusal could not be confirmed on a majority. Retrying is safe. |
 | `Unknown` | The deadline passed, the leader stepped down, `apply_batch` threw (other than `std::invalid_argument`), or the reply was lost and could not be settled. Carries `at` if the leader gave one. |
 
@@ -885,9 +951,59 @@ the `Position` in `CaughtUp::at` and finishes with `wait(at)`.
 
 ## A node on an abandoned history
 
-A leader that dies under load nearly always has writes that nobody else got. It
-is told that it has forked when it comes back, and copies the leader's database
-automatically (`NodeState::Copying`).
+A leader that dies under load (or a follower that took `Ack::Caller` writes
+before a double-fault partition) may hold uncommitted tail entries that the new
+leader does not have. When it reconnects, the leader of its current term tells
+it that it has forked.
+
+### Fast path: offline tail rewind (`DB::truncate_after`)
+
+Instead of streaming a full copy of a large database, a forked node rewinds its
+local tail back to the last common sequence `S` shared with a **registered
+leader of its current term**:
+
+1. **Find the exact common prefix `(S, marker)`.** When a registered leader of
+   term `T` refuses a `PULL` as forked, it returns its `markers()` list and its
+   current `retain_after` floor. Comparing the leader's `markers()` with the
+   follower's `markers()` finds the last common sequence `S` (the sequence
+   right before the leader's first change marker that the follower does not
+   have, clamped to `follower.durable_sequence()`), with matching
+   `marker_at(S)`. Because the leader's marker `M_T` is registered in
+   `TermRecord::markers`, every majority-committed write of every term `< T` is
+   at `<= S` (`leader_complete`), so `S >= shows` always holds and nothing
+   majority-committed is ever truncated. **A node never truncates against an
+   unregistered leader or an older term.**
+2. **Offline truncation on the closed `DB`.** If `S >= leader_retain_after` and
+   `S >= shows`, the node closes its `DB` (the old `DB` handle throws
+   `DbClosed`, while snapshots already taken remain readable) and calls
+   `DB::truncate_after(dir, S, marker)`:
+   - **Vacuum-floor safety check:** `DB::truncate_after` verifies
+     `S <= durable_sequence()`, `marker_at(S) == marker`, and
+     `S >= max_vacuum_floor` recorded in the data files (*Vacuum under
+     failover*). If vacuum ever compacted past `S`, `DB::truncate_after`
+     refuses (`false`) so silent key loss is impossible, and the node falls
+     back to full DB copy below.
+   - **Crash-safe sequence:** delete any data and `.hint` files whose minimum
+     sequence is `> S` (newest first, `fsync(dir)`), delete the `.hint` file of
+     the data file containing `S` (`fsync(dir)`), `ftruncate` that data file to
+     the exact byte offset right after commit unit `S`, and `fdatasync` it.
+   - A crash at any step leaves either a valid prefix of the old forked tail
+     (which triggers `truncate_after(S)` again on restart) or the truncated log
+     at `S`.
+3. **Reopen and pull delta.** Reopen `DB` in `Mode::Follower` (rebuilding only
+   the single truncated file's `.hint`), reset the vacuum bound to 0, drop
+   uncommitted snapshots above `shows`, and pull slices from `S + 1`.
+
+In every normal unplanned leader crash where vacuum has not compacted past the
+fork point, rewinding a 500 GB database takes milliseconds, transfers 0 GB of
+historical data, and needs no extra disk space.
+
+### Fallback: full database copy (`NodeState::Copying`)
+
+When offline tail rewind is not applicable — a brand-new node joining via
+`add_member`, a lost disk, a node that stayed offline past the leader's
+`retain_after`, or when `DB::truncate_after` returns `false` (`S < max_vacuum_floor`)
+— the node copies the leader's database automatically (`NodeState::Copying`):
 
 **The old directory is kept until the copy is complete.** Removing it first
 leaves two nodes of three, and one more failure stops the cluster. Until the
@@ -974,16 +1090,30 @@ the disks is lost* applies.
 
 A vacuum may drop a dead entry that a slow node has not pulled yet, causing it
 to miss a delete silently (`CONTRACT.md`, `changes_since`, *Complete and
-exactly once*). So vacuum runs through `Node::vacuum` on every node, lowering
-`retain_after`:
+exactly once*), or drop an older committed value that was only superseded by an
+uncommitted write above `committed` — which would make a subsequent
+`DB::truncate_after` lose the key instead of restoring the committed value.
+So vacuum runs through `Node::vacuum` on every node with two bounds:
 
-- **On the leader**: the lowest position the other members have reported in
-  this term in accepted pulls. A member that has not reported in this term
-  counts as 0.
-- **On followers**: the highest vacuum bound any leader has sent since start,
-  0 before the first reply and 0 again after a directory swap.
+- **`retain_after` (for replication streams):**
+  - **On the leader**: the lowest position the other members have reported in
+    this term in accepted pulls. A member that has not reported in this term
+    counts as 0.
+  - **On followers**: the highest vacuum bound any leader has sent since start,
+    0 before the first reply and 0 again after a rewind or directory swap.
+- **`committed_snap` (for safe tail rewind):** `Node::vacuum` passes its
+  current majority-committed `node.snapshot()` (and skips compaction until a
+  committed snapshot exists after restart). During compaction, `DB::vacuum`
+  retains every record that is **live in `committed_snap`** (in addition to
+  records live in `head` and records with `seq >= retain_after`), so an
+  uncommitted overwrite, `del`, or `del_range` above `committed` never causes
+  vacuum to drop a prior committed value, and records
+  `vacuum_floor = committed_snap.sequence()` inside the compacted data file
+  (no sidecar files). `DB::truncate_after(dir, S, marker)` refuses any rewind
+  with `S < max_vacuum_floor`.
 
-A majority is not enough: the left-out member would miss a delete.
+A majority is not enough for `retain_after`: the left-out member would miss a
+delete.
 
 **A node being added counts too**, at 0 until the leader has given it a copy
 begun after `add_member`, then at the end of that copy, and then at what it
@@ -1122,10 +1252,11 @@ maps directly to a standard operator layout:
   keep `livenessProbe` strictly for local process deadlock checks.
 - **Controller (`Deployment`, 2 replicas, stateless):** Uses a native
   `coordination.k8s.io/v1` `Lease` for active/standby liveness.
-- **Zero-fork, zero-copy rolling upgrades:** Because ByteCaskDB has no log
-  truncation, killing a leader under write load forks it and forces a full
-  database copy when it returns. With `updateStrategy: { type: OnDelete }` on
-  the `StatefulSet`, the controller runs one sequential loop:
+- **Zero-fork rolling upgrades:** Even though offline `DB::truncate_after`
+  rewinds an unplanned leader fork in milliseconds, killing a leader under
+  write load still turns in-flight writes into `Unknown` and risks dropping
+  un-replicated `Ack::Caller` writes. With `updateStrategy: { type: OnDelete }`
+  on the `StatefulSet`, the controller runs one sequential loop:
   1. **Followers first, one by one:** delete an outdated follower pod ->
      `StatefulSet` recreates it -> wait until `/health` reports `Following` and
      caught up.
@@ -1160,14 +1291,20 @@ counts a subsequent `PULL` as proving round-trip reachability only when its
 `echo_token` strictly equals the **latest** issued `reply_token` for that
 follower (or via an explicit `CONFIRM` round-trip).
 
-## Costs per commit away from the leader
+## Costs per commit
 
-- **On disk:** one `fdatasync` on the leader, then one on a majority of
-  followers (the sending node included if it is in that majority). Commits in
-  flight together share both.
-- **On the wire:** the plan goes to the leader. Entries come back in a `PULL`
-  that is already waiting, so an idle cluster needs one round trip to commit
-  and ship back.
+- **Under `Ack::Caller` (default):**
+  - **On the leader:** one local `fdatasync`, 0 follower RTTs.
+  - **Away from the leader:** one RTT to the leader (`fdatasync`), slice
+    returned on the waiting `PULL`, one local `fdatasync` on the calling
+    follower (2 durable copies total, regardless of cluster size).
+- **Under `Ack::Majority`:**
+  - **On disk:** one `fdatasync` on the leader, then one on a majority of
+    voting followers (the sending node included if it is in that majority).
+    Commits in flight together share both.
+  - **On the wire:** the plan goes to the leader. Entries come back in a `PULL`
+    that is already waiting, so an idle cluster needs one round trip to commit
+    and ship back.
 - **On the leader:** a range guard on a read point reads every key of the
   range, where a snapshot skips unchanged subtrees. `handle()` is asynchronous
   and never blocks transport threads on waiting pulls, quorum commits, draining
@@ -1186,10 +1323,17 @@ follower (or via an explicit `CONFIRM` round-trip).
   `WritePlan(snapshot)` returns `PlanRefusal::TooOld` when its snapshot was read
   on another history or past the latest sequence (#980). And the engine
   additions this design requires (each with its own `CONTRACT.md` row in its
-  engine PR): a promotion's marker takes the sequence right after the node's
-  position (`durable_sequence() + 1`), and `ingest()` supports an optional
-  commit-unit boundary snapshot callback so followers capture persistent-tree
-  snapshots per uncommitted unit inside one synced `ingest()`.
+  engine PR):
+  1. a promotion's marker takes the sequence right after the node's position
+     (`durable_sequence() + 1`);
+  2. `ingest()` supports an optional commit-unit boundary snapshot callback so
+     followers capture persistent-tree snapshots per uncommitted unit inside
+     one synced `ingest()`;
+  3. `DB::vacuum()` accepts an optional `committed_snap` to retain records live
+     at that snapshot and records `vacuum_floor` in compacted data files; and
+  4. offline `DB::truncate_after(dir, sequence, marker)` rewinds a closed
+     database to a commit-unit boundary `>= max_vacuum_floor` (refusing if
+     vacuum ever compacted past `sequence`).
 - A synced entry stays on its disk, or the whole disk is gone.
 - No rule for safety uses a clock.
 
@@ -1316,15 +1460,25 @@ asymmetric links, lost replies, and `Swapped::Unknown`.
 - **Any `TermStore`** passes a conformance suite: two swaps on one version,
   linearizable read after swap, and `Swapped::Unknown` retry.
 
-## Limits of this design
+## Limits of this design (v1)
 
-- **An unplanned failover costs the old leader a full copy**, nearly always, if
-  there were writes. Cutting its log back to the last common point would avoid
-  it, and needs an engine feature that does not exist. Planned switches via
-  `hand_over` avoid forks and copies completely.
-- **Every commit waits for a majority.** There is no weaker acknowledgement.
-- **With links down, commits stop** unless some majority can reach the leader
-  and each other. Nothing committed is lost.
+- **Voting clusters stay small (3 or 5 nodes).** Scaling reads to dozens or
+  hundreds of nodes requires non-voting read replicas (`learners`), planned as
+  a non-breaking v2 extension.
+- **Un-replicated `Ack::Caller` writes can be lost on a double fault.** Under
+  the default `Ack::Caller`, a write from a follower is durable on 2 nodes
+  (leader + caller, already a full majority on 3 nodes, and surviving any
+  single-node crash on 5 nodes), while a write on the leader is durable on 1
+  node until a follower pulls it. If those copies fail or partition from a
+  majority before another node pulls the write, failover drops it; callers that
+  require zero RPO on any minority failure pass `Ack::Majority`.
+- **Full DB copy is still needed** when a disk is lost, a new member is added,
+  or a forked node stayed offline past `retain_after` / `max_vacuum_floor` so
+  `DB::truncate_after` cannot rewind it.
+- **With no majority reachable**, `Ack::Majority` commits and elections wait
+  until a majority returns (and `Ack::Caller` commits pause once uncommitted
+  writes hit `max_uncommitted_writes` / `max_uncommitted_bytes`). Nothing
+  majority-committed is ever lost.
 
 ## Order of work
 

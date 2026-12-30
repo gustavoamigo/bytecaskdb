@@ -28,8 +28,8 @@ The layer is close to this already:
 | SERIALIZABLE is available. | It is refused, 0A000. The level is snapshot isolation (*Isolation on a cluster*). |
 | A conflict is a concurrent commit on the same key. | The same, more often: a node can be behind, and an insert may be refused because the leader no longer remembers old deletes (`TooOld`). Both are 40001. |
 | 08007 needs a failing disk. | Also when the leader dies, or stays out of reach, with a commit in flight. |
-| A commit can skip its `fdatasync` (`SyncMode`). | Every commit is synced on a majority before it returns, and shown on its own node too unless the write could not reach it in time. `open` refuses the other modes. |
-| A new snapshot sees every commit that returned. | It sees every commit of its own connection. Another connection, on this node or another, may be behind. |
+| A commit can skip its `fdatasync` (`SyncMode`). | `bytecask.synchronous_commit` selects `'local'` (default: `Ack::Caller`, leader + calling node synced, immediate local-session consistency) or `'on'` (`Ack::Majority`, synced on a majority of voting members, survives every failover). `open` refuses `SyncMode::NoSync` / `AtInterval`. |
+| A new snapshot sees every commit that returned. | Under `synchronous_commit = 'local'`, reads pin `node.db()->snapshot()` so a session immediately sees its own `Ack::Caller` writes; under `synchronous_commit = 'on'`, reads pin `node.snapshot()` (majority-committed only, never rolls back). Another connection, on this node or another, may be behind. |
 | A new connection reads at once. | Its first read waits only for **orphaned** commits on this node (statements whose client socket disconnected mid-commit or during an autocommit retry) and any unreached position they or a disconnected connection left behind, plus node-wide `Unknown` / startup `catch_up()`. Healthy in-flight statements (such as a retrying `CREATE INDEX` on another live session) do not stall new logins. |
 | There is no leader to lose. | With no majority reachable, a commit that writes is refused with nothing written. Reads go on from committed snapshots, except on a node that has just started or has an unsettled `Unknown`, on a connection whose own last commit or refusal has not reached the node, or on a new connection waiting on an orphaned commit. |
 | After 08007 and a reopen, a read shows whether the commit happened. | Once a healthy leader answers, a read on the same node shows it, on any connection, in a transaction begun after the error. On another node a missing row proves nothing: a driver that is given several hosts must not go to another one to find out. |
@@ -65,7 +65,20 @@ what `status()` / `stats()` / `/health` shows, and commands that run
 `Node::initialize` and `Node::make_record` while the server is stopped.
 
 With that form, `Database` does not close the engine, and runs no `AtInterval`
-flusher, since every commit is synced on a majority.
+flusher, since every commit is synced on the leader and calling node
+(`Ack::Caller`, default) or on a majority (`Ack::Majority`).
+
+**`bytecask.synchronous_commit` (session/database GUC, default `'local'`):**
+- `'local'` (default): commits with `Ack::Caller` (leader synced + calling node
+  synced; 0 follower RTTs on the leader, 1 RTT / 2 durable copies from a
+  follower) and pins transaction snapshots from `node.db()->snapshot()` so the
+  local session immediately reads its own writes. On a 3-node cluster, leader +
+  follower is already a majority; on 5 nodes, it survives any single-node crash
+  including the leader, and only loses an un-replicated write if both leader
+  and caller fail or partition together before a third node pulls it.
+- `'on'` (or `'majority'`): commits with `Ack::Majority` and pins transaction
+  snapshots from `node.snapshot()` (majority-committed writes only, never rolls
+  back, zero data loss on any minority failure).
 
 How long a commit may wait is a `DatabaseOptions` value of its own, not the
 statement's deadline: a statement timeout must not turn a commit into 08007.
@@ -174,13 +187,14 @@ wait holds no worker: the session is queued again when the wait ends. Otherwise
 as many waiting sessions as there are workers would stop all the others. A
 commit does hold its worker, up to its own limit.
 
-**If `wait()` answers `OtherHistory`:**
-- For a committed position: cannot occur under automatic failover, because a
-  `Committed` write is durable on a majority and survives every failover
-  (`wait()` compares strictly against committed snapshots and waits for any
-  local copy to catch up). Defensively, if `OtherHistory` ever occurs after
-  destructive operator disk-loss recovery that explicitly abandoned a history,
-  the layer drops the connection's stale position and refuses that one call
+**If `wait()` or `wait_local()` answers `OtherHistory`:**
+- For a committed position: cannot occur for an `Ack::Majority` commit during
+  automatic failover, because it is durable on a majority and survives every
+  failover (`wait()` compares strictly against committed snapshots and waits
+  for any local rewind or copy to catch up). For an un-replicated `Ack::Caller`
+  commit abandoned by a double-fault partition (or after destructive operator
+  disk-loss recovery), the node rewinds via `DB::truncate_after` (or copies),
+  and the layer drops the connection's stale position and refuses that one call
   with a class 57 operational error so the client does not silently miss its
   own write and later calls are not wedged forever.
 - For a refusal position: drop the position and continue.

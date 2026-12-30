@@ -20,7 +20,7 @@ enum tDo {
   // The leader.
   kPromote, kPromoteCrash, kPromoteCrashSent, kRegister, kWrite, kHearPull,
   // A follower.
-  kAdopt, kPull, kPullOne, kIngest, kReport, kCopy, kCopyComplete, kSwap, kConfirm,
+  kAdopt, kPull, kPullOne, kIngest, kReport, kCopy, kCopyComplete, kSwap, kRewind, kConfirm,
   // ... whose ingest() throws: on what it pulls now, and on a slice that comes late.
   kPullThrows, kIngestThrows,
   // Any node.
@@ -95,6 +95,8 @@ enum tVariant {
   NameSick,               // the best log is named, also if its node says that it cannot lead
   NeverNamesThem,         // a node that says so is never named
   NoUnitBoundarySnapshots,// ingest() takes only one snapshot at slice end, not per commit unit above committed
+  RewindUnregistered,     // a forked follower rewinds against a stale leader of another term
+  RewindPastVacuum,       // vacuum drops values superseded by uncommitted writes and rewind skips the floor check
 
   // Handing over.
   HandoverEarly,          // the leader does not wait for the node it hands over to
@@ -262,6 +264,7 @@ enum tReach {
   RcCannotTell,        // a node without data says that it cannot tell whether the leader is there
   RcSwappedAtOpen,     // a complete copy is swapped in when the node opens
   RcGivenUp,           // a complete copy is given up
+  RcRewound,           // a forked follower rewinds its tail via DB::truncate_after instead of copying
   RcLateAck,           // an old leader acknowledges after the next one is named
   RcLateSlice,         // a slice from an older term arrives after the promise
   RcOldEntryAcked,     // an entry of an older term becomes committed
@@ -347,6 +350,7 @@ type tCfg = (
   refusals: bool,  // a question may also be a plan that is refused or writes nothing
   full: bool,      // they throw because the disk is full, for good: resume() never works
   names: bool,     // a copy is fetched under one name and complete under another
+  rewind: bool,    // a forked follower may rewind its tail via DB::truncate_after instead of copying
   lands: bool,     // a leader may crash with its registration still on its way
   unsure: bool,    // the answer to a change of the list may be lost, and the change lands later or never
   was: bool,       // a node outside the list was a member: it has its directory, and a pull on its way

@@ -25,7 +25,10 @@
 //   - catch_up(), the confirmation of a term, which any node in the term with data may give,
 //     and what is answered to a refused plan;
 //   - Unknown, Conflict, TooOld and NotApplied, sessions, and that a plan is applied once;
-//   - the steps of a copy: two names, renames and syncs. Here a swap is one step;
+//   - the steps of a copy: three names, renames and syncs. Here a swap is one step, and
+//     offline tail rewind (DB::truncate_after) followed by ingesting the leader's marker
+//     produces the same log prefix as a copy (failover/PSrc/World.p checks crashing
+//     between truncate_after and ingesting the new marker);
 //   - which node a chooser takes among those that it may name: that it can lead, that it is
 //     the best of them, or whose turn it is. Here it may be any that ranks at least as high
 //     as a majority, and those that rank higher may have promised;

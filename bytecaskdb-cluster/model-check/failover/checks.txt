@@ -589,3 +589,11 @@ tcDirsWithoutStoreIgnores | bug:D1 | pex | 300 | a node opened without the store
 tcDirsWithoutStoreSwaps | bug:D1 | pex | 300 | it swaps .copy-ready in, and leaves .copy-staging alone. A power cut undoes that rename, and the copy replaces a newer log
 tcDirsOldNotCleared | bug:D1 | pex | 300 | step 1 of a swap renames <dir> to .copy-old without clearing a leftover .copy-old first: ENOTEMPTY
 tcDirsReached | bug:happened | pex | 300 | a copy is opened in the place of the log
+
+# == Offline tail rewind via DB::truncate_after (PSrc/World.p). ==
+tcRewind | ok | pex | 600 | a forked follower rewinds its tail to the common prefix with a registered leader of its term (including crashes and elections right after rewind before ingesting the new marker)
+tcRewindReads | ok | pex | 600 | the same with reads and catch_up(): committed snapshots never go back
+tcRewindVacuum | ok | pex | 600 | the same with vacuum: rewind respects the vacuum floor and falls back to full copy when needed
+tcRewindUnregistered | bug:A1 | pex | 300 | rewinding against a stale leader of another term drops an acknowledged commit
+tcRewindPastVacuum | bug:V1 | pex | 300 | vacuum compacts past committed and rewind skips the vacuum-floor check, losing superseded data
+tcReachRewound | bug:happened | pex | 300 | a forked follower rewinds via DB::truncate_after instead of copying

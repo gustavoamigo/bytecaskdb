@@ -206,6 +206,7 @@ machine World {
     else if (s.what == kCopy) { FetchCopy(n, x); }
     else if (s.what == kCopyComplete) { FetchTheRest(n); copy[n].complete = true; }
     else if (s.what == kSwap) { SwapIn(n); }
+    else if (s.what == kRewind) { Rewind(n, x); }
     else if (s.what == kConfirm) { LearnLeader(n, x); q.confirmed[n] = true; Answer(); }
     // Any node.
     else if (s.what == kVacuum) { Vacuum(n); }
@@ -571,7 +572,7 @@ machine World {
         Can(kRegister, n, 0);
       }
       if (Serves(n) && TakesPlans(n) && !(n in hidden) && writes < c.writes) { Can(kWrite, n, 0); }
-      if (vacuums < c.vacuums && has[n] && RetainAfter(n) > dropped[n]) { Can(kVacuum, n, 0); }
+      if (vacuums < c.vacuums && has[n] && (RetainAfter(n) > dropped[n] || (Is(RewindPastVacuum) && sizeof(log[n]) > dropped[n]))) { Can(kVacuum, n, 0); }
       if (Is(ResumeAndLead) && role[n] == Leading && ghost == 0) { Can(kResumeAndLead, n, 0); }
       n = n + 1;
     }
@@ -1214,6 +1215,9 @@ machine World {
         }
         if ((c.vacuums > 0 || !In(ListOf(x), n) || Is(AckBeforeOwnMarker)) && !Reported(x, n)) { Can(kReport, n, x); }
       } else {
+        if (c.rewind && has[n] && !OnHistory(log[n], log[x]) && !(Of(n, x) in joining)) {
+          if (CanRewind(n, x)) { Can(kRewind, n, x); }
+        }
         if (!CopiesFrom(n, x) && !(Is(StopForked) && !has[n])) {
           if (Is(PartialCopyCounts) && !has[n]) { Can(kPullOne, n, x); } else { Can(kCopy, n, x); }
           if (repeats < c.repeats) { Can(kKeepCopy, n, x); }
@@ -1222,6 +1226,11 @@ machine World {
         if (has[n] && Is(ForkedLearns) && CanLearn(n, Committed(x))) { Can(kForkedLearns, n, x); }
         if (has[n] && Is(CountRefused) && !Reported(x, n)) { Can(kReport, n, x); }
       }
+    }
+    if (Is(RewindUnregistered) && c.rewind && term[n] != leads[x] && has[n]
+        && !(n in hidden) && !Ingesting(n) && !OnHistory(log[n], log[x])
+        && Agree(log[n], log[x], 0) > 0 && Agree(log[n], log[x], 0) < sizeof(log[n])) {
+      Can(kRewind, n, x);
     }
     // "Then it asks the members to confirm the term." A degraded node still does.
     if (q.at == AtLeader && q.leader == x && !(n in q.confirmed) && (has[n] || Is(EmptyConfirms))
@@ -1470,6 +1479,38 @@ machine World {
     if (copy[n].complete) { Reach(RcGivenUp); }
     if (copy[n].complete && (Is(RenamesUnsynced) || Is(GivenUpUnsynced))) { copy[n].undone = true; return; }
     copy -= (n);
+  }
+
+  // Whether node n can rewind its forked tail to the common prefix with leader x
+  // via offline DB::truncate_after instead of streaming a full copy.
+  fun CanRewind(n: int, x: int): bool {
+    var s: int;
+    s = Agree(log[n], log[x], 0);
+    if (s <= 0 || s >= sizeof(log[n])) { return false; }
+    if (s < dropped[x]) { return false; }
+    if (s < shows[n]) { return false; }
+    if (s < dropped[n] && !Is(RewindPastVacuum)) { return false; }
+    return true;
+  }
+
+  // *A node on an abandoned history* (Fast path: offline tail rewind via
+  // DB::truncate_after). Rewinds a forked follower to the exact common prefix
+  // shared with a registered leader of its current term.
+  fun Rewind(n: int, x: int) {
+    var s: int;
+    s = Agree(log[n], log[x], 0);
+    assert s >= dropped[n], "V1 rewind past vacuum floor lost superseded data";
+    assert s >= shows[n], "A2 rewind dropped a committed entry already shown";
+    Reach(RcRewound);
+    GiveUpCopy(n);
+    log[n] = First(log[n], s);
+    hidden -= (n);
+    doubted -= (n);
+    if (!Is(KeepUnshown)) { snaps[n] = default(seq[seq[int]]); }
+    Snapshot(n);
+    if (!Is(CarriesOverSwap) && !Is(CarriesAll)) { carries[n] = 0; }
+    if (!Is(BoundKept)) { bound[n] = 0; }
+    Report(n);
   }
 
   // "One without data promises nothing, confirms nothing, raises no term, and cannot be named."
@@ -2602,7 +2643,11 @@ machine World {
 
   fun Vacuum(n: int) {
     vacuums = vacuums + 1;
-    dropped[n] = RetainAfter(n);
+    if (Is(RewindPastVacuum)) {
+      dropped[n] = sizeof(log[n]);
+    } else {
+      dropped[n] = RetainAfter(n);
+    }
   }
 
   // =========================================================================
