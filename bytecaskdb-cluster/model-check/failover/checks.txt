@@ -1,0 +1,601 @@
+# testcase | expected | backend | budget: seconds for pex, schedules for check | what it shows
+#
+# The model is bytecaskdb-cluster/docs/cluster_design.md with three nodes, as the
+# text stands. PSrc/World.p has the steps, grouped by who takes them; PSrc/Dirs.p has
+# one node's directories; PTst/Tests.p has how much may happen in each row. Two rules on
+# vacuum need five nodes to be seen: PTst/FiveNodes.p. The rows where the list of members
+# changes have four nodes, or three: PTst/Members.p. PTst/Handover.p has the handover, with
+# five nodes for one rule, PTst/Applications.p what cluster_design.md says of db(), of a plan
+# on it and of wait(), and PTst/Repeated.p messages that are delivered twice.
+#
+# The first rows are the text and must hold. Every later row removes one rule, and
+# says what then goes wrong: it must fail with the property it names. `correct for
+# any depth` covers every behaviour of that small instance and no other. A row of
+# `check` is a sample and proves nothing.
+#
+# A1 an acknowledged commit is in every later leader's history. Where a majority of the
+#    disks is lost: one that some disk still has
+# A2 nothing shown is lost later, and no node goes back; a refusal counts as shown
+# A3 catch_up(), and a refusal, see every commit acknowledged before they began
+# A4 after Unknown, catch_up() or wait() on the position is conclusive
+# A5 a majority of the members up and healthy, with their data or one of them leading: a
+#    leader is chosen if there is none, and commits
+# A6 catch_up() returns on every node that is up, though nobody writes any more
+# A7 the node a leader hands over to can be chosen, and whoever is chosen has all that the
+#    leader had. A leader that answered NotLeading does not lead in that term
+# B1 a plan on a snapshot from db() that is Committed: all that the snapshot holds is in the
+#    same log, before the plan
+# B2 wait() returned Reached for the position of such a snapshot: all that it holds is
+#    committed, and in every later leader's history
+# B3 wait() returned OtherHistory: its last entries never come back
+# V1 no member resumes below what was vacuumed
+# V2 every node that is up hears the bound for vacuum, though nobody writes any more
+# D1 a node opens a whole directory that holds all it has reported, whenever it crashed
+#
+# Not modelled:
+# - More than three nodes while the list stays, but for what follows one given run-up of
+#   five, and a handover. A change of the list together with a majority of the disks lost.
+#   With failover started again: only one change, and one lost disk or a new list.
+# - A handover, a snapshot from db() or a message delivered twice, together with failover
+#   started again or a majority of the disks lost. A message delivered twice together with a
+#   change of the list, vacuum and a second leader. Apart from that, one thing at a time with
+#   them: most rows allow one restart, or one lost disk, or one change of the list.
+# - When a node that is being added is made a member. The text waits for "a pull that arrived after
+#   the call" and "is at or past the end that the leader's log had at the pull before", which saves
+#   time. Here its first report of its copy may be enough, and nothing goes wrong.
+# - That a node which is removed closes its database once it hears of it. Here it does
+#   nothing more, but for a leader that still counts it.
+# - What add_member and remove_member return but Done, and that only in tcMembersTold,
+#   tcMembersToldTail and tcDoneAtOnce. There any leader goes on with what was asked for, as
+#   if the call had been made again. The opposite call is made at any time, but once for each
+#   change. What hand_over returns but NotLeading, and that only in the rows with c.quits. That a
+#   leader waits before it refuses plans to hand over, and that it takes the chosen node if that
+#   one can lead: any that may be named is named here, and leads.
+# - More than one plan that a leader has taken and its engine has not admitted yet. The plan whose
+#   reply is lost and the one on a snapshot from db() have these two steps, each in rows of its
+#   own; any other one is written at once. Such a plan ends unwritten only on a node that does not
+#   lead any more. An Unknown from a deadline does not end it, and a leader that hands over goes
+#   on waiting for it here. That an application gets NotApplied for its plan and sends another one
+#   while the first still hangs: here it does so once the first has ended, which may be at once.
+# - Which node is named of those that may be, but in the rows for A5: any of them is. There a node
+#   says that it cannot lead when its engine is degraded or failed while it led, when a plan hangs
+#   on it and keeps it from its promotion, and when it hands over. That its promotion failed, or
+#   that no majority pulled from it, is not there: it saves time, and what a node says never
+#   keeps it from being named when no other can. In these rows the chooser hears every node that
+#   is up.
+# - Which log is taken when a majority of the disks is lost and no majority has data once
+#   the copies are counted. Of three nodes one log is left then. With five there are two,
+#   and "another one may have an acknowledged commit" that the chosen one lacks. That the
+#   operator opens the nodes without the store, which matters for the same choice.
+# - The Node interface: what open(), db(), snapshot(), state(), `here` and commit()
+#   return or throw. Keys and values: a refusal may happen to any plan. So a plan whose base
+#   passes the leader's check is applied or not, and which writes the engine finds is open.
+# - An application has one snapshot from db(), and asks any node or leader about it, also one
+#   that it could not reach. What changes_since gave for it is what the snapshot holds.
+#   Without failover: nothing here.
+# - Time. Every timeout may fire at any moment, so nothing safe rests on one. That
+#   a chooser asks the others before it raises a term, that a term without a leader is not raised,
+#   and that a leader without a majority refuses plans, only save time (controller liveness). One
+#   answer matters more: a node without data cannot tell whether the leader is there. Without that
+#   the last node with data is made to step down, and nobody can be elected (tcEmptyTells).
+# - An answer from the record that comes late, but for the list that a leader reads
+#   (tcMembersSlow, tcMembersSlowOfThree). Any other call is one step with its answer, or its
+#   answer is lost. That "the answer of a call that it gave up is not used": the same as no
+#   call. A late list together with commits after the failures end.
+# - The record being out of reach. A raise or a naming whose answer is lost is a
+#   chooser that stops there. A lost answer to a registration is modelled as a
+#   crash of the leader, one to the raise of a handover as a leader that does not know yet.
+# - How a node learns of a term or of its own name. It may at any moment, or never.
+# - set_mode(Mode::Follower) that throws and is called again. A set_mode(Mode::Leader)
+#   that throws: its marker is one that was never registered.
+# - An engine that fails while it is resumed, or for any other reason than a write, a plan or an
+#   ingest(). The entries of a slice are written one by one here, a batch is one entry.
+# - The deadline of a commit(), and which of its outcomes is returned. One lost plan
+#   and one question at a time. Sessions and SETTLE in detail: the outcomes model.
+# - Files. World.p has a directory as a whole; Dirs.p has the names, the renames and
+#   the syncs of one node. A parent directory is found after a power cut as it was
+#   after some rename since its last sync, and a copy is fetched only once the
+#   directory that had the first name is gone. The operator empties a directory in one
+#   step, and it is on the disk. That a vacuum waits for a copy.
+# - Which entries a vacuum drops inside the engine.
+# - What a node does when the leader refuses its pull for being below its earlier report: "the
+#   node does not stop: it is copied again". The refusal is modelled, and only a pull that is
+#   delivered twice meets it. No other row gets there on the leader's own history. A node
+#   whose copy ends lower has forked from the leader, and is copied again for that.
+# - A plan, an OPEN or a SETTLE that is delivered twice: the outcomes model. One message of
+#   those that come twice does so two times at the most.
+# - That a pull carries 0 as the bound for vacuum after a swap. The model has one number
+#   for the bound that a node uses and the one that its pull carries. If the second one
+#   outlived the swap, the node might vacuum nothing until the next write.
+# - What happens between the promotion of a node and the start of failover, when the
+#   nodes follow it after starting. Here they are copied one
+#   after another in one step, the operator makes no mistake but those of the rows,
+#   and nothing is vacuumed.
+# - With the record lost and a list that has changed: a chosen node that cannot be promoted or
+#   started, and an operator who goes by what his calls answered and starts failover again. The
+#   first is modelled without a change, and the second up to his choice.
+# - The parts of a copy. It is what its leader had when it began, and may be swapped in at any
+#   time as if it had been complete by then, also after that leader has restarted or replaced its
+#   own directory. tcCopyOfTwoDirectories is what happens if the leader goes on with it. Of a
+#   restart alone nothing is seen: the log of the leader still begins with what the copy has.
+#   What it does to its files is not here: an open gives them other numbers (CONTRACT.md).
+# - Why a copy is given up when its node learns of another leader. Nothing here fails if it is
+#   kept (tcCopyKeptForAnother), or if a higher term with the same leader ends it. That it "gets no
+#   part from one that has registered" is time: a copy may stay incomplete for
+#   ever, but for the rows for A5, which end it when the node learns of another leader.
+# - What the operator does, with the record lost and one node without data, when the
+#   others differ or the chosen one cannot be promoted. He may lose commits then.
+# - With the record lost, why the chosen node is given up: that it cannot be promoted, cannot
+#   be started or cannot be reached by the others is one case.
+# - Concurrent external controller timing loops (liveness only).
+# - What a client was shown or told before a commit was lost with a majority of the
+#   disks: A2 to A4 are not checked in those rows.
+# - When a waiting pull is answered, where only safety is at stake: any answer that
+#   shows something may come. The rows for A6 and V2 keep to the text.
+# - The engine. Its guarantees are assumed: a marker is durable before the mode
+#   changes, a slice is durable before it is visible, the same marker at a sequence
+#   means the same history, and a synced entry is lost only with the whole disk.
+
+# == The text: nothing acknowledged is lost. ==
+# In tcCommits, tcRestart, tcDiskLoss, tcEngineFails, tcCopyNames and tcUnknownRecordLost the
+# record may be lost from every state, and the operator goes by *If the record or a majority of the
+# disks is lost*, with the data of all nodes or of two. The same in tcIngestThrows.
+tcCommits | ok | pex | 600 | leaders are replaced and commits go on: three terms, two writes
+tcCommitsInParts | ok | pex | 300 | the same, and a slice may be cut anywhere
+tcFourTerms | ok | pex | 600 | four terms, one write
+tcRestart | ok | pex | 600 | a node or a leader restarts, or crashes between its marker and the record; the registration may land later
+tcDiskLoss | ok | pex | 600 | a node loses its disk, or its machine is replaced, and it is copied
+tcTwoDisks | ok | pex | 300 | two disks are lost: the cluster may stop, and loses nothing
+tcDisksLost | ok | pex | 600 | two disks are lost, copies are on their way, and fewer than two nodes have data. The operator stops every node and counts the complete copies. A majority with data goes on by itself, or he promotes the one log there is and makes a new record: nothing that a disk still has is lost
+tcSliceAfterPromise | ok | pex | 300 | a slice that was being applied lands after the promise
+tcEngineFails | ok | pex | 300 | apply_batch throws on a leader, and resume() brings the write back or not
+tcIngestThrows | ok | pex | 1200 | ingest() throws on a follower, and resume() finds all of the slice, a part of it or nothing. The node goes on pulling: three terms, two writes
+tcIngestThrowsLate | ok | pex | 600 | the same with one write, and a slice that was being applied when the node promised
+tcCopyNames | ok | pex | 300 | a copy is cut short by a restart and given up, or is complete and swapped in at the next open, or is given up for a slice
+tcCopyOfOneDirectory | ok | pex | 300 | the start of tcCopyOfTwoDirectories, and the copy is what its leader had when it began: five terms, three writes
+tcCopyOfOneDirectoryRestart | ok | pex | 600 | the same where that leader restarted in between, and its own copy was swapped in at the next open
+tcCopyOfTheSameLeader | ok | pex | 600 | a node has a copy of the leader of term 2, which leads term 4 again after a copy of its own. The node pulls from it, and the old copy may be swapped in at any time until it ingests: five terms, two writes
+tcCopyGoesOn | ok | pex | 300 | a node is being copied, and two more terms begin. The copy goes on if the same leader leads, and is given up when the node learns of another one
+
+# == The text: what a read shows, refusals, and catch_up(). ==
+tcReads | ok | pex | 300 | no node shows a write that is lost, none goes back, also after a restart
+tcReadsThreeTerms | ok | pex | 300 | the same with three terms
+tcReadsLateSlice | ok | pex | 300 | the same with a slice that lands after the promise
+tcReadsAndLoss | ok | pex | 300 | the same with a lost disk
+tcReadsIngestThrows | ok | pex | 300 | the same when ingest() throws on a follower
+tcRefusal | ok | pex | 300 | a refusal, or Committed for a plan that wrote nothing, tells of a state that is committed and was the newest
+tcRefusalRestart | ok | pex | 300 | the same when a node restarts
+tcCatchUp | ok | pex | 300 | catch_up() sees what was acknowledged before it
+tcCatchUpRestart | ok | pex | 600 | the same when a node restarts
+tcUnknown | ok | pex | 600 | after Unknown and catch_up() a read is conclusive, and so is wait() on the plan's position; apply_batch may throw, and resume() bring the write back
+tcUnknownRestart | ok | pex | 600 | the same when a node restarts
+tcUnknownHung | ok | pex | 900 | a leader has taken a plan and it hangs there, and another node leads. The first one may lead again, but not before the plan has ended: three terms
+tcUnknownRecordLost | ok | pex | 300 | with the record lost, nothing comes back that a read after catch_up() showed absent
+
+# == The text: vacuum. ==
+tcVacuum | ok | pex | 300 | no member resumes below what a leader vacuumed, whichever leader sent the bound
+tcVacuumRestart | ok | pex | 600 | nor after a restart
+tcVacuumAndLoss | ok | pex | 300 | nor after a copy
+
+# == The text: starting to use failover, and starting again after a lost record. ==
+tcStart | ok | pex | 300 | a new cluster starts with three equal logs
+tcStartCrash | ok | pex | 300 | the same, and the first leader may crash at any point
+tcStartReads | ok | pex | 300 | what is shown after the start, with one member that starts empty
+tcStartProceeds | ok | pex | 300 | with one member empty and one crash, the first leader can always be replaced
+tcAgain | ok | pex | 600 | the record is lost at any point, copies included. The best log is chosen and promoted, the others reach it, or one does not and starts empty, and failover starts again: nothing acknowledged is lost, before or after
+tcAgainForked | ok | pex | 600 | the same from three histories with a commit on all of them, copied one after another
+tcAgainRestart | ok | pex | 600 | the same with a restart, before or after, from a leader's write that nobody else has
+tcAgainFails | ok | pex | 600 | the same with a write whose apply_batch threw, and which is in the file or not
+tcAgainReads | ok | pex | 600 | what was shown before is in the new record's history, and no node goes back
+tcAgainNext | ok | pex | 600 | the chosen node cannot be promoted, and may have written a marker, or is promoted and cannot be started as leader. The other one of its majority is taken, and nothing acknowledged is lost
+tcAgainNextTail | ok | pex | 300 | the same with a commit, and an old leader's write that nobody else has
+
+# == The text: when the failures end, two nodes that are up go on. ==
+tcProceeds | ok | pex | 300 | from every state they choose a leader and commit
+tcProceedsAfterLoss | ok | pex | 300 | the same after a restart and a lost disk, also if no member hears the leader for a time
+tcProceedsHung | ok | pex | 600 | the same when a plan hangs for ever on a leader that was replaced: it is not named a second time if another one can lead
+tcProceedsFails | ok | pex | 300 | the same when apply_batch throws on a leader, which then says that it cannot lead. It calls resume() by itself, and is named when no other can lead
+tcProceedsIngestThrows | ok | pex | 300 | the same when ingest() throws on a follower, and with a lost disk
+tcProceedsFullDisk | ok | pex | 300 | the same with a leader that can never lead again
+tcProceedsDisksLost | ok | pex | 300 | two disks are lost. A leader that is left copies the others and goes on, though they do not hear it for a time; without one the operator's steps lead to a majority with data
+tcCatchUpIdle | ok | pex | 300 | nobody writes any more, and catch_up() still returns on every node
+tcCatchUpIdleLate | ok | pex | 300 | the same when slices land after the promise, and ingest() refuses some
+tcCatchUpIdleLoss | ok | pex | 300 | the same with a lost disk
+tcCatchUpIdleFails | ok | pex | 300 | the same when ingest() throws on a follower and apply_batch on a leader
+tcBoundIdle | ok | pex | 300 | and every node hears the bound for vacuum
+tcCopySwappedLate | ok | pex | 300 | a node promises a later term and then swaps in a copy with a write that is not committed. Nothing shown is lost
+
+# == The text with five nodes. ==
+tcFiveVacuum | ok | pex | 600 | a node was sent a bound for vacuum, and another one swaps in a copy that is older and leads. Whoever leads after it, no member resumes below what was vacuumed
+tcFiveSnapshotGap | ok | pex | 300 | on five nodes, F1 pulls [w1, w2] in one bulk slice and captures unit-boundary snapshots; quorum lands at w1 and F1 shows w1
+tcNoUnitBoundarySnapshots | bug:A6 | pex | 300 | without unit-boundary snapshots inside ingest(), F1 pulls [w1, w2] in one slice and stays stuck below committed w1
+
+# == The text: adding and removing members (PTst/Members.p). ==
+# The second condition, of the next list, is applied only in the rows where all but the leader
+# are gone. The other rows show that nothing safe rests on it.
+tcMembersTwoChanges | ok | pex | 1500 | three members and a node outside, and two changes: it is added, and it or another one removed. The answer to a change may be lost, and the change lands later or never
+tcMembersRemoved | ok | pex | 900 | two of four members are removed, or one is and comes back. Its process may never have stopped: then it goes on with what it has in memory. The same in tcMembersLossAgain, tcMembersReads and tcMembersVacuumAgain
+tcMembersOfTwo | ok | pex | 1500 | two members and two nodes outside
+tcMembersThree | ok | pex | 600 | two members and one outside, three terms: the list grows, and shrinks or not
+tcMembersTwoWrites | ok | pex | 600 | three members and two writes. The record may be lost at any point: of the last two lists the odd one is used
+tcMembersAdded | ok | pex | 300 | three terms from the moment when a node was copied, and a commit came after that
+tcMembersReplaced | ok | pex | 1800 | that node was made a member, the leader never heard of it, and another one leads. Three terms, another change and another write
+tcMembersFourTerms | ok | pex | 3600 | the same with four terms
+tcMembersRestart | ok | pex | 1500 | a node restarts at any point, one that is being added too
+tcMembersLoss | ok | pex | 1500 | a node loses its disk, one that is being added too
+tcMembersLossAgain | ok | pex | 300 | a node is removed, loses its disk or not, and is added again with pulls from before on their way
+tcMembersReads | ok | pex | 600 | nothing shown is lost while the list changes, and a node that restarts does not go back
+tcMembersReadsJoining | ok | pex | 1500 | nor on a node that is being added, which has shown something before
+tcMembersCatchUp | ok | pex | 600 | catch_up() sees what was acknowledged before it, though the list changes and the leader may not know
+tcMembersCatchUpJoined | ok | pex | 600 | the same while a node is being added, which may ask too, and an earlier leader is still there
+tcMembersRefusal | ok | pex | 300 | the same for a refusal
+tcMembersUnknown | ok | pex | 600 | after Unknown and catch_up() a read is conclusive
+tcMembersVacuum | ok | pex | 1500 | a node that was a member is added again with its old directory and a pull on its way. No member resumes below what was vacuumed, whoever leads
+tcMembersVacuumRestart | ok | pex | 1500 | the same when a node restarts and gives its copy up
+tcMembersVacuumAgain | ok | pex | 2400 | a member is removed, misses a delete, and is added again, by the same leader or the next one
+tcMembersSlow | ok | pex | 2400 | a node is ready to be added, and there are two changes. A read of the record may be answered at any later moment, after an earlier swap has landed too. A leader that is not replaced is one change behind at the most
+tcMembersSlowOfThree | ok | pex | 900 | the same with three members and no node outside
+tcMembersCopyFromBefore | ok | pex | 1800 | a node that is being added fetches its copy, and the leader restarts. That one or another one leads the next term, and vacuums or not. The copy may have been complete by then: it is swapped in if that one leads, and does not count when the node is added again
+tcMembersEnded | ok | pex | 1800 | the addition of a node is ended at any point, though its swap may be open, and begun again under the same leader. No member resumes below what was vacuumed
+tcMembersEndedTwoTerms | ok | pex | 2400 | the same with two leaders, for a node that has its copy, and no lost answer
+tcMembersProceed | ok | pex | 300 | from every state a majority of the members that is up goes on, though the leader may not know of the last change
+tcMembersProceedFewer | ok | pex | 600 | the same with three changes, down to one member, and a restart
+tcMembersIdle | ok | pex | 900 | nobody writes any more, and catch_up() still returns on every member
+tcMembersBoundIdle | ok | pex | 600 | and every member hears the bound for vacuum
+tcMembersGone | ok | pex | 300 | all but the leader are gone for good. It removes them one after another, in any order that the conditions allow and with the one that is furthest behind first, and commits alone
+tcMembersGoneOfFour | ok | pex | 300 | the same with four members
+tcMembersLostRecord | ok | pex | 300 | the record is lost at any point, a node's data too. Of the last list and the one before it the operator uses the one with an odd number of nodes
+tcMembersLostTail | ok | pex | 600 | the same when an old leader has writes that nobody else has
+tcMembersLostTailOfThree | ok | pex | 600 | the same with three members and two changes
+tcMembersTold | ok | pex | 2400 | the operator knows the list of the last Done, the one before it, and the one that he has asked for since, made or not. He asks for the next change only after Done, and may make the opposite call at any time. Of the two lists the odd one is used
+tcMembersToldTail | ok | pex | 900 | the same with three members, when an old leader has writes that nobody else has
+tcMembersAgain | ok | pex | 1800 | node 2 is removed, the leader does not know it, and a commit is on these two. A disk may be lost, and the record. The operator chooses, node 2 too if it must be, and failover starts again with the chosen node among the members: nothing acknowledged is lost, before or after
+tcMembersAgainOther | ok | pex | 1800 | from one moment: a node was just added, the leader does not know it, and a commit is on two of the four. The new record has any list with the chosen node in it
+tcMembersAgainOtherOfThree | ok | pex | 1800 | the same with three members, from any moment
+
+# == The text: a snapshot from db(), a plan on it, and wait() for its position (PTst/Applications.p). ==
+tcBase | ok | pex | 900 | a snapshot of any node's live state, taken at any time, and a plan on it sent to any leader: three terms. If the plan is Committed, so is all that the snapshot holds
+tcBaseTwoWrites | ok | pex | 300 | the same with two writes, and the record may be lost
+tcBaseRestart | ok | pex | 300 | the same when a node restarts
+tcBaseLoss | ok | pex | 300 | the same with a lost disk
+tcBaseHung | ok | pex | 600 | the plan was checked and hangs, its leader was replaced and copied, and may lead again: four terms
+tcBaseFails | ok | pex | 300 | the same when apply_batch throws on a leader, and a slice lands after the promise
+tcBaseWait | ok | pex | 600 | wait() on any node for the position of such a snapshot: Reached is never undone, and what OtherHistory was said of never comes back. The record may be lost
+tcBaseWaitThreeTerms | ok | pex | 2400 | the same with three terms, for a write that one node had alone
+tcBaseWaitRestart | ok | pex | 300 | the same when a node restarts
+tcBaseWaitLoss | ok | pex | 300 | the same with a lost disk
+tcBaseMembers | ok | pex | 2400 | both when the list of members changes
+
+# == The text: handing over to a chosen node (PTst/Handover.p). ==
+tcHandover | ok | pex | 300 | from any state the leader can hand over: the node it waited for is among the best, and nothing that the leader had is lost, whoever leads
+tcHandoverOfFive | ok | pex | 300 | the same with five nodes
+tcHandoverSteps | ok | pex | 1500 | it takes its steps one by one, other choosers raise terms and name nodes meanwhile, and messages are late or lost: three terms, two writes
+tcHandoverNotYet | ok | pex | 900 | the same when it gives up at any point, takes plans again, and hands over later, to the same node or another one
+tcHandoverRestart | ok | pex | 1500 | the same when the leader, the chosen node or the third one restarts
+tcHandoverLoss | ok | pex | 300 | the same with a lost disk
+tcHandoverFails | ok | pex | 1500 | the same when apply_batch throws, and a slice lands after the promise
+tcHandoverMembers | ok | pex | 1500 | a node is added or removed meanwhile, the chosen one too, and the leader may not know
+tcHandoverMembersLeaving | ok | pex | 300 | the same with three members and two changes
+tcHandoverStepsOfFive | ok | pex | 300 | step by step with five nodes: the leader and the chosen node are no majority
+tcHandoverPlan | ok | pex | 300 | the same when it has taken a plan that is not in its log yet: the plan on a snapshot from db()
+tcHandoverProceeds | ok | pex | 300 | the failures end during a handover or after it: two nodes that are up choose a leader and commit. The old leader may have answered NotLeading, and then does not lead in that term
+tcHandoverProceedsLeaving | ok | pex | 600 | the same with three members and two changes, down to one member
+
+# == The text, and messages that are delivered twice (PTst/Repeated.p). ==
+# The text asks for a transport that delivers at most once. For these messages nothing rests on
+# that. It rests on what a second one finds: a pull below an earlier report is refused
+# (tcLowerPullCounts), an answer is used for its own request only (tcCopyAnswered), and a
+# question has a number (tcConfirmedEarlier). And a further copy does not raise the position at
+# which a node that is being added counts for vacuum (tcJoinerRaised).
+tcTwiceCommits | ok | pex | 1500 | a pull, a slice or a request for a copy comes again at any later moment, two of them: three terms
+tcTwiceTwoWrites | ok | pex | 300 | one of them, with two writes, and the record may be lost
+tcTwiceRestart | ok | pex | 1500 | the same when a node restarts
+tcTwiceLoss | ok | pex | 2400 | the same with a lost disk
+tcTwiceTwoDisks | ok | pex | 600 | the same with two lost disks
+tcTwiceReads | ok | pex | 600 | nothing shown is lost, and no node goes back
+tcTwiceReadsLateSlice | ok | pex | 600 | the same when slices land after the promise
+tcTwiceCatchUp | ok | pex | 2400 | catch_up() sees what was acknowledged before it
+tcTwiceIdle | ok | pex | 300 | nobody writes any more, and catch_up() still returns on every node
+tcTwiceVacuum | ok | pex | 900 | no member resumes below what was vacuumed
+tcTwiceVacuumLoss | ok | pex | 1500 | nor after a copy
+tcTwiceMembers | ok | pex | 2400 | the same while a node is added
+tcTwiceMembersVacuum | ok | pex | 300 | the same with vacuum and one leader, for a second request for its copy, or another message, while the change that adds it is on its way
+tcTwiceMembersAgain | ok | pex | 300 | a member is removed and added again under one leader, with vacuum, and messages from its first time come again
+tcTwiceMembersLoss | ok | pex | 2400 | the same without vacuum, with two leaders and a lost disk
+tcTwiceMembersProceed | ok | pex | 300 | a majority of the members that is up goes on
+tcTwiceHandover | ok | pex | 2400 | the same when a leader hands over
+
+# == The text, sampled: everything at once. ==
+tcSampledAll | ok | check | 3000 | nothing is lost
+tcSampledProceeds | ok | check | 5000 | from the start of failover, and commits go on after it
+tcSampledMembers | ok | check | 3000 | three to five members, four changes, five terms
+tcSampledListProceeds | ok | check | 5000 | from two members, and commits go on, after a new record with any list too
+
+# == Without a rule of the term record. ==
+tcRegisterUnfenced | bug:A1 | pex | 300 | a leader registers its marker though the term has been raised. The next chooser trusts a history that nobody followed
+tcOldAnswerUsed | bug:A1 | pex | 600 | a leader reads the record, adds a node and removes another one, and then uses the answer of that read. It is two changes behind: its majority and the next leader's have no node in common
+tcRegisterTwice | bug:A1 | pex | 300 | two leaders register in one term, and each commits with the third node
+tcRecogniseAny | bug:A1 | pex | 300 | a leader restarts, is promoted again, and takes the registration of its first marker for the second one's. What it commits comes after a marker that counts for nothing
+tcRegisterAfterAck | bug:A1 | pex | 300 | a leader acknowledges, crashes before it registers, and its commit ranks for nothing
+tcMarkersPruned | bug:A1 | pex | 300 | the record forgets older markers, and a log with commits ranks by none
+tcRecordRestored | bug:A1 | pex | 300 | the record comes back from a backup, and an old leader is let in again
+
+# == Without a rule of terms, promises and naming. ==
+tcReportWithoutPromise | bug:A1 | pex | 300 | a node tells the chooser its position, then still acknowledges a write to the old leader: the story of *Why choosing a leader is not enough*
+tcLeaderKeepsLeading | bug:A1 | pex | 300 | the old leader promises, and goes on acknowledging
+tcReportOldTerm | bug:A1 | pex | 300 | a slice lands after the promise, and the old leader hears of it and acknowledges
+tcOldReports | bug:A1 | pex | 300 | a chooser uses a position from an earlier term, and the node has acknowledged more since
+tcOnePromise | bug:A1 | pex | 300 | a leader is named on one promise, and the other two nodes had the commit
+tcAnyPromised | bug:A1 | pex | 300 | a majority has promised, and one that ranks lower than most of the members is named
+tcReportShown | bug:A1 | pex | 300 | a restarted node shows nothing yet and reports that, not what it holds
+tcLongestLogWins | bug:A1 | pex | 300 | an old leader with a long tail that nobody has beats the log with the commit
+tcRankTermOnly | bug:A1 | pex | 300 | of two logs of one term the shorter one leads
+tcMarkersOrderLeaders | bug:A1 | pex | 300 | logs are ordered by their markers, which are random
+tcUnknownMarkerLowest | bug:A1 | pex | 300 | a leader crashed before it registered. Its log has the commit and ranks below all
+tcUnknownMarkerHighest | bug:A1 | pex | 300 | that log ranks above all, and a later leader's commits are lost
+tcAnyUnknownCuts | bug:A1 | pex | 300 | a leader crashed before it registered, and leads the same term again with a second marker. The first one cuts its log, and the log ranks no higher with a commit than without it
+tcBlindAndExtends | bug:A1 | pex | 300 | two rules removed: entries above an unregistered marker count for the marker below it, and the leader is named without compare-and-swap. The entries beat a commit
+tcNameSick | bug:A5 | pex | 300 | the best log is named, whatever its node says. A node with a full disk has it, and is named for ever
+tcNameHung | bug:A5 | pex | 300 | the same for a node on which a plan of an earlier term hangs: it never comes past step 1 of *Becoming the leader*
+tcNeverNamesThem | bug:A5 | pex | 300 | a node that says that it cannot lead is never named. A leader's engine failed and is well again, it has a commit that the other one lacks, and the third one is away
+tcSickLeftOut | bug:A1 | pex | 300 | what a node that cannot lead holds is not compared, and that was a commit
+
+# == Without a rule of leading and committing. ==
+tcEmptyNodeLeads | bug:A1 | pex | 300 | a node loses its disk after its promise, is named, and leads from nothing
+tcResumeAndLead | bug:A1 | pex | 300 | a leader calls resume() and goes on. Its commits follow a marker of no term
+tcFailedLeaderAnswers | bug:A4 | pex | 300 | a leader whose engine failed answers catch_up() that a write is absent, and resume() brings it back
+tcResumeByHand | bug:A5 | pex | 300 | a node whose engine failed waits for the application to call resume(). One other node is away, and no commit is acknowledged
+tcPlanOutlivesTerm | bug:A4 | pex | 300 | a plan hangs on a leader, which is replaced. A read after catch_up() finds it absent, the first leader leads again, and the write is made
+tcOpenAsLeader | bug:A1 | pex | 300 | a restarted leader goes on in its term, with a second marker nobody registered
+tcAckAlone | bug:A1 | pex | 300 | a leader acknowledges what only it holds, and dies
+tcAckBeforeOwnMarker | bug:A1 | pex | 300 | an entry of an older term is on a majority and acknowledged, and a log of a later term replaces it
+tcCountRefused | bug:A1 | pex | 300 | a forked node's position is counted for a write it does not have
+
+# == Without a rule of what a read shows, or of what a pull carries. ==
+tcReadLiveState | bug:A2 | pex | 300 | a leader's reader sees a write that is lost with the leader
+tcForkedLearns | bug:A2 | pex | 300 | a forked node hears that sequence 3 is committed, and shows its own write there
+tcLearnWithoutIngest | bug:A2 | pex | 300 | an old copy from the same leader is swapped in while a slice is on its way (the start of tcCopyOfTheSameLeader). ingest() refuses the slice, and the node shows writes of the copy that were never committed
+tcKeepUnshown | bug:A2 | pex | 300 | a snapshot of the old directory is shown after the swap
+tcShownAtOnce | bug:A2 | pex | 300 | a copy is shown as soon as it is swapped in, after a promise for a later term. It has a write that is not committed, and the next leader has it not
+tcReadAllAfterRestart | bug:A2 | pex | 300 | a restarted node shows all it recovered, and some of it is lost
+tcShowBelowRecovered | bug:A2 | pex | 300 | a restarted node shows less than it did before
+tcPullWaitsForEntries | bug:A6 | pex | 300 | the last commit is never shown on a follower: its pull waits for entries
+tcNoMarkerSnapshot | bug:A6 | pex | 300 | a new leader has nothing to show at its marker, and catch_up() waits for the next write
+tcNoResumeSnapshot | bug:A6 | pex | 300 | resume() finds the slice whose ingest() threw. Without a snapshot of it the node does not show the last commit before the next write
+tcToldOnce | bug:A6 | pex | 300 | a node restarts, and its leader thinks that it knows the committed position already
+tcMovedWhileWaiting | bug:A6 | pex | 300 | the position moved just before the pull arrived, and the pull waits for the next move
+tcBoundUntold | bug:V2 | pex | 300 | a higher bound for vacuum answers no pull, and followers never vacuum
+tcCarriesAll | bug:A6 | pex | 300 | a pull carries the last committed position that the node has heard of, whatever came with it, and also after a swap. The node is told that it has forked, and that 2 is committed. It is copied, says that it has used 2 though it has shown nothing of the copy, and nobody answers its pull
+
+# == Without a rule of refusals and of plans that wrote nothing. ==
+tcRefusalUnconfirmed | bug:A3 | pex | 300 | a replaced leader refuses a plan on a state that is old
+tcRefusalUncommitted | bug:A2 | pex | 300 | the write that refused the plan is on the leader only, and is lost with it
+tcRefusalKnownCommit | bug:A2 | pex | 300 | the same: the leader waits only for what it knows to be committed
+tcRefusalCheckedLast | bug:A2 | pex | 300 | the same: a write comes in between the position and the check
+
+# == Without a rule of catch_up() or of a lost reply. ==
+tcAnswerUnconfirmed | bug:A3 | pex | 300 | a replaced leader answers catch_up(), and misses the commits of the next one
+tcConfirmedEarlier | bug:A3 | pex | 300 | the same, on confirmations from before the question
+tcConfirmAnyTerm | bug:A3 | pex | 300 | the same, confirmed by a node that already follows the next leader
+tcAnswerKnownCommit | bug:A3 | pex | 300 | a new leader answers with the commits it knows of, and an inherited one is missing
+tcAnswerCommitted | bug:A4 | pex | 300 | the lost plan is on the leader and on no majority. The answer leaves it out, a read finds it absent, and it is committed later
+tcAnswerPositionLast | bug:A4 | pex | 300 | the same, when the position is taken after the confirmations
+tcReturnsEarly | bug:A3 | pex | 300 | catch_up() returns before the node shows the position, and the next read misses a commit
+tcNoSettle | bug:A4 | pex | 300 | the lost plan arrives after catch_up() said that it is absent
+tcPlanWithoutTerm | bug:A4 | pex | 300 | the same, at a node that leads again in a later term
+
+# == Without a rule of copies, lost disks and restarts. ==
+tcEmptyNodeCounts | bug:A1 | pex | 300 | a node that lost its disk promises, and two nodes without the commit elect
+tcPartialCopyCounts | bug:A1 | pex | 300 | a node that is being copied counts from its first slice
+tcCopyFromOldLeader | bug:A1 | pex | 300 | an empty node is copied from a leader that was replaced
+tcCopyKeptOnLead | bug:A1 | pex | 300 | a node leads and keeps the copy that it was fetching. The copy replaces a directory that has a committed entry more
+tcCopyKeptOnIngest | bug:A1 | pex | 300 | the same with a node that ingests an entry. Its leader led before and was copied itself since (the start of tcCopyOfTheSameLeader)
+tcCopyKeptOnThrow | bug:A1 | pex | 300 | the same where ingest() throws, and resume() finds the entry: a copy is given up before the call, not after it
+tcCopyWaitsForEver | bug:A5 | pex | 300 | a node learns of another leader and waits for the rest of its copy, which the old one does not send any more. One other node is away, and no commit is acknowledged
+tcCopyOfTwoDirectories | bug:E1 | pex | 300 | a copy goes on in a higher term with the same leader, which was copied from another one in between. Its last part is of that leader's new directory. The node has a write that is lost in the place of the leader's entry, and no marker shows it
+tcCopyOfTwoDirectoriesRestart | bug:E1 | pex | 300 | the same when that leader restarted with a complete copy beside its directory, which was swapped in at the next open
+tcRenamesUnsynced | bug:A1 | pex | 300 | a node swaps its copy in, reports a write, and the write is acknowledged. The power fails, the renames were not synced, and the old log is back
+tcGivenUpUnsynced | bug:A1 | pex | 300 | a node gives its copy up, leads and commits. The power fails, the copy has the second name again and replaces the log
+tcRemoveForkedCounts | bug:A1 | pex | 300 | a forked directory is removed first, and the empty node still counts
+tcRemoveForked | bug:A5 | pex | 300 | it is removed first and does not count: one more failure stops the cluster
+tcStopForked | bug:A5 | pex | 300 | a forked node stops and waits for the operator: the same
+tcOldMachineReturns | bug:A1 | pex | 300 | a machine that was replaced comes back under its id, and reports less than the new one acknowledged
+tcOldMachineEmptied | bug:A1 | pex | 300 | the same though its directory was removed: it was copied too, and what the new machine acknowledged since then is missing there
+tcBackupUsed | bug:A1 | pex | 300 | a node starts from a backup: the same
+tcStartWithoutAsking | bug:A1 | pex | 300 | a restarted node pulls from the leader it had, which was replaced, and that one acknowledges
+
+# == Without a rule of a majority of lost disks. ==
+tcDisksLostRunning | bug:A1 | pex | 300 | the operator takes the only log there is and stops nobody. Meanwhile a copy is complete, and the others commit what he has not seen
+tcDisksLostCopyMissed | bug:A1 | pex | 300 | he does not open the nodes with a lost disk. A commit is on one of them, in a complete copy
+
+# == Without a rule of vacuum. ==
+tcRetainMajority | bug:V1 | pex | 300 | the leader vacuums to what a majority has, and the third node misses a delete
+tcRetainHeard | bug:V1 | pex | 300 | a new leader ignores a member it has not heard from
+tcRetainUnbounded | bug:V1 | pex | 300 | a follower that no leader sent a bound vacuums all it has, is elected, and another node is behind that
+tcBoundKept | bug:V1 | pex | 300 | five nodes: a bound outlives the swap of its directory. The node vacuums by it, leads, and another one, which was copied from the same leader, is below it
+tcReportsKept | bug:V1 | pex | 300 | five nodes: a leader that leads again uses the positions that were reported to it in its earlier term. One node is on another history since, and is below them
+
+# == Without a rule of starting to use failover. ==
+tcStartBehind | bug:A1 | pex | 300 | a member below the leader's position keeps its data. No marker is registered yet, so it ties and wins
+tcStartAlone | bug:A5 | pex | 300 | only the leader has data. It restarts, and nobody can lead
+tcStartRunning | bug:A1 | pex | 300 | the old leader is not stopped, and goes on acknowledging alone
+
+# == Without a rule of a lost record. ==
+tcLostLongest | bug:A1 | pex | 300 | the operator takes the longest log of all, an old leader's tail
+tcLostShowsAbsent | bug:A4 | pex | 300 | that log brings back a write that was read as absent
+tcLostAnyMajority | bug:A1 | pex | 300 | he takes any majority, not the one that agrees the furthest
+tcLostPastMarker | bug:A4 | pex | 300 | he counts two logs as the same up to and with a marker that only one has: a write read as absent is back
+tcLostWithoutOne | bug:A1 | pex | 300 | one node has no data, the others differ, and he uses the rule all the same
+tcLostShorter | bug:A1 | pex | 300 | one node has no data, the others are on one history, and he takes the shorter log
+tcLostRunning | bug:A1 | pex | 300 | the nodes are not stopped, and commit after he has read the logs
+tcLostNextHighest | bug:A1 | pex | 300 | the chosen node cannot be promoted, and he takes the highest position among all others: an old leader's tail
+tcLostByList | bug:A1 | pex | 300 | the chosen node is promoted and cannot be started, and he goes back to step 1 there with the list that the promotion returned. It holds the marker of a leader that nobody followed, so the node with the commit does not count
+tcLostChooserRuns | bug:A1 | pex | 300 | a chooser that read the old record is not stopped, and the store of the new one gives a version again. Its swap brings the old record back, and the new leader's marker is unknown
+tcLostCopyLeft | bug:A1 | pex | 300 | a node opened without the store leaves its complete copy beside the directory. It is chosen for its own log, and at the next open with the store the old copy replaces that
+tcLostEmptiedAtOnce | bug:A1 | pex | 300 | he empties both other nodes at once. A commit that was on three disks is on one, and that one fails
+tcLostBehind | bug:A1 | pex | 300 | a node that has not reached the chosen one starts with its own log, ties and wins
+
+# == Without a rule of a lost record with membership changes. ==
+tcLostLastList | bug:A1 | pex | 300 | the last list, though it is even. A leader and the node that had its commit were two of three. That node is removed, and an old leader with a longer tail is left with the leader
+tcLostListBefore | bug:A1 | pex | 300 | the list before the last change, though it is even. A commit is on two of the three members that are left, and no majority of the four before agrees on it
+tcLostOlderList | bug:A1 | pex | 300 | a list from two changes ago
+tcDoneAtOnce | bug:A1 | pex | 600 | add_member answers Done as soon as the leader has read the new list. A commit is on two of the four, and the operator asks for the removal of one of them. The record is lost, and no majority of the three that he goes by agrees on the commit
+tcLostRemovedIgnored | bug:A1 | pex | 300 | he looks among the nodes of the last list only. The leader is gone, and the only other node with the commit was just removed
+tcLostChosenLeftOut | bug:A1 | pex | 300 | the new record does not have the chosen node among its members. That one leads all the same and counts itself for a commit, and the next leader is chosen without it
+
+# == Without a rule of adding and removing members. ==
+tcChangeBeforeMarker | bug:A1 | pex | 300 | a new leader changes the list before its marker is on a majority. The commit of the earlier term was on a majority of the list before that, and is on none of the next
+tcChangeBeforeAcked | bug:A1 | pex | 300 | a leader adds a node that has not reached a commit yet, and then removes one that has. The other two elect
+tcCommittedGoesBack | bug:A1 | pex | 300 | after the first of these changes the leader counts again, forgets that the commit was acknowledged, and makes the second one: the same
+tcChangeUnfenced | bug:A1 | pex | 300 | the answers to two changes are lost, and both land: the same as two nodes at once
+tcTwoAtOnce | bug:A1 | pex | 300 | one node is added and another one removed in one change
+tcLeaderRemovesItself | bug:A1 | pex | 300 | the leader takes itself out of the list and goes on: it counts for a commit, and is not asked in the election
+tcOldListForEver | bug:A1 | pex | 300 | a leader never takes the new list. After two changes its majority and the next leader's have no node in common
+tcReadsOnce | bug:A5 | pex | 300 | a leader does not read the record again after a lost answer. It waits for a node that was removed, a majority of the members is up, and no commit is acknowledged
+tcElectOnFirstList | bug:A1 | pex | 300 | a chooser goes by a list from two changes ago
+tcRemovedPromises | bug:A1 | pex | 300 | a node that was removed promises, and is counted
+tcJoinerPromises | bug:A1 | pex | 300 | one that is being added is
+tcJoinerConfirms | bug:A3 | pex | 300 | one that is being added confirms the term of a replaced leader, and catch_up() misses a commit
+tcJoinerCounted | bug:A1 | pex | 300 | one that is being added is counted for a commit
+tcRemovedCounted | bug:A1 | pex | 300 | one that was removed is
+tcRemovedServed | bug:V1 | pex | 300 | a node that was removed is not refused. Nothing holds back vacuum for it, and it misses a delete
+tcJoinerKeepsDirectory | bug:V1 | pex | 300 | a node that was a member is added again and goes on from its old directory: the same
+tcJoinerBelowCopy | bug:V1 | pex | 300 | it is given a copy, and pulls from its old directory
+tcJoinerUnbounded | bug:V1 | pex | 300 | vacuum does not wait for a node that is being added, and it resumes from its copy below that
+tcJoinerRaised | bug:V1 | pex | 300 | a second copy raises the position at which it is counted, and it has not swapped it in. Here the request for the first one comes twice. The leader vacuums past the directory that the node still has, and the change that adds it lands
+tcEarlierCopyCounts | bug:V1 | pex | 300 | a node fetches a copy, its leader restarts, leads the next term and vacuums. The node is added again, and swaps its copy in after that. The leader takes it for the one it gives now, and the node misses a delete
+tcEarlierCopyCountsAgain | bug:V1 | pex | 300 | the same under one leader that does not restart: the node was removed from being added in between
+tcForgetsAtOnce | bug:V1 | pex | 300 | the leader forgets a node that is being added while its swap is open, and vacuums. The swap lands, and the node is a member that has missed a delete
+tcAddedWithoutData | bug:A5 | pex | 300 | a node is made a member before it has its copy. One other node is away, and nobody can be elected
+tcWithoutNext | bug:A5 | pex | 300 | all but the leader are gone. The one that had reported a commit is removed first, and the last one cannot be: it is needed for a majority and lacks that commit
+tcNextAtCall | bug:A5 | pex | 300 | the call to remove a node was made before the last commit, and what the next list has to hold is counted from then. The same
+
+# == Without a rule of a snapshot from db(), of a plan on it, or of wait(). ==
+tcBaseBySequence | bug:B1 | pex | 300 | commit() compares sequences only, as the engine does. The snapshot has a write that was lost, another entry has its sequence, and the plan is Committed
+tcBaseCheckKept | bug:B1 | pex | 300 | a leader has compared the base, and the plan hangs. It steps down, is copied, and leads again though the plan has not ended, which is then applied. The rule that tcPlanOutlivesTerm lacks: with it nothing else is needed (tcBase, tcBaseHung)
+tcWaitOnHeld | bug:B2 | pex | 600 | wait() goes by what the node holds, and returns Reached for a write that no majority has
+tcWaitBySequence | bug:B2 | pex | 600 | wait() compares sequences only, and returns Reached for a write that is lost
+tcWaitBelow | bug:B3 | pex | 600 | a node that is behind the position compares markers all the same, and returns OtherHistory for what it has not received yet
+
+# == Without a rule of handing over. ==
+tcHandoverEarly | bug:A7 | pex | 300 | the leader hands over before the chosen node has its position, and the node cannot win
+tcHandoverEarlySteps | bug:A7 | pex | 300 | the same, step by step
+tcHandoverUncommitted | bug:A7 | pex | 300 | five nodes: it waits for the chosen node only. Another one leads, and lacks a write
+tcHandoverUncommittedSteps | bug:A7 | pex | 300 | the same, step by step
+tcHandoverTakesPlans | bug:A7 | pex | 300 | it goes on taking plans. One is written when the term is raised already, and is lost
+tcHandoverTakenLate | bug:A7 | pex | 300 | it does not wait for a plan that it has taken and not written yet. The whole log is committed, the term is raised, and then the plan is written and lost
+tcHandoverToRemoved | bug:A5 | pex | 300 | two members, and the leader hands over to the one that is just being removed. It raises the term, answers NotLeading, and is the only member: nobody else can raise the term
+tcHandoverLeadsAgain | bug:A7 | pex | 300 | a leader raises the term, answers NotLeading, and leads all the same
+
+# == Without a rule that a second message meets. ==
+tcLowerPullCounts | bug:A1 | pex | 300 | the last pull counts, not the highest. An old one comes again, the leader forgets that a commit was acknowledged, and changes the list twice
+tcCopyAnswered | bug:A1 | pex | 300 | the answer to an earlier request for a copy is used for a later one. The node had more before it lost its disk, and had acknowledged it
+
+# == Second line of defence: a rule removed that nothing here breaks without. ==
+# These rows do not detect the rule.
+tcSendBeforeRegister | ok | pex | 300 | slices may leave before the marker is registered, if acknowledgements wait and the store fences
+tcRankFromMarker | ok | pex | 300 | below an unregistered marker the sequence may count one too many, so a gap there is harmless
+tcUnknownMarkerExtends | ok | pex | 300 | entries above an unregistered marker may count for the marker below it, as long as the leader is named by compare-and-swap
+tcNameBlindly | ok | pex | 300 | safety does not rest on compare-and-swap when naming, only when raising and registering
+tcEmptyConfirms | ok | pex | 300 | a node without data may confirm the term
+tcLearnOldTerm | ok | pex | 300 | the committed position in a reply of an older term is still true
+tcCopyKeptForAnother | ok | pex | 600 | a node may keep the copy of a leader that was replaced and swap it in: it is refused, or goes on from there
+tcCarriesRefused | ok | pex | 300 | a pull may carry the committed position that came with a refusal: it is 0 after the swap that must follow
+tcCarriesNotIngested | ok | pex | 300 | the same for one that came with a slice that ingest() refused
+tcCarriesOverSwap | ok | pex | 300 | a pull may still carry after a swap what the node used before it: a new leader's marker is above every position that was committed
+
+# == Rules that would do as well as the text's. ==
+tcChangeByNextList | ok | pex | 600 | another rule for a change: of the next list, the nodes without the leader's marker or without something it acknowledged are fewer than a majority
+tcChangeByNextListReplaced | ok | pex | 1200 | the same from tcMembersReplaced
+tcChangeByNextListGone | ok | pex | 300 | with it a leader can remove two nodes that are gone in any order, whatever they had reported
+tcLostSettledList | ok | pex | 300 | the last list alone does, once its leader has known it and had its marker and all it acknowledged on a majority of it
+
+# == The situations that matter are reached: each run denies one. ==
+tcReachUnregisteredSpread | bug:happened | pex | 300 | a marker its term never registered is on another node, sent by a later leader
+tcReachUnknownBelow | bug:happened | pex | 300 | a leader acknowledges, with a marker below its own that was never registered
+tcReachNamedBelow | bug:happened | pex | 300 | a node is named though one that promised ranks higher
+tcReachNamedInTurn | bug:happened | pex | 300 | a node that says that it cannot lead is named, since no other can
+tcReachCannotTell | bug:happened | pex | 300 | a node without data says that it cannot tell whether the leader is there
+tcReachSwappedAtOpen | bug:happened | pex | 300 | a complete copy survives a restart and is swapped in
+tcReachGivenUp | bug:happened | pex | 300 | a complete copy is given up
+tcReachLateAck | bug:happened | pex | 300 | an old leader acknowledges after the next one is named
+tcReachLateSlice | bug:happened | pex | 300 | a slice lands after the promise
+tcReachOldEntryAcked | bug:happened | pex | 300 | an older term's entry becomes committed
+tcReachThirdTerm | bug:happened | pex | 300 | a third leader commits
+tcReachCopiedVotes | bug:happened | pex | 300 | a node that lost its disk is copied and elected
+tcReachLanded | bug:happened | pex | 300 | a marker is registered after its node crashed
+tcReachCameBack | bug:happened | pex | 300 | a write whose apply_batch threw is there after resume()
+tcReachPartCameBack | bug:happened | pex | 300 | a part of a slice whose ingest() threw is there after resume()
+tcReachRefused | bug:happened | pex | 300 | a later leader answers a refusal
+tcReachRefusedStale | bug:happened | pex | 300 | a replaced leader cannot answer a refusal: NotApplied
+tcReachAnsweredLater | bug:happened | pex | 300 | catch_up() ends in a later term
+tcReachAppliedUnknown | bug:happened | pex | 300 | the lost plan is read back
+tcReachRefusedUnknown | bug:happened | pex | 300 | the lost plan is refused by SETTLE
+tcReachAbandonedUnknown | bug:happened | pex | 300 | the lost plan is in a log that lost
+tcReachHung | bug:happened | pex | 300 | catch_up() returns and shows that the lost plan is absent, while it hangs on an earlier leader
+tcReachHungLeadsAgain | bug:happened | pex | 300 | the same, and that node leads again once the plan has ended
+tcReachOtherHistory | bug:happened | pex | 300 | wait() finds another history at the plan's position
+tcReachLostForked | bug:happened | pex | 300 | the record is lost after a commit, with an unregistered marker and three histories
+tcReachLostOneGone | bug:happened | pex | 300 | the same, when two nodes on one history have data
+tcReachAgainLed | bug:happened | pex | 300 | failover is started again, and the second leader of the new record commits
+tcReachCopyCounted | bug:happened | pex | 300 | two disks are lost, the operator finds a complete copy, and commits go on under the same record
+tcReachBehindAck | bug:happened | pex | 300 | a leader acknowledges on the list before
+tcReachBehindReplaced | bug:happened | pex | 300 | and the next leader acknowledges after it
+tcReachJoinerNeeded | bug:happened | pex | 300 | a commit needs the node that was added
+tcReachAddedAgain | bug:happened | pex | 300 | the same, and the node had been a member before
+tcReachBelowCopy | bug:happened | pex | 300 | a pull of its old directory arrives after it was given a copy, and is refused
+tcReachCommittedWaits | bug:happened | pex | 300 | a new list has reached less than what was committed
+tcReachAlone | bug:happened | pex | 300 | a leader is the only member that is left, and commits
+tcReachRestartedJoining | bug:happened | pex | 300 | a node restarts and gives up the copy that it was to be added with
+tcReachOverlappingLists | bug:happened | pex | 300 | a leader acknowledges while an earlier one still counts on another list
+tcReachOldAnswer | bug:happened | pex | 300 | a leader uses the answer of a read, and the list has changed since
+tcReachEarlierCopy | bug:happened | pex | 300 | a node that is being added swaps in a copy that was begun before that
+tcReachUndone | bug:happened | pex | 300 | a node that was never Done is removed, and that is Done
+tcReachUndoneRemoval | bug:happened | pex | 300 | a removal that was made and never Done is undone, and that is Done
+tcReachAddedRunning | bug:happened | pex | 300 | a node that was removed is a member again, and never stopped
+tcReachRemovedChosen | bug:happened | pex | 300 | the operator has to choose a node that is not in the last list
+tcReachCopyGoesOn | bug:happened | pex | 300 | a copy is swapped in that was begun in an earlier term, from the same leader
+tcReachCopyOfAnother | bug:happened | pex | 300 | a copy is given up because its node learns of another leader
+tcReachListLostOneGone | bug:happened | pex | 300 | the record is lost after a commit, with one node's data and a list that may have changed
+tcReachBaseRefused | bug:happened | pex | 300 | a plan is refused for the marker of its base alone
+tcReachBaseLater | bug:happened | pex | 300 | a snapshot has a write that was not committed, and the plan on it is Committed later
+tcReachBaseReached | bug:happened | pex | 300 | wait() returns Reached for such a snapshot
+tcReachBaseOther | bug:happened | pex | 300 | and OtherHistory
+tcReachHandedOver | bug:happened | pex | 300 | a leader hands over, and the chosen node leads next
+tcReachHandedToAnother | bug:happened | pex | 300 | another node leads next
+tcReachHandedLater | bug:happened | pex | 300 | a leader gives a handover up, takes a plan, and hands over after that
+tcReachTakenBefore | bug:happened | pex | 300 | a plan that the leader had taken is written while it waits to hand over
+tcReachTakenAfter | bug:happened | pex | 300 | the raise has arrived, the leader does not know it, gives the handover up and takes a plan
+tcReachHandedAway | bug:happened | pex | 300 | a leader is about to raise the term for a node that was removed, and goes back to its first step
+tcReachPullAgain | bug:happened | pex | 300 | a pull that comes again raises a report
+tcReachSliceAgain | bug:happened | pex | 300 | a slice that comes again brings entries
+tcReachCopyAgain | bug:happened | pex | 300 | a request for a copy that comes again makes the leader forget a report
+
+# == One node's directories, step by step (PSrc/Dirs.p). ==
+tcDirsSteps | ok | pex | 300 | the text, with a kill or a power cut between any two steps, opens with and without the store, and the operator emptying the directory once
+tcDirsSyncedAtRemoval | bug:D1 | pex | 300 | renames are synced only before a removal: the swap is undone after the node has reported a write
+tcDirsGivenUpSynced | bug:D1 | pex | 300 | only the rename of a copy that is given up is synced at once: the same
+tcDirsSwapSynced | bug:D1 | pex | 300 | only the renames of a swap are: a copy that was given up has the second name again and replaces a newer log
+tcDirsGivenUpLate | bug:D1 | pex | 300 | a copy is given up after the write, and a crash in between leaves both
+tcDirsGivenUpInPlace | bug:D1 | pex | 300 | it is removed under the second name, and a crash leaves half of it to be swapped in
+tcDirsRestartGivesUp | bug:D1 | pex | 300 | a restart gives a complete copy up. The crash was between the two renames of a swap: both directories are deleted
+tcDirsReplacedSecond | bug:D1 | pex | 300 | a swap gives the old directory the second name, and the next open swaps it back
+tcDirsFetchedSecond | bug:D1 | pex | 300 | a copy is fetched under the second name, and a crash leaves half of it to be swapped in
+tcDirsRenamedUnsynced | bug:D1 | pex | 300 | a copy gets the second name before its files are synced: the same
+tcDirsRemovedUnsynced | bug:D1 | pex | 300 | a copy is removed before its rename is synced: the same
+tcDirsOpenRemoves | bug:D1 | pex | 300 | the next open does that
+tcDirsEmptiedAlone | bug:D1 | pex | 300 | the operator empties the directory and leaves a complete copy beside it. The next open swaps it in, and the node is below the leader's position
+tcDirsWithoutStoreIgnores | bug:D1 | pex | 300 | a node opened without the store ignores both names. The crash was between two renames, or the copy replaces its log later
+tcDirsWithoutStoreSwaps | bug:D1 | pex | 300 | it swaps .copy-ready in, and leaves .copy-staging alone. A power cut undoes that rename, and the copy replaces a newer log
+tcDirsOldNotCleared | bug:D1 | pex | 300 | step 1 of a swap renames <dir> to .copy-old without clearing a leftover .copy-old first: ENOTEMPTY
+tcDirsReached | bug:happened | pex | 300 | a copy is opened in the place of the log
+
+# == Offline tail rewind via DB::truncate_after (PSrc/World.p). ==
+tcRewind | ok | pex | 600 | a forked follower rewinds its tail to the common prefix with a registered leader of its term (including crashes and elections right after rewind before ingesting the new marker)
+tcRewindReads | ok | pex | 600 | the same with reads and catch_up(): committed snapshots never go back
+tcRewindVacuum | ok | pex | 600 | the same with vacuum and committed snapshots: vacuum clamps retain_after <= committed_snap, records vacuum_floor, and rewind falls back to copy when needed
+tcRewindVacuumPromoted | ok | pex | 600 | three terms after promotion where retain_after > shows: clamping effective_retain_after <= committed_snap keeps rewind safe
+tcRewindUnregistered | bug:A1 | pex | 300 | rewinding against a stale leader of another term drops an acknowledged commit
+tcRewindPastVacuum | bug:V1 | pex | 300 | vacuum compacts past committed and rewind skips the vacuum-floor check, losing superseded data
+tcVacuumUnclamped | bug:V1 | pex | 300 | vacuum fails to clamp retain_after <= committed_snap, dropping entries in (committed_snap, retain_after] while recording vacuum_floor = committed_snap and corrupting a later rewind
+tcReachRewound | bug:happened | pex | 300 | a forked follower rewinds via DB::truncate_after instead of copying

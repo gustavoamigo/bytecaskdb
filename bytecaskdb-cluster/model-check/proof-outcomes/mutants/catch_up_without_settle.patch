@@ -1,0 +1,27 @@
+Breaks: asked_settled
+
+catch_up() asks for the position and does not settle what is on its list first. The plan
+arrives after it, and is applied after a read that found nothing.
+Only the group of goals that breaks is kept.
+
+--- a/PSrc/System.p
++++ b/PSrc/System.p
+@@ -203,7 +203,7 @@
+     }
+     // The question is sent in an open session, once all of the list is settled.
+     on eCatchUp do (m: (node: Node, todo: set[tReq], owed: set[tReq])) {
+-      if (hasSession && (forall (q: tReq) :: q in m.todo ==> !(q in unsure))) {
++      if (hasSession) {
+         send leader(), ePosition, (s=(node=this, session=session), owed=m.owed);
+       } else {
+         send this, eCatchUp, m;
+--- a/PSrc/Proof.p
++++ b/PSrc/Proof.p
+@@ -329,7 +329,5 @@
+ // `No longer proven` says that the solver could not close a goal, not that a promise can
+ // be broken: a run that breaks one is what the outcomes model shows.
+ Proof {
+-  prove config, sessions;
+   prove in_use, requests, answers, numbers, the_list, safety using config, sessions;
+-  prove default using config, sessions, in_use, requests, answers, numbers, the_list, safety;
+ }

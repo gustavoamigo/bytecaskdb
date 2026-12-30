@@ -1,0 +1,27 @@
+Breaks: take_ended
+
+catch_up() succeeds against a degraded leader: resume() then brings back a write that
+the read after it did not find.
+Only the group of goals that breaks is kept.
+
+--- a/PSrc/System.p
++++ b/PSrc/System.p
+@@ -381,7 +381,7 @@
+     on ePosition do (m: (s: tSession, owed: set[tReq])) {
+       if (!(m.s.node in latest && latest[m.s.node] == m.s.session)) {
+         send m.s.node, ePositionRefused, (s=m.s,);
+-      } else if (undecided == default(set[tReq])) {
++      } else {
+         send this, eTakePosition, (s=m.s, owed=m.owed);
+       }
+     }
+--- a/PSrc/Proof.p
++++ b/PSrc/Proof.p
+@@ -329,7 +329,5 @@
+ // `No longer proven` says that the solver could not close a goal, not that a promise can
+ // be broken: a run that breaks one is what the outcomes model shows.
+ Proof {
+-  prove config, sessions;
+   prove in_use, requests, answers, numbers, the_list, safety using config, sessions;
+-  prove default using config, sessions, in_use, requests, answers, numbers, the_list, safety;
+ }

@@ -1,0 +1,27 @@
+Breaks: given_refused
+
+The leader keeps the numbers it has settled and not those it has answered. A SETTLE that
+comes after the node has the outcome then finds no trace of a commit and says NotApplied.
+Nobody waits for that answer.
+Only the group of goals that breaks is kept.
+
+--- a/PSrc/System.p
++++ b/PSrc/System.p
+@@ -330,7 +330,6 @@
+     on eEnd do (m: (q: tReq, how: tEnd)) {
+       if (m.q in running) {
+         running -= (m.q);
+-        closed += (m.q);
+         if (m.how == APPLIED || m.how == THREW_APPLIED) {
+           tip = tip + 1;
+           log[m.q] = tip;
+--- a/PSrc/Proof.p
++++ b/PSrc/Proof.p
+@@ -329,7 +329,5 @@
+ // `No longer proven` says that the solver could not close a goal, not that a promise can
+ // be broken: a run that breaks one is what the outcomes model shows.
+ Proof {
+-  prove config, sessions;
+   prove in_use, requests, answers, numbers, the_list, safety using config, sessions;
+-  prove default using config, sessions, in_use, requests, answers, numbers, the_list, safety;
+ }

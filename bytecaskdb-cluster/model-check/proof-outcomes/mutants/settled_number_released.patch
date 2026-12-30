@@ -1,0 +1,26 @@
+Breaks: settled_closed
+
+Letting go of an outcome lets go of its number. A SETTLE is answered NotApplied, the
+node has it, and then the plan arrives and is applied.
+Only the group of goals that breaks is kept.
+
+--- a/PSrc/System.p
++++ b/PSrc/System.p
+@@ -375,6 +375,7 @@
+     // "Letting go of an outcome does not let go of its number."
+     on eGot do (m: (q: tReq)) {
+       outcomes -= (m.q);
++      closed -= (m.q);
+     }
+     // The question of catch_up(). "The leader refuses the question in a session that is
+     // not open", and "checks that it is healthy first".
+--- a/PSrc/Proof.p
++++ b/PSrc/Proof.p
+@@ -329,7 +329,5 @@
+ // `No longer proven` says that the solver could not close a goal, not that a promise can
+ // be broken: a run that breaks one is what the outcomes model shows.
+ Proof {
+-  prove config, sessions;
+   prove in_use, requests, answers, numbers, the_list, safety using config, sessions;
+-  prove default using config, sessions, in_use, requests, answers, numbers, the_list, safety;
+ }

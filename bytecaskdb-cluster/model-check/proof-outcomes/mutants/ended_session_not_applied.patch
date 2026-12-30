@@ -1,0 +1,32 @@
+Breaks: settled_na
+
+A SETTLE in a session the leader knows it has ended is answered NotApplied. The request
+was applied, or still runs. With the named OPEN only a later process of the node ends a
+session, so the one misled is a process that has stopped: a second line of defence.
+Only the group of goals that breaks is kept.
+
+--- a/PSrc/System.p
++++ b/PSrc/System.p
+@@ -352,7 +352,11 @@
+       if (!(m.q.node in latest && latest[m.q.node] == m.q.session)) {
+         // "A SETTLE in it is Unknown." The request may still run.
+         settled += (m.q);
+-        send m.q.node, eSettled, (q=m.q, outcome=UNKNOWN, at=tip, refused=true);
++        if (((node=m.q.node, session=m.q.session) in opened)) {
++          send m.q.node, eSettled, (q=m.q, outcome=NOT_APPLIED, at=tip, refused=true);
++        } else {
++          send m.q.node, eSettled, (q=m.q, outcome=UNKNOWN, at=tip, refused=true);
++        }
+       } else if (m.q in running) {
+         // "A SETTLE for a request that is running waits for it, also below that number":
+         // it is in flight until then.
+--- a/PSrc/Proof.p
++++ b/PSrc/Proof.p
+@@ -329,7 +329,5 @@
+ // `No longer proven` says that the solver could not close a goal, not that a promise can
+ // be broken: a run that breaks one is what the outcomes model shows.
+ Proof {
+-  prove config, sessions;
+   prove in_use, requests, answers, numbers, the_list, safety using config, sessions;
+-  prove default using config, sessions, in_use, requests, answers, numbers, the_list, safety;
+ }

@@ -1,0 +1,27 @@
+Breaks: superseded
+
+Two threads of a node open a session at once, and the node uses whichever answer comes.
+The named OPEN does not help: the leader refuses the second one, which then names the
+session of the first.
+Only the group of goals that breaks is kept.
+
+--- a/PSrc/System.p
++++ b/PSrc/System.p
+@@ -126,7 +126,7 @@
+     }
+     // The answer to an OPEN the node has given up is dropped.
+     on eOpened do (m: (s: tSession, at: int)) {
+-      if (isOpening && m.s.session == attempt) {
++      if (m.s.session > since) {
+         isOpening = false;
+         hasSession = true;
+         session = m.s.session;
+--- a/PSrc/Proof.p
++++ b/PSrc/Proof.p
+@@ -330,6 +330,4 @@
+ // be broken: a run that breaks one is what the outcomes model shows.
+ Proof {
+   prove config, sessions;
+-  prove in_use, requests, answers, numbers, the_list, safety using config, sessions;
+-  prove default using config, sessions, in_use, requests, answers, numbers, the_list, safety;
+ }

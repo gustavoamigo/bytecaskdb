@@ -1,0 +1,28 @@
+Breaks: told_ended
+
+An OPEN is answered while a request of an earlier session still runs: it can be applied
+after a read that found nothing.
+Only the group of goals that breaks is kept.
+
+--- a/PSrc/System.p
++++ b/PSrc/System.p
+@@ -281,8 +281,7 @@
+     }
+     // "And is answered once their running requests have ended."
+     on eAnswerOpen do (m: (s: tSession)) {
+-      if (m.s in unanswered && (forall (q: tReq) ::
+-            (q in running && q.node == m.s.node) ==> q.session == m.s.session)) {
++      if (m.s in unanswered) {
+         send m.s.node, eOpened, (s=m.s, at=tip);
+         unanswered -= (m.s);
+         told += (m.s);
+--- a/PSrc/Proof.p
++++ b/PSrc/Proof.p
+@@ -329,7 +329,5 @@
+ // `No longer proven` says that the solver could not close a goal, not that a promise can
+ // be broken: a run that breaks one is what the outcomes model shows.
+ Proof {
+-  prove config, sessions;
+   prove in_use, requests, answers, numbers, the_list, safety using config, sessions;
+-  prove default using config, sessions, in_use, requests, answers, numbers, the_list, safety;
+ }

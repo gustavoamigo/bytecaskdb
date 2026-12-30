@@ -1,0 +1,29 @@
+Breaks: ready_told
+
+A node sends plans without waiting for the answer to its OPEN. A SETTLE that arrives
+before the OPEN is Unknown with nothing thrown and no restart, P7. After a restart of
+the leader a late OPEN opens a session the node has replaced, and its plan is applied, P4.
+Only the group of goals that breaks is kept.
+
+--- a/PSrc/System.p
++++ b/PSrc/System.p
+@@ -122,6 +122,10 @@
+         attempt = attempt + 1;
+         isOpening = true;
+         send leader(), eOpen, (s=(node=this, session=attempt), names=names);
++        hasSession = true;
++        session = attempt;
++        num = 0;
++        ready += (attempt);
+       }
+     }
+     // The answer to an OPEN the node has given up is dropped.
+--- a/PSrc/Proof.p
++++ b/PSrc/Proof.p
+@@ -330,6 +330,4 @@
+ // be broken: a run that breaks one is what the outcomes model shows.
+ Proof {
+   prove config, sessions;
+-  prove in_use, requests, answers, numbers, the_list, safety using config, sessions;
+-  prove default using config, sessions, in_use, requests, answers, numbers, the_list, safety;
+ }

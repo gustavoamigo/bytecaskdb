@@ -1,0 +1,26 @@
+Breaks: outcome_refused
+
+Any exception of apply_batch is reported as nothing written.
+Only the group of goals that breaks is kept.
+
+--- a/PSrc/System.p
++++ b/PSrc/System.p
+@@ -342,7 +342,7 @@
+         if (m.how == APPLIED) { outcomes[m.q] = COMMITTED; }
+         else if (m.how == REFUSED_BY_CHECK) { outcomes[m.q] = REFUSED; }
+         else {
+-          outcomes[m.q] = UNKNOWN;
++          outcomes[m.q] = REFUSED;
+           threw += (m.q);
+         }
+         send m.q.node, eReply, (q=m.q, outcome=outcomes[m.q], at=tip, refused=false);
+--- a/PSrc/Proof.p
++++ b/PSrc/Proof.p
+@@ -329,7 +329,5 @@
+ // `No longer proven` says that the solver could not close a goal, not that a promise can
+ // be broken: a run that breaks one is what the outcomes model shows.
+ Proof {
+-  prove config, sessions;
+   prove in_use, requests, answers, numbers, the_list, safety using config, sessions;
+-  prove default using config, sessions, in_use, requests, answers, numbers, the_list, safety;
+ }
