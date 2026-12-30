@@ -7,9 +7,11 @@ module;
 #include <algorithm>
 #include <atomic>
 #include <cassert>
+#include <cerrno>
 #include <cstddef>
 #include <cstdint>
 #include <exception>
+#include <fcntl.h>
 #include <filesystem>
 #include <format>
 #include <iterator>
@@ -19,7 +21,10 @@ module;
 #include <stdexcept>
 #include <string>
 #include <string_view>
+#include <sys/file.h>
+#include <system_error>
 #include <tuple>
+#include <unistd.h>
 #include <utility>
 #include <vector>
 
@@ -128,6 +133,7 @@ void DB::set_mode(Mode mode) {
     // not change without it: a degraded engine cannot write it and stays a
     // follower (#397).
     if (refused(*current)) throw DbDegraded{degraded_reason()};
+    assert(current->next_seq == current->durable_seq + 1);
     const auto seq = current->next_seq;
     // The marker is a write: past the last packable sequence it is refused
     // as a write is, and the engine stays a healthy follower.
@@ -252,6 +258,131 @@ auto DB::create_manifest() -> FileManifest {
   return FileManifest{Snapshot{manifest_state, size_limits_}, std::move(files), through_seq};
 }
 
+// DB::markers (online) — lock-free read of published change_markers.
+auto DB::markers() const -> std::vector<ChangeMarker> {
+  const auto guard = load_state_for_read();
+  if (const auto *ms = guard->change_markers.get()) return *ms;
+  return {};
+}
+
+// DB::markers (offline) — strictly read-only inspection of a closed directory.
+auto DB::markers(const std::filesystem::path &dir)
+    -> std::vector<ChangeMarker> {
+  // Non-mutating lock check: if .lock exists, acquire LOCK_SH | LOCK_NB so we
+  // fail with EWOULDBLOCK if a live DB holds LOCK_EX; if absent, create nothing.
+  struct ScopedLockFd {
+    int fd{-1};
+    ScopedLockFd() = default;
+    ~ScopedLockFd() {
+      if (fd != -1) ::close(fd);
+    }
+    ScopedLockFd(const ScopedLockFd &) = delete;
+    auto operator=(const ScopedLockFd &) -> ScopedLockFd & = delete;
+  };
+  ScopedLockFd lock_fd;
+  const auto lock_path = dir / ".lock";
+  const int fd = ::open(lock_path.c_str(), O_RDONLY | O_CLOEXEC);
+  if (fd != -1) {
+    lock_fd.fd = fd;
+    if (::flock(lock_fd.fd, LOCK_SH | LOCK_NB) == -1) {
+      const auto err = errno;
+      throw std::system_error{
+          err, std::generic_category(),
+          std::format("DB::markers: directory '{}' is locked by another process",
+                      dir.string())};
+    }
+  } else if (errno != ENOENT) {
+    throw std::system_error{
+        errno, std::generic_category(),
+        std::format("DB::markers: cannot open lock file '{}'",
+                    lock_path.string())};
+  }
+
+  // Never std::filesystem::directory_iterator (#598). Ignores .data.tmp and
+  // .hint.tmp without removing them.
+  auto entries = list_directory(dir);
+  std::vector<std::filesystem::path> data_paths;
+  for (auto &p : entries) {
+    if (p.extension() == ".data") data_paths.push_back(std::move(p));
+  }
+  std::ranges::sort(data_paths);
+
+  std::vector<ChangeMarker> all_markers;
+  std::vector<ChangeMarker> file_markers;
+  const auto scan_data_file = [&](const std::filesystem::path &path,
+                                  OnDamage on_damage, bool check_tail) {
+    file_markers.clear();
+    const auto f = openUnregisteredDataFileForRead(path);
+    auto committed = scan_committed(*f, 0, on_damage);
+    auto it = committed.begin();
+    for (; it != std::default_sentinel; ++it) {
+      const auto &[entry, off] = *it;
+      if (entry.entry_type == EntryType::ChangeMarker) {
+        file_markers.push_back({entry.sequence, decode_marker_id(entry.value)});
+      }
+    }
+    if (check_tail) {
+      recovery_check_tail(*f, it.committed_offset(), data_paths);
+    }
+  };
+
+  for (const auto &p : data_paths) {
+    file_markers.clear();
+    const auto hint_path = dir / (p.stem().string() + ".hint");
+    if (std::filesystem::exists(hint_path)) {
+      try {
+        auto hint = HintFile::OpenForRead(hint_path);
+        auto scanner = hint.make_scanner();
+        auto done = false;
+        while (!done) {
+          const auto he = scanner.next();
+          if (!he) break;
+          switch (he->entry_type) {
+          case EntryType::ChangeMarker:
+            file_markers.push_back({he->sequence, he->marker_id});
+            break;
+          case EntryType::BulkBegin:
+          case EntryType::BulkEnd:
+          case EntryType::RangeDel:
+            break;
+          case EntryType::Put:
+          case EntryType::Delete:
+            // Sorted key run starts here; all ChangeMarkers sit ahead of it.
+            done = true;
+            break;
+          }
+        }
+      } catch (const std::exception &e) {
+        if (!is_file_damage(e)) throw;
+        scan_data_file(p, OnDamage::Throw, /*check_tail=*/false);
+      }
+    } else {
+      scan_data_file(p, OnDamage::Stop, /*check_tail=*/true);
+    }
+    all_markers.insert(all_markers.end(), file_markers.begin(),
+                       file_markers.end());
+  }
+
+  std::ranges::sort(all_markers, {}, [](const ChangeMarker &m) {
+    return std::tie(m.since_sequence, m.id);
+  });
+  std::vector<ChangeMarker> deduped;
+  deduped.reserve(all_markers.size());
+  for (const auto &m : all_markers) {
+    if (!deduped.empty() && deduped.back().since_sequence == m.since_sequence) {
+      if (deduped.back().id != m.id) {
+        throw std::runtime_error{std::format(
+            "DB::markers: corrupt database — conflicting change markers at "
+            "sequence {} ({:#x} vs {:#x})",
+            m.since_sequence, deduped.back().id, m.id)};
+      }
+      continue;  // identical (since_sequence, id) from an interrupted vacuum copy
+    }
+    deduped.push_back(m);
+  }
+  return deduped;
+}
+
 // DB::changes_since implementation
 auto DB::changes_since(const Snapshot& snap, std::uint64_t from_sequence,
                        std::size_t max_bytes) const -> ChangeBatch {
@@ -306,7 +437,9 @@ void DB::ingest_rotate(TransientEngineState &t,
 }
 
 void DB::ingest(const ChangeHeader &header,
-                std::span<const DataEntryView> entries) {
+                std::span<const DataEntryView> entries,
+                std::uint64_t min_snapshot_seq,
+                std::vector<Snapshot> *boundary_snaps) {
   if (auto s = load_state(); !s->is_ingestion_allowed()) {
     if (s->closed) throw DbClosed{};
     if (s->degraded) throw DbDegraded{s->degraded_reason};
@@ -432,7 +565,10 @@ void DB::ingest(const ChangeHeader &header,
          remaining.front().sequence <= current->durable_seq) {
     remaining = remaining.subspan(1);
   }
-  if (remaining.empty()) return;
+  if (remaining.empty()) {
+    if (boundary_snaps != nullptr) boundary_snaps->clear();
+    return;
+  }
 
   // Every file the slice will need is counted before anything is written:
   // a rotation that finds no id would fail after its file was sealed.
@@ -457,6 +593,12 @@ void DB::ingest(const ChangeHeader &header,
   }
   open_active_file();
   current = load_state_for_write();
+  const auto slice_last_seq = remaining.back().sequence;
+  const bool want_intermediates =
+      boundary_snaps != nullptr && min_snapshot_seq < slice_last_seq;
+  // Declared BEFORE t so exception unwinding destroys t first, retracting
+  // VersionChain cleanly back to current before captured states are released.
+  std::vector<std::shared_ptr<EngineState>> captured;
   auto t = current->transient();
 
   // Chunk-and-rotate loop: write entries in chunks, rotating between chunks
@@ -486,7 +628,44 @@ void DB::ingest(const ChangeHeader &header,
         file_offset += entry_size(chunk[i].key.size(), chunk[i].value.size());
       }
 
-      t.apply_ingest(chunk, offsets);
+      if (!want_intermediates) {
+        t.apply_ingest(chunk, offsets);
+      } else {
+        std::size_t applied_from = 0;
+        auto unit_in_batch = false;
+        for (std::size_t i = 0; i < chunk.size(); ++i) {
+          const auto type = chunk[i].entry_type;
+          if (type == EntryType::BulkBegin) {
+            unit_in_batch = true;
+            continue;
+          }
+          if (type == EntryType::BulkEnd) {
+            unit_in_batch = false;
+          } else if (unit_in_batch) {
+            continue;
+          }
+          const auto u_seq = chunk[i].sequence;
+          if (u_seq >= min_snapshot_seq && u_seq < slice_last_seq) {
+            const auto len = i + 1 - applied_from;
+            t.apply_ingest(chunk.subspan(applied_from, len),
+                           std::span{offsets}.subspan(applied_from, len));
+            applied_from = i + 1;
+            // Preserve pending_ across intermediate freezes: chunk bytes have
+            // not reached the file yet, so later units in this chunk need
+            // pending_ to resolve keys written by earlier units.
+            auto pending = std::move(t.pending_);
+            auto s = std::move(t).persistent();
+            captured.push_back(s);
+            t = s->transient();
+            t.pending_ = std::move(pending);
+          }
+        }
+        if (applied_from < chunk.size()) {
+          const auto len = chunk.size() - applied_from;
+          t.apply_ingest(chunk.subspan(applied_from, len),
+                         std::span{offsets}.subspan(applied_from, len));
+        }
+      }
 
       // Phase 2: writev chunk to active file.
       std::vector<std::uint64_t> io_offsets(chunk.size());
@@ -502,6 +681,7 @@ void DB::ingest(const ChangeHeader &header,
         std::rethrow_exception(ex);
       }
       appended = true;
+      t.pending_.clear();
 
       // Phase 3: if rotation needed, sync before sealing.
       if (needs_rotation) ingest_rotate(t, current);
@@ -524,7 +704,19 @@ void DB::ingest(const ChangeHeader &header,
     }
 
     assert(t.active_file().size() <= rotation_threshold_);
-    store_state(current, std::move(t).persistent());
+    if (boundary_snaps != nullptr) {
+      auto final_state = std::move(t).persistent();
+      for (auto &s : captured) s->durable_seq = s->next_seq - 1;
+      std::vector<Snapshot> out;
+      out.reserve(captured.size() + 1);
+      for (auto &s : captured)
+        out.push_back(Snapshot{std::move(s), size_limits_});
+      out.push_back(Snapshot{final_state, size_limits_});
+      store_state(current, std::move(final_state));
+      *boundary_snaps = std::move(out);
+    } else {
+      store_state(current, std::move(t).persistent());
+    }
   } catch (...) {
     if (appended) refuse_writes();
     throw;

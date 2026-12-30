@@ -522,6 +522,59 @@ inline auto ingest_operation(IngestSlices slices = ingest_slices())
           .retry = [second](DB &db) { db.ingest(second->header, second->views()); }};
 }
 
+inline auto ingest_boundary_snaps_operation() -> Operation {
+  const auto [first, second] = ingest_slices();
+  return {
+      .name = "ingest with boundary_snaps",
+      .opts = {.initial_mode = Mode::Follower},
+      .setup = [first](DB &db) { db.ingest(first->header, first->views()); },
+      .run =
+          [second](DB &db) {
+            auto views = [&] {
+              const SuspendSyscallFaults inputs;
+              return second->views();
+            }();
+            std::vector<bytecask::Snapshot> snaps;
+            {
+              const SuspendSyscallFaults inputs;
+              snaps.push_back(db.snapshot());
+            }
+            const auto pre_seq = snaps.front().sequence();
+            try {
+              db.ingest(second->header, views, 0, &snaps);
+            } catch (...) {
+              // On any throw, boundary_snaps must be left untouched.
+              REQUIRE(snaps.size() == 1);
+              REQUIRE(snaps.front().sequence() == pre_seq);
+              throw;
+            }
+            // second holds 2 commit units: standalone put("k1","over") + mixed_plan batch.
+            REQUIRE(snaps.size() == 2);
+            REQUIRE(snaps[0].sequence() == second->entries.front().sequence);
+            REQUIRE(snaps[1].sequence() == second->entries.back().sequence);
+            return db.durable_sequence() == second->entries.back().sequence;
+          },
+      .transition =
+          [second](KeyValues kv) {
+            for (const auto &e : second->entries) {
+              apply_replicated(kv, e.entry_type, e.key, e.value);
+            }
+            return kv;
+          },
+      .takes_writes = false,
+      .partial =
+          [](const KeyValues &baseline) {
+            auto put_only = baseline;
+            put_only["k1"] = bytes("over");
+            return std::vector<KeyValues>{put_only};
+          },
+      .retry =
+          [second](DB &db) {
+            std::vector<bytecask::Snapshot> snaps;
+            db.ingest(second->header, second->views(), 0, &snaps);
+          }};
+}
+
 // An append that fails with its bytes in the file, as a failed writev does
 // once it has written: the engine must refuse writes, with or without the
 // memory to say why.

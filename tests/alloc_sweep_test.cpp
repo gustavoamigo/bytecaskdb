@@ -854,6 +854,10 @@ TEST_CASE("alloc sweep: ingest", "[alloc_sweep]") {
   alloc_sweep(ingest_operation());
 }
 
+TEST_CASE("alloc sweep: ingest with boundary_snaps", "[alloc_sweep]") {
+  alloc_sweep(ingest_boundary_snaps_operation());
+}
+
 TEST_CASE("alloc sweep: ingest whose append fails", "[alloc_sweep]") {
   alloc_sweep(ingest_failed_append_operation());
 }

@@ -113,7 +113,7 @@ void DB::dispatch_hint(std::shared_ptr<DataFile> file) {
 // environment (EMFILE, ENOMEM, EACCES), which says nothing about the file:
 // acting on the file would turn a transient failure into a lost index, or a
 // lost file.
-static auto is_file_damage(const std::exception &e) noexcept -> bool {
+auto is_file_damage(const std::exception &e) noexcept -> bool {
   if (const auto *se = dynamic_cast<const std::system_error *>(&e))
     return se->code() == std::errc::io_error;
   return dynamic_cast<const std::runtime_error *>(&e) != nullptr;

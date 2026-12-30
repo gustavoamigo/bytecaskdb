@@ -122,4 +122,31 @@ export struct EntryView {
   std::span<const std::byte> value;
 };
 
+export enum class WriteOpKind : std::uint8_t { Put, Del, RangeDel };
+
+// Non-owning view of one write in a WritePlan (Put: key+value; Del: key,
+// value empty; RangeDel: key=from, value=to).
+// Spans borrow from the WritePlan; valid until it is mutated, moved, or destroyed.
+export struct WriteOpView {
+  WriteOpKind kind;
+  std::span<const std::byte> key;
+  std::span<const std::byte> value;
+};
+
+export enum class GuardKind : std::uint8_t { Present, Absent, Unchanged };
+
+// Non-owning view of one point guard in a WritePlan.
+// Spans borrow from the WritePlan; valid until it is mutated, moved, or destroyed.
+export struct GuardView {
+  GuardKind kind;
+  std::span<const std::byte> key;
+};
+
+// Non-owning view of one range guard [from, to) in a WritePlan.
+// Spans borrow from the WritePlan; valid until it is mutated, moved, or destroyed.
+export struct RangeGuardView {
+  std::span<const std::byte> from;
+  std::span<const std::byte> to;
+};
+
 } // namespace bytecask

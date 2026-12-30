@@ -376,6 +376,56 @@ auto TransientEngineState::check_plan(const CheckedHead<KeyDir> &head,
   return Verdict::Holds;
 }
 
+auto WritePlan::writes() const -> std::vector<WriteOpView> {
+  std::vector<WriteOpView> out;
+  out.reserve(writes_.size());
+  for (const auto &w : writes_) {
+    std::visit(
+        [&out](const auto &op) {
+          using T = std::decay_t<decltype(op)>;
+          if constexpr (std::is_same_v<T, PointPut>) {
+            out.push_back({WriteOpKind::Put, op.key, op.value});
+          } else if constexpr (std::is_same_v<T, PointDel>) {
+            out.push_back({WriteOpKind::Del, op.key, {}});
+          } else {
+            out.push_back({WriteOpKind::RangeDel, op.from, op.to});
+          }
+        },
+        w);
+  }
+  return out;
+}
+
+auto WritePlan::guards() const -> std::vector<GuardView> {
+  std::vector<GuardView> out;
+  out.reserve(guards_.size());
+  for (const auto &[key, guard] : guards_) {
+    switch (guard.precondition) {
+    case Precondition::MustExist:
+      out.push_back({GuardKind::Present, key});
+      break;
+    case Precondition::MustBeAbsent:
+      out.push_back({GuardKind::Absent, key});
+      break;
+    case Precondition::MustBeUnchanged:
+      out.push_back({GuardKind::Unchanged, key});
+      break;
+    case Precondition::None:
+      break;
+    }
+  }
+  return out;
+}
+
+auto WritePlan::range_guards() const -> std::vector<RangeGuardView> {
+  std::vector<RangeGuardView> out;
+  out.reserve(range_guards_.size());
+  for (const auto &rg : range_guards_) {
+    out.push_back({rg.from, rg.to});
+  }
+  return out;
+}
+
 void WritePlan::resolve_entries(std::shared_ptr<const EngineState> published) {
   if (!has_base()) return;
   const auto *snapshot = std::get_if<SnapshotBase>(&base_);
