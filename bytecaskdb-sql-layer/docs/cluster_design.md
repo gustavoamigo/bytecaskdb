@@ -152,9 +152,14 @@ gets it with the result or the error, and gives it to its next call, also to a
 database it has opened again.
 
 - **A reply with `here = false`**, `Committed` or a refusal, leaves its
-  position. The next new snapshot waits for it. For a commit, the write is not
-  shown on this node yet. For a refusal, a retry before that would lose to the
-  same commit again.
+  position **tagged with its required `Ack` level** (`Ack::Majority` for DDL,
+  `synchronous_commit = 'on'` commits, and all refusals; `Ack::Caller` for
+  `synchronous_commit = 'local'` DML). The next new snapshot waits for it with
+  that tagged `Ack` level — so a `'local'` session that just ran `CREATE TABLE`
+  (`Ack::Majority`) with `here = false` always waits for `node.snapshot()`
+  before `Parse` or DML rather than racing `LiveCatalog` and getting `42P01`.
+  For a commit, the write is not visible on this node yet. For a refusal, a
+  retry before that would lose to the same commit again.
 - **A commit that wrote nothing leaves nothing**, such as one after `SELECT …
   FOR UPDATE` alone. Its position is only where the leader was. Kept, it would
   refuse the connection's next read if the leader dies.
@@ -166,13 +171,14 @@ database it has opened again.
   snapshot, a new connection waits for:
   1. every currently orphaned statement to finish (statements orphaned *after*
      the new connection arrived do not hold it back); and
-  2. the highest unreached `Position` left by any `Committed` write with
-     `here = false` whose connection has since disconnected — including when an
-     idle connection tears down while holding an unreached `Committed` position
-     (`conn.must` for a write commit is flushed into the node-wide watermark on
+  2. the highest unreached `(Position, Ack)` watermarks left by any `Committed`
+     write with `here = false` whose connection has since disconnected —
+     including when an idle connection tears down while holding an unreached
+     `Committed` position (`conn.must` for a write commit is flushed into the
+     node-wide majority or caller watermark according to its tagged `Ack` on
      disconnect, never for a refusal or a write-nothing lock commit). The
-     watermark is kept by the node until reached and ends with the node's
-     process, where startup `catch_up()` covers it.
+     watermarks are kept by the node until reached and end with the node's
+     process, where startup `catch_up()` covers them.
   Because healthy live sessions are not waited for, a long-running or retrying
   `CREATE INDEX` on another session never stalls unrelated logins. Without
   tracking orphaned commits, a client whose socket broke during an `INSERT`
@@ -245,6 +251,21 @@ Two rules keep the published catalog right without the wait:
   `node.snapshot()` shows it (`here = true`). Otherwise the catalog could
   expose an uncommitted DDL that rolls back on failover, or move ahead of
   `node.snapshot()` for `synchronous_commit = 'on'` sessions.
+- **A `synchronous_commit = 'local'` DML never pairs an older catalog with a
+  newer `db()->snapshot()`.** If a `'local'` statement pins
+  `db_snap = node.db()->snapshot()` during the brief commit window of an
+  in-flight DDL (after `apply_batch` or `ingest()`, before majority ack
+  advances `node.snapshot()`) and observes
+  `catalog_version(db_snap) != catalog_version(node.snapshot())`, it **must
+  not** load `LiveCatalog` from `db_snap` and **must not** execute against
+  `db_snap` with the older catalog (which would allow
+  `ensure_unchanged(table_record_key)` to pass against an uncommitted
+  `CREATE INDEX` and corrupt the secondary index). Instead, it waits via
+  `wait(pos_of(db_snap), timeout, Ack::Majority)` for `node.snapshot()` to
+  catch up to `db_snap` (or refuses with class 57 on timeout) and then re-pins
+  from the committed catalog. In steady state without concurrent DDL,
+  `catalog_version(db_snap) == catalog_version(node.snapshot())` and no wait
+  occurs.
 - **Catalogs are compared by version, not by address.** `commit_locked` refuses
   a DDL whose base is not the published object. Two statements that both load a
   version another node made hold two objects of it, and one would get 40001 with

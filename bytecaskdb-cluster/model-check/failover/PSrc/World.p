@@ -1290,7 +1290,8 @@ machine World {
   }
 
   fun Slice(x: int, cut: int): tSlice {
-    return (entries = First(log[x], cut), committed = Committed(x), bound = RetainAfter(x));
+    return (entries = First(log[x], cut), committed = Committed(x), bound = RetainAfter(x),
+            markerPos = LastMarkerPosition(log[x]));
   }
 
   // ingest(): the slice continues this node's history, or nothing is written.
@@ -1318,10 +1319,11 @@ machine World {
         Snapshot(n);
       } else {
         // Capture a persistent-tree snapshot at every commit-unit boundary
-        // above shows[n] during this single synced ingest().
+        // >= max(m.committed, leader_marker_seq) (plus one end-of-slice
+        // snapshot if the slice ends below that threshold) inside one synced ingest().
         q = prev + 1;
         while (q <= sizeof(log[n])) {
-          if (q >= shows[n]) { SnapshotAt(n, q); }
+          if (q >= Max(m.committed, m.markerPos) || q == sizeof(log[n])) { SnapshotAt(n, q); }
           q = q + 1;
         }
       }

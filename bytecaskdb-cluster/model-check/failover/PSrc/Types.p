@@ -391,7 +391,7 @@ fun TermOf(k: int): int { return k / 10; }
 fun RankOf(k: int): int { return k / 10; }
 
 type tPull = (pos: int, marker: int);
-type tSlice = (entries: seq[int], committed: int, bound: int);
+type tSlice = (entries: seq[int], committed: int, bound: int, markerPos: int);
 
 // A directory beside the node's own. complete: it has the second name. undone: a
 // rename that is not on the disk yet has put it out of use, and a power cut brings

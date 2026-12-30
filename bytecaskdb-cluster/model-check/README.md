@@ -87,7 +87,7 @@ request.
 | A leader never writes after `resume()`: it steps down | *Becoming the leader* | `World.p` WriteThrows and Resume | `tcResumeAndLead` | Its next commits follow a marker of no term, rank for nothing, and are lost. |
 | Every plan of an earlier term has ended before a node is promoted | *Becoming the leader* | `World.p` MayPromote | `tcPlanOutlivesTerm`, `tcNameHung` | A write that hung is made after a read has shown that it never was. |
 | A commit counts once a majority holds it and the leader's own marker | *When a commit counts* | `World.p` Committed | `tcAckAlone`, `tcAckBeforeOwnMarker`; proof: `acknowledged_by_a_few`, `commit_below_the_marker` | An entry is acknowledged without a safe majority and lost on failover. |
-| `ingest()` captures a persistent-tree snapshot at every commit-unit boundary above `committed` within one synced slice | *Following in a term* | `World.p` Ingest, SnapshotAt; `FiveNodes.p` | `tcNoUnitBoundarySnapshots` | On 5+ nodes, a follower that pulled `[w1, w2]` in one bulk slice has no snapshot at `committed` (`w1`) and stays stuck below it. |
+| `ingest()` captures a persistent-tree snapshot at every commit-unit boundary `>= max(m.committed, leader_marker_seq)` (plus end-of-slice) within one synced slice | *Following in a term* | `World.p` Ingest, SnapshotAt; `FiveNodes.p` | `tcNoUnitBoundarySnapshots` | On 5+ nodes, a follower that pulled `[w1, w2]` in one bulk slice has no snapshot at `committed` (`w1`) and stays stuck below it. |
 | After a restart a node shows nothing until everything it recovered is committed | *What a read shows* | `World.p` Open | `tcReadAllAfterRestart` | Readers see a recovered write that is lost with the next leader. |
 | A copy shows nothing newer until the committed position has reached it | *A node on an abandoned history* | `World.p` PutInPlace | `tcShownAtOnce` | The node swaps in a copy with an uncommitted write and shows it; the next leader lacks it. |
 | `catch_up()` confirms the term on a majority after settling and taking end of log | *Settling `Unknown` with `wait()` and `catch_up()`* | `World.p` Answer, QuestionArrives | `tcAnswerUnconfirmed`, `tcNoSettle`, `tcAnswerKnownCommit`, `tcAnswerCommitted`, `tcAnswerPositionLast` | A replaced leader answers or misses an inherited/uncommitted write. |
@@ -115,10 +115,14 @@ request.
 *Scope note:* The P models above verify majority-committed safety, committed-only
 `node.snapshot()` visibility, uncommitted `db()->snapshot()` base/wait safety
 (`B1`–`B3`), offline tail rewind + vacuum-floor clamping, and SQL `LiveCatalog`
-/ connection-wait / row-id safety. `Ack::Caller` fast-path durability,
-`max_uncommitted_writes` / `max_uncommitted_bytes` backpressure caps, and
-on-disk whole-file `vacuum_floor` persistence are verified in engine and cluster
-integration/crash tests when those components are implemented.
+/ connection-wait / row-id safety. `World.p`'s `HandoverSteps()` still models
+leader-driven `hand_over()` (verifying the core drain-before-raise and
+commit-to-target safety invariants; in the doc, pre-drain catch-up and
+`Raise -> PROMISE -> Name` are driven by the external controller). `Ack::Caller`
+fast-path durability, `max_uncommitted_writes` / `max_uncommitted_bytes`
+backpressure caps, and `EntryType::VacuumFloor` on-disk persistence are
+verified in engine and cluster integration/crash tests when those components
+are implemented.
 
 ```
 bytecaskdb-cluster/model-check/run.py                    # everything
