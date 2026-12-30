@@ -75,7 +75,7 @@
 #   Without failover: nothing here.
 # - Time. Every timeout may fire at any moment, so nothing safe rests on one. That
 #   a chooser asks the others before it raises a term, that a term without a leader is not raised,
-#   and that a leader without a majority refuses plans, only save time: the choosing model. One
+#   and that a leader without a majority refuses plans, only save time (controller liveness). One
 #   answer matters more: a node without data cannot tell whether the leader is there. Without that
 #   the last node with data is made to step down, and nobody can be elected (tcEmptyTells).
 # - An answer from the record that comes late, but for the list that a leader reads
@@ -97,7 +97,7 @@
 #   after some rename since its last sync, and a copy is fetched only once the
 #   directory that had the first name is gone. The operator empties a directory in one
 #   step, and it is on the disk. That a vacuum waits for a copy.
-# - Which entries a vacuum drops: the following model.
+# - Which entries a vacuum drops inside the engine.
 # - What a node does when the leader refuses its pull for being below its earlier report: "the
 #   node does not stop: it is copied again". The refusal is modelled, and only a pull that is
 #   delivered twice meets it. No other row gets there on the leader's own history. A node
@@ -108,7 +108,7 @@
 #   for the bound that a node uses and the one that its pull carries. If the second one
 #   outlived the swap, the node might vacuum nothing until the next write.
 # - What happens between the promotion of a node and the start of failover, when the
-#   nodes follow it without the store: the following model. Here they are copied one
+#   nodes follow it after starting. Here they are copied one
 #   after another in one step, the operator makes no mistake but those of the rows,
 #   and nothing is vacuumed.
 # - With the record lost and a list that has changed: a chosen node that cannot be promoted or
@@ -121,13 +121,13 @@
 #   What it does to its files is not here: an open gives them other numbers (CONTRACT.md).
 # - Why a copy is given up when its node learns of another leader. Nothing here fails if it is
 #   kept (tcCopyKeptForAnother), or if a higher term with the same leader ends it. That it "gets no
-#   part from one that has registered for leader_timeout" is time: a copy may stay incomplete for
+#   part from one that has registered" is time: a copy may stay incomplete for
 #   ever, but for the rows for A5, which end it when the node learns of another leader.
 # - What the operator does, with the record lost and one node without data, when the
 #   others differ or the chosen one cannot be promoted. He may lose commits then.
 # - With the record lost, why the chosen node is given up: that it cannot be promoted, cannot
 #   be started or cannot be reached by the others is one case.
-# - Going back to a cluster without failover, together with a change of the list.
+# - Concurrent external controller timing loops (liveness only).
 # - What a client was shown or told before a commit was lost with a majority of the
 #   disks: A2 to A4 are not checked in those rows.
 # - When a waiting pull is answered, where only safety is at stake: any answer that
@@ -178,7 +178,7 @@ tcVacuumRestart | ok | pex | 600 | nor after a restart
 tcVacuumAndLoss | ok | pex | 300 | nor after a copy
 
 # == The text: starting to use failover, and starting again after a lost record. ==
-tcStart | ok | pex | 300 | a cluster that ran without failover starts with three equal logs
+tcStart | ok | pex | 300 | a new cluster starts with three equal logs
 tcStartCrash | ok | pex | 300 | the same, and the first leader may crash at any point
 tcStartReads | ok | pex | 300 | what is shown after the start, with one member that starts empty
 tcStartProceeds | ok | pex | 300 | with one member empty and one crash, the first leader can always be replaced
@@ -207,8 +207,8 @@ tcCopySwappedLate | ok | pex | 300 | a node promises a later term and then swaps
 
 # == The text with five nodes. ==
 tcFiveVacuum | ok | pex | 600 | a node was sent a bound for vacuum, and another one swaps in a copy that is older and leads. Whoever leads after it, no member resumes below what was vacuumed
-tcFiveSnapshotGap | ok | pex | 300 | F1 pulls ahead of F2 in a 5-node cluster; slices above committed split per commit unit so F1 immediately shows committed position
-tcNoUncommittedSliceSplit | bug:A6 | pex | 300 | without splitting slices above committed, F1 pulls [w1, w2] in one slice and stays stuck below committed w1
+tcFiveSnapshotGap | ok | pex | 300 | on five nodes, F1 pulls [w1, w2] in one bulk slice and captures unit-boundary snapshots; quorum lands at w1 and F1 shows w1
+tcNoUnitBoundarySnapshots | bug:A6 | pex | 300 | without unit-boundary snapshots inside ingest(), F1 pulls [w1, w2] in one slice and stays stuck below committed w1
 
 # == The text: adding and removing members (PTst/Members.p). ==
 # The second condition, of the next list, is applied only in the rows where all but the leader
@@ -586,5 +586,6 @@ tcDirsRemovedUnsynced | bug:D1 | pex | 300 | a copy is removed before its rename
 tcDirsOpenRemoves | bug:D1 | pex | 300 | the next open does that
 tcDirsEmptiedAlone | bug:D1 | pex | 300 | the operator empties the directory and leaves a complete copy beside it. The next open swaps it in, and the node is below the leader's position
 tcDirsWithoutStoreIgnores | bug:D1 | pex | 300 | a node opened without the store ignores both names. The crash was between two renames, or the copy replaces its log later
-tcDirsWithoutStoreSwaps | bug:D1 | pex | 300 | it swaps a complete copy in, and leaves one that was given up. A power cut undoes that rename, and the copy replaces a newer log
+tcDirsWithoutStoreSwaps | bug:D1 | pex | 300 | it swaps .copy-ready in, and leaves .copy-staging alone. A power cut undoes that rename, and the copy replaces a newer log
+tcDirsOldNotCleared | bug:D1 | pex | 300 | step 1 of a swap renames <dir> to .copy-old without clearing a leftover .copy-old first: ENOTEMPTY
 tcDirsReached | bug:happened | pex | 300 | a copy is opened in the place of the log

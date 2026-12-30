@@ -94,7 +94,7 @@ enum tVariant {
   SickLeftOut,            // what a node that cannot lead holds is not compared
   NameSick,               // the best log is named, also if its node says that it cannot lead
   NeverNamesThem,         // a node that says so is never named
-  NoUncommittedSliceSplit,// leader ships multiple uncommitted writes in one slice (5-node snapshot gap)
+  NoUnitBoundarySnapshots,// ingest() takes only one snapshot at slice end, not per commit unit above committed
 
   // Handing over.
   HandoverEarly,          // the leader does not wait for the node it hands over to
@@ -173,7 +173,7 @@ enum tVariant {
   GivenUpUnsynced,        // ... the rename of a copy that is given up
   RemoveForked,           // a forked directory is removed before the copy
   RemoveForkedCounts,     // ... and the empty node still counts
-  StopForked,             // a forked node stops, as in the design without failover
+  StopForked,             // a forked node stops instead of copying automatically
   OldMachineReturns,      // the machine that was replaced comes back under the same id
   OldMachineEmptied,      // ... with its directory removed, so that it is copied like any other
   BackupUsed,             // a node starts from an older directory of its own
@@ -187,7 +187,7 @@ enum tVariant {
   BoundKept,              // a node keeps the bound that was sent for the directory before
   ReportsKept,            // a leader that leads again uses the reports of its earlier term
 
-  // Starting to use failover.
+  // Starting a cluster.
   StartBehind,            // a member that has not reached the leader's position stays
   StartAlone,             // only the leader has data
   StartRunning,           // the old leader is not stopped before the record is used
@@ -355,7 +355,7 @@ type tCfg = (
   quits: bool,     // a leader that hands over may answer NotLeading before a node is named
 
   // From where, and to what end.
-  fresh: int,      // start as in *Starting to use failover*: 1 all equal, 2 node 2 empty
+  fresh: int,      // start as in *Starting a cluster*: 1 all equal, 2 node 2 empty
   script: seq[tStep], // steps to take first
   goesOn: bool,    // from any state: do failures ending lead to a commit?
   idle: bool,      // ... and to a catch_up() that returns, without another write? Pulls wait as the text says

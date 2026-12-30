@@ -33,10 +33,8 @@ fun Copied(s: seq[tStep], node: int, leader: int): seq[tStep] {
 fun BoundAndOldCopy(): seq[tStep] {
   var s: seq[tStep]; var i: int;
   // Term 1. Node 2 has  m1 1 2 3  like its leader, node 0. Nobody else has the writes.
-  // Above committed, the leader sends one uncommitted write per slice, so node 2 pulls 3 times.
   while (i < 3) { s = Then(s, kWrite, 0, 0); i = i + 1; }
-  i = 0;
-  while (i < 3) { s = Then(s, kPull, 2, 0); i = i + 1; }
+  s = Then(s, kPull, 2, 0);
   // Term 2. Node 1 leads with  m1 m2. Node 2 has forked, and fetches a copy of that.
   s = Then(s, kRaise, 0, 0);
   s = ThreePromise(s, 1, 3, 4);
@@ -111,16 +109,16 @@ machine TestReportsKept { start state S { entry { var c: tCfg; c = VacuumOfFive(
 test tcReportsKept [main=TestReportsKept]: { TestReportsKept, World };
 
 // 5-node snapshot gap (review 1.1): L (0) writes w1 (pos 2) and w2 (pos 3). F1 (1) pulls
-// ahead to pos 3, F2 (2) pulls w1 (pos 2) and reports 2. Quorum is now 2 (L=3, F1=3, F2=2).
-// L answers F1's pull with committed = 2. Because slices above committed are split per commit
-// unit, F1 holds a snapshot at 2 and immediately shows 2. Without splitting, F1 only took a
+// [w1, w2] in one bulk slice (preserving group commit), F2 (2) pulls w1 (pos 2) and reports 2.
+// Quorum is now 2 (L=3, F1=3, F2=2). L answers F1's pull with committed = 2. Because ingest()
+// captures persistent-tree snapshots at every commit-unit boundary above committed, F1 holds a
+// snapshot at 2 and immediately shows 2. Without unit-boundary snapshots, F1 only took a
 // snapshot at 3 and stays stuck at 1 even though it already holds 2.
-fun SnapshotGapRun(split: bool): seq[tStep] {
+fun SnapshotGapRun(): seq[tStep] {
   var s: seq[tStep];
   s = Then(s, kWrite, 0, 0);
   s = Then(s, kWrite, 0, 0);
   s = Then(s, kPull, 1, 0);
-  if (split) { s = Then(s, kPull, 1, 0); }
   s = Then(s, kHearPull, 1, 1);
   s = Then(s, kPullOne, 2, 0);
   s = Then(s, kHearPull, 2, 1);
@@ -130,16 +128,16 @@ fun SnapshotGapRun(split: bool): seq[tStep] {
   return s;
 }
 
-fun SnapshotGapCfg(v: tVariant, split: bool): tCfg {
+fun SnapshotGapCfg(v: tVariant): tCfg {
   var c: tCfg;
-  c = FiveNodes(v, 1, 2, SnapshotGapRun(split));
+  c = FiveNodes(v, 1, 2, SnapshotGapRun());
   c.reads = true;
   c.cuts = true;
   c.idle = true;
   return c;
 }
 
-machine TestFiveSnapshotGap { start state S { entry { new World(SnapshotGapCfg(Reference, true)); } } }
+machine TestFiveSnapshotGap { start state S { entry { new World(SnapshotGapCfg(Reference)); } } }
 test tcFiveSnapshotGap [main=TestFiveSnapshotGap]: { TestFiveSnapshotGap, World };
-machine TestNoUncommittedSliceSplit { start state S { entry { new World(SnapshotGapCfg(NoUncommittedSliceSplit, false)); } } }
-test tcNoUncommittedSliceSplit [main=TestNoUncommittedSliceSplit]: { TestNoUncommittedSliceSplit, World };
+machine TestNoUnitBoundarySnapshots { start state S { entry { new World(SnapshotGapCfg(NoUnitBoundarySnapshots)); } } }
+test tcNoUnitBoundarySnapshots [main=TestNoUnitBoundarySnapshots]: { TestNoUnitBoundarySnapshots, World };

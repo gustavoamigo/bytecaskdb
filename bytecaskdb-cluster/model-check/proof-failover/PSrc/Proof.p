@@ -29,8 +29,7 @@
 //   - which node a chooser takes among those that it may name: that it can lead, that it is
 //     the best of them, or whose turn it is. Here it may be any that ranks at least as high
 //     as a majority, and those that rank higher may have promised;
-//   - what the operator does: the record lost, no majority with data, the first start, going
-//     back to a cluster without failover;
+//   - what the operator does: the record lost, no majority with data, the first start;
 //   - what add_member, remove_member and hand_over do besides the change of the list: a
 //     node may be added here that has no data or lacks entries, and the leader may be
 //     removed. Nothing above needs that they are not. Nor does it need that only members
@@ -56,7 +55,7 @@
 //   4. a marker stands for a finite history (under, and the history_ facts);
 //   5. the names for a condition on a whole log, map or set (fits, joined, ranks, voted,
 //      held, loses) hold only where the condition does;
-//   6. failover starts as in *Starting to use failover*: term 1, a leader, no marker, any
+//   6. failover starts as in *Starting a cluster*: term 1, a leader, no marker, any
 //      list, and each node with the log of that leader or without data;
 //   7. every other field starts at its default, or the proof does not care how.
 // And by the way System.p is written:
@@ -142,7 +141,7 @@ init-condition history_since() && history_self() && history_below() && history_t
   && history_run();
 init-condition origin().term == 0 && origin().since == 0 && origin().num == 0;
 
-// *Starting to use failover*: the record has term 1, a leader and no marker. A node has the
+// *Starting a cluster*: the record has term 1, a leader and no marker. A node has the
 // log of that leader, or no data. The first list has version 0 and may be any.
 init-condition store().term == 1
   && (forall (t: int) :: t in store().leaders == (t == 1)) && store().leaders[1] == first()

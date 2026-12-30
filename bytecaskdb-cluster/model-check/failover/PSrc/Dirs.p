@@ -3,14 +3,17 @@
 // crash between any two steps: point 3 of *A node on an abandoned history*. World.p
 // takes these as single steps.
 //
-// Name 0 is the database. Name 1 is the first name of a copy, "while it is
-// fetched", and of everything that is to be deleted. Name 2 is the second, "once it
-// is complete and synced". The process sees every rename at once. After a power cut
-// the parent directory is what it was after one of the renames since the last sync,
-// whichever. A process that is killed loses none of them. Removing a directory is
-// two steps: some of its files are gone, then all of it. While the node is down the
-// operator may empty its directory, in one step; it then has no data until a copy is
-// swapped in.
+// Name 0 is the live database (<dir>). Name 1 is <dir>.copy-staging (while fetched,
+// or a copy given up before the swap). Name 2 is <dir>.copy-ready (complete and
+// synced, ready to swap). Name 3 is <dir>.copy-old (the old <dir> moved aside during
+// step 1 of a two-step POSIX swap, then deleted). On POSIX, rename() fails with
+// ENOTEMPTY if the target directory already exists and is non-empty, so any leftover
+// name 3 must be removed and synced before step 1 of the next swap. The process sees
+// every rename at once. After a power cut the parent directory is what it was after
+// one of the renames since the last sync, whichever. A process that is killed loses
+// none of them. Removing a directory is two steps: some of its files are gone, then
+// all of it. While the node is down the operator may empty its directory, in one step;
+// it then has no data until a copy is swapped in.
 
 event eDirStep;
 
@@ -28,8 +31,9 @@ enum tDirRule {
   OpenRemovesUnsynced, // the next open removes it before that rename is synced
   RestartGivesUp,      // a restart gives a complete copy up too
   EmptiedAlone,        // the operator removes the directory, and leaves what is beside it
-  WithoutStoreIgnores, // an open without the store knows neither name
-  WithoutStoreSwaps,   // it swaps a complete copy in, and leaves the first name alone
+  WithoutStoreIgnores, // an open without the store knows none of the copy names
+  WithoutStoreSwaps,   // it swaps .copy-ready in, and leaves .copy-staging alone
+  OldNotCleared,       // step 1 of a swap renames <dir> to .copy-old without removing a leftover .copy-old
   DirReached           // denies that a node opens a copy in the place of its log
 }
 
@@ -94,12 +98,14 @@ machine Dirs {
       if (whole[Copy()]) { s += (0, DComplete); } else { s += (0, DFetched); }
     } else if (1 in par) {
       s += (0, DRemove);
+    } else if (3 in par) {
+      s += (0, DRemove);
     }
     if (2 in par && !fetching) {
       if (Garbage()) { s += (0, DRemove); }
       else if (noData) { s += (0, DMoveCopy); }
       else {
-        s += (0, DMoveOld);
+        if (!(3 in par) || c.rule == OldNotCleared) { s += (0, DMoveOld); }
         if (writes < c.writes) { s += (0, DGiveUp); }
       }
     }
@@ -123,7 +129,9 @@ machine Dirs {
   }
 
   // A rename in the parent, or a directory gone from it (b is -1).
+  // POSIX rename() cannot overwrite a non-empty directory (ENOTEMPTY).
   fun Rename(a: int, b: int) {
+    assert b < 0 || !(b in par), format("D1 rename onto existing directory {0} fails with ENOTEMPTY", b);
     was += (sizeof(was), par);
     if (b >= 0) { par[b] = par[a]; due = true; }
     par -= (a);
@@ -140,8 +148,12 @@ machine Dirs {
     else if (k == DMoveOld) { MoveOld(); }
     else if (k == DMoveCopy) { Rename(2, 0); OpenDatabase(); }
     else if (k == DGiveUp) { GiveUp(); }
-    else if (k == DSync) { Sync(); if (at == Opened && noData && 0 in par) { Reports(); } }
-    else if (k == DRemove) { if (Garbage()) { Remove(2); } else { Remove(1); } }
+    else if (k == DSync) { Sync(); if (at == Opened && 0 in par) { Reports(); } }
+    else if (k == DRemove) {
+      if (Garbage()) { Remove(2); }
+      else if (1 in par && !fetching) { Remove(1); }
+      else { Remove(3); }
+    }
     else if (k == DKill) { crashes = crashes + 1; at = Down; fetching = false; due = false; }
     else if (k == DPowerCut) { PowerCut(); }
     else if (k == DEmptied) { Emptied(); }
@@ -170,8 +182,7 @@ machine Dirs {
     fetching = true;
   }
 
-  // The first rename of a swap: "the directory that a swap replaces gets the first
-  // name too".
+  // Step 1 of the two-step POSIX swap: move <dir> (0) to <dir>.copy-old (3).
   fun MoveOld() {
     var d: int;
     if (c.rule == ReplacedSecond) {
@@ -180,7 +191,7 @@ machine Dirs {
       OpenDatabase();
       return;
     }
-    Rename(0, 1);
+    Rename(0, 3);
     at = Moved;
   }
 
@@ -219,9 +230,11 @@ machine Dirs {
     told = clock;
   }
 
-  // "At the next open, with the store or without it, a directory under the first
-  // name is deleted, and one under the second is swapped in, before anything else."
-  // One step of it at a time.
+  // "On startup (Node::open), before opening <dir>: if <dir>.copy-ready exists,
+  // remove any leftover <dir>.copy-old (syncing parent) if <dir> still exists, then
+  // finish the swap (rename <dir> to <dir>.copy-old and fsync parent if <dir> exists;
+  // rename <dir>.copy-ready to <dir> and fsync parent). Then delete any .copy-staging
+  // or .copy-old directory and fsync the parent." One step at a time.
   fun OpenNode(withoutStore: bool) {
     if (withoutStore && c.rule == WithoutStoreIgnores) { OpenDatabase(); return; }
     if (1 in par && !(withoutStore && c.rule == WithoutStoreSwaps && 0 in par && !(2 in par))) {
@@ -230,7 +243,12 @@ machine Dirs {
     }
     if (2 in par) {
       if (c.rule == RestartGivesUp) { Remove(2); return; }
-      if (0 in par) { Rename(0, 1); at = Moved; } else { Rename(2, 0); OpenDatabase(); }
+      if (0 in par && 3 in par) { Remove(3); return; }
+      if (0 in par) { Rename(0, 3); at = Moved; } else { Rename(2, 0); OpenDatabase(); }
+      return;
+    }
+    if (3 in par && !(withoutStore && c.rule == WithoutStoreSwaps && 0 in par)) {
+      Remove(3);
       return;
     }
     OpenDatabase();
@@ -244,7 +262,7 @@ machine Dirs {
     assert holds[par[0]] >= told,
       format("D1 the node opens a log of {0}, and has reported {1}", holds[par[0]], told);
     assert c.rule != DirReached || par[0] == 0, "a copy opened happened";
-    // A node that had no data reports once the rename is synced, and has data from then on.
-    if (!noData || !due) { Reports(); }
+    // A node reports the swapped-in database only once the rename is synced in the parent.
+    if (!due) { Reports(); }
   }
 }

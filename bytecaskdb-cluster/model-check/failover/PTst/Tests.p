@@ -48,9 +48,7 @@ fun TwoNamedInTermTwo(): seq[tStep] {
   s += (7, Step(kWrite, 1, 0));
   s += (8, Step(kPull, 0, 1));
   s += (9, Step(kHearPull, 0, 2));
-  s += (10, Step(kPull, 0, 1));
-  s += (11, Step(kHearPull, 0, 2));
-  s += (12, Step(kPromote, 2, 2));
+  s += (10, Step(kPromote, 2, 2));
   return s;
 }
 
@@ -737,5 +735,7 @@ machine TestDirsWithoutStoreIgnores { start state S { entry { new Dirs((rule = W
 test tcDirsWithoutStoreIgnores [main=TestDirsWithoutStoreIgnores]: { TestDirsWithoutStoreIgnores, Dirs };
 machine TestDirsWithoutStoreSwaps { start state S { entry { new Dirs((rule = WithoutStoreSwaps, writes = 2, copies = 2, crashes = 3, empties = 0)); } } }
 test tcDirsWithoutStoreSwaps [main=TestDirsWithoutStoreSwaps]: { TestDirsWithoutStoreSwaps, Dirs };
+machine TestDirsOldNotCleared { start state S { entry { new Dirs((rule = OldNotCleared, writes = 2, copies = 2, crashes = 1, empties = 0)); } } }
+test tcDirsOldNotCleared [main=TestDirsOldNotCleared]: { TestDirsOldNotCleared, Dirs };
 machine TestDirsReached { start state S { entry { new Dirs((rule = DirReached, writes = 1, copies = 1, crashes = 1, empties = 0)); } } }
 test tcDirsReached [main=TestDirsReached]: { TestDirsReached, Dirs };

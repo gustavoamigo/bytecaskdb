@@ -338,7 +338,7 @@ machine World {
     return l;
   }
 
-  // *Starting to use failover*: a cluster that ran without it. -9 is its last
+  // *Starting a cluster*: initial equal logs (-9 is their initial marker).
   // marker, 50 and 51 were acknowledged. "Wait until every member has reached the
   // leader's position(). A member that cannot starts again from an empty directory."
   fun StartToUseFailover() {
@@ -613,7 +613,7 @@ machine World {
   }
 
   // "Register the marker. Only then does the node lead. If the record has moved on,
-  // the node steps down." "A leader reads the record every leader_timeout, when it registers its
+  // the node steps down." "A leader reads the record every poll_interval, when it registers its
   // marker, and before and after each change of the members. It takes the list it finds": it is
   // not in `behind` now.
   fun Register(x: int) {
@@ -697,7 +697,7 @@ machine World {
   }
 
   // The furthest position that a majority has reached, the leader x included. "Commits,
-  // confirmations and leader_timeout are counted on the leader's list only."
+  // confirmations are counted on the leader's list only."
   fun Reaches(x: int): int {
     var l: seq[bool]; var i: int; var o: int; var p: int;
     var need: int; var have: int; var far: int;
@@ -961,7 +961,7 @@ machine World {
     if (by >= 0) { TakeList(by, was); }
   }
 
-  // "When the swap is settled, it reads the record again", and it does so "every leader_timeout",
+  // "When the swap is settled, it reads the record again", and it does so "every poll_interval",
   // too. "It takes the list it finds." It may at any moment, or never.
   fun ReadList(x: int) {
     var was: int;
@@ -1098,7 +1098,7 @@ machine World {
     return false;
   }
 
-  // "If the leader knows of no higher term leader_timeout after it began to refuse plans, it
+  // "If the leader stays drained until the drain window expires without a higher term, it
   // takes them again", and "if the timeout comes before the leader knows of a higher term, it
   // takes plans again and answers NotYet". "Only if it has taken plans again, and the raise
   // arrives after that, is it a failover like any other": what it takes from now on may be lost.
@@ -1270,14 +1270,8 @@ machine World {
 
   fun SendSlice(x: int, n: int, one: bool) {
     var cut: int;
-    var comm: int;
     LearnLeader(n, x);
     cut = sizeof(log[x]);
-    if (!Is(NoUncommittedSliceSplit)) {
-      comm = Committed(x);
-      if (sizeof(log[n]) < comm) { cut = Min(cut, comm); }
-      else { cut = Min(cut, sizeof(log[n]) + 1); }
-    }
     if (one) { cut = Min(cut, sizeof(log[n]) + 1); }
     assert dropped[x] <= sizeof(log[n]), "V1 the leader has vacuumed past the node's position";
     if (LeaderKeepsTrack()) { toldLast[Of(n, leads[x])] = Committed(x); }
@@ -1291,7 +1285,7 @@ machine World {
   // ingest(): the slice continues this node's history, or nothing is written.
   // Then the next pull, which reports the new position.
   fun Ingest(t: int, n: int) {
-    var m: tSlice; var p: int;
+    var m: tSlice; var p: int; var prev: int; var q: int;
     m = slices[Of(n, t)];
     slices -= (Of(n, t));
     if (role[n] != Following || n in hidden) { return; }
@@ -1305,10 +1299,21 @@ machine World {
     if (sizeof(m.entries) > sizeof(log[n])) {
       if (t < term[n]) { Reach(RcLateSlice); }
       if (!Is(CopyKeptOnIngest)) { GiveUpCopy(n); }
+      prev = sizeof(log[n]);
       log[n] = m.entries;
       has[n] = true;
       doubted -= (n);
-      Snapshot(n);
+      if (Is(NoUnitBoundarySnapshots)) {
+        Snapshot(n);
+      } else {
+        // Capture a persistent-tree snapshot at every commit-unit boundary
+        // above shows[n] during this single synced ingest().
+        q = prev + 1;
+        while (q <= sizeof(log[n])) {
+          if (q >= shows[n]) { SnapshotAt(n, q); }
+          q = q + 1;
+        }
+      }
       p = MarkerAt(log[n], sizeof(log[n]));
       if (p != 0 && !(p in everRegistered)) { Reach(RcUnregisteredSpread); }
     }
@@ -2264,7 +2269,7 @@ machine World {
   }
 
   // "If the chosen node cannot be promoted, or cannot be started as leader after that, or the
-  // others cannot reach it, do not go back to step 3 or step 1 of *Replacing the leader by hand*:
+  // If the chosen node cannot be opened or others cannot reach it, pick the next best:
   // no list says which of the other logs is good. Take the longest log among the other nodes of
   // that majority." The model does not ask why the promoted node is given up. Of three nodes
   // there is one, n or the next. The chosen node m has a marker more if it was promoted, or if
@@ -2285,7 +2290,7 @@ machine World {
     return o;
   }
 
-  // LostByList: "go back to step 1 with the new list" (*Replacing the leader by hand*).
+  // LostByList: re-evaluate the majority on the chosen list.
   // The list is what the promotion of m returned: the markers of its log. The highest
   // position among the other nodes that count, or -1: the operator knows then that
   // only abandoned histories are left.
@@ -2313,7 +2318,7 @@ machine World {
   }
 
   // Promote m, let the others follow it without the store, "and start as in
-  // *Starting to use failover* with a new record". `behind`: a node that has not
+  // *Starting a cluster* with a new record". `behind`: a node that has not
   // reached m by then, c.nodes for none.
   fun StartWith(m: int, behind: int) {
     var n: int; var before: seq[seq[int]]; var onAll: bool;
@@ -2503,11 +2508,15 @@ machine World {
 
   // "A node takes one when it opens, resumes or swaps its database and after each slice it
   // ingests, and a leader after its marker and after each write."
-  fun Snapshot(n: int) {
+  fun SnapshotAt(n: int, len: int) {
+    var s: seq[int];
     if (!c.reads || !has[n]) { return; }
-    if (sizeof(snaps[n]) > 0 && snaps[n][sizeof(snaps[n]) - 1] == log[n]) { return; }
-    snaps[n] += (sizeof(snaps[n]), log[n]);
+    s = First(log[n], len);
+    if (sizeof(snaps[n]) > 0 && snaps[n][sizeof(snaps[n]) - 1] == s) { return; }
+    snaps[n] += (sizeof(snaps[n]), s);
   }
+
+  fun Snapshot(n: int) { SnapshotAt(n, sizeof(log[n])); }
 
   // Whether the committed position p shows anything new on n.
   fun CanLearn(n: int, p: int): bool {
@@ -2650,8 +2659,8 @@ machine World {
     }
   }
 
-  // The leader is there, and no member hears it for leader_timeout. A node "raises the term if a
-  // majority, itself included, has heard nothing for leader_timeout either". "One that has no
+  // The leader is there, and no member hears it. The controller raises the term once
+  // a majority with data reports it cannot reach the leader. "One that has no
   // data, cannot write, or has not been up for as long says that it cannot tell."
   fun LeaderUnheard(away: int) {
     var x: int; var n: int; var tell: int;
@@ -2667,7 +2676,7 @@ machine World {
 
   // The leader there is, or one that is chosen now. One that counts on the list before may
   // wait for a node that was removed, though a majority of the members is up: "a leader reads
-  // the record every leader_timeout".
+  // the record every poll_interval".
   fun LeaderNow(away: int): int {
     var x: int;
     x = LeaderOf(recTerm);

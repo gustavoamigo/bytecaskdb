@@ -745,7 +745,9 @@ machine Connection {
       dropPosition(via);
       return;
     }
-    // "If a commit left it, that commit is gone ... the call is refused once, with 58000."
+    // "Defensively, if OtherHistory ever occurs for a committed position (e.g. after
+    // destructive operator disk-loss recovery), drop the position and refuse that one
+    // call with a class 57 operational error."
     pc = ConnIdle;
     assert c.told != c.must, "S11 refused again for the same lost commit";
     conns[via].told = c.must;

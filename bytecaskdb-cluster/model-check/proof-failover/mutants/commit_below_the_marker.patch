@@ -7,7 +7,7 @@ Only the line of the Proof that breaks is kept.
 --- a/PSrc/System.p
 +++ b/PSrc/System.p
 @@ -494,9 +494,9 @@
-     // `leader_timeout` are counted on the leader's list only." "A committed position never
+     // are counted on the leader's list only." "A committed position never
      // goes back. If a majority of a new list has reached less, it waits where it is."
      on eCommit do (m: (at: int, majority: int)) {
 -      if (role == LEADING && 0 <= m.at && m.at <= len && log[m.at] == log[len]

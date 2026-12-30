@@ -378,7 +378,7 @@ machine Node {
     // without one: when its engine fails, or its promotion did. A named node then "starts
     // again at step 1 of *Becoming the leader*".
     // *Becoming the leader*, 1 and 2, if this node is named and there is no marker.
-    // "A leader reads the record every `leader_timeout`, when it registers its marker, and
+    // "A leader reads the record every `poll_interval`, when it registers its marker, and
     // before and after each change of the members. It takes the list it finds." It "has one
     // call to the record at a time, and uses the answer before it makes the next. The answer
     // of a call that it gave up is not used." So its list never goes back: here it leaves out
@@ -521,8 +521,8 @@ machine Node {
       }
     }
     // *When a commit counts*: "once a majority holds it, the leader included, and that
-    // majority also holds the leader's own marker." "Commits, confirmations and
-    // `leader_timeout` are counted on the leader's list only." "A committed position never
+    // majority also holds the leader's own marker." "Commits and confirmations
+    // are counted on the leader's list only." "A committed position never
     // goes back. If a majority of a new list has reached less, it waits where it is."
     on eCommit do (m: (at: int, majority: int)) {
       if (role == LEADING && 0 <= m.at && m.at <= len && log[m.at] == log[len]
@@ -560,8 +560,8 @@ machine Node {
     // is in when it begins. It is given up if the node restarts before it is complete, is
     // about to lead, or ingests an entry." The swap is one step. The node may ask for a new
     // copy, or again for the one in progress. The text has it given up also "when the node
-    // learns of another leader, or gets no part from one that has registered for
-    // `leader_timeout`". Here it may be, and may as well be finished.
+    // learns of another leader, or if the copy stalls".
+    // Here it may be abandoned, and may as well be finished.
     on eCopyNow do (m: (l: Node)) {
       if (role == FOLLOWER) {
         if (copying == 0) {

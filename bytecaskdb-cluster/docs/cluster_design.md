@@ -140,7 +140,7 @@ a node reads the record before acting on restart, so its term never goes back.
 
 - A **term** is the time of one leader, numbered. The **record** (`TermRecord`)
   says who leads the present term, which markers were registered, who the
-  members are, and each member's allocated node number.
+  members are, and each member's unique opaque slot number (`node_numbers`).
 - The controller **raises** the term to replace the leader. Members **promise**
   the new term: they take nothing from the old leader any more, and report what
   they hold and whether they are healthy.
@@ -188,8 +188,10 @@ struct TermRecord {
   std::map<std::uint64_t, ChangeMarker> markers;  // term -> registered marker
   std::vector<std::string> members;
   std::vector<std::string> previous;              // members before last change
-  std::uint16_t next_node_number{1};              // monotonic allocator, 1..32767
-  std::map<std::string, std::uint16_t> node_numbers;  // member id -> node number
+  // Monotonic opaque member slot allocator (1..32,767), usable by higher layers
+  // (e.g. for disjoint ID namespaces). Entries are never removed or reused.
+  std::uint16_t next_node_number{1};
+  std::map<std::string, std::uint16_t> node_numbers;  // member id -> permanent slot
 };
 
 class TermStore {
@@ -210,11 +212,20 @@ public:
 struct NodeOptions {
   std::string id;
   std::size_t max_plan_bytes{std::size_t{64} << 20};
-  // Bounds uncommitted writes in flight (head - committed) on the leader,
-  // capping pinned snapshots and file IDs during partitions or slow followers.
+  // Bounds uncommitted writes in flight (head - committed) on the leader by
+  // both count and total encoded bytes, capping pinned snapshots and file IDs
+  // during partitions or slow followers.
   std::size_t max_uncommitted_writes{1024};
-  // Maximum completed outcomes cached per peer session on the leader.
+  std::size_t max_uncommitted_bytes{std::size_t{64} << 20};
+  // Maximum completed outcomes cached per peer session on the leader (>= 1;
+  // should exceed peak concurrent commits per peer node).
   std::size_t max_session_outcomes{4096};
+  // Maximum concurrently parked async handle() callbacks before immediate refusal.
+  std::size_t max_pending_handles{4096};
+  // Lease timeout for an active follower copy manifest on the leader; if a
+  // copying follower crashes, the lease expires and Node::vacuum() unpauses.
+  std::chrono::milliseconds copy_lease_timeout{std::chrono::seconds{60}};
+  std::size_t max_concurrent_copies{4};
   // How often a leader refreshes the record and answers idle waiting pulls.
   std::chrono::milliseconds poll_interval{std::chrono::milliseconds{2500}};
   bytecask::Options engine{};  // initial_mode is set by the Node
@@ -224,10 +235,37 @@ struct NodeOptions {
 // Copying: the node has no data yet or is copying from the leader.
 enum class NodeState { Leading, Following, NoLeader, Refused, Copying, Degraded };
 
+enum class StoreStatus { Ok, Away, Missing, Behind };
+
+struct PeerStatus {
+  std::string id;
+  std::uint64_t reported_sequence{0};
+  std::chrono::milliseconds last_round_trip_age{0};
+};
+
+// Typed status snapshot for operators, the controller, and /health.
+struct NodeStatus {
+  NodeState state{NodeState::NoLeader};
+  StoreStatus store_status{StoreStatus::Ok};
+  std::uint64_t term{0};
+  std::string leader;
+  bool leader_registered{false};
+  std::vector<std::string> members;
+  std::vector<std::string> previous;
+  std::string adding_member;   // leader only: member currently being added
+  Position committed{};
+  bool can_write{false};
+  std::uint64_t uncommitted_writes{0};
+  std::uint64_t lag_sequences{0};
+  std::chrono::milliseconds record_age{0};
+  std::vector<PeerStatus> peers;  // leader only
+};
+
 enum class Changed {
-  Done,        // made
+  Done,        // made (or already present/absent — idempotent)
   NotYet,      // not Done when the timeout came; this node leads or is named to
   NotLeading,  // this node does not lead; whether it was made is not known here
+  Exhausted,   // add_member: new member id would exceed max slot number 32,767
 };
 
 class Node {
@@ -236,25 +274,39 @@ public:
   // directory holds a data file. open() never creates one for a leader.
   static void initialize(std::filesystem::path dir, const NodeOptions&);
   // Creates the initial term record: term 1, this leader, these members, no
-  // marker, and sequential node numbers 1..members.size(). Idempotent if the
-  // record already matches; throws if another record exists.
+  // marker, and sequential slot numbers starting at `first_node_number` (or
+  // preserving `initial_node_numbers` for lost-record recovery). Validates
+  // 1 <= members.size() <= 32767, no duplicates, leader in members, and
+  // first_node_number >= 1 without exceeding 32,767 (throws std::invalid_argument).
+  // Idempotent if the existing record already matches; throws if another exists.
   static void make_record(TermStore&, std::string leader,
-                          std::vector<std::string> members);
+                          std::vector<std::string> members,
+                          std::uint16_t first_node_number = 1,
+                          std::map<std::string, std::uint16_t> initial_node_numbers = {});
 
   // Opens what the directory holds and returns immediately without waiting for
-  // peers. Until there is a database, db() and snapshot() throw.
+  // peers. `dir` must be a subdirectory inside its mount point (not a mount
+  // root itself) so sibling swap renames stay on one filesystem. Until there is
+  // an open database (or while in NodeState::Refused), db() and snapshot() throw.
+  // Non-copyable and non-movable while open. ~Node() calls close() (noexcept).
+  // Public methods are thread-safe and may be called concurrently.
   [[nodiscard]] static auto open(std::filesystem::path dir, NodeOptions,
                                  std::shared_ptr<Transport>,
                                  std::shared_ptr<TermStore>) -> Node;
+  ~Node();
+  Node(const Node&) = delete;
+  Node& operator=(const Node&) = delete;
+  // Cancels and completes all parked handle() callbacks, interrupts pending
+  // TermStore swap retries, stops background loops, and closes the engine.
   void close();
 
   // Committed writes only: no failover loses what it shows, and it never goes
   // back. Throws while the node has nothing to show (e.g. after a restart until
-  // committed catches up).
+  // committed catches up, or while in NodeState::Refused).
   [[nodiscard]] auto snapshot() const -> bytecask::Snapshot;
   // The node's own database in its latest state, which may hold uncommitted
   // writes that a failover can lose. Replaced when the node is copied; the old
-  // DB then throws DbClosed.
+  // DB then throws DbClosed. Throws while no DB is open or in NodeState::Refused.
   [[nodiscard]] auto db() const -> std::shared_ptr<const bytecask::DB>;
 
   // Always synced on a majority. Never sent twice. Throws std::invalid_argument,
@@ -262,23 +314,27 @@ public:
   [[nodiscard]] auto commit(bytecask::WritePlan, std::chrono::milliseconds timeout)
       -> CommitReply;
 
-  // Waits until this node shows `p`. OtherHistory: it never will.
+  // Waits until this node shows `p` (comparing strictly against committed
+  // snapshots, never uncommitted durable_sequence()). OtherHistory: this node's
+  // committed history has diverged past `p` and will never show it.
   enum class Wait { Reached, TimedOut, OtherHistory };
   // A stop ends it as the timeout does.
   [[nodiscard]] auto wait(const Position& p, std::chrono::milliseconds timeout,
                           std::stop_token = {}) const -> Wait;
 
   // Asks the leader for its current end of log, confirms the term on a majority,
-  // waits until that position is committed and shown here. Succeeds when `here`
-  // is true: this node then shows every write acknowledged anywhere before the
-  // call. With `here` false the timeout or a stop came first, and wait() for
-  // `at` completes the call. `at` is empty if no leader could answer.
+  // waits until that position is committed and shown here, and ensures this
+  // node has learned its non-zero node_number() from TermRecord. Succeeds when
+  // `here` is true: this node then shows every write acknowledged anywhere
+  // before the call. With `here` false the timeout or a stop came first, and
+  // wait() for `at` completes the call. `at` is empty if no leader could answer.
   struct CaughtUp { std::optional<Position> at; bool here{false}; };
   [[nodiscard]] auto catch_up(std::chrono::milliseconds timeout,
                               std::stop_token = {}) -> CaughtUp;
 
   // Leader-only membership changes, called by the controller or operator.
-  // Safe to repeat after timeout or restart.
+  // Idempotent if the node is already present (add) or absent (remove), and
+  // safe to repeat after timeout or restart.
   [[nodiscard]] auto add_member(std::string_view node,
                                 std::chrono::milliseconds timeout) -> Changed;
   [[nodiscard]] auto remove_member(std::string_view node,
@@ -290,25 +346,34 @@ public:
   // automatically; a leader steps down before resuming).
   void resume();
 
-  // Asynchronous RPC handler for requests from peers or the controller that the
-  // transport vouches for. Never blocks the transport thread: long-lived RPCs
-  // (PULL, COMMIT, OPEN, SETTLE, DRAIN_FOR_HANDOVER) park `reply` and invoke it
-  // when complete.
-  void handle(BytesView request, std::function<void(Bytes)> reply);
+  // Asynchronous RPC handler for requests from peers or the controller.
+  // `from` is the authenticated peer identity provided by the Transport (never
+  // trusted from inside `request`). `Node` copies/parses `request` before
+  // `handle()` returns, so `BytesView` need not outlive the call.
+  // Never blocks the transport thread: long-lived RPCs (PULL, COMMIT, OPEN,
+  // SETTLE, DRAIN_FOR_HANDOVER) park `reply` (bounded by max_pending_handles).
+  // `reply` is invoked exactly once (from an internal Node thread, with an
+  // error/empty response on `deadline`, `stop`, or `Node::close()`) and must be
+  // thread-safe and non-blocking.
+  void handle(std::string_view from, BytesView request,
+              std::chrono::steady_clock::time_point deadline,
+              std::stop_token stop,
+              std::function<void(Bytes)> reply);
 
   // What this node currently shows.
   [[nodiscard]] auto position() const -> Position;
   // Every change marker in this node's log, oldest first.
   [[nodiscard]] auto markers() const -> std::vector<ChangeMarker>;
-  // This member's monotonic node number (1..32,767) from TermRecord, or 0 if
-  // not yet learned / not a member.
+  // This member's permanent opaque slot number (1..32,767) from TermRecord,
+  // or 0 if not yet learned / not a member.
   [[nodiscard]] auto node_number() const -> std::uint16_t;
   [[nodiscard]] auto state() const -> NodeState;
+  [[nodiscard]] auto status() const -> NodeStatus;
   [[nodiscard]] auto stats() const -> std::map<std::string, std::int64_t>;
 };
 
-// Gives `handle` the requests of this cluster's nodes and controller, and of
-// nobody else.
+// Gives `handle` the requests of this cluster's nodes and controller, with
+// authenticated peer identities, and of nobody else.
 class Transport {
 public:
   virtual ~Transport() = default;
@@ -317,6 +382,11 @@ public:
   // Delivers a request at most once, and returns the reply to that very request.
   virtual auto call(std::string_view node, BytesView request,
                     std::chrono::milliseconds timeout) -> Answer = 0;
+  // Optional async fan-out (default falls back to call() on a helper thread) so
+  // CONFIRM and PROMISE fan-out to peers without blocking threads.
+  virtual void call_async(std::string_view node, BytesView request,
+                          std::chrono::milliseconds timeout,
+                          std::function<void(Answer)> done);
 };
 
 }  // namespace bytecask::cluster
@@ -332,13 +402,18 @@ no base is what `DB::put` commits, and it means the same through a `Node`: last
 writer wins, in the leader's order. `del` is `ensure_present(k)` and `del(k)`; a
 `Conflict` means the key was absent.
 
-**`stats()` shows an operator and the controller** the term, its leader and
-whether that has registered, the members, `previous`, the committed position,
-whether this node is healthy and can write, its lag, and how long ago the
-record was last read. If the store cannot be read, `stats()` says whether it is
-away, missing, or behind a term this node has met. On the leader it also shows
-the node being added, uncommitted writes in flight, and each member's reported
-position and last round-trip reachability.
+**`status()` and `stats()`** expose cluster observability to operators, the
+controller, and `/health`. `status()` returns the typed `NodeStatus` struct
+(term, leader and registration state, `members`, `previous`, `adding_member`,
+committed position, engine health/writability, lag, record age, store status
+`Ok`/`Away`/`Missing`/`Behind`, and per-peer reported positions and round-trip
+ages on the leader). `stats()` returns numeric counters and gauges (commits,
+refusals, `TooOld` counts, uncommitted writes/bytes in flight, evicted session
+outcomes, parked handle count, copies served, and vacuum pauses).
+
+**`NodeOptions` validation:** `Node::open()` validates `max_session_outcomes >= 1`,
+`max_uncommitted_writes >= 1`, `max_uncommitted_bytes >= max_plan_bytes`, and
+`max_pending_handles >= 1` (throwing `std::invalid_argument` otherwise).
 
 ## The term record
 
@@ -353,8 +428,8 @@ compare-and-swap on the version just read:
 | **Raise** | controller | always | `term + 1`, empty `leader` |
 | **Name** | controller | `term` has no `leader` | sets `leader` |
 | **Register** | named `Node` | caller is `leader`, `term` has no marker | inserts `markers[term]` |
-| **Change** | leading `Node` | caller is `leader`, `markers[term]` is registered | adds one member (assigning `next_node_number++` in `node_numbers` if new, up to `32,767`), or removes one that is not the leader; old `members` becomes `previous` |
-| **Prune** | leading `Node` | caller is `leader`, `markers[term]` is committed on a majority of `members`, no `Change` in flight | removes entries with `t < term` from `markers` |
+| **Change** | leading `Node` | caller is `leader`, `markers[term]` is registered | adds one member (assigning `next_node_number++` in `node_numbers` if new, up to `32,767`, or keeping its existing slot if previously removed), or removes one that is not the leader (**retaining** the retired id's entry in `node_numbers` forever); old `members` becomes `previous` |
+| **Prune** | leading `Node` | caller is `leader`, `markers[term]` is committed on a majority of `members` | removes entries with `t < term` from `markers` |
 
 **Why pruning `markers` is safe.** Once the leader of term `T` knows that its
 own registered marker `M_T` is held by a majority of `members`, every future
@@ -365,12 +440,15 @@ marker had term `< T` ranks strictly below `(T, M_T.since_sequence)` whether
 that old marker is listed or not — dropping markers `< T` drops its rank to
 `(0, 0)`, which is still strictly below `M_T`. Pruning keeps
 `TermRecord::markers` `O(1)` so `TermRecord` never hits etcd's or Kubernetes's
-1.5 MiB object limit regardless of how many failovers occur.
+1.5 MiB object limit regardless of how many failovers occur. The leader runs
+`Prune` once after `markers[term]` becomes committed on a majority (and on
+`Swapped::No`, re-reads `TermRecord` and retries if still leading with older
+markers present; `Change` and `Prune` serialize naturally via CAS on `version`).
 
 **After `Swapped::Unknown` the caller sends the same swap again until the
-answer is `Yes` or `No`.** One of them has settled it then, and a late copy
-does nothing. Then it reads the record, where each change is recognised by its
-result.
+answer is `Yes` or `No`** (interrupted if `Node::close()` is called). One of
+them has settled it then, and a late copy does nothing. Then it reads the
+record, where each change is recognised by its result.
 
 The members of a term cannot change from the moment it is raised until its
 leader has registered. **Registering must be a compare-and-swap too:**
@@ -456,18 +534,23 @@ directly, watches `TermRecord`, and runs three loops:
 2. **Graceful handover (`hand_over`).** To switch leadership without losing
    uncommitted writes or forking the old leader:
    - Send `DRAIN_FOR_HANDOVER(term, target)` to the leader.
-   - The leader waits until `target` is close (a pull arriving after the call
-     is at or past the end the leader's log had at the previous pull), then
-     refuses new plans with `NotApplied`, waits until every in-flight plan is
-     answered, its whole log is committed, and `target` has reported the
-     leader's own position, and replies `Drained`.
-   - The leader stays drained until the term advances or a bounded drain window
+   - The leader verifies `target` is in `TermRecord::members` (refusing
+     otherwise, and aborting/refusing if `target` is removed mid-drain), waits
+     until `target` is close (a pull arriving after the call is at or past the
+     end the leader's log had at the previous pull), then refuses new plans
+     with `NotApplied`, waits until every in-flight plan is answered, its whole
+     log is committed, and `target` has reported the leader's own position, and
+     replies `Drained(term, drain_deadline)`.
+   - The leader stays drained until the term advances or `drain_deadline`
      expires (so if the controller crashes mid-handover, the leader resumes
      accepting plans instead of staying wedged).
-   - Once `Drained`, the controller runs `Raise -> PROMISE` (waiting for
-     `target`'s promise) `-> Name(target)`. Because the old leader's full log
-     is committed and on `target`, nothing is lost, no write becomes `Unknown`,
-     and the old leader rejoins as a follower without needing a full DB copy.
+   - Once `Drained(term, drain_deadline)` arrives, the controller checks that
+     sufficient margin remains before `drain_deadline` (otherwise retrying
+     `DRAIN_FOR_HANDOVER` rather than racing a resumed leader) and runs
+     `Raise -> PROMISE` (waiting for `target`'s promise) `-> Name(target)`.
+     Because the old leader's full log is committed and on `target`, nothing is
+     lost, no write becomes `Unknown`, and the old leader rejoins as a follower
+     without needing a full DB copy.
 3. **Membership changes and rolling upgrades.** The controller invokes
    `add_member` / `remove_member` on the leader and orchestrates sequential
    restarts (*Running on Kubernetes*).
@@ -596,9 +679,9 @@ the leader's own marker).
 
 | Outcome | When |
 |---|---|
-| `Committed` | A majority holds it and the leader's marker. No failover undoes it. `at` is the write's sequence and marker. `here = true` means this node shows `at`. If the deadline passes before this node shows `at`, or if this node forked (marker mismatch here), the reply is `Committed` with `here = false` — the commit is durable on a majority, and this node will copy and catch up. A plan that wrote nothing is answered as `catch_up()` is (confirmed on a majority), and the call does not wait for `here`. |
+| `Committed` | A majority holds it and the leader's marker. No failover undoes it. `at` is the write's sequence and marker. `here = true` means this node shows `at`. If the deadline passes before this node shows `at`, or if this node detects it has forked (marker mismatch on its local `durable_sequence()`, before waiting on `shows`), `commit()` returns early with `Committed` and `here = false` — the commit is durable on a majority, and a subsequent `wait(at)` waits for the local copy to catch up and show `at` (never returning `OtherHistory` under normal failover). A plan that wrote nothing is answered as `catch_up()` is (confirmed on a majority), and the call does not wait for `here`. |
 | `Conflict`, `TooOld` | The leader refused it on a committed state and confirmed it still led (takes end of log after the check, confirms the term on a majority, waits until that position is committed). The sending node waits until it shows `at` so a fresh snapshot holds what refused the plan; `here = false` says the wait ran out. If confirmation or commit fails before the deadline, the answer is `NotApplied`. |
-| `NotApplied` | Nothing was written, and nothing will be: no leader took it, the leader was degraded or at `max_uncommitted_writes`, or a refusal could not be confirmed on a majority. Retrying is safe. |
+| `NotApplied` | Nothing was written, and nothing will be: no leader took it, the leader was degraded or at `max_uncommitted_writes` / `max_uncommitted_bytes`, or a refusal could not be confirmed on a majority. Retrying is safe. |
 | `Unknown` | The deadline passed, the leader stepped down, `apply_batch` threw (other than `std::invalid_argument`), or the reply was lost and could not be settled. Carries `at` if the leader gave one. |
 
 **An exception on the leader** does not say whether the write reached the file:
@@ -633,11 +716,16 @@ of sending the plan again:
   number so a late arrival is refused, and returns `NotApplied`.
 - **Bounded leader-side outcome cache (no client window tracking).** For each
   open session, the leader keeps a map of completed/settled outcomes up to
-  `NodeOptions::max_session_outcomes` entries plus one monotonic watermark
+  `NodeOptions::max_session_outcomes` (`>= 1`, sized above peak concurrent
+  commits per peer node so delayed replies are not unnecessarily evicted into
+  `Unknown` and node-wide `catch_up()`) plus one monotonic watermark
   `min_accepted` (initially 0):
   - When the cache exceeds `max_session_outcomes`, the leader evicts the
     lowest-numbered non-running entry `k` (never evicting a running request)
     and sets `min_accepted = max(min_accepted, k + 1)`.
+  - If a running request completes after `min_accepted` has already passed its
+    number, its outcome may be dropped immediately (returning `Unknown` to any
+    later `SETTLE`) or cached until normal eviction — both are safe.
   - Any arriving plan with `request < min_accepted`, or whose number is already
     running, settled, or answered, is refused (`NotApplied`). Thus a late copy
     can never be applied after `NotApplied` was reported, even after eviction.
@@ -710,22 +798,27 @@ Each node other than the leader runs one pull loop over `Transport`:
   - A node whose size limits are lower than the leader's, or whose protocol
     version is incompatible, is refused (`NodeState::Refused`).
   - A refused pull is never counted as a report for commits or vacuum.
-- **Slice boundaries eliminate the 5+ node snapshot gap.** When answering an
-  accepted `PULL`:
-  - If `position.sequence < committed`, the leader caps the slice at
-    `committed` (sending `[position.sequence + 1 .. committed]` up to
-    `max_bytes`), preserving full-speed bulk catch-up below `committed`.
-  - If `position.sequence >= committed`, the leader ships **one commit unit
-    (batch) per slice** (bounded in total by `max_uncommitted_writes` writes in
-    flight above `committed`).
+- **Bulk slicing preserves group commit, and unit-boundary snapshots eliminate
+  the 5+ node snapshot gap.** When answering an accepted `PULL`:
+  - The leader always ships bulk slices `[position.sequence + 1 .. head]` up to
+    `max_bytes` via `DB::changes_since(snap, from_sequence, max_bytes)` — both
+    below and above `committed`, and during initial catch-up right after a
+    promotion when `committed == 0`. Concurrent writes in a leader group commit
+    therefore travel in one slice and share one follower `ingest()` `fdatasync`.
   - The reply carries the slice, the leader's `committed` position, the
-    leader's vacuum bound, and a fresh `reply_token` (echoed by the follower on
-    its next `PULL` to prove two-way reachability for observability/health).
-  - A waiting `PULL` is answered as soon as there are new entries, or a higher
-    `committed` position, or a higher vacuum bound, or after `poll_interval`.
-- After ingesting the slice, the follower takes a `Snapshot`. If the term
-  changed while `ingest()` ran, the ingested entries stay and nothing else in
-  the reply is used.
+    leader's vacuum bound, and a fresh unique `reply_token` issued on every
+    accepted `PULL` reply (including empty keepalives; reset on step-down).
+  - A waiting `PULL` is answered as soon as there are new entries, or
+    `committed > last_committed`, or `vacuum_bound > last_vacuum_bound`, or
+    after `poll_interval`.
+- **Commit-unit boundary snapshots inside a single synced `ingest()`.** Because
+  the engine's persistent B+ tree makes snapshot capture `O(modified path)` in
+  memory with no extra disk I/O, `ingest()` invokes an optional per-unit
+  boundary callback (`on_unit_snapshot`) for each commit unit ingested above
+  the follower's current `committed` position, recording a `Snapshot` at every
+  uncommitted commit-unit boundary within one `fdatasync`. If the term changed
+  while `ingest()` ran, the ingested entries stay and nothing else in the reply
+  is used.
 - If the engine fails on a follower, the node calls `resume()` automatically
   (retrying until healthy), takes a snapshot after `resume()`, and continues
   pulling.
@@ -736,18 +829,22 @@ Each node other than the leader runs one pull loop over `Transport`:
 
 - `snapshot()` returns the newest snapshot the node has taken at or below the
   committed position. A node takes a snapshot on open, resume, directory swap,
-  after each ingested slice, and (on the leader) after its marker and after
-  each write.
-- Because the leader ships one commit unit per slice above `committed` and
-  caps catch-up slices at `committed`, a follower that has ingested `committed`
-  always holds a snapshot at `committed`. In a 5-node cluster where F1 pulls
-  ahead of F2 and quorum lands at F2's position, F1 has a snapshot at that
-  exact boundary and immediately shows it (`here = true`, `wait()` unblocks).
+  at every commit-unit boundary above `committed` during `ingest()`, and (on
+  the leader) after its marker and after each write. Snapshots strictly below
+  the newest `committed` snapshot are dropped immediately as `committed`
+  advances.
+- Because `ingest()` captures a persistent-tree `Snapshot` at every commit-unit
+  boundary above `committed`, a follower that has ingested `committed` always
+  holds a snapshot at `committed` even when a single bulk slice delivered
+  multiple uncommitted units. In a 5-node cluster where F1 pulls `[w1, w2]` in
+  one bulk slice and quorum lands at `w1` (pos 2) when F2 reports `w1`, F1
+  already holds a snapshot at pos 2 and immediately shows it (`here = true`,
+  `wait()` unblocks) without sacrificing group commit or catch-up throughput.
 - Because the leader caps uncommitted writes in flight at
-  `max_uncommitted_writes`, both leader and followers retain at most
-  `max_uncommitted_writes` snapshots above `committed`, bounding pinned B+ tree
-  versions and file IDs (`CONTRACT.md`, *Limits — File ids*) during minority
-  partitions.
+  `max_uncommitted_writes` and `max_uncommitted_bytes`, both leader and
+  followers retain at most `max_uncommitted_writes` uncommitted snapshots above
+  `committed`, bounding pinned B+ tree versions and file IDs (`CONTRACT.md`,
+  *Limits — File ids*) during minority partitions.
 - **A committed position is used only if the leader accepted the pull it
   answers**, and only after the slice is ingested. Snapshots above the old
   committed position are dropped when the directory is swapped.
@@ -797,11 +894,18 @@ leaves two nodes of three, and one more failure stops the cluster. Until the
 swap, the node keeps its old directory open, continuing to answer `PROMISE`,
 `CONFIRM`, and show what it already showed.
 
-1. **Fetch into `staging`.** The node fetches the leader's manifest files into
-   a staging directory beside its live directory (`<dir>.copy-staging`), syncs
-   each file, and `fsync`s the staging directory. The leader pauses
-   `Node::vacuum` (returning `false`) while a manifest is being served so
-   manifest files are never unlinked mid-copy.
+1. **Fetch into `staging` via chunked leased copy RPCs.** The follower calls
+   `COPY_BEGIN(term)` on the leader, which opens a bounded copy session (capped
+   by `max_concurrent_copies`, with a `copy_lease_timeout` lease) and returns a
+   `copy_session_id` and file manifest. The follower streams each file with
+   `COPY_CHUNK(copy_session_id, file_id, offset, max_bytes)` (renewing the
+   lease on each chunk) into `<dir>.copy-staging`, syncs each file, `fsync`s
+   the staging directory, and sends `COPY_END(copy_session_id)`. The leader
+   pauses `Node::vacuum` (returning `false`) only while at least one active
+   copy lease holds a manifest; if a copying follower crashes, its lease
+   expires after `copy_lease_timeout` and `Node::vacuum()` unpauses
+   automatically (any late chunk for an expired lease is rejected and the
+   follower restarts its copy).
 2. **Validity rules for a copy.** The copy comes from the leader of the term
    the node is in when it begins. It is given up for good if the node restarts
    before completion, begins a promotion, or gets an entry via `ingest()` or
@@ -816,21 +920,31 @@ swap, the node keeps its old directory open, continuing to answer `PROMISE`,
    Only a complete copy that may still be swapped in ever has the
    `.copy-ready` name. If a copy is given up before the swap begins, rename
    `.copy-ready` back to `.copy-staging` and `fsync` the parent before leading,
-   ingesting, or resuming.
-4. **POSIX two-step directory swap.** POSIX `rename()` cannot overwrite a
-   non-empty directory (`ENOTEMPTY`), so swapping `.copy-ready` over `<dir>`
-   uses two synced renames:
+   ingesting, or resuming. **If that rename or `fsync(parent)` fails**, the
+   node must not proceed to lead, ingest, or resume (it enters `Degraded` /
+   steps down, because a crash would otherwise swap the abandoned copy in on
+   restart).
+4. **POSIX two-step directory swap.** `<dir>` must be a subdirectory inside its
+   mount point (never the mount point itself, which would fail `rename()` with
+   `EBUSY` or `EXDEV`). POSIX `rename()` cannot overwrite a non-empty directory
+   (`ENOTEMPTY`), so swapping `.copy-ready` over `<dir>` uses two synced
+   renames:
+   - Remove any pre-existing `<dir>.copy-old` (e.g. from a prior failed cleanup
+     without a restart) and `fsync` the parent directory.
    - Close the live `DB`.
    - Rename `<dir>` to `<dir>.copy-old` (if `<dir>` exists) and `fsync` the
      parent directory.
    - Rename `<dir>.copy-ready` to `<dir>` and `fsync` the parent directory.
    - Remove `<dir>.copy-old` and `fsync` the parent directory.
    On startup (`Node::open`), before opening `<dir>`: if `<dir>.copy-ready`
-   exists, finish the swap (rename `<dir>` to `<dir>.copy-old` and `fsync`
-   parent if `<dir>` still exists; rename `<dir>.copy-ready` to `<dir>` and
-   `fsync` parent). Then delete any `.copy-staging` or `.copy-old` directory.
-   A crash at any point between renames either restores the old directory or
-   completes the swap cleanly without ever losing both directories.
+   exists, remove any leftover `<dir>.copy-old` (syncing parent) if `<dir>`
+   still exists, then finish the swap (rename `<dir>` to `<dir>.copy-old` and
+   `fsync` parent if `<dir>` exists; rename `<dir>.copy-ready` to `<dir>` and
+   `fsync` parent). Then delete any `.copy-staging` or `.copy-old` directory
+   and `fsync` the parent. Once `.copy-ready` is durably renamed, a crash at
+   any point always completes the swap cleanly on restart; a crash before
+   `.copy-ready` exists discards `.copy-staging` and reopens `<dir>`, never
+   losing both directories.
 5. **Committed visibility after swap.** After swapping in the copy, the node
    opens the new `DB` (the old `DB` handle throws `DbClosed`), resets its
    vacuum bound to 0, and shows nothing newer until a committed position
@@ -899,11 +1013,15 @@ Steps of a change (one runs at a time, ending only when its swap is settled):
    write load, once a majority of the next list holds what was committed when
    the call started, the leader briefly pauses new plans (up to
    `poll_interval`) so that majority catches up to the tail.
-3. Execute the `Change` CAS on the read version (for `add_member`, assigning a
-   fresh monotonic `1..32,767` entry in `TermRecord::node_numbers` if this id
-   does not already have one; never reusing a retired node's number). Settle
-   `Swapped::Unknown` by retrying the same swap until `Yes` or `No`, then read
-   the record again. A caller timeout ends the call, not this settle loop.
+3. Execute the `Change` CAS on the read version (for `add_member`, reusing the
+   id's existing entry in `TermRecord::node_numbers` if it was ever a member
+   before, or assigning `next_node_number++` if new; if a new id would push
+   `next_node_number` past `32,767`, refuse before CAS with
+   `Changed::Exhausted`; for `remove_member`, keep the removed id's entry in
+   `node_numbers` permanently so numbers are never reused). Settle
+   `Swapped::Unknown` by retrying the same swap until `Yes` or `No`
+   (interrupted by `Node::close()`), then read the record again. A caller
+   timeout ends the call, not this settle loop.
 4. Answer `Done` when the leader counts on the new list and a majority of that
    list holds its marker and everything up to its committed position.
 
@@ -920,10 +1038,14 @@ Start the node with an id not in `members` and call `add_member` on the leader
 
 1. The leader notes that the node is being added (one at a time, in memory;
    after a leader change, `add_member` is called again on the new leader).
-2. **The node fetches a copy, whatever its directory holds.** The leader
-   refuses its pulls until it has served a copy begun after step 1, and refuses
-   any pull below the end of that copy. While the node was out, vacuum did not
-   wait for it.
+2. **The node fetches a copy, whatever its directory holds.** Even if the node
+   is currently in `NodeState::Refused` (outside `TermRecord::members`), it
+   periodically polls both `TermRecord` and the current leader. The leader
+   distinguishes `"joiner: copy needed"` (for the node currently being added in
+   step 1) from `"not a member / refused"`, so a brand-new or previously
+   removed node leaves `Refused` to fetch a copy begun after step 1. The leader
+   refuses its pulls until it has served that copy, and refuses any pull below
+   the end of that copy. While the node was out, vacuum did not wait for it.
 3. It follows like any other node, showing committed writes, while not yet in
    any majority (neither asked for promises nor eligible to be named).
 4. Once it is close (a pull arriving after the copy is at or past the leader's
@@ -942,9 +1064,11 @@ for the leader itself):
   earlier could let a late add swap bring in a node past a vacuum.
 - In-flight plans from the removed node finish normally; new plans return
   `NotApplied`, and `SETTLE` returns `Unknown`.
-- Once refused, the removed node reads the record, sees it is not in `members`,
-  closes its `DB`, and enters `NodeState::Refused` (re-checking periodically in
-  case it is added again).
+- Once refused (with `"not a member / refused"`, not `"joiner: copy needed"`),
+  the removed node reads the record, sees it is not in `members`, closes its
+  `DB` (`db()` and `snapshot()` throw), and enters `NodeState::Refused`,
+  periodically polling both `TermRecord` and the current leader in case it is
+  added again.
 - **Several gone nodes are removed furthest-behind first.** To replace a
   machine under a new id, add the new one then remove the old one.
 
@@ -987,10 +1111,15 @@ maps directly to a standard operator layout:
   cluster, using `resourceVersion` for `swap()` (`409 Conflict` ->
   `Swapped::No`) and linearizable quorum reads (omitting `resourceVersion` on
   `GET`).
-- **Data nodes (`StatefulSet`, 3 or 5 replicas):** One PVC per pod, a headless
-  `Service` for stable peer DNS names, a `PodDisruptionBudget`
-  (`minAvailable: 2` for 3 nodes), and a `/health` endpoint exposing role,
-  term, engine health, committed lag, and peer reachability.
+- **Data nodes (`StatefulSet`, 3 or 5 replicas):** One PVC per pod, mounted at
+  a parent directory (e.g. `/var/lib/bytecask`) with `<dir>` as a subdirectory
+  (`/var/lib/bytecask/data`) so sibling swap renames never hit `EBUSY`/`EXDEV`;
+  a headless `Service` for stable peer DNS names; a `PodDisruptionBudget`
+  (`minAvailable: 2` for 3 nodes); and a `/health` endpoint backed by
+  `Node::status()`. Wire `readinessProbe` to `/health` for client routing, but
+  **never wire `livenessProbe` to leader reachability or `NodeState::Following`**
+  (doing so would crash-loop healthy minority pods during a network partition);
+  keep `livenessProbe` strictly for local process deadlock checks.
 - **Controller (`Deployment`, 2 replicas, stateless):** Uses a native
   `coordination.k8s.io/v1` `Lease` for active/standby liveness.
 - **Zero-fork, zero-copy rolling upgrades:** Because ByteCaskDB has no log
@@ -1025,9 +1154,11 @@ packet loss and MTU blackholes (small `PULL` requests arrive while large slice
 replies drop). Safety never depends on symmetric links: commit progress
 requires a follower's durable position *after* ingesting a slice, and `CONFIRM`
 requires a round-trip reply carrying a fresh nonce. For leader-reported health
-and observability, a follower's `PULL` counts as proving round-trip
-reachability only when it echoes the `reply_token` from the leader's previous
-reply (or via an explicit `CONFIRM` round-trip).
+and observability, the leader issues a fresh unique `reply_token` on every
+accepted `PULL` reply (including empty keepalives), resets it on step-down, and
+counts a subsequent `PULL` as proving round-trip reachability only when its
+`echo_token` strictly equals the **latest** issued `reply_token` for that
+follower (or via an explicit `CONFIRM` round-trip).
 
 ## Costs per commit away from the leader
 
@@ -1053,9 +1184,12 @@ reply (or via an explicit `CONFIRM` round-trip).
   the same history up to it; a promotion's marker is durable before the mode
   changes; `ingest` is durable before it is visible; vacuum keeps every marker;
   `WritePlan(snapshot)` returns `PlanRefusal::TooOld` when its snapshot was read
-  on another history or past the latest sequence (#980). And the row this design
-  adds to `CONTRACT.md`: a promotion's marker takes the sequence right after the
-  node's position (`durable_sequence() + 1`).
+  on another history or past the latest sequence (#980). And the engine
+  additions this design requires (each with its own `CONTRACT.md` row in its
+  engine PR): a promotion's marker takes the sequence right after the node's
+  position (`durable_sequence() + 1`), and `ingest()` supports an optional
+  commit-unit boundary snapshot callback so followers capture persistent-tree
+  snapshots per uncommitted unit inside one synced `ingest()`.
 - A synced entry stays on its disk, or the whole disk is gone.
 - No rule for safety uses a clock.
 
@@ -1071,13 +1205,16 @@ majority of the members still has its data. Recovery requires the operator:
    controller again.
 2. **Choose a log**, in one of the two ways below.
 3. **Delete the record** (if one exists) while every node and controller is
-   stopped. Create a fresh record with `Node::make_record` naming the chosen
-   node as leader and the desired members (preserving or advancing
-   `next_node_number` past any previously allocated node numbers so SQL hidden
-   row ids never collide). Empty the directory of any other node that was not a
-   member (vacuum may not have waited for it), and start the chosen leader
-   first, copying other nodes one after another so the chosen disk is never the
-   only copy left uncopied.
+   stopped. Create a fresh record with
+   `Node::make_record(store, leader, members, first_node_number, initial_node_numbers)`
+   naming the chosen node as leader and the desired members, passing
+   `first_node_number` strictly above any previously allocated slot number (the
+   controller / operator records `TermRecord::next_node_number` in its external
+   cluster status/metadata, or picks a value strictly above any prior cluster
+   size, since data files store no `TermRecord` state). Empty the directory of
+   any other node that was not a member (vacuum may not have waited for it),
+   and start the chosen leader first, copying other nodes one after another so
+   the chosen disk is never the only copy left uncopied.
 
 **If the record is intact**, take the best log by *Which log is the best*, or
 the next best if that one cannot be opened. Commits may be lost if the chosen

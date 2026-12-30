@@ -61,8 +61,8 @@ change. The server connects the two. The interface has:
 - **resume**, to trigger an immediate `DB::resume()` attempt.
 
 The server offers its operator and controller `add_member`, `remove_member`,
-what `stats()` / `/health` shows, and a command that runs `Node::make_record`
-while the server is stopped.
+what `status()` / `stats()` / `/health` shows, and commands that run
+`Node::initialize` and `Node::make_record` while the server is stopped.
 
 With that form, `Database` does not close the engine, and runs no `AtInterval`
 flusher, since every commit is synced on a majority.
@@ -139,18 +139,22 @@ database it has opened again.
   1. every currently orphaned statement to finish (statements orphaned *after*
      the new connection arrived do not hold it back); and
   2. the highest unreached `Position` left by any `Committed` write with
-     `here = false` whose connection has since disconnected (kept by the node
-     until reached; ends with the node's process, where startup `catch_up()`
-     covers it).
+     `here = false` whose connection has since disconnected — including when an
+     idle connection tears down while holding an unreached `Committed` position
+     (`conn.must` for a write commit is flushed into the node-wide watermark on
+     disconnect, never for a refusal or a write-nothing lock commit). The
+     watermark is kept by the node until reached and ends with the node's
+     process, where startup `catch_up()` covers it.
   Because healthy live sessions are not waited for, a long-running or retrying
   `CREATE INDEX` on another session never stalls unrelated logins. Without
   tracking orphaned commits, a client whose socket broke during an `INSERT`
   could reconnect, read no row, and insert a duplicate.
 
-  Two cases remain outside this guarantee: a statement on a broken connection
+  Three cases remain outside this guarantee: a statement on a broken connection
   that had not yet entered its commit phase when the socket closed (it is
-  aborted before committing, or may race as on one database), and a connection
-  that was already open before the disconnect.
+  aborted before committing, or may race as on one database), a half-open TCP
+  connection until the server detects socket close or keepalive timeout, and a
+  connection that was already open before the disconnect.
 
 These waits run before anything is bound outside an open transaction's
 snapshot, and before a snapshot is pinned. So `Parse`, `Bind`, `Describe` and
@@ -171,10 +175,14 @@ as many waiting sessions as there are workers would stop all the others. A
 commit does hold its worker, up to its own limit.
 
 **If `wait()` answers `OtherHistory`:**
-- For a committed position: impossible for a `Committed` reply under automatic
-  failover, because a `Committed` write is on a majority and survives every
-  failover (if this node forked and is copying, `wait()` waits for the copy to
-  catch up to the committed position rather than declaring it lost).
+- For a committed position: cannot occur under automatic failover, because a
+  `Committed` write is durable on a majority and survives every failover
+  (`wait()` compares strictly against committed snapshots and waits for any
+  local copy to catch up). Defensively, if `OtherHistory` ever occurs after
+  destructive operator disk-loss recovery that explicitly abandoned a history,
+  the layer drops the connection's stale position and refuses that one call
+  with a class 57 operational error so the client does not silently miss its
+  own write and later calls are not wedged forever.
 - For a refusal position: drop the position and continue.
 - For a kept `catch_up()` position: ask the leader again.
 
@@ -256,15 +264,18 @@ never-reused counter (`TermRecord::next_node_number`), and read through
   ([#979](https://github.com/gustavoamigo/bytecaskdb/pull/979)).
 - The seed must hold every row this node wrote before a restart, also the ones
   it had not received when it stopped. The `catch_up()` that comes before the
-  node's first snapshot (*What a connection must see*) brings them. It comes
-  before the snapshot of every transaction that can write, so none of those is
-  older than it.
+  node's first snapshot (*What a connection must see*) brings them and ensures
+  `Node::node_number()` is non-zero. It comes before the snapshot of every
+  transaction that can write, so none of those is older than it. An `INSERT`
+  into a keyless table refuses with a class 57 error if `Node::node_number()`
+  is `0` (never falling back to reserved range `0`).
 - The count stops at the end of the range, not at the largest 64-bit integer:
   past it is the next node's range. An insert there is refused.
 - **A number belongs to one node id for good.** Because `TermRecord` allocates
-  from a monotonic `next_node_number` and never reuses numbers of removed
-  nodes, a commit of a stopped or removed node can never collide with a newly
-  added node.
+  from a monotonic `next_node_number` and permanently retains retired ids'
+  entries in `node_numbers` (never reusing numbers of removed nodes), a commit
+  of a stopped or removed node can never collide with a newly added node, and a
+  re-added node id reuses its original slot.
 
 A stored counter in the database was rejected again, for the reasons in
 `catalog_design.md` (*Tables without a primary key*), and one more: reserving

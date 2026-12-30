@@ -1405,9 +1405,10 @@ machine Cluster {
   //     AnswerOpen.
   // O9  Conflict: what refused the plan is published at or before its position,
   //     and here = true means the node holds it. In Back.
-  // O10 Once the leader has received the latest lowest number, it remembers no
-  //     request, but one that still runs, from before the first commit() of the
-  //     session that has not returned. Only the rows that ask for it check it.
+  // O10 Each open session's outcome cache stays within its configured bound
+  //     (max_session_outcomes / cfg.mayKeep non-running entries); completed
+  //     requests whose number min_accepted already passed are dropped when done.
+  //     Only the rows that ask for it check it.
   fun CheckOutcomes() {
     var p: int;
     var i: int;

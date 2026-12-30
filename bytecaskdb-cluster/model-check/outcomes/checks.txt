@@ -20,7 +20,7 @@ tcThreeCommits | ok | pex | 400 | three threads, no catch_up(), and two lost cal
 tcThreeCommitsRestart | ok | pex | 400 | three threads, no catch_up(), and a restart of the leader
 tcConflictRestart | ok | pex | 400 | two threads that may refuse each other, and a restart of the leader
 tcTwoCatchUps | ok | pex | 120 | two catch_up() settle one request, and the leader lets go of it, or of its number, in between
-tcUnsettledUnknown | ok | pex | 400 | three commits, and no catch_up() settles an Unknown: the leader still forgets them all (O10)
+tcUnsettledUnknown | ok | pex | 400 | three commits, and no catch_up() settles an Unknown: the bounded session cache stays within its limit (O10)
 tcUnsettledUnknownThrown | ok | pex | 400 | the same with a failed sync and a restart of the node
 tcForgetsWithCatchUp | ok | pex | 400 | the same with a catch_up(): what its SETTLE makes the leader record is forgotten too
 tcLeaderReplaced | ok | pex | 400 | the leader comes back as a follower; the node still asks it
