@@ -254,6 +254,47 @@ TEST_CASE("V02 .data header: corrupt magic, version, or CRC is refused on open",
   }
 }
 
+TEST_CASE("V02 .data header: lenient open skips one corrupt hinted file while "
+          "recovering healthy files and preserving tombstones",
+          "[v02][recovery][corruption]") {
+  TempDir td;
+  const auto dir = td.path / "db";
+  std::filesystem::path old_file;
+  {
+    auto db = DB::open(dir);
+    db.put({.sync = true}, to_bytes("k_old"), to_bytes(std::string(40, 'a')));
+    db.close();
+    const auto after_old = list_ext(dir, ".data");
+    REQUIRE(after_old.size() == 1);
+    old_file = after_old[0];
+  }
+  {
+    auto db = DB::open(dir);
+    db.put({.sync = true}, to_bytes("k_live"), to_bytes(std::string(40, 'b')));
+    (void)db.del({.sync = true}, to_bytes("k_old"));
+    db.close();
+  }
+  REQUIRE(list_ext(dir, ".data").size() == 2);
+  // Corrupt the V02 header CRC of the hinted file holding k_old only.
+  auto bytes = read_file_bytes(old_file);
+  REQUIRE(bytes.size() > kDataFileHeaderSize);
+  bytes[19] ^= std::byte{0xFF};
+  write_file_bytes(old_file, bytes);
+
+  CHECK_THROWS_AS(DB::open(dir), std::runtime_error);
+
+  Options lenient;
+  lenient.fail_recovery_on_crc_errors = false;
+  auto db = DB::open(dir, lenient);
+  CHECK_FALSE(db.contains_key({}, to_bytes("k_old")));
+  CHECK(get_str(db, "k_live") == std::string(40, 'b'));
+  // Because a file was skipped in recovery_prepare_files, needed_tombstones_
+  // keeps every tombstone (horizon = 0) so k_old's tombstone stays protected.
+  (void)db.vacuum();
+  CHECK_FALSE(db.contains_key({}, to_bytes("k_old")));
+  CHECK(get_str(db, "k_live") == std::string(40, 'b'));
+}
+
 TEST_CASE("V02 .data header: truncated <20B newest hintless file recovers as "
           "empty; non-zero corrupt >=20B file is refused",
           "[v02][recovery][corruption]") {

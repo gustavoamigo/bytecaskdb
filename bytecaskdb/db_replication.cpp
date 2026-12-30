@@ -624,9 +624,7 @@ void DB::ingest(const ChangeHeader &header,
     }
     const auto entry_limit = std::min<std::uint64_t>(
         rotation_threshold_, kMaxFileBytes - kDataFileHeaderSize);
-    if (size > kDataFileHeaderSize &&
-        size - kDataFileHeaderSize >= entry_limit)
-      ++files;
+    if (size >= kDataFileHeaderSize + entry_limit) ++files;
     if (files > file_ids_left()) throw file_ids_exhausted();
   }
   open_active_file();
