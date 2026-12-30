@@ -1,6 +1,6 @@
 # The SQL Layer on a Cluster
 
-Status: **proposed**. No code yet.
+Status: **design, approved by the owner on 2026-12-30** (#981). No code yet.
 
 A server opened on a `Node` of `bytecaskdb-cluster`
 (`bytecaskdb-cluster/docs/cluster_design.md`) runs SQL on its own copy of the

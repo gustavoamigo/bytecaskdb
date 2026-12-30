@@ -1,6 +1,6 @@
 # Cluster Design: Any Node Writes, One Leader Commits
 
-Status: **proposed**. No code yet.
+Status: **design, approved by the owner on 2026-12-30** (#981). No code yet.
 
 `bytecaskdb-cluster` is a library around the engine. Every node holds a full
 copy of the database. Any node can build a `WritePlan` from its own snapshot
