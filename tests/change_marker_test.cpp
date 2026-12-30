@@ -1145,13 +1145,28 @@ TEST_CASE("set_mode(Leader) writes promotion marker at durable_sequence() + 1 "
   }
 
   SECTION("validate_state_consistency rejects healthy follower with "
-          "next_seq != durable_seq + 1") {
+          "next_seq != durable_seq + 1 and allows leader or degraded follower") {
     TempDir td;
     auto db = bytecask::DB::open(td.path / "db", follower_opts());
-    auto bad = *db.engine_state();
+    const auto base = *db.engine_state();
+    // Healthy follower with next_seq == durable_seq + 1: valid.
+    CHECK_NOTHROW(db.test_validate_state_consistency(base));
+
+    // Healthy follower with next_seq != durable_seq + 1: refused.
+    auto bad = base;
     bad.next_seq = bad.durable_seq + 2;
     CHECK_THROWS_AS(db.test_validate_state_consistency(bad),
                     std::runtime_error);
+
+    // Degraded follower may hold unsynced entries.
+    auto degraded_follower = bad;
+    degraded_follower.degraded = true;
+    CHECK_NOTHROW(db.test_validate_state_consistency(degraded_follower));
+
+    // Healthy leader may hold unsynced (sync=false) entries.
+    auto leader_unsynced = bad;
+    leader_unsynced.mode = Mode::Leader;
+    CHECK_NOTHROW(db.test_validate_state_consistency(leader_unsynced));
   }
 }
 
@@ -1203,6 +1218,7 @@ TEST_CASE("DB::markers() online and offline inspect markers without mutating "
     CHECK(m2 == markers(db));
     CHECK(m2[0].since_sequence < m2[1].since_sequence);
 
+#ifndef __EMSCRIPTEN__  // Emscripten does not enforce flock()
     // Offline call fails with EWOULDBLOCK while DB holds LOCK_EX.
     try {
       (void)bytecask::DB::markers(dir);
@@ -1210,6 +1226,7 @@ TEST_CASE("DB::markers() online and offline inspect markers without mutating "
     } catch (const std::system_error &e) {
       CHECK(e.code() == std::errc::resource_unavailable_try_again);
     }
+#endif  // __EMSCRIPTEN__
 
     // Online markers still works when degraded.
     {
@@ -1351,9 +1368,14 @@ TEST_CASE("ingest boundary_snaps captures durable commit-unit snapshots across "
     return out;
   };
 
-  for (const auto backend :
-       {bytecask::IoBackend::Pread, bytecask::IoBackend::Mmap,
-        bytecask::IoBackend::BufferPool}) {
+  const std::vector<bytecask::IoBackend> backends{
+      bytecask::IoBackend::Pread,
+#ifndef __EMSCRIPTEN__  // no mmap-backed data file in the WASM build
+      bytecask::IoBackend::Mmap,
+#endif  // __EMSCRIPTEN__
+      bytecask::IoBackend::BufferPool,
+  };
+  for (const auto backend : backends) {
     TempDir td;
     auto leader = bytecask::DB::open(td.path / "leader");
     // Unit 1: leader open marker (seq 1) + standalone put (seq 2) -> actually

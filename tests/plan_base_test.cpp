@@ -288,6 +288,13 @@ TEST_CASE("WritePlan const accessors reflect base, writes, guards and range "
     CHECK_FALSE(p.read_marker().has_value());
     CHECK(moved.read_sequence() == snap_seq);
     CHECK(moved.read_marker() == snap_marker);
+
+    bytecask::WritePlan assigned{0, bytecask::kOriginMarker};
+    assigned = std::move(moved);
+    CHECK_FALSE(moved.read_sequence().has_value());  // NOLINT(bugprone-use-after-move)
+    CHECK_FALSE(moved.read_marker().has_value());
+    CHECK(assigned.read_sequence() == snap_seq);
+    CHECK(assigned.read_marker() == snap_marker);
   }
 
   // SnapshotBase: writes in insertion order, guards in ascending key order,
@@ -357,5 +364,12 @@ TEST_CASE("WritePlan const accessors reflect base, writes, guards and range "
     CHECK_FALSE(p.read_marker().has_value());
     CHECK(moved.read_sequence() == snap_seq);
     CHECK(moved.read_marker() == snap_marker);
+
+    bytecask::WritePlan assigned{0, bytecask::kOriginMarker};
+    assigned = std::move(moved);
+    CHECK_FALSE(moved.read_sequence().has_value());  // NOLINT(bugprone-use-after-move)
+    CHECK_FALSE(moved.read_marker().has_value());
+    CHECK(assigned.read_sequence() == snap_seq);
+    CHECK(assigned.read_marker() == snap_marker);
   }
 }

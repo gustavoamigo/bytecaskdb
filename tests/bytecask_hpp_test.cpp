@@ -202,6 +202,7 @@ TEST_CASE("header API: DB::markers and ingest boundary_snaps round-trip",
   REQUIRE(leader_markers.size() == 1);
   CHECK(leader_markers[0].since_sequence == 1);
 
+#ifndef __EMSCRIPTEN__  // Emscripten does not enforce flock()
   // Offline markers fails with EWOULDBLOCK while DB is open.
   try {
     (void)bytecask::DB::markers(leader_dir);
@@ -209,6 +210,7 @@ TEST_CASE("header API: DB::markers and ingest boundary_snaps round-trip",
   } catch (const std::system_error &e) {
     CHECK(e.code() == std::errc::resource_unavailable_try_again);
   }
+#endif  // __EMSCRIPTEN__
 
   // Collect changes from leader and ingest into follower with boundary_snaps.
   auto lsnap = leader.snapshot();
