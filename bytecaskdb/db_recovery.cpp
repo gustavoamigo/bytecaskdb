@@ -24,6 +24,7 @@ module;
 #include <span>
 #include <stdexcept>
 #include <string>
+#include <system_error>
 #include <thread>
 #include <unordered_map>
 #include <utility>
@@ -119,7 +120,9 @@ auto DB::recovery_open(const Options &opts) -> EngineState {
     needed_tombstones_ = {};
     {
       EngineState s{scratch_bytes_};
-      auto files = recovery_prepare_files(s);
+      bool skipped_in_prepare = false;
+      auto files = recovery_prepare_files(s, opts.fail_recovery_on_crc_errors,
+                                          skipped_in_prepare);
       // Maps the file ids in a SequenceOverlap back to paths once s is gone.
       const auto registered = s.files;
       const auto path_of = [&](std::uint32_t id) {
@@ -128,7 +131,8 @@ auto DB::recovery_open(const Options &opts) -> EngineState {
       try {
         s = recovery_load_streams(std::move(s), std::move(files),
                                   opts.recovery_threads,
-                                  opts.fail_recovery_on_crc_errors);
+                                  opts.fail_recovery_on_crc_errors,
+                                  skipped_in_prepare);
         const auto overlap = find_sequence_overlap(s);
         if (!overlap) return s;
         a = path_of(overlap->first);
@@ -185,7 +189,8 @@ void DB::recovery_undo_interrupted_vacuum(const std::filesystem::path &a,
 // Phase 1 shared by serial and parallel recovery: remove stale .hint.tmp
 // files, open all data files, seal them, register in s.files, and
 // generate missing hint files. Returns the RecoveredFile list.
-auto DB::recovery_prepare_files(EngineState &s)
+auto DB::recovery_prepare_files(EngineState &s, bool strict,
+                                bool &skipped_files)
     -> std::vector<RecoveredFile> {
   // Not std::filesystem::directory_iterator: an allocation failing inside
   // it ends the process (list_directory). A removed .tmp is not .data, so
@@ -222,53 +227,29 @@ auto DB::recovery_prepare_files(EngineState &s)
     const auto id = reserve_file_id();
     const auto file_id = id->id();
     const auto hint_path = dir_ / (p.stem().string() + ".hint");
-    const auto hintless = !std::filesystem::exists(hint_path);
-    // A file without a hint was the active file when the last process
-    // stopped, or a sealed file whose hint was not written yet. The active
-    // file's last bytes may be in the page cache and not on the device: the
-    // process was killed before its sync, or a sync failed and left its
-    // pages clean without writing them (#231). A hint built from them would
-    // outlive them at a power loss, and point into zeros. So they are made
-    // durable before anything reads them — every hint-less file, since none
-    // of them says which one was active.
-    // No writer says where its entries end, so the whole file.
-    if (hintless) rewrite_durably(p, std::filesystem::file_size(p));
-    auto data_file =
-        openDataFileForRead(p, io_backend_, pool_, id);
-
-    if (hintless) {
-      // Whatever lies past the file's last committed record goes, once
-      // recovery_check_tail has ruled that it may: the preallocated tail a
-      // crash leaves, or a torn write. That makes its physical size its
-      // logical size, as for every other sealed file — file_size below is
-      // what seeds total_bytes for vacuum. The cut is made and synced before
-      // the hint is written (#476): every later open trusts a hint and never
-      // cuts its file, so a hint over a file whose cut failed, or that a
-      // crash interrupted, would keep the tail for good.
-      auto cut = false;
-      flush_hints_for(data_file, dir_, [&](Offset end) {
-        recovery_check_tail(*data_file, end, data_paths);
-        if (end < data_file->size()) {
-          // Closed across the cut, so no mapping or open file spans the
-          // bytes that go.
-          data_file.reset();
-          truncate_durably(p, end);
-          cut = true;
-        }
-      });
-      if (cut) {
-        // Same FileId as the open above, so the same serial, deliberately.
-        // Under the buffer pool that open's hint scan may have admitted
-        // frames under it, but the truncate only drops a tail: every byte
-        // below the end is unchanged, and no reader addresses anything above
-        // it. Frames past the new end are orphans CLOCK reclaims.
-        data_file = openDataFileForRead(p, io_backend_, pool_, id);
-      }
+    const auto had_hint = std::filesystem::exists(hint_path);
+    std::shared_ptr<DataFile> data_file;
+    try {
+      data_file = recovery_prepare_single_file(p, dir_, data_paths,
+                                               io_backend_, pool_, id);
+    } catch (const std::exception &e) {
+      const auto *se = dynamic_cast<const std::system_error *>(&e);
+      const bool file_damage =
+          se ? se->code() == std::errc::io_error
+             : dynamic_cast<const std::runtime_error *>(&e) != nullptr;
+      if (strict || !had_hint || !file_damage) throw;
+      skipped_files = true;
+      std::fprintf(stderr,
+                   "bytecask: skipping corrupt data file '%s': %s\n",
+                   p.string().c_str(), e.what());
+      continue;
     }
     files_t.set(file_id, data_file);
 
-    files.push_back({file_id, std::move(data_file), hint_path,
-                     std::filesystem::file_size(p)});
+    const auto file_sz = std::filesystem::file_size(p);
+    const auto entry_bytes =
+        file_sz > kDataFileHeaderSize ? file_sz - kDataFileHeaderSize : 0;
+    files.push_back({file_id, std::move(data_file), hint_path, entry_bytes});
   }
 
   s.files = std::move(files_t).persistent();
@@ -306,15 +287,148 @@ auto tail_is_zero(const DataFile &file, Offset end) -> bool {
 // refusal below.
 auto first_sequence(const DataFile &file) -> std::uint64_t {
   std::array<std::byte, kHeaderSize> hdr{};
-  if (file.read_raw(0, hdr) < kHeaderSize) return 0;
+  if (file.read_raw(kDataFileHeaderSize, hdr) < kHeaderSize) return 0;
   const auto h = read_header(hdr);
   if (!is_known_entry_type(h.entry_type) &&
-      tail_is_zero(file, kEntryTypeOffset))
+      tail_is_zero(file, kDataFileHeaderSize + kEntryTypeOffset))
     return 0;
   return h.sequence;
 }
 
+struct OtherTailInfo {
+  std::uint64_t first_seq{0};
+  bool has_torn_tail{false};
+};
+
+// Inspects another .data file in the directory during tail/header validation.
+// Handles hintless empty/all-zero/torn-<20B files without throwing on them,
+// while still rejecting genuinely corrupt headers (non-zero invalid header on
+// a file >= kDataFileHeaderSize).
+auto inspect_other_file_tail(const std::filesystem::path &other)
+    -> OtherTailInfo {
+  auto hint = other;
+  hint.replace_extension(".hint");
+  if (std::filesystem::exists(hint)) {
+    const auto other_file = openUnregisteredDataFileForRead(other);
+    return {first_sequence(*other_file), false};
+  }
+  const auto prefix = read_raw_header_prefix(other);
+  if (!try_parse_data_file_header(prefix)) {
+    if (file_is_all_zero(other)) return {0, false};
+    const auto sz = std::filesystem::file_size(other);
+    const auto prefix_all_zero = std::ranges::all_of(
+        prefix, [](std::byte b) { return b == std::byte{0}; });
+    if (sz >= kDataFileHeaderSize && !prefix_all_zero) {
+      // Corrupt V02 header or V01 file — throw the header parse error.
+      (void)parse_data_file_header(prefix, other.string());
+    }
+    return {0, true};
+  }
+  const auto other_file = openUnregisteredDataFileForRead(other);
+  auto committed =
+      scan_committed(*other_file, kDataFileHeaderSize, OnDamage::Stop);
+  auto it = committed.begin();
+  while (it != std::default_sentinel) ++it;
+  return {first_sequence(*other_file),
+          !tail_is_zero(*other_file, it.committed_offset())};
+}
+
 } // namespace
+
+auto DB::recovery_prepare_single_file(
+    const std::filesystem::path &p, const std::filesystem::path &dir,
+    const std::vector<std::filesystem::path> &data_paths, IoBackend backend,
+    std::shared_ptr<BufferPool> pool, std::shared_ptr<const FileId> id)
+    -> std::shared_ptr<DataFile> {
+  auto open_ro = [&]() -> std::shared_ptr<DataFile> {
+    if (id) return openDataFileForRead(p, backend, pool, id);
+    return openUnregisteredDataFileForRead(p);
+  };
+  const auto hint_path = dir / (p.stem().string() + ".hint");
+  const auto hintless = !std::filesystem::exists(hint_path);
+  // A file without a hint was the active file when the last process
+  // stopped, or a sealed file whose hint was not written yet. The active
+  // file's last bytes may be in the page cache and not on the device: the
+  // process was killed before its sync, or a sync failed and left its
+  // pages clean without writing them (#231). A hint built from them would
+  // outlive them at a power loss, and point into zeros. So they are made
+  // durable before anything reads them — every hint-less file, since none
+  // of them says which one was active.
+  // No writer says where its entries end, so the whole file.
+  if (hintless) {
+    rewrite_durably(p, std::filesystem::file_size(p));
+    const auto prefix = read_raw_header_prefix(p);
+    if (!try_parse_data_file_header(prefix)) {
+      recovery_check_torn_header(p, data_paths);
+      reset_empty_data_file_durably(p);
+      auto data_file = open_ro();
+      flush_hints_for(data_file, dir);
+      return data_file;
+    }
+  }
+  auto data_file = open_ro();
+  if (hintless) {
+    // Whatever lies past the file's last committed record goes, once
+    // recovery_check_tail has ruled that it may: the preallocated tail a
+    // crash leaves, or a torn write. That makes its physical size its
+    // logical size, as for every other sealed file — file_size minus the
+    // V02 header is what seeds total_bytes for vacuum. The cut is made and
+    // synced before the hint is written (#476): every later open trusts a
+    // hint and never cuts its file, so a hint over a file whose cut failed,
+    // or that a crash interrupted, would keep the tail for good.
+    auto cut = false;
+    flush_hints_for(data_file, dir, [&](Offset end) {
+      recovery_check_tail(*data_file, end, data_paths);
+      if (end < data_file->size()) {
+        // Closed across the cut, so no mapping or open file spans the
+        // bytes that go.
+        data_file.reset();
+        truncate_durably(p, end);
+        cut = true;
+      }
+    });
+    if (cut) {
+      // Same FileId as the open above, so the same serial, deliberately.
+      // Under the buffer pool that open's hint scan may have admitted
+      // frames under it, but the truncate only drops a tail: every byte
+      // below the end is unchanged, and no reader addresses anything above
+      // it. Frames past the new end are orphans SIEVE reclaims.
+      data_file = open_ro();
+    }
+  }
+  return data_file;
+}
+
+void DB::recovery_check_torn_header(
+    const std::filesystem::path &path,
+    const std::vector<std::filesystem::path> &data_paths) {
+  const auto prefix = read_raw_header_prefix(path);
+  const auto sz = std::filesystem::file_size(path);
+  const auto prefix_all_zero = std::ranges::all_of(
+      prefix, [](std::byte b) { return b == std::byte{0}; });
+  // Non-zero bytes in [0..19] on a file >= kDataFileHeaderSize that fail V02
+  // header validation are corruption (or an unsupported V01 file), never a
+  // torn newly-created active file.
+  if (sz >= kDataFileHeaderSize && !prefix_all_zero) {
+    (void)parse_data_file_header(prefix, path.string());
+  }
+  // A 0-byte or all-zero file is an unsynced newly-created active file with
+  // no data at all.
+  if (file_is_all_zero(path)) return;
+  // Otherwise it is a torn < 20-byte header write or a file whose first page
+  // was lost while a later page survived: allowed only if no other hintless
+  // file also has torn data.
+  for (const auto &other : data_paths) {
+    if (other == path) continue;
+    if (inspect_other_file_tail(other).has_torn_tail) {
+      throw std::runtime_error{std::format(
+          "bytecask: corrupt database — data files '{}' and '{}' both hold "
+          "data past their last committed record, and a crash can tear only "
+          "the file being written; refusing to truncate either",
+          path.string(), other.string())};
+    }
+  }
+}
 
 // Only the file written last can hold a record a crash tore: every other
 // file was fdatasync'd whole before it was sealed. So past a hint-less file's
@@ -343,21 +457,15 @@ void DB::recovery_check_tail(
   const auto seq = first_sequence(file);
   for (const auto &other : data_paths) {
     if (other == file.path()) continue;
-    const auto other_file = openUnregisteredDataFileForRead(other);
-    if (seq != 0 && first_sequence(*other_file) > seq) {
+    const auto info = inspect_other_file_tail(other);
+    if (seq != 0 && info.first_seq > seq) {
       throw std::runtime_error{std::format(
           "bytecask: corrupt database — data file '{}' does not parse past "
           "offset {}, and '{}' holds later sequences, so it is not the file a "
           "crash could have torn; refusing to truncate it",
           file.path().string(), end, other.string())};
     }
-    auto hint = other;
-    hint.replace_extension(".hint");
-    if (std::filesystem::exists(hint)) continue;
-    auto committed = scan_committed(*other_file, 0, OnDamage::Stop);
-    auto it = committed.begin();
-    while (it != std::default_sentinel) ++it;
-    if (!tail_is_zero(*other_file, it.committed_offset())) {
+    if (info.has_torn_tail) {
       throw std::runtime_error{std::format(
           "bytecask: corrupt database — data files '{}' and '{}' both hold "
           "data past their last committed record, and a crash can tear only "
@@ -514,7 +622,8 @@ static void recovery_mark_needed(std::span<const std::byte> key,
 // another meet in the same merge: no tombstone map crosses threads.
 // ---------------------------------------------------------------------------
 auto DB::recovery_load_streams(EngineState s, std::vector<RecoveredFile> files,
-                               unsigned recovery_threads, bool strict)
+                               unsigned recovery_threads, bool strict,
+                               bool skipped_in_prepare)
     -> EngineState {
   RecoveryPhaseLog plog;
   if (files.empty()) {
@@ -551,6 +660,7 @@ auto DB::recovery_load_streams(EngineState s, std::vector<RecoveredFile> files,
     auto &run = runs[f];
     const auto &rf = files[f];
     run.stats = FileStats{0, rf.total_bytes};
+    run.stats.vacuum_floor = rf.data_file->vacuum_floor();
     run.hint = open_hint_or_skip(rf.data_file, rf.hint_path, strict);
     if (!run.hint) return;
     auto scanner = run.hint->make_scanner();
@@ -849,19 +959,23 @@ auto DB::recovery_load_streams(EngineState s, std::vector<RecoveredFile> files,
       if (rt.needed) needed.push_back(rt.seq);
   }
   const auto skipped_files =
+      skipped_in_prepare ||
       std::ranges::any_of(runs, [](const FileRun &run) { return !run.hint; });
   needed_tombstones_ =
       recovery_needed_tombstones(std::move(needed), {}, max_seq, skipped_files);
   auto fstats_t = PersistentU32Table<FileStats>{}.transient();
+  std::uint64_t max_floor = 0;
   for (std::size_t f = 0; f < files.size(); ++f) {
     auto fs = runs[f].stats;
     const auto it = live_accum.find(files[f].file_id);
     fs.live_bytes = it != live_accum.end() ? it->second : 0ULL;
+    max_floor = std::max(max_floor, fs.vacuum_floor);
     fstats_t.set(files[f].file_id, fs);
   }
   s.key_dir = BlindBulkLoader<kBlindLeafBytes>::concat(std::move(leaf_runs));
   plog.mark("concat");
   s.next_seq = max_seq + 1;
+  s.max_vacuum_floor = max_floor;
   s.file_stats = FileStatsMap{std::move(fstats_t).persistent()};
   s.change_markers = sorted_markers(std::move(change_markers));
   return s;

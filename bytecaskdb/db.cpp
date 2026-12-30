@@ -105,59 +105,38 @@ DB::DB(std::filesystem::path dir, Options opts)
   }
 
   // Acquire exclusive advisory lock on the database directory.
-  const auto lock_path = dir_ / ".lock";
-  lock_fd_ = ::open(lock_path.c_str(), O_RDWR | O_CREAT | O_CLOEXEC, 0644);
-  if (lock_fd_ == -1) {
-    throw std::system_error{
-        errno, std::generic_category(),
-        std::format("DB: cannot open lock file '{}'", lock_path.string())};
-  }
-  if (::flock(lock_fd_, LOCK_EX | LOCK_NB) == -1) {
-    auto err = errno;
-    ::close(lock_fd_);
-    lock_fd_ = -1;
-    throw std::system_error{
-        err, std::generic_category(),
-        std::format("DB: directory '{}' is locked by another process",
-                    dir_.string())};
-  }
+  dir_lock_ = DirLock::acquire(dir_);
 
-  try {
-    const auto recovery_start = std::chrono::steady_clock::now();
-    auto s = recovery_open(opts);
-    const auto recovery_end = std::chrono::steady_clock::now();
-    counters_.recovery_duration_us =
-        std::chrono::duration_cast<std::chrono::microseconds>(
-            recovery_end - recovery_start)
-            .count();
-    // Count recovered files and keys.
-    std::int64_t file_count = 0;
-    for (auto it = s.files.begin(); it != std::default_sentinel; ++it)
-      ++file_count;
-    counters_.recovery_files = file_count;
-    counters_.recovery_keys =
-        static_cast<std::int64_t>(s.key_dir.size());
-    // Count files opened during recovery.
-    counters_.files_opened.store(file_count, std::memory_order_relaxed);
-    // No active file: the first write creates it (open_active_file), so an
-    // open that writes nothing adds nothing to the directory.
-    auto initial = std::make_shared<EngineState>(std::move(s));
-    // Every recovered entry is durable: sealed files were synced whole
-    // before they were sealed, and recovery_prepare_files rewrote and synced
-    // every hint-less one before reading it.
-    initial->durable_seq =
-        initial->next_seq > 0 ? initial->next_seq - 1 : 0;
-    initial->mode = opts.initial_mode;
+  const auto recovery_start = std::chrono::steady_clock::now();
+  auto s = recovery_open(opts);
+  const auto recovery_end = std::chrono::steady_clock::now();
+  counters_.recovery_duration_us =
+      std::chrono::duration_cast<std::chrono::microseconds>(
+          recovery_end - recovery_start)
+          .count();
+  // Count recovered files and keys.
+  std::int64_t file_count = 0;
+  for (auto it = s.files.begin(); it != std::default_sentinel; ++it)
+    ++file_count;
+  counters_.recovery_files = file_count;
+  counters_.recovery_keys =
+      static_cast<std::int64_t>(s.key_dir.size());
+  // Count files opened during recovery.
+  counters_.files_opened.store(file_count, std::memory_order_relaxed);
+  // No active file: the first write creates it (open_active_file), so an
+  // open that writes nothing adds nothing to the directory.
+  auto initial = std::make_shared<EngineState>(std::move(s));
+  // Every recovered entry is durable: sealed files were synced whole
+  // before they were sealed, and recovery_prepare_files rewrote and synced
+  // every hint-less one before reading it.
+  initial->durable_seq =
+      initial->next_seq > 0 ? initial->next_seq - 1 : 0;
+  initial->mode = opts.initial_mode;
 #ifdef BYTECASK_TESTING
-    if (test_before_validate_) test_before_validate_(*initial);
+  if (test_before_validate_) test_before_validate_(*initial);
 #endif
-    validate_state_consistency(*initial);
-    store_initial_state(std::move(initial));
-  } catch (...) {
-    ::close(lock_fd_);
-    lock_fd_ = -1;
-    throw;
-  }
+  validate_state_consistency(*initial);
+  store_initial_state(std::move(initial));
 }
 
 DB::~DB() {
@@ -209,7 +188,7 @@ void DB::close() {
         // With every byte of the active file durable, its hint spares the
         // next open the rewrite of a hint-less file. An empty file costs the
         // next open nothing.
-        if (t.active_file().size() > 0)
+        if (t.active_file().size() > kDataFileHeaderSize)
           flush_hints_for(t.active_file_ptr(), dir_);
       } catch (...) {
         counters_.io_errors.fetch_add(1, std::memory_order_relaxed);
@@ -231,10 +210,7 @@ void DB::close() {
   vacuum_remap_.reset();
   // The closed state holds no files; the states threads cached do.
   ReadCacheRegistry::instance().release(this);
-  if (lock_fd_ != -1) {
-    ::close(lock_fd_);
-    lock_fd_ = -1;
-  }
+  dir_lock_.release();
   if (error) std::rethrow_exception(error);
 }
 
@@ -427,6 +403,12 @@ auto DB::degraded_reason() const -> std::string {
   return {};
 }
 
+auto DB::vacuum_floor() const -> std::uint64_t {
+  const auto s = load_state();
+  if (s->closed) throw DbClosed{};
+  return s->max_vacuum_floor;
+}
+
 auto DB::stats() const -> std::map<std::string, std::int64_t> {
   scrape_read_caches();  // see vacuum()
   auto s = load_state();
@@ -509,6 +491,8 @@ auto DB::stats() const -> std::map<std::string, std::int64_t> {
        counters_.vacuum_tombstones_dropped.load(std::memory_order_relaxed)},
       {"bytecask.vacuum_longest_hold_us",
        counters_.vacuum_longest_hold_ns.load(std::memory_order_relaxed) / 1000},
+      {"bytecask.vacuum_floor",
+       narrow<std::int64_t>(s->max_vacuum_floor)},
       {"bytecask.tombstones_needed",
        std::ssize(needed_tombstones_.sequences)},
       {"bytecask.recovery_files", counters_.recovery_files},

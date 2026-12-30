@@ -1,0 +1,18 @@
+DB::truncate_after accepts a mid-batch target sequence instead of refusing
+before mutating the log, deleting newer files and truncating the batch.
+Guarded-by: "truncate_after: batch boundaries — exact BulkEnd accepted\, mid-batch refused with zero files mutated"
+
+diff --git a/bytecaskdb/db_truncate.cpp b/bytecaskdb/db_truncate.cpp
+index 4e22d092..1458ac87 100644
+--- a/bytecaskdb/db_truncate.cpp
++++ b/bytecaskdb/db_truncate.cpp
+@@ -185,8 +185,7 @@ auto DB::truncate_after(const std::filesystem::path &dir,
+         if (unit_max <= sequence) {
+           cut_offset = entry_end;
+         } else if (unit_min <= sequence) {
+-          // sequence falls strictly inside [BulkBegin, BulkEnd): refuse!
+-          return false;
++          break;
+         } else {
+           break;
+         }

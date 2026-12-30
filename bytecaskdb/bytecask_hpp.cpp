@@ -78,10 +78,6 @@ auto to_module(const bytecask::internal::ReadOptions& o) noexcept -> bytecask::R
   return {o.verify_checksums};
 }
 
-auto to_module(bytecask::internal::VacuumOptions o) noexcept -> bytecask::VacuumOptions {
-  return {o.fragmentation_threshold, o.retain_after, o.cancel};
-}
-
 auto to_module(bytecask::internal::IoBackend b) noexcept -> bytecask::IoBackend {
   return static_cast<bytecask::IoBackend>(b);
 }
@@ -783,7 +779,27 @@ auto DB::rkeys_from(const ReadOptions& opts,
 }
 
 auto DB::vacuum(VacuumOptions opts) -> bool {
-  return translate_exceptions([&] { return impl_->db.vacuum(to_module(opts)); });
+  return translate_exceptions([&] {
+    const bytecask::Snapshot* cs = nullptr;
+    if (opts.committed_snap != nullptr) {
+      cs = &live(opts.committed_snap->impl_, "Snapshot").snap;
+    }
+    return impl_->db.vacuum({opts.fragmentation_threshold, opts.retain_after,
+                             opts.cancel, cs});
+  });
+}
+
+auto DB::vacuum_floor() const -> std::uint64_t {
+  return translate_exceptions([&] { return impl_->db.vacuum_floor(); });
+}
+
+auto DB::truncate_after(const std::filesystem::path& dir,
+                        std::uint64_t sequence, ChangeMarker marker) -> bool {
+  return translate_exceptions([&] {
+    return bytecask::DB::truncate_after(
+        dir, sequence,
+        bytecask::ChangeMarker{marker.since_sequence, marker.id});
+  });
 }
 
 auto DB::durable_sequence(std::uint64_t min_sequence,

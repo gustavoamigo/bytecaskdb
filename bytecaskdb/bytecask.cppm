@@ -86,6 +86,8 @@ export using BytesView = std::span<const std::byte>;
 // ---------------------------------------------------------------------------
 // VacuumOptions — controls vacuum file selection.
 // ---------------------------------------------------------------------------
+export class Snapshot;
+
 // VacuumOptions::retain_after value meaning no restriction: -1 as an
 // unsigned sequence, above every sequence the engine assigns.
 export inline constexpr std::uint64_t kNoRetention =
@@ -110,6 +112,13 @@ export struct VacuumOptions {
   // to the end: that covers the hint write of the compacted file and the
   // commit. Null, the default: never. Must outlive the call.
   const std::atomic<bool>* cancel{nullptr};
+  // Optional committed-prefix snapshot: when non-null, vacuum retains every
+  // key live at committed_snap (matched by sequence) and every entry above
+  // min(retain_after, committed_snap->sequence()), and records
+  // committed_snap->sequence() as the compacted/floor file's vacuum_floor.
+  // Must belong to this open DB's history and outlive the call. Null, the
+  // default: standalone vacuum at the current head.
+  const Snapshot* committed_snap{nullptr};
 };
 
 
@@ -741,6 +750,10 @@ public:
   // std::logic_error if this state counts live bytes in it.
   void apply_remove_file(std::uint32_t file_id);
 
+  // State transition: register a sealed 20-byte header-only vacuum floor file
+  // (total_bytes == 0, vacuum_floor > 0) and raise max_vacuum_floor_.
+  void apply_install_floor_file(std::shared_ptr<DataFile> floor_file);
+
   // State transition: replay valid committed entries from a resume() scan.
   // Uses sequence-wins resolution to update key_dir and file_stats. Advances
   // next_seq past the highest sequence in the entries. Resets file_stats
@@ -868,6 +881,7 @@ private:
                        std::uint64_t next_seq,
                        std::uint64_t durable_seq,
                        std::uint64_t sync_requested_seq,
+                       std::uint64_t max_vacuum_floor,
                        Mode mode,
                        bool degraded,
                        std::string degraded_reason,
@@ -898,6 +912,7 @@ private:
   std::uint64_t base_seq_;
   std::uint64_t durable_seq_;
   std::uint64_t sync_requested_seq_;
+  std::uint64_t max_vacuum_floor_;
   Mode mode_;
   bool degraded_;
   std::string degraded_reason_;
@@ -1199,6 +1214,57 @@ private:
 };
 
 // ---------------------------------------------------------------------------
+// DirLock — RAII exclusive non-blocking flock() on dir/.lock.
+// Shared by DB::open and offline DB::truncate_after. Does not create dir.
+// ---------------------------------------------------------------------------
+class DirLock {
+public:
+  DirLock() = default;
+  ~DirLock() { release(); }
+  DirLock(const DirLock &) = delete;
+  auto operator=(const DirLock &) -> DirLock & = delete;
+  DirLock(DirLock &&o) noexcept : fd_{std::exchange(o.fd_, -1)} {}
+  auto operator=(DirLock &&o) noexcept -> DirLock & {
+    if (this != &o) {
+      release();
+      fd_ = std::exchange(o.fd_, -1);
+    }
+    return *this;
+  }
+
+  [[nodiscard]] static auto acquire(const std::filesystem::path &dir)
+      -> DirLock {
+    const auto lock_path = dir / ".lock";
+    const auto fd = ::open(lock_path.c_str(), O_RDWR | O_CREAT | O_CLOEXEC, 0644);
+    if (fd == -1) {
+      throw std::system_error{
+          errno, std::generic_category(),
+          std::format("DB: cannot open lock file '{}'", lock_path.string())};
+    }
+    if (::flock(fd, LOCK_EX | LOCK_NB) == -1) {
+      const auto err = errno;
+      ::close(fd);
+      throw std::system_error{
+          err, std::generic_category(),
+          std::format("DB: directory '{}' is locked by another process",
+                      dir.string())};
+    }
+    return DirLock{fd};
+  }
+
+  void release() noexcept {
+    if (fd_ != -1) {
+      ::close(fd_);
+      fd_ = -1;
+    }
+  }
+
+private:
+  explicit DirLock(int fd) noexcept : fd_{fd} {}
+  int fd_{-1};
+};
+
+// ---------------------------------------------------------------------------
 // DB — the public interface to a ByteCaskDB database.
 //
 // Thread safety: write operations (put, del, apply_batch) are serialised by
@@ -1403,6 +1469,22 @@ public:
   //   }
   [[nodiscard]] auto vacuum(VacuumOptions opts = {}) -> bool;
 
+  // Highest sequence up to which vacuum has made drop decisions on this
+  // database. Monotonic across vacuums and reopens; DB::truncate_after refuses
+  // any sequence below it. Throws DbClosed after close().
+  [[nodiscard]] auto vacuum_floor() const -> std::uint64_t;
+
+  // Offline log rewind: truncates a closed database at dir back to sequence
+  // (verifying marker_at(sequence) == marker). Acquires dir/.lock without
+  // creating dir (throws std::system_error if dir is missing or open).
+  // Returns false without mutating the log if sequence < max_vacuum_floor,
+  // sequence > durable_sequence, marker disagrees, or sequence falls strictly
+  // inside an atomic BulkBegin..BulkEnd batch. Returns true on success
+  // (including no-op at durable_sequence). Idempotent and crash-safe.
+  [[nodiscard]] static auto truncate_after(
+      const std::filesystem::path &dir, std::uint64_t sequence,
+      ChangeMarker marker) -> bool;
+
   // Blocks until the durable sequence (highest sequence confirmed by
   // fdatasync) is >= min_sequence or timeout expires; returns the durable
   // sequence at return. min_sequence = 0, an already-reached target, or a
@@ -1561,6 +1643,21 @@ private:
   static void recovery_check_tail(
       const DataFile &file, Offset end,
       const std::vector<std::filesystem::path> &data_paths);
+  // Checks whether a hintless file with a missing, all-zero, or torn (< 20 B)
+  // V02 header is allowed to be reset as an empty active file (refuses if
+  // another hintless file is also torn, or if bytes 0..19 are non-zero on a
+  // file >= kDataFileHeaderSize).
+  static void recovery_check_torn_header(
+      const std::filesystem::path &path,
+      const std::vector<std::filesystem::path> &data_paths);
+  // Shared per-file preparation for DB::open and DB::truncate_after: rewrites
+  // hintless files durably, handles torn headers/tails, cuts tails, flushes
+  // missing hints, and opens the file for read.
+  static auto recovery_prepare_single_file(
+      const std::filesystem::path &p, const std::filesystem::path &dir,
+      const std::vector<std::filesystem::path> &data_paths, IoBackend backend,
+      std::shared_ptr<BufferPool> pool, std::shared_ptr<const FileId> id)
+      -> std::shared_ptr<DataFile>;
   // Writes hint files for all sealed files in s.
   void flush_hints(const EngineState &s);
   // Opens a hint file, rebuilding it from its data file if its bytes are bad.
@@ -1588,13 +1685,15 @@ private:
   
 
   // Vacuum helpers
-  // Batch-aware scan: copies live Puts, markers and the tombstones `needed`
-  // does not allow dropping from source_file into dest_file.
+  // Batch-aware scan: copies live Puts (and Puts live at committed_state when
+  // non-null, matched by sequence), entries above effective_retain_after,
+  // markers and the tombstones `needed` does not allow dropping.
   auto vacuum_scan_and_copy(
       const std::shared_ptr<const EngineState> &snap,
       const DataFile &source_file, WritableDataFile &dest_file,
       std::uint32_t source_file_id, const NeededTombstones &needed,
-      const VacuumOptions &opts) -> VacuumScanResult;
+      const VacuumOptions &opts, std::uint64_t effective_retain_after,
+      const EngineState *committed_state) -> VacuumScanResult;
   // Makes every write in snap, the state vacuum judged the file's records
   // dead by, durable, and publishes that. Caller holds the write barrier.
   void vacuum_make_durable(const EngineState &snap);
@@ -1624,9 +1723,15 @@ private:
   // Rewrites a sealed file into a new sealed file containing only live entries.
   [[nodiscard]] auto vacuum_compact_file(std::uint32_t file_id,
                                          const VacuumOptions &opts) -> bool;
-  // Removes a sealed file with no live key and nothing compaction would keep:
-  // the state change and the unlink, no scan.
-  void vacuum_remove_file(std::uint32_t file_id);
+  // Removes a sealed file with no live key and nothing compaction would keep,
+  // preserving vacuum_floor via a 20-byte header-only floor file when no other
+  // sealed file already carries a floor >= new_floor.
+  void vacuum_remove_file(std::uint32_t file_id, std::uint64_t decision_seq);
+  // Drops any header-only floor files (total_bytes == 0, vacuum_floor > 0)
+  // superseded by another sealed file with vacuum_floor >= theirs, after
+  // syncing the directory so any preceding unlink is durable first.
+  void vacuum_sweep_redundant_floor_files(
+      std::optional<std::uint32_t> keep_id = std::nullopt);
 
   // State access helpers — raw state_ access is confined here.
   // Per-thread read cache behind load_state_for_read (see ReadCacheSlot).
@@ -1869,13 +1974,16 @@ private:
   static void recovery_undo_interrupted_vacuum(const std::filesystem::path &a,
                                                const std::filesystem::path &b);
   // Phase 1: opens all data files, seals them, generates missing hint files.
-  auto recovery_prepare_files(EngineState &s)
+  // Sets skipped_files = true if lenient recovery skipped a corrupt-header file.
+  auto recovery_prepare_files(EngineState &s, bool strict,
+                              bool &skipped_files)
       -> std::vector<RecoveredFile>;
   // Reconstructs the key directory straight from the sorted hint files:
   // fences in each file, range splitters from the fences, a k-way merge per
   // range into blind leaves. Builds no intermediate tree.
   auto recovery_load_streams(EngineState s, std::vector<RecoveredFile> files,
-                             unsigned recovery_threads, bool strict)
+                             unsigned recovery_threads, bool strict,
+                             bool skipped_in_prepare)
       -> EngineState;
 
   // Portable atomic load/store for shared_ptr. The C++20 specialization
@@ -1962,7 +2070,7 @@ private:
 
   // Member variables
   std::filesystem::path dir_;
-  int lock_fd_{-1};  // flock() on dir_/.lock; released by DB::close()
+  DirLock dir_lock_;  // flock() on dir_/.lock; released by DB::close()
   std::uint64_t rotation_threshold_{kDefaultRotationThreshold};
   std::uint32_t max_hint_backlog_{kDefaultMaxHintBacklog};  // 0 = unbounded
   IoBackend io_backend_{IoBackend::Pread};
@@ -2737,7 +2845,7 @@ auto recovery_key_cmp(std::span<const std::byte> a,
     -> bool;
 
 // Generates a unique data file stem; used by rotation and vacuum.
-// Format: "data_{YYYYMMDDHHmmss}_{RRRRRRRRRRRRRRRR}_V01"
+// Format: "data_{YYYYMMDDHHmmss}_{RRRRRRRRRRRRRRRR}_V02"
 //   - Timestamp: UTC second precision, human-readable creation time (debug hint
 //     only — does not reflect content age after compaction).
 //   - R...: 8-byte random hex salt. The timestamp only separates files by the
@@ -2745,8 +2853,8 @@ auto recovery_key_cmp(std::span<const std::byte> a,
 //     a small max_file_bytes that is thousands of files, and the collision rate
 //     grows with the square of that count. 64 bits keeps it negligible
 //     (~1e-13/second at 2,000 files) where 32 bits did not (~5e-4).
-//   - V01: file format version. Nothing parses the stem's interior; recovery
-//     keys on this suffix, so salt width can change without breaking old files.
+//   - V02: file format version. Nothing parses the stem's interior; the 20-byte
+//     file header validates magic, version, and CRC on open.
 //
 // Drawn from random_device per call rather than from a seeded PRNG: seeding
 // mt19937 with one 32-bit draw would give a process only 2^32 possible salt
@@ -2765,7 +2873,7 @@ auto make_data_file_stem() -> std::string {
   std::tm tm_buf{};
   ::gmtime_r(&tt, &tm_buf);
 
-  return std::format("data_{:04d}{:02d}{:02d}{:02d}{:02d}{:02d}_{:016x}_V01",
+  return std::format("data_{:04d}{:02d}{:02d}{:02d}{:02d}{:02d}_{:016x}_V02",
                      tm_buf.tm_year + 1900, tm_buf.tm_mon + 1, tm_buf.tm_mday,
                      tm_buf.tm_hour, tm_buf.tm_min, tm_buf.tm_sec, salt);
 }

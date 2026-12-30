@@ -123,6 +123,12 @@ public:
     return path_;
   }
 
+  // The vacuum_floor recorded in this data file's V02 header (0 for normal
+  // active files; non-zero for compacted files and standalone floor files).
+  [[nodiscard]] auto vacuum_floor() const noexcept -> std::uint64_t {
+    return vacuum_floor_;
+  }
+
   // The id the engine registered this file under, held for as long as this
   // object lives (bytecask.file_id). Null for a file the engine has not
   // registered: vacuum's staging copy, or one a test opens.
@@ -145,10 +151,12 @@ public:
   }
 
 protected:
-  explicit DataFile(std::filesystem::path path) : path_{std::move(path)} {}
+  explicit DataFile(std::filesystem::path path, std::uint64_t vacuum_floor = 0)
+      : path_{std::move(path)}, vacuum_floor_{vacuum_floor} {}
   DataFile(DataFile &&) noexcept = default;
   DataFile &operator=(DataFile &&) noexcept = default;
   std::filesystem::path path_;
+  std::uint64_t vacuum_floor_{0};
 
 private:
   std::shared_ptr<const FileId> id_;
@@ -232,9 +240,15 @@ public:
   // file: every published offset lies below size().
   virtual void shrink_to_fit() = 0;
 
+  // Rewrites a fresh V02 header (vacuum_floor = 0) at offset 0. Used only by
+  // resume() when an unsynced empty active file's header page was evicted to
+  // zeros before any entry was ever published into it.
+  virtual void reset_empty_header() = 0;
+
 protected:
-  explicit WritableDataFile(std::filesystem::path path)
-      : DataFile{std::move(path)} {}
+  explicit WritableDataFile(std::filesystem::path path,
+                            std::uint64_t vacuum_floor = 0)
+      : DataFile{std::move(path), vacuum_floor} {}
 };
 
 WritableDataFile::~WritableDataFile() = default;
@@ -486,6 +500,32 @@ private:
 // WritablePosixFile instantiation hold one and delegate write/scan operations
 // to it. Read methods remain class-specific.
 // ---------------------------------------------------------------------------
+
+// Reads and validates the 20-byte V02 header at offset 0 of fd.
+[[nodiscard]] inline auto read_and_verify_data_file_header(
+    int fd, Offset file_size, const std::filesystem::path &path)
+    -> DataFileHeader {
+  if (file_size < kDataFileHeaderSize) {
+    std::vector<std::byte> prefix(static_cast<std::size_t>(file_size));
+    if (!prefix.empty()) pread_exact(fd, 0, prefix);
+    return parse_data_file_header(prefix, path.string());
+  }
+  std::array<std::byte, kDataFileHeaderSize> hdr{};
+  pread_exact(fd, 0, hdr);
+  return parse_data_file_header(hdr, path.string());
+}
+
+// Closes fd on scope exit unless released.
+struct ScopedFd {
+  int fd{-1};
+  explicit ScopedFd(int f) noexcept : fd{f} {}
+  ~ScopedFd() {
+    if (fd != -1) ::close(fd);
+  }
+  ScopedFd(const ScopedFd &) = delete;
+  auto operator=(const ScopedFd &) -> ScopedFd & = delete;
+  auto release() noexcept -> int { return std::exchange(fd, -1); }
+};
 
 template <typename Io>
 struct WritableFileOps {
@@ -748,7 +788,7 @@ struct WritableFileOps {
   // A reader that loaded the old end before the store can still over-read
   // past EOF once the cut lands (#246).
   void truncate(Offset new_size) {
-    assert(new_size <= logical_end());
+    assert(new_size >= kDataFileHeaderSize && new_size <= logical_end());
     set_logical_end(new_size);
     zeroed_end_ = new_size;
     const auto rc = ::ftruncate(fd_, narrow<off_t>(new_size));
@@ -820,13 +860,47 @@ struct WritableFileOps {
     zeroed_end_ = logical_end();
   }
 
-  // Adopts the file's current length as both logical and physical end, and
-  // fills the first chunk of a fresh file so its first commits are cheap.
-  void adopt(Offset file_size, std::size_t capacity) {
+  // Writes a fresh V02 header at offset 0 (with the given vacuum_floor) and
+  // publishes it into io_ so frame 0 starts resident under BufferPool.
+  void write_file_header(std::uint64_t vacuum_floor) {
+    std::array<std::byte, kDataFileHeaderSize> hdr{};
+    write_data_file_header(hdr, vacuum_floor);
+#ifdef BYTECASK_TESTING
+    FAULT_CACHE_WRITE(fd_, 0, kDataFileHeaderSize);
+#endif
+    check_write(::pwrite(fd_, hdr.data(), hdr.size(), 0), hdr.size(),
+                "WritableFileOps::write_file_header");
+    const ::iovec iov{hdr.data(), hdr.size()};
+    io_.publish(0, std::span<const ::iovec>{&iov, 1});
+  }
+
+  // Adopts the file's current length as both logical and physical end. For a
+  // fresh 0-byte file, fills the first chunk (if capacity > 0), writes the
+  // 20-byte V02 header at offset 0 with vacuum_floor, and starts logical_end
+  // at kDataFileHeaderSize. For an existing file, validates its V02 header
+  // and returns its parsed vacuum_floor.
+  [[nodiscard]] auto adopt(Offset file_size, std::size_t capacity,
+                           std::uint64_t vacuum_floor,
+                           const std::filesystem::path &path) -> std::uint64_t {
+    if (file_size == 0) {
+      capacity_ = capacity;
+      // Write the 20-byte V02 header BEFORE ensure_zeroed so a short write or
+      // crash during header creation leaves a file < kDataFileHeaderSize bytes
+      // (cleanly recognized by recovery_check_torn_header) rather than a
+      // zero-filled chunk with a partial header prefix.
+      write_file_header(vacuum_floor);
+      set_logical_end(kDataFileHeaderSize);
+      zeroed_end_ = kDataFileHeaderSize;
+      if (capacity > kDataFileHeaderSize) {
+        ensure_zeroed(kDataFileHeaderSize + 1);
+      }
+      return vacuum_floor;
+    }
+    const auto hdr = read_and_verify_data_file_header(fd_, file_size, path);
     set_logical_end(file_size);
     zeroed_end_ = file_size;
     capacity_ = capacity;
-    if (file_size == 0 && capacity > 0) ensure_zeroed(1);
+    return hdr.vacuum_floor;
   }
 
   // See DataFile::read_raw. Bounded by the logical end, so the zero-filled
@@ -899,10 +973,11 @@ export class WritableMmapDataFile : public WritableDataFile {
 public:
   [[nodiscard]] static auto create(std::filesystem::path path,
                                    std::size_t capacity,
-                                   bool exclusive = false)
+                                   bool exclusive = false,
+                                   std::uint64_t vacuum_floor = 0)
       -> std::shared_ptr<WritableDataFile> {
-    return std::shared_ptr<WritableDataFile>(
-        new WritableMmapDataFile{std::move(path), capacity, exclusive});
+    return std::shared_ptr<WritableDataFile>(new WritableMmapDataFile{
+        std::move(path), capacity, exclusive, vacuum_floor});
   }
 
   ~WritableMmapDataFile() override;
@@ -973,14 +1048,19 @@ public:
     set_mmap_end(ops_.size());
   }
 
+  void reset_empty_header() override {
+    ops_.write_file_header(0);
+    vacuum_floor_ = 0;
+  }
+
 private:
   WritableMmapDataFile(std::filesystem::path path, std::size_t capacity,
-                       bool exclusive)
+                       bool exclusive, std::uint64_t vacuum_floor)
       : WritableDataFile{std::move(path)} {
-    ops_.fd_ = ::open(path_.c_str(),
-                      O_RDWR | O_CREAT | O_CLOEXEC | (exclusive ? O_EXCL : 0),
-                      0644);
-    if (ops_.fd_ == -1) {
+    ScopedFd fd{::open(path_.c_str(),
+                       O_RDWR | O_CREAT | O_CLOEXEC | (exclusive ? O_EXCL : 0),
+                       0644)};
+    if (fd.fd == -1) {
       // Only O_EXCL reports EEXIST, so this is an exclusive create.
       if (errno == EEXIST) panic_on_reused_path(path_);
       throw std::system_error{
@@ -988,13 +1068,16 @@ private:
           std::format("WritableMmapDataFile: cannot open '{}'", path_.string())};
     }
 #ifndef __APPLE__
-    ::posix_fadvise(ops_.fd_, 0, 0, POSIX_FADV_RANDOM);
+    ::posix_fadvise(fd.fd, 0, 0, POSIX_FADV_RANDOM);
 #endif
-    ops_.adopt(std::filesystem::file_size(path_), capacity);
+    ops_.fd_ = fd.fd;
+    vacuum_floor_ = ops_.adopt(std::filesystem::file_size(path_), capacity,
+                               vacuum_floor, path_);
     if (capacity > 0) {
       // NOLINTNEXTLINE(performance-no-int-to-ptr)
-      auto *ptr = ::mmap(nullptr, capacity, PROT_READ, MAP_SHARED, ops_.fd_, 0);
+      auto *ptr = ::mmap(nullptr, capacity, PROT_READ, MAP_SHARED, fd.fd, 0);
       if (ptr == MAP_FAILED) {
+        ops_.fd_ = -1;
         throw std::system_error{errno, std::generic_category(),
                                 "WritableMmapDataFile: mmap failed"};
       }
@@ -1003,6 +1086,7 @@ private:
       mmap_end_.store(capacity, std::memory_order_release);
       ::madvise(mmap_base_, mmap_len_, MADV_RANDOM);
     }
+    ops_.fd_ = fd.release();
   }
 
   WritableFileOps<PreadIo> ops_;
@@ -1056,10 +1140,11 @@ class WritablePosixFile : public WritableDataFile {
 public:
   [[nodiscard]] static auto create(std::filesystem::path path,
                                    std::size_t capacity,
-                                   bool exclusive = false, Io io = Io{})
+                                   bool exclusive = false, Io io = Io{},
+                                   std::uint64_t vacuum_floor = 0)
       -> std::shared_ptr<WritableDataFile> {
     return std::shared_ptr<WritablePosixFile>(new WritablePosixFile{
-        std::move(path), capacity, exclusive, std::move(io)});
+        std::move(path), capacity, exclusive, std::move(io), vacuum_floor});
   }
 
   ~WritablePosixFile() override {
@@ -1120,14 +1205,19 @@ public:
 
   void shrink_to_fit() override { ops_.shrink_to_fit(); }
 
+  void reset_empty_header() override {
+    ops_.write_file_header(0);
+    vacuum_floor_ = 0;
+  }
+
 private:
   WritablePosixFile(std::filesystem::path path, std::size_t capacity,
-                    bool exclusive, Io io)
+                    bool exclusive, Io io, std::uint64_t vacuum_floor)
       : WritableDataFile{std::move(path)}, ops_{std::move(io)} {
-    ops_.fd_ = ::open(path_.c_str(),
-                      O_RDWR | O_CREAT | O_CLOEXEC | (exclusive ? O_EXCL : 0),
-                      0644);
-    if (ops_.fd_ == -1) {
+    ScopedFd fd{::open(path_.c_str(),
+                       O_RDWR | O_CREAT | O_CLOEXEC | (exclusive ? O_EXCL : 0),
+                       0644)};
+    if (fd.fd == -1) {
       // Only O_EXCL reports EEXIST, so this is an exclusive create.
       if (errno == EEXIST) panic_on_reused_path(path_);
       throw std::system_error{
@@ -1135,9 +1225,12 @@ private:
           std::format("WritablePosixFile: cannot open '{}'", path_.string())};
     }
 #ifndef __APPLE__
-    ::posix_fadvise(ops_.fd_, 0, 0, POSIX_FADV_RANDOM);
+    ::posix_fadvise(fd.fd, 0, 0, POSIX_FADV_RANDOM);
 #endif
-    ops_.adopt(std::filesystem::file_size(path_), capacity);
+    ops_.fd_ = fd.fd;
+    vacuum_floor_ = ops_.adopt(std::filesystem::file_size(path_), capacity,
+                               vacuum_floor, path_);
+    ops_.fd_ = fd.release();
   }
 
   WritableFileOps<Io> ops_;
@@ -1156,9 +1249,9 @@ export using WritablePosixDataFile = WritablePosixFile<PreadIo>;
 export using WritableBufferPoolDataFile = WritablePosixFile<PoolIo>;
 
 // The size of the sealed file behind fd, which every read of it is bounded
-// by. A failed fstat closes fd and throws: taken as an empty file it would
-// seal a file none of whose records can be read, and whose hint, written from
-// it, indexes nothing.
+// by. Callers own fd via ScopedFd. A failed fstat throws: taken as an empty
+// file it would seal a file none of whose records can be read, and whose
+// hint, written from it, indexes nothing.
 // A file's size is an Offset, not a size_t: a data file can be 4 GiB, which
 // a 32-bit size_t (the WASM build) would wrap to 0 and every reader would see
 // as empty.
@@ -1167,10 +1260,8 @@ export using WritableBufferPoolDataFile = WritablePosixFile<PoolIo>;
     -> Offset {
   struct stat st {};
   if (::fstat(fd, &st) != 0) {
-    const auto err = errno;
-    ::close(fd);
     throw std::system_error{
-        err, std::generic_category(),
+        errno, std::generic_category(),
         std::format("sealed_file_size: cannot stat '{}'", path.string())};
   }
   return narrow<Offset>(st.st_size);
@@ -1185,16 +1276,19 @@ export class ReadOnlyPosixDataFile : public DataFile {
 public:
   [[nodiscard]] static auto openForRead(std::filesystem::path path)
       -> std::shared_ptr<ReadOnlyPosixDataFile> {
-    auto fd = ::open(path.c_str(), O_RDONLY | O_CLOEXEC);
-    if (fd == -1) {
+    ScopedFd fd{::open(path.c_str(), O_RDONLY | O_CLOEXEC)};
+    if (fd.fd == -1) {
       throw std::system_error{
           errno, std::generic_category(),
           std::format("ReadOnlyPosixDataFile: cannot open '{}'",
                       path.string())};
     }
-    const auto file_size = sealed_file_size(fd, path);
-    return std::shared_ptr<ReadOnlyPosixDataFile>(
-        new ReadOnlyPosixDataFile{std::move(path), fd, file_size});
+    const auto file_size = sealed_file_size(fd.fd, path);
+    // sealed_file_size already closed fd on fstat error, so release only on
+    // success below.
+    const auto hdr = read_and_verify_data_file_header(fd.fd, file_size, path);
+    return std::shared_ptr<ReadOnlyPosixDataFile>(new ReadOnlyPosixDataFile{
+        std::move(path), fd.release(), file_size, hdr.vacuum_floor});
   }
 
   ~ReadOnlyPosixDataFile() override;
@@ -1231,8 +1325,10 @@ public:
   }
 
 private:
-  ReadOnlyPosixDataFile(std::filesystem::path path, int fd, Offset file_size)
-      : DataFile{std::move(path)}, fd_{fd}, file_size_{file_size} {}
+  ReadOnlyPosixDataFile(std::filesystem::path path, int fd, Offset file_size,
+                        std::uint64_t vacuum_floor)
+      : DataFile{std::move(path), vacuum_floor}, fd_{fd},
+        file_size_{file_size} {}
 
   int fd_;
   Offset file_size_;
@@ -1254,8 +1350,8 @@ export class ReadOnlyMmapDataFile : public DataFile {
 public:
   [[nodiscard]] static auto openForRead(std::filesystem::path path)
       -> std::shared_ptr<ReadOnlyMmapDataFile> {
-    auto fd = ::open(path.c_str(), O_RDONLY | O_CLOEXEC);
-    if (fd == -1) {
+    ScopedFd fd{::open(path.c_str(), O_RDONLY | O_CLOEXEC)};
+    if (fd.fd == -1) {
       throw std::system_error{
           errno, std::generic_category(),
           std::format("ReadOnlyMmapDataFile: cannot open '{}'",
@@ -1263,19 +1359,19 @@ public:
     }
 
     struct stat st {};
-    if (::fstat(fd, &st) != 0 || st.st_size == 0) {
-      ::close(fd);
+    if (::fstat(fd.fd, &st) != 0) {
       throw std::system_error{
           errno, std::generic_category(),
-          std::format("ReadOnlyMmapDataFile: file empty or fstat failed '{}'",
+          std::format("ReadOnlyMmapDataFile: fstat failed '{}'",
                       path.string())};
     }
+    const auto file_size = narrow<Offset>(st.st_size);
+    const auto hdr = read_and_verify_data_file_header(fd.fd, file_size, path);
 
-    auto mmap_size = static_cast<std::size_t>(st.st_size);
+    auto mmap_size = static_cast<std::size_t>(file_size);
     // NOLINTNEXTLINE(performance-no-int-to-ptr)
-    auto *ptr = ::mmap(nullptr, mmap_size, PROT_READ, MAP_PRIVATE, fd, 0);
+    auto *ptr = ::mmap(nullptr, mmap_size, PROT_READ, MAP_PRIVATE, fd.fd, 0);
     if (ptr == MAP_FAILED) {
-      ::close(fd);
       throw std::system_error{
           errno, std::generic_category(),
           std::format("ReadOnlyMmapDataFile: mmap failed '{}'",
@@ -1284,8 +1380,8 @@ public:
     auto *mmap_base = static_cast<std::byte *>(ptr);
     ::madvise(mmap_base, mmap_size, MADV_RANDOM);
 
-    return std::shared_ptr<ReadOnlyMmapDataFile>(
-        new ReadOnlyMmapDataFile{std::move(path), fd, mmap_base, mmap_size});
+    return std::shared_ptr<ReadOnlyMmapDataFile>(new ReadOnlyMmapDataFile{
+        std::move(path), fd.release(), mmap_base, mmap_size, hdr.vacuum_floor});
   }
 
   ~ReadOnlyMmapDataFile() override;
@@ -1319,8 +1415,9 @@ public:
 
 private:
   ReadOnlyMmapDataFile(std::filesystem::path path, int fd,
-                       std::byte *mmap_base, std::size_t mmap_size)
-      : DataFile{std::move(path)}, fd_{fd},
+                       std::byte *mmap_base, std::size_t mmap_size,
+                       std::uint64_t vacuum_floor)
+      : DataFile{std::move(path), vacuum_floor}, fd_{fd},
         mmap_base_{mmap_base}, mmap_size_{mmap_size} {}
 
   int fd_;
@@ -1372,14 +1469,15 @@ public:
                                         std::uint64_t file_key,
                                         std::shared_ptr<BufferPool> pool)
       -> std::shared_ptr<ReadOnlyBufferPoolDataFile> {
-    auto fd = ::open(path.c_str(), O_RDONLY | O_CLOEXEC);
-    if (fd == -1) {
+    ScopedFd fd{::open(path.c_str(), O_RDONLY | O_CLOEXEC)};
+    if (fd.fd == -1) {
       throw std::system_error{
           errno, std::generic_category(),
           std::format("ReadOnlyBufferPoolDataFile: cannot open '{}'",
                       path.string())};
     }
-    const auto file_size = sealed_file_size(fd, path);
+    const auto file_size = sealed_file_size(fd.fd, path);
+    const auto hdr = read_and_verify_data_file_header(fd.fd, file_size, path);
 
     int direct_fd = -1;
     if (pool->direct_io()) {
@@ -1391,12 +1489,13 @@ public:
         // file built up while it was the active file is pure waste from here
         // on. It was fdatasync'd before it was sealed, so the pages are clean
         // and this is a release, not a discard of unwritten data.
-        drop_page_cache(fd);
+        drop_page_cache(fd.fd);
       }
     }
     return std::shared_ptr<ReadOnlyBufferPoolDataFile>(
-        new ReadOnlyBufferPoolDataFile{std::move(path), fd, direct_fd,
-                                       file_size, file_key, std::move(pool)});
+        new ReadOnlyBufferPoolDataFile{std::move(path), fd.release(), direct_fd,
+                                       file_size, file_key, std::move(pool),
+                                       hdr.vacuum_floor});
   }
 
   ~ReadOnlyBufferPoolDataFile() override;
@@ -1439,9 +1538,11 @@ private:
   ReadOnlyBufferPoolDataFile(std::filesystem::path path, int fd,
                              int direct_fd, Offset file_size,
                              std::uint64_t file_key,
-                             std::shared_ptr<BufferPool> pool)
-      : DataFile{std::move(path)}, fd_{fd}, direct_fd_{direct_fd},
-        file_size_{file_size}, file_key_{file_key}, pool_{std::move(pool)} {}
+                             std::shared_ptr<BufferPool> pool,
+                             std::uint64_t vacuum_floor)
+      : DataFile{std::move(path), vacuum_floor}, fd_{fd},
+        direct_fd_{direct_fd}, file_size_{file_size}, file_key_{file_key},
+        pool_{std::move(pool)} {}
 
   int fd_;
   int direct_fd_;  // -1: no uncached reads here; fills go through fd_
@@ -1575,7 +1676,8 @@ export [[nodiscard]] inline auto openUnregisteredDataFileForRead(
 [[nodiscard]] inline auto create_data_file_for_write(
     const std::filesystem::path &dir, const std::string &stem,
     std::string_view suffix, std::size_t capacity, IoBackend backend,
-    std::shared_ptr<BufferPool> pool, std::shared_ptr<const FileId> id)
+    std::shared_ptr<BufferPool> pool, std::shared_ptr<const FileId> id,
+    std::uint64_t vacuum_floor = 0)
     -> std::shared_ptr<WritableDataFile> {
   const auto hint_path = dir / (stem + ".hint");
   // error_code overload: the question is "is this stem taken", and a stat
@@ -1595,20 +1697,22 @@ export [[nodiscard]] inline auto openUnregisteredDataFileForRead(
         WritableBufferPoolDataFile::create(
             std::move(path), capacity, /*exclusive=*/true,
             PoolIo{require_pool(std::move(pool), "createDataFileForWrite"),
-                   key}),
+                   key},
+            vacuum_floor),
         std::move(id));
   }
 #ifndef __EMSCRIPTEN__
   if (backend == IoBackend::Mmap && capacity > 0) {
     return with_id<WritableDataFile>(
         WritableMmapDataFile::create(std::move(path), capacity,
-                                     /*exclusive=*/true),
+                                     /*exclusive=*/true, vacuum_floor),
         std::move(id));
   }
 #endif
   return with_id<WritableDataFile>(
       WritablePosixDataFile::create(std::move(path), capacity,
-                                    /*exclusive=*/true),
+                                    /*exclusive=*/true, PreadIo{},
+                                    vacuum_floor),
       std::move(id));
 }
 
@@ -1617,11 +1721,13 @@ export [[nodiscard]] inline auto openUnregisteredDataFileForRead(
 export [[nodiscard]] inline auto createDataFileForWrite(
     const std::filesystem::path &dir, const std::string &stem,
     std::string_view suffix, std::size_t capacity, IoBackend backend,
-    std::shared_ptr<BufferPool> pool, std::shared_ptr<const FileId> id)
+    std::shared_ptr<BufferPool> pool, std::shared_ptr<const FileId> id,
+    std::uint64_t vacuum_floor = 0)
     -> std::shared_ptr<WritableDataFile> {
   (void)checked_id(id, "createDataFileForWrite");
   return create_data_file_for_write(dir, stem, suffix, capacity, backend,
-                                    std::move(pool), std::move(id));
+                                    std::move(pool), std::move(id),
+                                    vacuum_floor);
 }
 
 // Creates a file the engine has not registered: vacuum's staging copy, which
@@ -1629,13 +1735,14 @@ export [[nodiscard]] inline auto createDataFileForWrite(
 // file. Not through the buffer pool (see stagingBackend).
 export [[nodiscard]] inline auto createUnregisteredDataFileForWrite(
     const std::filesystem::path &dir, const std::string &stem,
-    std::string_view suffix, std::size_t capacity, IoBackend backend)
+    std::string_view suffix, std::size_t capacity, IoBackend backend,
+    std::uint64_t vacuum_floor = 0)
     -> std::shared_ptr<WritableDataFile> {
   if (backend == IoBackend::BufferPool)
     throw std::logic_error{
         "createUnregisteredDataFileForWrite: the buffer pool needs a file id"};
   return create_data_file_for_write(dir, stem, suffix, capacity, backend,
-                                    nullptr, nullptr);
+                                    nullptr, nullptr, vacuum_floor);
 }
 
 // Moves a staged data file onto its final name, refusing to replace an
@@ -1854,6 +1961,70 @@ export void truncate_durably(const std::filesystem::path &path, Offset size) {
   f.sync();
 }
 
+// Reads up to kDataFileHeaderSize leading bytes of path without validating.
+// Used by recovery to inspect a hintless file whose header may be missing,
+// all-zero, or torn before deciding whether to reset it or refuse corruption.
+export [[nodiscard]] auto read_raw_header_prefix(
+    const std::filesystem::path &path) -> std::vector<std::byte> {
+  ScopedFd fd{::open(path.c_str(), O_RDONLY | O_CLOEXEC)};
+  if (fd.fd == -1) {
+    throw std::system_error{
+        errno, std::generic_category(),
+        std::format("bytecask: cannot open '{}'", path.string())};
+  }
+  std::vector<std::byte> buf(kDataFileHeaderSize);
+  const auto n = pread_upto(fd.fd, 0, buf);
+  buf.resize(n);
+  return buf;
+}
+
+// True if every byte of path is 0x00 (including a 0-byte file).
+export [[nodiscard]] auto file_is_all_zero(const std::filesystem::path &path)
+    -> bool {
+  ScopedFd fd{::open(path.c_str(), O_RDONLY | O_CLOEXEC)};
+  if (fd.fd == -1) {
+    throw std::system_error{
+        errno, std::generic_category(),
+        std::format("bytecask: cannot open '{}'", path.string())};
+  }
+  std::vector<std::byte> buf(64 * 1024);
+  Offset off = 0;
+  for (;;) {
+    const auto n = pread_upto(fd.fd, off, buf);
+    if (n == 0) return true;
+    if (std::ranges::any_of(std::span{buf}.first(n),
+                            [](std::byte b) { return b != std::byte{0}; })) {
+      return false;
+    }
+    off += n;
+  }
+}
+
+// Writes a fresh V02 header (vacuum_floor = 0) at offset 0 of path, truncates
+// path to kDataFileHeaderSize, and syncs it durably.
+export void reset_empty_data_file_durably(const std::filesystem::path &path) {
+  const RewriteFd f{path};
+#ifdef BYTECASK_TESTING
+  FAULT_INJECTION(io_truncate);
+#endif
+  // Truncate to 0 first so a short write on the 20-byte header below leaves
+  // a file < kDataFileHeaderSize bytes rather than a long file with a torn
+  // header prefix.
+  if (::ftruncate(f.fd(), 0) != 0) {
+    throw std::system_error{
+        errno, std::generic_category(),
+        std::format("bytecask: truncate of '{}' failed", path.string())};
+  }
+  std::array<std::byte, kDataFileHeaderSize> hdr{};
+  write_data_file_header(hdr, 0);
+#ifdef BYTECASK_TESTING
+  FAULT_CACHE_WRITE(f.fd(), 0, kDataFileHeaderSize);
+#endif
+  check_write(::pwrite(f.fd(), hdr.data(), hdr.size(), 0), hdr.size(),
+              std::format("bytecask: header reset of '{}'", path.string()));
+  f.sync();
+}
+
 // What a sweep does at an entry that fails its CRC. Throw is the default:
 // the entry is damage. Stop treats it as the end of the entries, for the one
 // caller that has to find where a crash left the newest file and decides
@@ -1881,7 +2052,8 @@ public:
 
   DataFileIterator() = default;
 
-  explicit DataFileIterator(const DataFile& file, Offset start = 0,
+  explicit DataFileIterator(const DataFile& file,
+                            Offset start = kDataFileHeaderSize,
                             OnDamage on_damage = OnDamage::Throw,
                             std::size_t chunk_bytes = kChunkBytes)
       : file_{&file}, next_offset_{start}, on_damage_{on_damage},

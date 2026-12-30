@@ -3022,6 +3022,17 @@ A site whose break nothing has to catch says why instead.
 | `vacuum_compact_file`: a scan that misses live bytes the engine counts keeps the source | `vacuum keeps a file when its scan misses live bytes the engine counts` | `vacuum_trusts_short_scan` | #337 (#952) |
 | `vacuum_scan_and_copy`: a damaged entry fails the compaction | `DB vacuum: a damaged sealed file is not compacted away`, `DB vacuum: a file damaged before a tombstone is not compacted away` | `vacuum_compacts_damaged_file` | #136 |
 | `vacuum_scan_and_copy`: batch markers are copied | `vacuum preserves BulkBegin/BulkEnd markers` | `vacuum_drops_batch_markers` | BC-197 |
+| `vacuum_scan_and_copy`: `committed_snap` liveness matches by sequence, not `(file_id, offset)`, across repeated compactions | `vacuum with committed_snap relocates then compacts a file with both committed-live and reclaimable entries` | `vacuum_committed_snap_matches_offset` | #981 |
+| `vacuum`: fast-path whole-file drop is skipped when `committed_snap` is older than `head` | `vacuum with committed_snap skips fast-path whole-file drop when committed_snap < head` | `vacuum_committed_snap_fast_path_drops` | #981 |
+| `vacuum_sweep_redundant_floor_files`: directory sync after source unlink before unlinking a superseded header-only floor file | `vacuum superseded floor file cleanup syncs directory before unlinking old floor file` | `vacuum_floor_sweep_skips_dir_sync` | #981 |
+
+### Offline log rewind (`truncate_after`)
+
+| Site | Guarded by | Mutation | Origin |
+|---|---|---|---|
+| `truncate_after`: commit-unit boundary check in spanning file runs before deleting or truncating any file | `truncate_after: batch boundaries — exact BulkEnd accepted\, mid-batch refused with zero files mutated` | `truncate_mid_batch_after_delete` | #981 |
+| `truncate_after`: directory sync after unlinking each file above the cut in descending sequence order | `truncate_after: durability fault sites (io_dir_sync_truncate_delete and io_dir_sync_truncate_hint)` | `truncate_skips_delete_dir_sync` | #981 |
+| `truncate_after`: directory sync after removing a spanning file's stale `.hint`, before `truncate_durably` | `truncate_after: durability fault sites (io_dir_sync_truncate_delete and io_dir_sync_truncate_hint)` | `truncate_skips_hint_dir_sync` | #981 |
 
 ### `resume()`
 

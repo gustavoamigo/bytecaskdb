@@ -4,15 +4,15 @@ zeroed first header beside a torn newest file, is cut as two torn tails.
 Guarded-by: "DB recovery: a hint-less file's tail is truncated only in the newest file"
 
 diff --git a/bytecaskdb/db_recovery.cpp b/bytecaskdb/db_recovery.cpp
-index ec428ae..641b509 100644
+index 7280a4e2..e4f86fde 100644
 --- a/bytecaskdb/db_recovery.cpp
 +++ b/bytecaskdb/db_recovery.cpp
-@@ -331,7 +331,7 @@ void DB::recovery_check_tail(
-     }
-     auto hint = other;
-     hint.replace_extension(".hint");
--    if (std::filesystem::exists(hint)) continue;
-+    continue;
-     auto committed = scan_committed(*other_file, 0, OnDamage::Stop);
-     auto it = committed.begin();
-     while (it != std::default_sentinel) ++it;
+@@ -308,7 +308,7 @@ auto inspect_other_file_tail(const std::filesystem::path &other)
+     -> OtherTailInfo {
+   auto hint = other;
+   hint.replace_extension(".hint");
+-  if (std::filesystem::exists(hint)) {
++  {
+     const auto other_file = openUnregisteredDataFileForRead(other);
+     return {first_sequence(*other_file), false};
+   }

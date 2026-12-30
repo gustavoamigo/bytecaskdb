@@ -427,14 +427,17 @@ auto DB::changes_since(const Snapshot& snap, std::uint64_t from_sequence,
 
 auto DB::ingest_chunk(std::span<const DataEntryView> entries,
                       std::uint64_t file_size) const -> IngestChunk {
+  const auto entry_limit = std::min<std::uint64_t>(
+      rotation_threshold_, kMaxFileBytes - kDataFileHeaderSize);
   auto in_batch = false;
   for (std::size_t i = 0; i < entries.size(); ++i) {
     file_size += entry_size(entries[i].key.size(), entries[i].value.size());
     if (entries[i].entry_type == EntryType::BulkBegin) in_batch = true;
     else if (entries[i].entry_type == EntryType::BulkEnd) in_batch = false;
 
-    if (!in_batch && file_size >= rotation_threshold_ &&
-        i + 1 < entries.size()) {
+    const auto entry_bytes =
+        file_size > kDataFileHeaderSize ? file_size - kDataFileHeaderSize : 0;
+    if (!in_batch && entry_bytes >= entry_limit && i + 1 < entries.size()) {
       return {.end = i + 1, .needs_rotation = true, .end_size = file_size};
     }
   }
@@ -608,18 +611,22 @@ void DB::ingest(const ChangeHeader &header,
     std::uint32_t files = current->active_file_id ? 0 : 1;
     auto size = current->active_file_id
                     ? static_cast<std::uint64_t>(current->active_file().size())
-                    : std::uint64_t{0};
+                    : std::uint64_t{kDataFileHeaderSize};
     for (auto rest = remaining; !rest.empty();) {
       const auto chunk = ingest_chunk(rest, size);
       if (chunk.needs_rotation) {
         ++files;
-        size = 0;
+        size = kDataFileHeaderSize;
       } else {
         size = chunk.end_size;
       }
       rest = rest.subspan(chunk.end);
     }
-    if (size >= rotation_threshold_) ++files;
+    const auto entry_limit = std::min<std::uint64_t>(
+        rotation_threshold_, kMaxFileBytes - kDataFileHeaderSize);
+    if (size > kDataFileHeaderSize &&
+        size - kDataFileHeaderSize >= entry_limit)
+      ++files;
     if (files > file_ids_left()) throw file_ids_exhausted();
   }
   open_active_file();
@@ -734,7 +741,10 @@ void DB::ingest(const ChangeHeader &header,
       throw;
     }
 
-    assert(t.active_file().size() <= rotation_threshold_);
+    assert(t.active_file().size() <=
+           kDataFileHeaderSize +
+               std::min<std::uint64_t>(rotation_threshold_,
+                                       kMaxFileBytes - kDataFileHeaderSize));
     if (boundary_snaps != nullptr) {
       auto final_state = std::move(t).persistent();
       for (auto &s : captured) s->durable_seq = s->next_seq - 1;

@@ -426,6 +426,67 @@ inline auto vacuum_operation() -> Operation {
           .transition = [](KeyValues kv) { return kv; }};
 }
 
+// Vacuum with a committed_snap older than head: compacts a file with dead
+// entries while keeping entries still live in committed_snap and recording
+// vacuum_floor in the compacted file's V02 header.
+inline auto vacuum_committed_snap_operation() -> Operation {
+  auto holder = std::make_shared<std::optional<Snapshot>>();
+  return {.name = "vacuum with committed_snap",
+          .opts = {.max_file_bytes = 128},
+          .setup =
+              [holder](DB &db) {
+                holder->reset();
+                seal_open_marker(db);
+                db.put({.sync = false}, to_bytes("k0"), to_bytes("v0_old"));
+                db.put({.sync = false}, to_bytes("k0"), to_bytes("v0_commit"));
+                db.put({.sync = false}, to_bytes("k1"), to_bytes("v1_commit"));
+                make_durable(db);
+                (void)db.create_manifest();
+                *holder = db.snapshot();
+                db.put({.sync = false}, to_bytes("k1"), to_bytes("v1_head"));
+                make_durable(db);
+                (void)db.create_manifest();
+              },
+          .run =
+              [holder](DB &db) {
+                struct Reset {
+                  std::shared_ptr<std::optional<Snapshot>> h;
+                  ~Reset() {
+                    const SuspendSyscallFaults cleanup;
+                    h->reset();
+                  }
+                } reset{holder};
+                return db.vacuum({.fragmentation_threshold = 0.0,
+                                  .committed_snap = &*(*holder)});
+              },
+          .transition = [](KeyValues kv) { return kv; }};
+}
+
+// Whole-file drop that stages a new 20-byte header-only floor file, unlinks
+// the dropped source, syncs the directory, and sweeps the superseded older
+// floor file.
+inline auto vacuum_floor_drop_and_sweep_operation() -> Operation {
+  return {.name = "vacuum whole-file drop and floor sweep",
+          .opts = {.max_file_bytes = 128},
+          .setup =
+              [](DB &db) {
+                seal_open_marker(db);
+                db.put({.sync = true}, to_bytes("anchor"), to_bytes("a"));
+                (void)db.create_manifest();
+                db.put({.sync = true}, to_bytes("k"), to_bytes("v1"));
+                (void)db.create_manifest();
+                db.put({.sync = true}, to_bytes("k"), to_bytes("v2"));
+                (void)db.create_manifest();
+                REQUIRE(db.vacuum({.fragmentation_threshold = 0.0}));
+                db.put({.sync = true}, to_bytes("k"), to_bytes("v3"));
+                (void)db.create_manifest();
+              },
+          .run = [](DB &db) {
+            return db.vacuum({.fragmentation_threshold = 0.0});
+          },
+          .transition = [](KeyValues kv) { return kv; }};
+}
+
 // A vacuum that moves its keys in several steps, in a tree with inner nodes,
 // so that each step copies a path. A step that fails leaves the source and
 // the copy, and calling vacuum again finishes the move.

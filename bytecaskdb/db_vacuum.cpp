@@ -79,6 +79,23 @@ auto DB::vacuum(VacuumOptions opts) -> bool {
   // flush_hints_for call cannot race on the same .hint.tmp file.
   worker_.drain();
 
+  // Validate committed_snap before doing any work.
+  std::optional<std::uint64_t> committed_seq;
+  if (opts.committed_snap != nullptr) {
+    // Throws std::logic_error if moved from.
+    const auto &cs = opts.committed_snap->named_state();
+    const auto head = load_state_for_write();
+    const auto cseq = cs.next_seq - 1;
+    if (!cs.same_open(head->recent_writes.get()) ||
+        cseq >= head->next_seq ||
+        head->marker_at(cseq) != cs.marker_at(cseq)) {
+      throw std::invalid_argument{
+          "vacuum: committed_snap does not belong to this open database's "
+          "history"};
+    }
+    committed_seq = cseq;
+  }
+
   // An earlier call failed after its keys began to move: finish that first.
   // Its source is still on disk, and registered beside the copy unless only
   // the unlink is left.
@@ -88,24 +105,35 @@ auto DB::vacuum(VacuumOptions opts) -> bool {
     return true;
   }
 
+  // Remove any already-redundant 20-byte header-only floor files left by a
+  // previous vacuum or crash before selecting the next compaction candidate.
+  vacuum_sweep_redundant_floor_files();
+
+  if (committed_seq && *committed_seq == 0) return false;
+  const auto effective_retain_after =
+      committed_seq ? std::min(opts.retain_after, *committed_seq)
+                    : opts.retain_after;
+
   // Snapshot file_stats and active-file info.
   FileStatsMap stats_snap;
   std::optional<std::uint32_t> active_id;
+  std::uint64_t head_seq = 0;
   {
     auto s = load_state_for_write();
     stats_snap = s->file_stats;
     active_id = s->active_file_id;
+    head_seq = s->next_seq > 0 ? s->next_seq - 1 : 0;
   }
 
   // Sealed files above the threshold, most fragmented first. Tombstones and
   // batch markers count as kept, not as fragmentation: a file is compacted
   // for its dead Puts, so a file holding nothing else has nothing to
-  // reclaim. Nor has a file whose every entry is above retain_after.
+  // reclaim. Nor has a file whose every entry is above effective_retain_after.
   std::vector<std::pair<double, std::uint32_t>> candidates;
   for (const auto [fid, fs] : stats_snap.all()) {
     if (fid == active_id) continue;
     if (fs.total_bytes == 0) continue;
-    if (fs.min_sequence > opts.retain_after) continue;
+    if (fs.min_sequence > effective_retain_after) continue;
     const auto frag = static_cast<double>(fs.reclaimable_bytes()) /
                       static_cast<double>(fs.total_bytes);
     if (frag > 0.0 && frag > opts.fragmentation_threshold)
@@ -113,41 +141,49 @@ auto DB::vacuum(VacuumOptions opts) -> bool {
   }
   std::ranges::sort(candidates, std::greater<>{});
 
+  const bool committed_older_than_head =
+      committed_seq.has_value() && *committed_seq < head_seq;
+
   for (const auto &[frag, fid] : candidates) {
     if (vacuum_cancelled(opts)) return false;
     const auto target = *stats_snap.get(fid);
     // Fast path: nothing in the file needs keeping — skip the scan and drop
-    // it. A tombstone may need keeping even with no live key left: dropping
-    // it could let recovery resurrect a Put it shadows in an older file, and
-    // only compaction decides which tombstones can go. Nor may a file go
-    // whole while it holds an entry above retain_after, or a change marker,
-    // which is kept for ever.
-    if (target.live_bytes == 0 && target.tombstone_bytes == 0 &&
+    // it. Skipped when committed_snap is older than head because live_bytes
+    // reflects head, not committed_snap. A tombstone may need keeping even
+    // with no live key left: dropping it could let recovery resurrect a Put
+    // it shadows in an older file, and only compaction decides which
+    // tombstones can go. Nor may a file go whole while it holds an entry
+    // above effective_retain_after, or a change marker, which is kept for ever.
+    if (!committed_older_than_head &&
+        target.live_bytes == 0 && target.tombstone_bytes == 0 &&
         target.change_marker_bytes == 0 &&
-        target.max_sequence <= opts.retain_after) {
-      vacuum_remove_file(fid);
+        target.max_sequence <= effective_retain_after) {
+      const auto decision_seq = committed_seq.value_or(head_seq);
+      vacuum_remove_file(fid, decision_seq);
       return true;
     }
     // Compaction returns false when it cannot make the file smaller: every
-    // dead entry in it may be above retain_after. The next candidate may
-    // still have something to reclaim.
+    // dead entry in it may be above effective_retain_after or still live in
+    // committed_snap. The next candidate may still have something to reclaim.
     if (vacuum_compact_file(fid, opts)) return true;
   }
   return false;
 }
 
 // Scans source_file and copies live entries into dest_file.
-// Live Puts (still current in snap->key_dir for source_file_id), the
-// tombstones recovery found still needed or never examined, and
-// BulkBegin/BulkEnd markers are emitted.
+// Live Puts (still current in snap->key_dir for source_file_id), Puts still
+// live in committed_state (matched strictly by sequence, never file_id/offset,
+// since a prior compaction may have relocated them), entries above
+// effective_retain_after, the tombstones recovery found still needed or never
+// examined, and BulkBegin/BulkEnd/ChangeMarker entries are emitted.
 // Incomplete batches at EOF are silently discarded by the iterator.
 auto DB::vacuum_scan_and_copy(
     const std::shared_ptr<const EngineState> &snap,
     const DataFile &source_file, WritableDataFile &dest_file,
     std::uint32_t source_file_id, const NeededTombstones &needed,
-    const VacuumOptions &opts) -> VacuumScanResult {
+    const VacuumOptions &opts, std::uint64_t effective_retain_after,
+    const EngineState *committed_state) -> VacuumScanResult {
   VacuumScanResult result;
-  const auto retain_after = opts.retain_after;
 
   // The source is scanned in file order, where sequences ascend.
   auto track_seq = [&](std::uint64_t seq) {
@@ -175,21 +211,33 @@ auto DB::vacuum_scan_and_copy(
                                                           entry.key.end()},
                                    entry_off, new_off, entry.sequence,
                                    val_size});
-      } else if (entry.sequence > retain_after) {
-        // Dead, but a follower may still need it: kept as history. It is
-        // counted in total_bytes and not in live_bytes, so it stays
-        // reclaimable for a later vacuum that may drop it.
-        std::ignore = dest_file.append_entry(entry.sequence, EntryType::Put,
-                                             entry.key, entry.value);
-        result.total_bytes += entry_size(entry.key.size(), entry.value.size());
-        track_seq(entry.sequence);
+      } else {
+        // Dead in head: keep as history if still live in committed_state
+        // (matched strictly by sequence, NOT file_id/offset) or above
+        // effective_retain_after. Counted in total_bytes only — NOT live_bytes
+        // and NOT mappings — so scan.live_bytes == counted stays exact (#952).
+        bool keep_as_history = entry.sequence > effective_retain_after;
+        if (!keep_as_history && committed_state != nullptr) {
+          const auto c_existing = kd_get(committed_state->key_dir, entry.key,
+                                         committed_state->kd_ctx());
+          if (c_existing && c_existing->sequence() == entry.sequence) {
+            keep_as_history = true;
+          }
+        }
+        if (keep_as_history) {
+          std::ignore = dest_file.append_entry(entry.sequence, EntryType::Put,
+                                               entry.key, entry.value);
+          result.total_bytes += entry_size(entry.key.size(), entry.value.size());
+          track_seq(entry.sequence);
+        }
       }
       break;
     }
     case EntryType::Delete:
     case EntryType::RangeDel: {
       // A tombstone no older Put in another file needs goes with its file.
-      if (entry.sequence <= retain_after && needed.droppable(entry.sequence)) {
+      if (entry.sequence <= effective_retain_after &&
+          needed.droppable(entry.sequence)) {
         ++result.tombstones_dropped;
         break;
       }
@@ -338,6 +386,9 @@ void DB::vacuum_run_remap() {
       static_cast<std::int64_t>(done.scan.tombstones_dropped),
       std::memory_order_relaxed);
   counters_.files_opened.fetch_add(1, std::memory_order_relaxed);
+  // Now that source is unlinked, sync the directory before unlinking any
+  // older 20-byte header-only floor files whose vacuum_floor is <= copy's.
+  vacuum_sweep_redundant_floor_files(done.copy->id());
 }
 
 // Unlinks the old data and hint files from the filesystem. Existing readers
@@ -378,6 +429,20 @@ auto DB::vacuum_compact_file(std::uint32_t file_id, const VacuumOptions &opts)
   if (file_ids_left() == 0) throw file_ids_exhausted();
   auto source = *snap->files.get(file_id);
   const auto &old_file = *source;
+  const auto old_stats = *snap->file_stats.get(file_id);
+  const auto head_seq = snap->next_seq > 0 ? snap->next_seq - 1 : 0;
+  const auto decision_seq = opts.committed_snap != nullptr
+                                ? opts.committed_snap->sequence()
+                                : head_seq;
+  const auto effective_retain_after =
+      opts.committed_snap != nullptr
+          ? std::min(opts.retain_after, decision_seq)
+          : opts.retain_after;
+  const EngineState *committed_state =
+      (opts.committed_snap != nullptr && decision_seq < head_seq)
+          ? &opts.committed_snap->named_state()
+          : nullptr;
+  const auto new_floor = std::max(old_stats.vacuum_floor, decision_seq);
 
   const auto stem = make_data_file_stem();
   const auto tmp_data_path = dir_ / (stem + ".data.tmp");
@@ -409,15 +474,16 @@ auto DB::vacuum_compact_file(std::uint32_t file_id, const VacuumOptions &opts)
 #endif
     auto tmp_file = createUnregisteredDataFileForWrite(
         dir_, stem, ".data.tmp", rotation_threshold_,
-        stagingBackend(io_backend_));
+        stagingBackend(io_backend_), new_floor);
     scan = vacuum_scan_and_copy(snap, old_file, *tmp_file, file_id,
-                                needed_tombstones_, opts);
+                                needed_tombstones_, opts,
+                                effective_retain_after, committed_state);
     if (scan.cancelled) return false;
     // The scan and this count come from one immutable state, so they agree
     // unless the key directory cannot find a key the file holds. Going on
     // would drop that key's record for good (#952). Nothing is changed yet,
     // and a reopen builds the key directory afresh.
-    if (const auto counted = snap->file_stats.get(file_id)->live_bytes;
+    if (const auto counted = old_stats.live_bytes;
         scan.live_bytes != counted) {
       throw std::runtime_error{std::format(
           "vacuum: found {} live bytes in '{}' where the engine counts {}; "
@@ -434,12 +500,13 @@ auto DB::vacuum_compact_file(std::uint32_t file_id, const VacuumOptions &opts)
   // Nothing to reclaim: every byte in this file is live data, a needed
   // tombstone or a batch marker, and compaction must preserve all three.
   // Publishing an identical file would churn I/O for nothing.
-  const auto old_total = snap->file_stats.get(file_id)->total_bytes;
+  const auto old_total = old_stats.total_bytes;
   if (scan.total_bytes >= old_total) return false;
   // Nothing left at all: every Put was dead and every tombstone could go.
-  // Remove the file rather than publish an empty one.
+  // Remove the file (writing a 20-byte header-only floor file only if no
+  // other sealed file already carries a vacuum_floor >= new_floor).
   if (scan.total_bytes == 0) {
-    vacuum_remove_file(file_id);
+    vacuum_remove_file(file_id, decision_seq);
     counters_.vacuum_tombstones_dropped.fetch_add(
         static_cast<std::int64_t>(scan.tombstones_dropped),
         std::memory_order_relaxed);
@@ -507,22 +574,176 @@ auto DB::vacuum_compact_file(std::uint32_t file_id, const VacuumOptions &opts)
 
 // Removes a sealed file that has no live keys and nothing compaction would
 // keep: no tombstone (vacuum() checks) or none still needed (the compaction
-// that found its output empty). No I/O scan needed — just commit the state
-// change and unlink the files. Called under vacuum_mu_.
-void DB::vacuum_remove_file(std::uint32_t file_id) {
+// that found its output empty). If no other remaining sealed file already
+// carries vacuum_floor >= new_floor, stages and installs a 20-byte header-only
+// floor .data file first so max_vacuum_floor stays durable and monotonic.
+// Called under vacuum_mu_.
+void DB::vacuum_remove_file(std::uint32_t file_id, std::uint64_t decision_seq) {
   auto snap = load_state_for_write();
-  auto old_total = snap->file_stats.get(file_id)->total_bytes;
+  const auto old_stats = *snap->file_stats.get(file_id);
+  const auto old_total = old_stats.total_bytes;
+  const auto new_floor = std::max(old_stats.vacuum_floor, decision_seq);
+
+  bool covered_by_other = (new_floor == 0);
+  if (!covered_by_other) {
+    for (const auto [fid, fs] : snap->file_stats.all()) {
+      if (fid == file_id || fid == snap->active_file_id ||
+          snap->is_vacuum_copy(fid)) {
+        continue;
+      }
+      if (fs.vacuum_floor >= new_floor) {
+        covered_by_other = true;
+        break;
+      }
+    }
+  }
+
+  if (covered_by_other) {
+    {
+      WriteBarrier barrier{*this};
+      vacuum_make_durable(*snap);
+      const auto current = load_state_for_write();
+      auto t = current->transient();
+      t.apply_remove_file(file_id);
+      vacuum_publish_drop(current, std::move(t), file_id);
+    }
+    counters_.vacuum_bytes_reclaimed.fetch_add(
+        static_cast<std::int64_t>(old_total), std::memory_order_relaxed);
+    vacuum_unlink_old_file(**snap->files.get(file_id));
+    return;
+  }
+
+  // No remaining sealed file carries vacuum_floor >= new_floor: persist a
+  // 20-byte header-only floor .data file before dropping file_id.
+  if (file_ids_left() == 0) throw file_ids_exhausted();
+  // Make every write in snap (including decision_seq) durable BEFORE the
+  // header-only floor file appears under its final name, so a power cut can
+  // never leave a floor file whose vacuum_floor exceeds durable_seq.
   {
     WriteBarrier barrier{*this};
     vacuum_make_durable(*snap);
+  }
+
+  const auto stem = make_data_file_stem();
+  const auto tmp_data_path = dir_ / (stem + ".data.tmp");
+  const auto final_data_path = dir_ / (stem + ".data");
+
+  struct CopyCleanup {
+    std::vector<std::filesystem::path> paths;
+    bool armed{true};
+    ~CopyCleanup() {
+      if (!armed) return;
+      std::error_code ec;
+      for (const auto &p : paths) std::filesystem::remove(p, ec);
+    }
+  } cleanup{{tmp_data_path}};
+
+  {
+#ifdef BYTECASK_TESTING
+    FAULT_INJECTION(io_vacuum_compact_tmp_create);
+#endif
+    auto tmp_file = createUnregisteredDataFileForWrite(
+        dir_, stem, ".data.tmp", 0, stagingBackend(io_backend_), new_floor);
+    tmp_file->sync();
+  }
+
+#ifdef BYTECASK_TESTING
+  FAULT_INJECTION(io_vacuum_compact_rename);
+#endif
+  renameDataFileExclusive(tmp_data_path, final_data_path);
+  cleanup.paths = {dir_ / (stem + ".hint.tmp"), dir_ / (stem + ".hint"),
+                   final_data_path};
+  sync_directory(dir_, "io_dir_sync_vacuum");
+
+  std::shared_ptr<const FileId> dest_id;
+  {
+    WriteBarrier barrier{*this};
+    dest_id = reserve_file_id();
+  }
+
+  auto floor_file = openDataFileForRead(final_data_path, io_backend_, pool_,
+                                        std::move(dest_id));
+  flush_hints_for(floor_file, dir_);
+  const auto floor_id = floor_file->id();
+
+  {
+    WriteBarrier barrier{*this};
     const auto current = load_state_for_write();
+    if (refused(*current)) throw DbDegraded{degraded_reason()};
     auto t = current->transient();
+    t.apply_install_floor_file(std::move(floor_file));
     t.apply_remove_file(file_id);
     vacuum_publish_drop(current, std::move(t), file_id);
   }
+  cleanup.armed = false;
   counters_.vacuum_bytes_reclaimed.fetch_add(
       static_cast<std::int64_t>(old_total), std::memory_order_relaxed);
+  counters_.files_opened.fetch_add(1, std::memory_order_relaxed);
   vacuum_unlink_old_file(**snap->files.get(file_id));
+
+  // Now that source is unlinked, sync the directory and drop any older
+  // header-only floor files superseded by new_floor.
+  vacuum_sweep_redundant_floor_files(floor_id);
+}
+
+void DB::vacuum_sweep_redundant_floor_files(
+    std::optional<std::uint32_t> keep_id) {
+  auto find_redundant = [&](const EngineState &s) {
+    std::uint64_t max_non_floor = 0;
+    std::vector<std::pair<std::uint32_t, std::uint64_t>> floor_files;
+    for (const auto [fid, fs] : s.file_stats.all()) {
+      if (fid == s.active_file_id || s.is_vacuum_copy(fid)) continue;
+      if (fs.total_bytes > 0) {
+        max_non_floor = std::max(max_non_floor, fs.vacuum_floor);
+      } else if (fs.vacuum_floor > 0) {
+        floor_files.emplace_back(fid, fs.vacuum_floor);
+      }
+    }
+    std::vector<std::uint32_t> redundant;
+    if (floor_files.empty()) return redundant;
+    // Find the single highest header-only floor file above max_non_floor to
+    // keep (if any); every other header-only floor file is redundant.
+    std::optional<std::uint32_t> survivor;
+    std::uint64_t best_floor = max_non_floor;
+    for (const auto &[fid, fl] : floor_files) {
+      if (fl > best_floor || (fl == best_floor && fl > max_non_floor &&
+                              keep_id && fid == *keep_id)) {
+        best_floor = fl;
+        survivor = fid;
+      }
+    }
+    for (const auto &[fid, fl] : floor_files) {
+      if (!survivor || fid != *survivor) redundant.push_back(fid);
+    }
+    return redundant;
+  };
+
+  // Cheap check before syncing the directory: normal vacuums with no older
+  // header-only floor files pay zero directory syncs.
+  if (find_redundant(*load_state()).empty()) return;
+
+  // Make any preceding source unlink durable BEFORE unlinking a superseded
+  // floor file so a power cut cannot undo the new compacted copy while
+  // keeping the old floor file deleted.
+  sync_directory(dir_, "io_dir_sync_vacuum_unlink");
+
+  std::vector<std::shared_ptr<DataFile>> to_unlink;
+  {
+    WriteBarrier barrier{*this};
+    const auto current = load_state_for_write();
+    if (current->closed || refused(*current)) return;
+    const auto redundant = find_redundant(*current);
+    if (redundant.empty()) return;
+    auto t = current->transient();
+    for (const auto fid : redundant) {
+      to_unlink.push_back(*current->files.get(fid));
+      t.apply_remove_file(fid);
+    }
+    store_state(current, std::move(t).persistent());
+  }
+  for (const auto &f : to_unlink) {
+    vacuum_unlink_old_file(*f);
+  }
 }
 
 } // namespace bytecask

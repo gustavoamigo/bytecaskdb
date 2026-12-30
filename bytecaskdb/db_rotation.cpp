@@ -192,8 +192,8 @@ void DB::flush_hints_for(const std::shared_ptr<DataFile> &file,
   std::vector<Staged> staged;
   std::vector<std::byte> key_arena;
 
-  auto committed =
-      scan_committed(*file, 0, cut ? OnDamage::Stop : OnDamage::Throw);
+  auto committed = scan_committed(*file, kDataFileHeaderSize,
+                                  cut ? OnDamage::Stop : OnDamage::Throw);
   auto it = committed.begin();
   for (; it != std::default_sentinel; ++it) {
     const auto &[entry, entry_off] = *it;

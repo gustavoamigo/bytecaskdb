@@ -1,0 +1,19 @@
+vacuum_scan_and_copy matches committed_snap liveness by (file_id, offset)
+instead of sequence, so a key relocated by an earlier compaction is dropped
+on a second compaction and lost on truncate_after.
+Guarded-by: "vacuum with committed_snap relocates then compacts a file with both committed-live and reclaimable entries"
+
+diff --git a/bytecaskdb/db_vacuum.cpp b/bytecaskdb/db_vacuum.cpp
+index ffbd3e98..c2db897c 100644
+--- a/bytecaskdb/db_vacuum.cpp
++++ b/bytecaskdb/db_vacuum.cpp
+@@ -220,7 +220,8 @@ auto DB::vacuum_scan_and_copy(
+         if (!keep_as_history && committed_state != nullptr) {
+           const auto c_existing = kd_get(committed_state->key_dir, entry.key,
+                                          committed_state->kd_ctx());
+-          if (c_existing && c_existing->sequence() == entry.sequence) {
++          if (c_existing && c_existing->file_id() == source_file_id &&
++              c_existing->file_offset() == entry_off) {
+             keep_as_history = true;
+           }
+         }

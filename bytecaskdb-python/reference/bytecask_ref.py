@@ -28,24 +28,24 @@ The interface is the engine's (README, API Reference; CONTRACT.md)::
         plan.put(b"c", b"3")
         db.apply_batch(plan)
 
-leaves one data file holding, as ``dump("my_db")`` prints it, the change
-marker the first write put ahead of itself (its id is random) and then the
-writes::
+leaves one data file holding, as ``dump("my_db")`` prints it, the 20-byte V02
+file header, the change marker the first write put ahead of itself (its id is
+random) and then the writes::
 
-    data_..._V01.data
-           0  seq 1  CHANGE_MARKER id 9f2c...
-          27  seq 2  PUT           b'a' b'1'
-          48  seq 3  BULK_BEGIN
-          67  seq 4  PUT           b'b' b'2'
-          88  seq 5  PUT           b'c' b'3'
-         109  seq 6  BULK_END
+    data_..._V02.data
+          20  seq 1  CHANGE_MARKER id 9f2c...
+          47  seq 2  PUT           b'a' b'1'
+          68  seq 3  BULK_BEGIN
+          87  seq 4  PUT           b'b' b'2'
+         108  seq 5  PUT           b'c' b'3'
+         129  seq 6  BULK_END
 
-and a key directory mapping a, b and c to (file 1, offset 27, seq 2),
-(file 1, 67, 4) and (file 1, 88, 5). The Pythonic interface (``db[k]``,
+and a key directory mapping a, b and c to (file 1, offset 47, seq 2),
+(file 1, 87, 4) and (file 1, 108, 5). The Pythonic interface (``db[k]``,
 ``with db.transaction()``) is bytecaskdb/ext.py, which runs on this module as
 on the engine: ``bytecaskdb.DB.open(path, backend=bytecask_ref)``.
 
-Files are the engine's V01 format (docs/file_format.md): the C++ engine opens
+Files are the engine's V02 format (docs/file_format.md): the C++ engine opens
 a database written here, and this opens one the engine wrote.
 
 Replication is the engine's too: ``changes_since`` streams a leader's durable
@@ -112,8 +112,32 @@ class EntryType(enum.IntEnum):
     CHANGE_MARKER = 6  # a promotion or a leader's first write: key empty, value = the marker's 8-byte id
 
 
+_FILE_MAGIC = b"BCDF"
+_FILE_VERSION = 2
+_FILE_HEADER_BODY = struct.Struct("<4sIQ")
+FILE_HEADER_SIZE = 20
+
 _HEADER = struct.Struct("<QBHI")
 _CRC = struct.Struct("<I")
+
+
+def encode_file_header(vacuum_floor: int = 0) -> bytes:
+    """Encodes the fixed 20-byte V02 .data file header."""
+    body = _FILE_HEADER_BODY.pack(_FILE_MAGIC, _FILE_VERSION, vacuum_floor)
+    return body + _CRC.pack(crc32c(body))
+
+
+def try_decode_file_header(buf: bytes) -> int | None:
+    """Validates the 20-byte V02 .data file header and returns vacuum_floor,
+    or None if missing, truncated, or invalid."""
+    if len(buf) < FILE_HEADER_SIZE:
+        return None
+    magic, version, vacuum_floor = _FILE_HEADER_BODY.unpack_from(buf, 0)
+    if magic != _FILE_MAGIC or version != _FILE_VERSION:
+        return None
+    if _CRC.unpack_from(buf, _FILE_HEADER_BODY.size)[0] != crc32c(buf[:_FILE_HEADER_BODY.size]):
+        return None
+    return vacuum_floor
 
 
 def _known_type(raw: int) -> bool:
@@ -139,10 +163,12 @@ def _first_sequence(buf: bytes) -> int:
     sequence, so an unknown type with only zeros after the sequence field is
     such a prefix and has no sequence. An unknown type with anything after it
     is damage, and its sequence is read as it stands."""
-    if len(buf) < _HEADER.size:
+    if try_decode_file_header(buf) is None:
         return 0
-    sequence, raw_type, _, _ = _HEADER.unpack_from(buf)
-    if not _known_type(raw_type) and not any(buf[_TYPE_OFFSET:]):
+    if len(buf) < FILE_HEADER_SIZE + _HEADER.size:
+        return 0
+    sequence, raw_type, _, _ = _HEADER.unpack_from(buf, FILE_HEADER_SIZE)
+    if not _known_type(raw_type) and not any(buf[FILE_HEADER_SIZE + _TYPE_OFFSET:]):
         return 0
     return sequence
 
@@ -189,21 +215,21 @@ class Placed(NamedTuple):
     entry: Entry
 
 
-def scan_committed(buf: bytes) -> tuple[list[Placed], int]:
+def scan_committed(buf: bytes, start: int = FILE_HEADER_SIZE) -> tuple[list[Placed], int]:
     """The committed entries of a data file, and the offset where they end.
 
     A file is a sequence of units; a batch is committed once its BULK_END is
     read, so one a crash tore (a BULK_BEGIN without its end) is not. A change
     marker is a unit of its own, never part of a batch::
 
-        file := unit*
+        file := header unit*
         unit := entry | CHANGE_MARKER | BULK_BEGIN entry* BULK_END
 
     The scan stops at the first entry that does not parse or does not fit.
     """
     committed: list[Placed] = []
     batch: list[Placed] | None = None  # the open batch, if any
-    end = offset = 0
+    end = offset = start
     while (parsed := Entry.decode(buf, offset)) is not None:
         entry, next_offset = parsed
         match entry.type:
@@ -732,7 +758,7 @@ class DB:
             if p.entry.type is EntryType.CHANGE_MARKER:
                 markers += (_marker_of(p.entry),)
         self._head, self._markers = head, markers
-        if self._active_size >= self._opts.max_file_bytes:
+        if self._active_size - FILE_HEADER_SIZE >= self._opts.max_file_bytes:
             self._rotate()
 
     def _append(self, entries: list[Entry]) -> list[Placed]:
@@ -927,7 +953,7 @@ class DB:
         # everything durable comes before it.
         files = []
         for fd in list(self._fds.values()):
-            head = os.pread(fd, _HEADER.size, 0)
+            head = os.pread(fd, _HEADER.size, FILE_HEADER_SIZE)
             if len(head) == _HEADER.size and (first := _HEADER.unpack(head)[0]) <= durable:
                 files.append((first, fd))
         files.sort()
@@ -1033,13 +1059,14 @@ class DB:
 
     def _start_active_file(self) -> None:
         stamp = time.strftime("%Y%m%d%H%M%S", time.gmtime())
-        path = self._dir / f"data_{stamp}_{secrets.token_hex(8)}_V01.data"
+        path = self._dir / f"data_{stamp}_{secrets.token_hex(8)}_V02.data"
         fd = os.open(path, os.O_RDWR | os.O_CREAT | os.O_EXCL, 0o644)
+        _pwrite_all(fd, encode_file_header(0), 0)
         _sync_dir(self._dir)  # the file's name is durable before anything is written to it
         self._active_id = max(self._fds, default=0) + 1
         self._fds[self._active_id] = fd
         self._paths[self._active_id] = path
-        self._active_size = 0
+        self._active_size = FILE_HEADER_SIZE
 
     def _rotate(self) -> None:
         """Seals the active file, synced whole, and starts the next one."""
@@ -1074,7 +1101,9 @@ class DB:
             if f.has_data_past_end and not (is_newest or has_no_sequence):
                 raise RuntimeError(f"corrupt data file {f.path.name} past offset {f.end}")
             # The newest may also hold bytes the last process never got to disk.
-            if is_newest or f.end < f.size:
+            if not f.header_valid:
+                _reset_empty_header_durably(f.path)
+            elif is_newest or f.end < f.size:
                 _rewrite_durably(f.path, f.end)
             self._fds[f.file_id] = os.open(f.path, os.O_RDWR)
             self._paths[f.file_id] = f.path
@@ -1097,13 +1126,19 @@ class _ScannedFile:
     end: int  # where committed data ends
     size: int
     has_data_past_end: bool  # anything but zeros after end
+    header_valid: bool
 
     @classmethod
     def read(cls, file_id: int, path: Path) -> _ScannedFile:
         buf = path.read_bytes()
+        if try_decode_file_header(buf) is None:
+            prefix = buf[:FILE_HEADER_SIZE]
+            if len(buf) >= FILE_HEADER_SIZE and any(prefix):
+                raise RuntimeError(f"corrupt data file {path.name}: invalid V02 file header")
+            return cls(file_id, path, 0, [], 0, len(buf), any(buf), False)
         committed, end = scan_committed(buf)
         first = _first_sequence(buf)
-        return cls(file_id, path, first, committed, end, len(buf), any(buf[end:]))
+        return cls(file_id, path, first, committed, end, len(buf), any(buf[end:]), True)
 
 
 if sys.platform == "darwin":
@@ -1142,6 +1177,16 @@ def _rewrite_durably(path: Path, end: int) -> None:
     try:
         _pwrite_all(fd, os.pread(fd, end, 0), 0)
         os.ftruncate(fd, end)
+        _fullsync(fd)
+    finally:
+        os.close(fd)
+
+
+def _reset_empty_header_durably(path: Path) -> None:
+    fd = os.open(path, os.O_RDWR)
+    try:
+        os.ftruncate(fd, 0)
+        _pwrite_all(fd, encode_file_header(0), 0)
         _fullsync(fd)
     finally:
         os.close(fd)

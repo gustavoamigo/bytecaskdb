@@ -166,6 +166,8 @@ struct ReadOptions {
   bool verify_checksums{true};
 };
 
+class Snapshot;
+
 // VacuumOptions::retain_after value meaning no restriction (-1).
 inline constexpr std::uint64_t kNoRetention =
     std::numeric_limits<std::uint64_t>::max();
@@ -182,6 +184,12 @@ struct VacuumOptions {
   // to the end: that covers the hint write of the compacted file and the
   // commit. Null, the default: never. Must outlive the call.
   const std::atomic<bool>* cancel{nullptr};
+  // Optional committed-prefix snapshot: retains every key live at
+  // committed_snap (by sequence) and every entry above
+  // min(retain_after, committed_snap->sequence()), and records
+  // committed_snap->sequence() as the compacted/floor file's vacuum_floor.
+  // Must belong to this open DB's history and outlive the call.
+  const Snapshot* committed_snap{nullptr};
 };
 
 struct Options {
@@ -682,6 +690,20 @@ public:
       -> std::ranges::subrange<ReverseKeyIterator, ReverseKeyIterator>;
 
   [[nodiscard]] auto vacuum(VacuumOptions opts = {}) -> bool;
+
+  // Highest sequence up to which vacuum has made drop decisions on this
+  // database. Monotonic; DB::truncate_after refuses any sequence below it.
+  // Throws DbClosed after close().
+  [[nodiscard]] auto vacuum_floor() const -> std::uint64_t;
+
+  // Offline log rewind: truncates a closed database at dir back to sequence
+  // (verifying marker_at(sequence) == marker). Throws std::system_error if
+  // dir is missing or open. Returns false without mutating the log if
+  // sequence < vacuum_floor, sequence > durable_sequence, marker disagrees,
+  // or sequence falls strictly inside an atomic batch.
+  [[nodiscard]] static auto truncate_after(
+      const std::filesystem::path& dir, std::uint64_t sequence,
+      ChangeMarker marker) -> bool;
 
   [[nodiscard]] auto durable_sequence(
       std::uint64_t min_sequence = 0,

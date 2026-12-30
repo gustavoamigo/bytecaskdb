@@ -203,7 +203,7 @@ private:
           file_key_ = (*file_ptr)->serial();
           plan_ = index_->plan(file_key_);
           laying_ = true;
-          Offset start = 0;
+          Offset start = kDataFileHeaderSize;
           if (min_sequence <= from_sequence_) start = seek(**file_ptr);
           entry_iter_.emplace(DataFileIterator{**file_ptr, start});
         }
@@ -239,7 +239,7 @@ private:
       plan_ = index_->plan(file_key_);
     }
     counters.misses.fetch_add(1, std::memory_order_relaxed);
-    return 0;
+    return kDataFileHeaderSize;
   }
 
   static auto bookmark_holds(const DataFile& file, const Bookmark& bookmark) -> bool {

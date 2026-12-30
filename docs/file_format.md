@@ -1,6 +1,6 @@
-# ByteCaskDB File Format Reference — V01
+# ByteCaskDB File Format Reference — V02
 
-This document specifies the V01 on-disk format for ByteCaskDB databases. It is
+This document specifies the V02 on-disk format for ByteCaskDB databases. It is
 the authoritative reference for anyone who needs to read, write, or validate
 ByteCaskDB files outside the engine itself.
 
@@ -11,11 +11,11 @@ stem:
 
 ```
 my_db/
-├── data_20260407123456_a7f2b31e6c04d915_V01.data   ← active data file (append-only)
-├── data_20260407123455_3b1e04c9f7a2e8b0_V01.data   ← sealed data file (read-only)
-├── data_20260407123455_3b1e04c9f7a2e8b0_V01.hint   ← companion hint file (read-only)
-├── data_20260407123454_c904f18255de7a63_V01.data
-├── data_20260407123454_c904f18255de7a63_V01.hint
+├── data_20260407123456_a7f2b31e6c04d915_V02.data   ← active data file (append-only)
+├── data_20260407123455_3b1e04c9f7a2e8b0_V02.data   ← sealed data file (read-only)
+├── data_20260407123455_3b1e04c9f7a2e8b0_V02.hint   ← companion hint file (read-only)
+├── data_20260407123454_c904f18255de7a63_V02.data
+├── data_20260407123454_c904f18255de7a63_V02.hint
 └── ...
 ```
 
@@ -36,7 +36,7 @@ data_{YYYYMMDDHHmmss}_{RRRRRRRRRRRRRRRR}_V{XX}
 |--------------------|-------------|
 | `YYYYMMDDHHmmss`   | UTC timestamp at second precision. Records when the file was created on disk — **not** the age of its content. After vacuum, a file may contain entries much older than its timestamp. |
 | `RRRRRRRRRRRRRRRR`   | 8-byte random hex salt (16 characters). The timestamp only separates files by the second, so within one second the salt separates them alone; 64 bits keeps a repeat negligible (~1e-13 at 2,000 files in one second). Drawn per file from the system entropy source, not from a seeded PRNG. |
-| `V{XX}`            | File format version. `V01` is the initial version. The engine uses this to select the correct parser at open time. |
+| `V{XX}`            | File format version. `V02` is the current version (20-byte CRC-protected file header carrying `vacuum_floor`; V01 files are not read). |
 
 The timestamp is a human-readable debug hint. Filename ordering carries no
 semantic meaning for content ordering — entry sequence numbers inside the files
@@ -57,8 +57,8 @@ suffix and never parses the stem's interior, so files written by older versions
 with an 8-character salt remain readable.
 
 Examples:
-- `data_20260407123456_a7f2b31e6c04d915_V01.data`
-- `data_20260407123456_a7f2b31e6c04d915_V01.hint`
+- `data_20260407123456_a7f2b31e6c04d915_V02.data`
+- `data_20260407123456_a7f2b31e6c04d915_V02.hint`
 
 ---
 
@@ -89,9 +89,35 @@ extensions below).
 
 ## Data File Format (`.data`)
 
-Data files are pure append-only logs. Every `put`, `del`, and `apply_batch`
-call appends one or more entries to the active data file. Entries are never
-modified or removed in place.
+Every `.data` file starts with a fixed 20-byte CRC-protected file header
+(`kDataFileHeaderSize = 20`), followed by an append-only stream of entries
+starting at byte offset `20`. Entries are never modified or removed in place.
+
+### File Header Layout (20 bytes)
+
+```
+ ┌─────────────────────────────────────────────────────┐
+ │  0 –  3   magic         4 bytes  "BCDF"             │
+ ├─────────────────────────────────────────────────────┤
+ │  4 –  7   version       u32 LE   2                  │
+ ├─────────────────────────────────────────────────────┤
+ │  8 – 15   vacuum_floor  u64 LE   8 bytes            │
+ ├─────────────────────────────────────────────────────┤
+ │ 16 – 19   crc32c        u32 LE   4 bytes (over 0–15)│
+ └─────────────────────────────────────────────────────┘
+```
+
+| Offset | Size | Field          | Type   | Description |
+|--------|------|----------------|--------|-------------|
+| 0      | 4    | `magic`        | bytes  | ASCII `"BCDF"` (`0x42 0x43 0x44 0x46`) |
+| 4      | 4    | `version`      | u32 LE | Format version (`2`) |
+| 8      | 8    | `vacuum_floor` | u64 LE | Highest decision sequence compacted into (or dropped by) this file; `0` on active files |
+| 16     | 4    | `crc32c`       | u32 LE | CRC-32C (Castagnoli) over bytes `0..15` |
+
+A sealed `.data` file of exactly 20 bytes with `vacuum_floor > 0` is a
+header-only floor file: it holds zero entries and records that vacuum dropped a
+whole file at or below `vacuum_floor` when no other remaining sealed file
+carried a floor at least that high.
 
 ### Entry Layout
 
@@ -166,10 +192,11 @@ On disk: `entry_type = 0x05`, `key_size = start_key length`,
 
 ### Size Constants
 
-| Constant       | Value | Meaning |
-|----------------|-------|---------|
-| `kHeaderSize`  | 15    | Fixed leading fields |
-| `kCrcSize`     | 4     | Trailing CRC |
+| Constant              | Value | Meaning |
+|-----------------------|-------|---------|
+| `kDataFileHeaderSize` | 20    | Fixed `.data` file header (magic + version + vacuum_floor + CRC) |
+| `kHeaderSize`         | 15    | Fixed leading entry fields |
+| `kCrcSize`            | 4     | Trailing entry CRC |
 
 ---
 

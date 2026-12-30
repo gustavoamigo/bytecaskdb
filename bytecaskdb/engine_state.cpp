@@ -29,6 +29,7 @@ TransientEngineState::TransientEngineState(
     FileStatsTransient file_stats,
     std::optional<std::uint32_t> active_file_id, std::uint64_t next_seq, std::uint64_t durable_seq,
     std::uint64_t sync_requested_seq,
+    std::uint64_t max_vacuum_floor,
     Mode mode, bool degraded, std::string degraded_reason,
     std::shared_ptr<const std::vector<ChangeMarker>> change_markers,
     std::size_t scratch_bytes)
@@ -36,6 +37,7 @@ TransientEngineState::TransientEngineState(
       file_stats_{std::move(file_stats)}, active_file_id_{active_file_id},
       next_seq_{next_seq}, base_seq_{next_seq},
       durable_seq_{durable_seq}, sync_requested_seq_{sync_requested_seq},
+      max_vacuum_floor_{max_vacuum_floor},
       mode_{mode}, degraded_{degraded},
       degraded_reason_{std::move(degraded_reason)},
       change_markers_{std::move(change_markers)},
@@ -45,8 +47,8 @@ auto EngineState::transient() const -> TransientEngineState {
   auto t = TransientEngineState{
       key_dir.transient(), files.transient(), file_stats.transient(),
       active_file_id, next_seq, durable_seq,
-      sync_requested_seq, mode, degraded, degraded_reason, change_markers,
-      scratch_bytes};
+      sync_requested_seq, max_vacuum_floor, mode, degraded, degraded_reason,
+      change_markers, scratch_bytes};
   t.recent_writes_ = recent_writes;
   t.vacuum_copy_ = vacuum_copy;
   return t;
@@ -965,11 +967,14 @@ auto TransientEngineState::apply_vacuum_move(
     throw std::logic_error{"apply_vacuum_move: the source is already dropped"};
   if (!vacuum_copy_) {
     const auto &scan = remap.scan;
+    const auto copy_floor = remap.copy->vacuum_floor();
     files_.set(copy_id, remap.copy);
     file_stats_.set(copy_id,
                     FileStats{0, scan.total_bytes, scan.min_sequence,
                               scan.max_sequence, scan.tombstone_bytes,
-                              scan.marker_bytes, scan.change_marker_bytes});
+                              scan.marker_bytes, scan.change_marker_bytes,
+                              copy_floor});
+    max_vacuum_floor_ = std::max(max_vacuum_floor_, copy_floor);
     vacuum_copy_ = VacuumCopy{copy_id};
   }
 
@@ -1007,6 +1012,17 @@ void TransientEngineState::apply_remove_file(std::uint32_t file_id) {
     throw std::logic_error{"apply_remove_file: the file holds live entries"};
   files_.erase(file_id);
   file_stats_.erase(file_id);
+}
+
+void TransientEngineState::apply_install_floor_file(
+    std::shared_ptr<DataFile> floor_file) {
+  const auto id = floor_file->id();
+  const auto floor = floor_file->vacuum_floor();
+  files_.set(id, std::move(floor_file));
+  FileStats fs{};
+  fs.vacuum_floor = floor;
+  file_stats_.set(id, fs);
+  max_vacuum_floor_ = std::max(max_vacuum_floor_, floor);
 }
 
 void TransientEngineState::apply_resume(
@@ -1107,7 +1123,9 @@ void TransientEngineState::apply_resume(
   // mutable file_stats access. Its live bytes moved entry by entry above;
   // its extent, bounds and tombstones are rebuilt from the entries.
   if (auto fs = file_stats_.get(file_id)) {
-    fs->total_bytes = valid_offset;
+    fs->total_bytes = valid_offset > kDataFileHeaderSize
+                          ? valid_offset - kDataFileHeaderSize
+                          : 0;
     fs->min_sequence = seq_min;
     fs->max_sequence = seq_max;
     fs->tombstone_bytes = tomb;
@@ -1127,7 +1145,12 @@ auto TransientEngineState::active_file_ptr() const -> std::shared_ptr<DataFile> 
 
 auto TransientEngineState::is_rotation_needed(std::uint64_t threshold) const
     -> bool {
-  return (*files_.get(active_file_id()))->size() >= threshold;
+  const auto sz = (*files_.get(active_file_id()))->size();
+  const auto entry_bytes =
+      sz > kDataFileHeaderSize ? sz - kDataFileHeaderSize : 0;
+  const auto limit =
+      std::min<std::uint64_t>(threshold, kMaxFileBytes - kDataFileHeaderSize);
+  return entry_bytes >= limit;
 }
 
 auto TransientEngineState::next_seq() const noexcept -> std::uint64_t {
@@ -1157,6 +1180,7 @@ auto TransientEngineState::persistent() && -> std::shared_ptr<EngineState> {
   s->next_seq = next_seq_;
   s->durable_seq = durable_seq_;
   s->sync_requested_seq = sync_requested_seq_;
+  s->max_vacuum_floor = max_vacuum_floor_;
   s->mode = mode_;
   s->degraded = degraded_;
   s->degraded_reason = std::move(degraded_reason_);

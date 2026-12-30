@@ -135,11 +135,11 @@ TEST_CASE("DataFile appends two entries with correct offsets and sequences",
     const auto offset1 = df->append_entry(2, bytecask::EntryType::Put,
                                    to_bytes("key2"), to_bytes("val2"));
 
-    CHECK(offset0 == 0);
+    CHECK(offset0 == bytecask::kDataFileHeaderSize);
 
     const std::size_t entry0_size =
         bytecask::kHeaderSize + 4U + 4U + bytecask::kCrcSize;
-    CHECK(offset1 == entry0_size);
+    CHECK(offset1 == bytecask::kDataFileHeaderSize + entry0_size);
 
     // Explicit sync: batch both appends into one fdatasync call.
     df->sync();
@@ -149,19 +149,19 @@ TEST_CASE("DataFile appends two entries with correct offsets and sequences",
 
   const std::size_t entry_size =
       bytecask::kHeaderSize + 4U + 4U + bytecask::kCrcSize;
-  REQUIRE(raw.size() == 2U * entry_size);
+  REQUIRE(raw.size() == bytecask::kDataFileHeaderSize + 2U * entry_size);
 
   // First entry: sequence == 1
-  CHECK(read_le<std::uint64_t>(raw, 0) == 1U);
+  CHECK(read_le<std::uint64_t>(raw, bytecask::kDataFileHeaderSize) == 1U);
   // Second entry: sequence == 2
-  CHECK(read_le<std::uint64_t>(raw, entry_size) == 2U);
+  CHECK(read_le<std::uint64_t>(raw, bytecask::kDataFileHeaderSize + entry_size) == 2U);
 
   // Key bytes of first entry
-  CHECK(raw[bytecask::kHeaderSize] == static_cast<std::byte>('k'));
-  CHECK(raw[bytecask::kHeaderSize + 3U] == static_cast<std::byte>('1'));
+  CHECK(raw[bytecask::kDataFileHeaderSize + bytecask::kHeaderSize] == static_cast<std::byte>('k'));
+  CHECK(raw[bytecask::kDataFileHeaderSize + bytecask::kHeaderSize + 3U] == static_cast<std::byte>('1'));
 
   // Key bytes of second entry
-  CHECK(raw[entry_size + bytecask::kHeaderSize + 3U] ==
+  CHECK(raw[bytecask::kDataFileHeaderSize + entry_size + bytecask::kHeaderSize + 3U] ==
         static_cast<std::byte>('2'));
 
   std::filesystem::remove(tmp);
@@ -226,8 +226,9 @@ TEST_CASE("DataFile::append byte layout matches serialize_entry", "[datafile]") 
   }
 
   const auto actual = read_file_bytes(tmp);
-  REQUIRE(actual.size() == expected.size());
-  CHECK(actual == expected);
+  REQUIRE(actual.size() == bytecask::kDataFileHeaderSize + expected.size());
+  CHECK(std::equal(actual.begin() + static_cast<std::ptrdiff_t>(bytecask::kDataFileHeaderSize),
+                   actual.end(), expected.begin(), expected.end()));
 
   std::filesystem::remove(tmp);
 }

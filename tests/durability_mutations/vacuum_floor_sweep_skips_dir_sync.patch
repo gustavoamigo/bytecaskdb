@@ -1,0 +1,21 @@
+vacuum_sweep_redundant_floor_files unlinks a superseded header-only floor
+file without first dir-syncing the preceding source unlink, so a power cut
+could undo the new compacted file while keeping the old floor file gone.
+Guarded-by: "vacuum superseded floor file cleanup syncs directory before unlinking old floor file"
+
+diff --git a/bytecaskdb/db_vacuum.cpp b/bytecaskdb/db_vacuum.cpp
+index ffbd3e98..d2a090b0 100644
+--- a/bytecaskdb/db_vacuum.cpp
++++ b/bytecaskdb/db_vacuum.cpp
+@@ -722,10 +722,7 @@ void DB::vacuum_sweep_redundant_floor_files(
+   // header-only floor files pay zero directory syncs.
+   if (find_redundant(*load_state()).empty()) return;
+ 
+-  // Make any preceding source unlink durable BEFORE unlinking a superseded
+-  // floor file so a power cut cannot undo the new compacted copy while
+-  // keeping the old floor file deleted.
+-  sync_directory(dir_, "io_dir_sync_vacuum_unlink");
++  // Skipped dir sync before unlinking superseded floor file.
+ 
+   std::vector<std::shared_ptr<DataFile>> to_unlink;
+   {

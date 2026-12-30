@@ -7,8 +7,12 @@ module;
 #include <array>
 #include <cstddef>
 #include <cstdint>
+#include <format>
+#include <optional>
 #include <span>
 #include <stdexcept>
+#include <string>
+#include <string_view>
 #include <vector>
 
 export module bytecask.data_entry;
@@ -44,6 +48,13 @@ export constexpr std::size_t kHeaderSize = 15; // fixed leading fields
 // lands only a prefix of a header can leave incomplete.
 export constexpr std::size_t kEntryTypeOffset = 8;
 export constexpr std::size_t kCrcSize = 4;     // trailing CRC
+
+// V02 data file header layout constants (kDataFileMagic,
+// kDataFileFormatVersion, kDataFileHeaderSize) are defined in bytecask.types.
+export struct DataFileHeader {
+  std::uint32_t version{kDataFileFormatVersion};
+  std::uint64_t vacuum_floor{0};
+};
 
 export struct DataEntry {
   std::uint64_t sequence;
@@ -179,6 +190,71 @@ export auto deserialize_entry(std::span<const std::byte> buf) -> DataEntry {
       .key = {key_span.begin(), key_span.end()},
       .value = {val_span.begin(), val_span.end()},
   };
+}
+
+// Writes the fixed 20-byte V02 data file header into buf.
+export void write_data_file_header(
+    std::span<std::byte, kDataFileHeaderSize> buf,
+    std::uint64_t vacuum_floor = 0) {
+  Crc32 crc{};
+  ByteWriter w{buf, &crc};
+  w.put_bytes(kDataFileMagic);
+  w.put(kDataFileFormatVersion);
+  w.put(vacuum_floor);
+  w.put(crc.finalize());
+}
+
+// Parses and validates a V02 data file header. Returns nullopt on truncation,
+// wrong magic, wrong version, or CRC mismatch.
+export [[nodiscard]] auto try_parse_data_file_header(
+    std::span<const std::byte> buf) -> std::optional<DataFileHeader> {
+  if (buf.size() < kDataFileHeaderSize) return std::nullopt;
+  for (std::size_t i = 0; i < kDataFileMagic.size(); ++i) {
+    if (buf[i] != kDataFileMagic[i]) return std::nullopt;
+  }
+  if (!crc_matches(buf.first(kDataFileHeaderSize))) return std::nullopt;
+  ByteReader r{buf.subspan(
+      kDataFileMagic.size(),
+      kDataFileHeaderSize - kDataFileMagic.size() - kCrcSize)};
+  const auto version = r.get<std::uint32_t>();
+  if (version != kDataFileFormatVersion) return std::nullopt;
+  const auto vacuum_floor = r.get<std::uint64_t>();
+  return DataFileHeader{.version = version, .vacuum_floor = vacuum_floor};
+}
+
+// Parses and validates a V02 data file header, throwing std::runtime_error on
+// any violation (truncation, bad magic, unsupported version, or CRC mismatch).
+export [[nodiscard]] auto parse_data_file_header(
+    std::span<const std::byte> buf, std::string_view context = {})
+    -> DataFileHeader {
+  const auto where =
+      context.empty() ? std::string{} : std::format(" '{}'", context);
+  if (buf.size() < kDataFileHeaderSize) {
+    throw std::runtime_error{std::format(
+        "bytecask: corrupt data file header{}: truncated ({} < {} bytes)",
+        where, buf.size(), kDataFileHeaderSize)};
+  }
+  for (std::size_t i = 0; i < kDataFileMagic.size(); ++i) {
+    if (buf[i] != kDataFileMagic[i]) {
+      throw std::runtime_error{std::format(
+          "bytecask: corrupt data file header{}: invalid magic", where)};
+    }
+  }
+  if (!crc_matches(buf.first(kDataFileHeaderSize))) {
+    throw std::runtime_error{std::format(
+        "bytecask: corrupt data file header{}: CRC mismatch", where)};
+  }
+  ByteReader r{buf.subspan(
+      kDataFileMagic.size(),
+      kDataFileHeaderSize - kDataFileMagic.size() - kCrcSize)};
+  const auto version = r.get<std::uint32_t>();
+  if (version != kDataFileFormatVersion) {
+    throw std::runtime_error{std::format(
+        "bytecask: unsupported data file version {}{} (expected {})", version,
+        where, kDataFileFormatVersion)};
+  }
+  const auto vacuum_floor = r.get<std::uint64_t>();
+  return DataFileHeader{.version = version, .vacuum_floor = vacuum_floor};
 }
 
 } // namespace bytecask

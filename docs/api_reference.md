@@ -175,6 +175,15 @@ struct VacuumOptions {
     // to the lowest position a follower still needs; kNoRetention (-1), the
     // default, restricts nothing.
     uint64_t retain_after{kNoRetention};
+    // Optional cancellation flag; vacuum stops early and returns false once true.
+    const std::atomic<bool>* cancel{nullptr};
+    // Optional non-owning committed snapshot (must outlive the vacuum call).
+    // When set, vacuum clamps effective_retain_after to min(retain_after,
+    // committed_snap->sequence()), retains entries still live in committed_snap
+    // (matched by sequence), skips fast-path whole-file drop when
+    // committed_snap->sequence() < head, and records vacuum_floor =
+    // committed_snap->sequence() in the compacted/floor file's V02 header.
+    const Snapshot* committed_snap{nullptr};
 };
 
 enum class Mode { Leader, Follower };
@@ -193,6 +202,18 @@ public:
     // DB is non-copyable and non-moveable; open() relies on mandatory copy elision.
     [[nodiscard]] static auto open(std::filesystem::path dir,
                                    Options opts = {}) -> DB;
+
+    // Offline log rewind on a closed database directory. Acquires the exclusive
+    // directory lock without creating dir (throws std::system_error if dir is
+    // missing or open), resolves any .tmp / hintless / interrupted-vacuum state,
+    // and truncates the log to `sequence` in history `marker`. Returns false
+    // with zero log mutations if sequence < vacuum_floor(), sequence >
+    // durable_sequence(), the marker at sequence does not match, or sequence
+    // splits an atomic batch.
+    [[nodiscard]] static auto truncate_after(
+        const std::filesystem::path& dir,
+        std::uint64_t sequence,
+        ChangeMarker marker) -> bool;
 
     // Writes value for key into out, reusing its capacity. Returns true if found.
     // Throws std::system_error on I/O failure, std::runtime_error on CRC mismatch,
@@ -255,6 +276,12 @@ public:
     // did. Set the flag at opts.cancel, if any, to stop it early: it then returns false,
     // with nothing published. Its hint write and commit still run if it is past them.
     [[nodiscard]] auto vacuum(VacuumOptions opts = {}) -> bool;
+
+    // Returns the highest vacuum_floor recorded across all data files (0 if no
+    // file has been compacted or dropped). DB::truncate_after refuses any
+    // sequence below this floor. Throws DbClosed after close().
+    // Also exposed in stats() as "bytecask.vacuum_floor".
+    [[nodiscard]] auto vacuum_floor() const -> std::uint64_t;
 
     // The single sequence primitive — returns the highest sequence confirmed
     // durable by fdatasync. min_sequence = 0, an already-reached target, or a

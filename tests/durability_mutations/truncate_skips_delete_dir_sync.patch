@@ -1,0 +1,17 @@
+DB::truncate_after unlinks files above the cut without syncing the directory
+after each unlink, so a power cut can reorder unlinks across files and leave
+a hole in the sequence log.
+Guarded-by: "truncate_after: durability fault sites (io_dir_sync_truncate_delete and io_dir_sync_truncate_hint)"
+
+diff --git a/bytecaskdb/db_truncate.cpp b/bytecaskdb/db_truncate.cpp
+index 4e22d092..1c787717 100644
+--- a/bytecaskdb/db_truncate.cpp
++++ b/bytecaskdb/db_truncate.cpp
+@@ -230,7 +230,6 @@ auto DB::truncate_after(const std::filesystem::path &dir,
+     FAULT_INJECTION(io_truncate_unlink_file);
+ #endif
+     std::filesystem::remove(f.data_path);
+-    sync_directory(dir, "io_dir_sync_truncate_delete");
+   }
+ 
+   // Truncate the spanning file: unlink its stale .hint and sync the directory

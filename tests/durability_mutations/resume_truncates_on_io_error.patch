@@ -3,14 +3,14 @@ file is truncated there over a transient fault. Reverts #136.
 Guarded-by: "resume() rethrows an I/O error from its scan and truncates nothing"
 
 diff --git a/bytecaskdb/db_degraded.cpp b/bytecaskdb/db_degraded.cpp
-index ad938b0..15c3579 100644
+index b1a593b0..3f416a8f 100644
 --- a/bytecaskdb/db_degraded.cpp
 +++ b/bytecaskdb/db_degraded.cpp
-@@ -132,7 +132,6 @@ void DB::resume() {
-   } catch (const std::system_error &) {
-     // An I/O error says nothing about the bytes — the next attempt may read
-     // them fine. Truncating on it would destroy data over a transient fault.
--    throw;  // stays degraded
-   } catch (const std::runtime_error &) {
-     // The scan stopped at an entry that does not parse. valid_offset is the
-     // end of the last committed entry or batch before it; whether that is
+@@ -137,7 +137,6 @@ void DB::seal_recovered_active_file(TransientEngineState &t) {
+     } catch (const std::system_error &) {
+       // An I/O error says nothing about the bytes — the next attempt may read
+       // them fine. Truncating on it would destroy data over a transient fault.
+-      throw;  // stays degraded
+     } catch (const std::runtime_error &) {
+       // The scan stopped at an entry that does not parse. valid_offset is the
+       // end of the last committed entry or batch before it; whether that is

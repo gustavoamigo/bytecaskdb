@@ -522,9 +522,9 @@ TEST_CASE("DB data file stems carry a 64-bit salt", "[bytecask][rotation]") {
     db.put({}, to_bytes("k" + std::to_string(i)), to_bytes("v"));
   }
 
-  // data_<14 digits>_<16 lowercase hex>_V01
+  // data_<14 digits>_<16 lowercase hex>_V02
   auto well_formed = [](std::string_view stem) {
-    if (!stem.starts_with("data_") || !stem.ends_with("_V01")) return false;
+    if (!stem.starts_with("data_") || !stem.ends_with("_V02")) return false;
     if (stem.size() != 5 + 14 + 1 + 16 + 4) return false;
     for (std::size_t i = 5; i < 19; ++i) {
       if (stem[i] < '0' || stem[i] > '9') return false;
@@ -1295,6 +1295,7 @@ void seal_open_marker(bytecask::DB &db) {
   (void)db.create_manifest();  // seals the active file, the marker alone
 }
 constexpr std::uint64_t kMarkerFileBytes =
+    bytecask::kDataFileHeaderSize +
     bytecask::change_marker_size(bytecask::EntryType::ChangeMarker);
 
 // Data files ordered by the sequence of their first record, but for files
@@ -1306,6 +1307,7 @@ auto data_files_by_sequence(const std::filesystem::path &dir)
     if (e.path().extension() != ".data") continue;
     if (e.file_size() == kMarkerFileBytes) continue;
     std::ifstream f{e.path(), std::ios::binary};
+    f.seekg(static_cast<std::streamoff>(bytecask::kDataFileHeaderSize));
     std::array<unsigned char, 8> b{};
     f.read(reinterpret_cast<char *>(b.data()), 8);
     std::uint64_t seq = 0;
@@ -1369,7 +1371,8 @@ TEST_CASE("DB recovery: a hint-less file's tail is truncated only in the "
           "newest file",
           "[bytecask][recovery][corruption]") {
   // Files by sequence: f0 holds keys 0-4, f1 keys 5-9, f2 (newest) 10-13.
-  // Entry i of a file begins at kEntry * i.
+  // Entry i of a file begins at kHdr + kEntry * i.
+  constexpr auto kHdr = bytecask::kDataFileHeaderSize;
   const std::vector<TailRow> rows{
       {"torn last write", [](auto &f) { tear_last_entry(f[2]); }, true, {13},
        0},
@@ -1383,34 +1386,34 @@ TEST_CASE("DB recovery: a hint-less file's tail is truncated only in the "
       {"hole, then later entries",
        [](auto &f) {
          add_zero_tail(f[2]);
-         zero_at(f[2], kEntry, kEntry);
+         zero_at(f[2], kHdr + kEntry, kEntry);
        },
        true, {11, 12, 13}, 0},
       {"first write torn, header landed",
        [](auto &f) {
-         std::filesystem::resize_file(f[2], kEntry);
+         std::filesystem::resize_file(f[2], kHdr + kEntry);
          tear_last_entry(f[2]);
        },
        true, {10, 11, 12, 13}, 0},
       {"first write torn, header lost",
        [](auto &f) {
-         std::filesystem::resize_file(f[2], kEntry);
+         std::filesystem::resize_file(f[2], kHdr + kEntry);
          add_zero_tail(f[2]);
-         zero_at(f[2], 0, 15);
+         zero_at(f[2], kHdr, 15);
        },
        true, {10, 11, 12, 13}, 0},
       // What a power cut leaves of a file that was never synced when its
       // first page is lost and a later one reaches the disk.
       {"first header lost, later entries landed",
-       [](auto &f) { zero_at(f[2], 0, 15); }, true, {10, 11, 12, 13}, 0},
+       [](auto &f) { zero_at(f[2], kHdr, 15); }, true, {10, 11, 12, 13}, 0},
       // A failed or short write landed one byte of the first record: the
       // low byte of a sequence that needs two, so the header reads below
       // f1's first sequence. In #471, 0x96 of 2454 read as 150.
       {"first write landed one byte of its sequence",
        [](auto &f) {
-         std::filesystem::resize_file(f[2], 0);
+         std::filesystem::resize_file(f[2], kHdr);
          add_zero_tail(f[2]);
-         write_at(f[2], 0, "\x02");
+         write_at(f[2], kHdr, "\x02");
        },
        true, {10, 11, 12, 13}, 0},
       {"sealed zero tail, newest torn",
@@ -1431,7 +1434,7 @@ TEST_CASE("DB recovery: a hint-less file's tail is truncated only in the "
       {"sealed CRC damage",
        [](auto &f) {
          drop_hint(f[0]);
-         flip_byte(f[0], kEntry + 15);
+         flip_byte(f[0], kHdr + kEntry + 15);
        },
        false, {}, 0},
       // An unknown first type byte is a torn prefix only with zeros after
@@ -1440,19 +1443,19 @@ TEST_CASE("DB recovery: a hint-less file's tail is truncated only in the "
       {"sealed first type byte damaged, records intact",
        [](auto &f) {
          drop_hint(f[0]);
-         write_at(f[0], 8, "\x7f");
+         write_at(f[0], kHdr + 8, "\x7f");
        },
        false, {}, 0},
       {"sealed zeroed entry",
        [](auto &f) {
          drop_hint(f[0]);
-         zero_at(f[0], kEntry, kEntry);
+         zero_at(f[0], kHdr + kEntry, kEntry);
        },
        false, {}, 0},
       {"sealed oversized value_size",
        [](auto &f) {
          drop_hint(f[0]);
-         write_at(f[0], kEntry + 11, "\xff\xff\xff\x7f");
+         write_at(f[0], kHdr + kEntry + 11, "\xff\xff\xff\x7f");
        },
        false, {}, 0},
       // A crash tears one file. Two that need a cut are damage, and neither
@@ -1460,22 +1463,22 @@ TEST_CASE("DB recovery: a hint-less file's tail is truncated only in the "
       {"zeroed first header, newest torn too: the older file",
        [](auto &f) {
          drop_hint(f[0]);
-         zero_at(f[0], 0, 8);
+         zero_at(f[0], kHdr, 8);
          tear_last_entry(f[2]);
        },
        false, {}, 0},
       {"zeroed first header, newest torn too: the newest file",
        [](auto &f) {
          drop_hint(f[0]);
-         zero_at(f[0], 0, 8);
+         zero_at(f[0], kHdr, 8);
          tear_last_entry(f[2]);
        },
        false, {}, 2},
       {"two files with a zeroed first header",
        [](auto &f) {
          drop_hint(f[1]);
-         zero_at(f[1], 0, 8);
-         zero_at(f[2], 0, 8);
+         zero_at(f[1], kHdr, 8);
+         zero_at(f[2], kHdr, 8);
        },
        false, {}, 1},
       // A file with no first sequence is compared with no other, so damage
@@ -1485,25 +1488,25 @@ TEST_CASE("DB recovery: a hint-less file's tail is truncated only in the "
       {"sealed damage, newest landed one byte: the sealed file",
        [](auto &f) {
          drop_hint(f[1]);
-         flip_byte(f[1], kEntry + 15);
-         std::filesystem::resize_file(f[2], 0);
+         flip_byte(f[1], kHdr + kEntry + 15);
+         std::filesystem::resize_file(f[2], kHdr);
          add_zero_tail(f[2]);
-         write_at(f[2], 0, "\x02");
+         write_at(f[2], kHdr, "\x02");
        },
        false, {}, 1},
       {"sealed damage, newest landed one byte: the newest file",
        [](auto &f) {
          drop_hint(f[1]);
-         flip_byte(f[1], kEntry + 15);
-         std::filesystem::resize_file(f[2], 0);
+         flip_byte(f[1], kHdr + kEntry + 15);
+         std::filesystem::resize_file(f[2], kHdr);
          add_zero_tail(f[2]);
-         write_at(f[2], 0, "\x02");
+         write_at(f[2], kHdr, "\x02");
        },
        false, {}, 2},
       {"sealed damage, newest torn too",
        [](auto &f) {
          drop_hint(f[1]);
-         flip_byte(f[1], kEntry + 15);
+         flip_byte(f[1], kHdr + kEntry + 15);
          tear_last_entry(f[2]);
        },
        false, {}, 1},
@@ -1525,8 +1528,8 @@ TEST_CASE("DB recovery: a hint-less file's tail is truncated only in the "
         }
         const auto files = data_files_by_sequence(dir);
         REQUIRE(files.size() == 3);
-        REQUIRE(std::filesystem::file_size(files[0]) == 5 * kEntry);
-        REQUIRE(std::filesystem::file_size(files[2]) == 4 * kEntry);
+        REQUIRE(std::filesystem::file_size(files[0]) == kHdr + 5 * kEntry);
+        REQUIRE(std::filesystem::file_size(files[2]) == kHdr + 4 * kEntry);
         // The damage is a crash's: the file active when it hit has no hint.
         // A clean close writes one.
         drop_hint(files[2]);
@@ -1541,9 +1544,9 @@ TEST_CASE("DB recovery: a hint-less file's tail is truncated only in the "
                   !row.lost.contains(i));
           }
           // Everything past the last committed record is gone.
-          CHECK(std::filesystem::file_size(files[0]) == 5 * kEntry);
+          CHECK(std::filesystem::file_size(files[0]) == kHdr + 5 * kEntry);
           CHECK(std::filesystem::file_size(files[2]) ==
-                (4 - row.lost.size()) * kEntry);
+                kHdr + (4 - row.lost.size()) * kEntry);
         } else {
           const auto before = read_all(files[row.refused_file]);
           REQUIRE_THROWS_AS(bytecask::DB::open(dir, opts), std::runtime_error);
@@ -1674,7 +1677,8 @@ TEST_CASE("DB read: a record past the end of its file names the file, the "
   const auto files = data_files_by_sequence(dir);
   // k1's value_size, in the oldest file, which has a hint and is read, not
   // scanned.
-  write_at(files[0], kEntry + 11, "\xff\xff\xff\x7f");
+  constexpr auto kOff = bytecask::kDataFileHeaderSize + kEntry;
+  write_at(files[0], kOff + 11, "\xff\xff\xff\x7f");
   try {
     auto db = bytecask::DB::open(dir, opts);
     FAIL("open read a record running past the end of its file");
@@ -1683,7 +1687,7 @@ TEST_CASE("DB read: a record past the end of its file names the file, the "
     INFO(what);
     CHECK(what.find("record extends past the end") != std::string::npos);
     CHECK(what.find(files[0].filename().string()) != std::string::npos);
-    CHECK(what.find(std::format("offset {}", kEntry)) != std::string::npos);
+    CHECK(what.find(std::format("offset {}", kOff)) != std::string::npos);
     CHECK(what.find("value_size 2147483647") != std::string::npos);
   }
 }
@@ -1727,7 +1731,7 @@ TEST_CASE("DB vacuum: a damaged sealed file is not compacted away",
   {
     auto db = bytecask::DB::open(db_path, opts);
     const auto size_before = std::filesystem::file_size(victim);
-    flip_byte(victim, 5 * 23 + 15);  // a5's key, a live entry
+    flip_byte(victim, bytecask::kDataFileHeaderSize + 5 * 23 + 15);  // a5's key, a live entry
 
     CHECK_THROWS_AS(db.vacuum({.fragmentation_threshold = 0.1}),
                     std::runtime_error);
@@ -1762,7 +1766,7 @@ TEST_CASE("DB vacuum: a file damaged before a tombstone is not compacted away",
   }
   {
     auto db = bytecask::DB::open(db_path);
-    flip_byte(victim, 24 + 15);  // the overwritten entry's key
+    flip_byte(victim, bytecask::kDataFileHeaderSize + 24 + 15);  // the overwritten entry's key
     CHECK_THROWS_AS(db.vacuum({.fragmentation_threshold = 0.5}),
                     std::runtime_error);
     CHECK(std::filesystem::exists(victim));
@@ -3695,7 +3699,8 @@ TEST_CASE("Preallocated tail: sealed files shrink to their logical size",
 
     const auto r = size_report(db);
     REQUIRE(!r.sealed.empty());
-    for (const auto &[physical, total] : r.sealed) CHECK(physical == total);
+    for (const auto &[physical, total] : r.sealed)
+      CHECK(physical == bytecask::kDataFileHeaderSize + total);
     // The active file still carries its preallocated tail.
     CHECK(r.active_physical == kCapacity);
     CHECK(r.active_logical < kCapacity);
@@ -3717,7 +3722,8 @@ TEST_CASE("Preallocated tail: sealed files shrink to their logical size",
       check_opts.initial_mode = bytecask::Mode::Follower;
       auto crashed = bytecask::DB::open(crash_path, check_opts);
       const auto cr = size_report(crashed);
-      for (const auto &[physical, total] : cr.sealed) CHECK(physical == total);
+      for (const auto &[physical, total] : cr.sealed)
+        CHECK(physical == bytecask::kDataFileHeaderSize + total);
       std::uint64_t post_total = 0;
       for (const auto &[id, fs] : crashed.file_stats()) post_total += fs.total_bytes;
       CHECK(post_total == pre_total);
@@ -3727,19 +3733,23 @@ TEST_CASE("Preallocated tail: sealed files shrink to their logical size",
   }
 
   // Clean close drops the active file's tail: on disk, every file is now
-  // exactly its logical size, so the physical bytes add up to total_bytes.
+  // its 20-byte V02 header plus its logical entry bytes.
   std::uint64_t on_disk = 0;
+  std::uint64_t n_data_files = 0;
   for (const auto &e : std::filesystem::directory_iterator{db_path}) {
-    if (e.path().extension() == ".data")
+    if (e.path().extension() == ".data") {
       on_disk += std::filesystem::file_size(e.path());
+      ++n_data_files;
+    }
   }
-  CHECK(on_disk == pre_total);
+  CHECK(on_disk == n_data_files * bytecask::kDataFileHeaderSize + pre_total);
 
   auto check_opts = opts;  // a follower's open writes no ChangeMarker
   check_opts.initial_mode = bytecask::Mode::Follower;
   auto db2 = bytecask::DB::open(db_path, check_opts);
   const auto r2 = size_report(db2);
-  for (const auto &[physical, total] : r2.sealed) CHECK(physical == total);
+  for (const auto &[physical, total] : r2.sealed)
+    CHECK(physical == bytecask::kDataFileHeaderSize + total);
   std::uint64_t post_total = 0;
   for (const auto &[id, fs] : db2.file_stats()) post_total += fs.total_bytes;
   CHECK(post_total == pre_total);
@@ -4308,11 +4318,12 @@ TEST_CASE("recovery keeps the full file over a copy of its prefix",
       db.put({}, to_bytes(k), to_bytes(v));
       oracle[k] = v;
       if (i == 9) {
-        // Copy the active file's first ten entries: its logical size, not
-        // its preallocated one.
+        // Copy the active file's V02 header + first ten entries: its logical
+        // size, not its preallocated one.
         const auto s = db.engine_state();
         const auto &active = **s->files.get(s->active_file_id.value());
-        const auto len = s->file_stats.get(s->active_file_id.value())->total_bytes;
+        const auto len = bytecask::kDataFileHeaderSize +
+                         s->file_stats.get(s->active_file_id.value())->total_bytes;
         std::ifstream in{active.path(), std::ios::binary};
         std::string bytes(len, '\0');
         in.read(bytes.data(), static_cast<std::streamsize>(len));
@@ -4690,10 +4701,17 @@ TEST_CASE("vacuum drops a tombstone no older file needs",
   {
     auto db = bytecask::DB::open(dir, {.recovery_threads = threads});
     CHECK(db.stats().at("bytecask.tombstones_needed") == 0);
-    const auto files_before = db.file_stats().size();
+    auto non_empty_files = [&] {
+      std::size_t n = 0;
+      for (const auto &[fid, fs] : db.file_stats()) {
+        if (fs.total_bytes > 0) ++n;
+      }
+      return n;
+    };
+    const auto non_empty_before = non_empty_files();
     REQUIRE(db.vacuum({.fragmentation_threshold = 0.3}));
     CHECK(tombstones_dropped(db) == 1);
-    CHECK(db.file_stats().size() == files_before - 1);
+    CHECK(non_empty_files() == non_empty_before - 1);
     CHECK(tombstone_bytes_on_disk(db) == 0);
   }
   auto db = bytecask::DB::open(dir, {.recovery_threads = threads});
@@ -5536,25 +5554,30 @@ TEST_CASE("vacuum unlinks stale file immediately, snapshot reads via open fd",
   db.put({}, to_bytes("k"), to_bytes("v1"));
   db.put({}, to_bytes("k"), to_bytes("v2")); // kills v1 → file qualifies
 
-  // Count .data files before vacuum.
-  auto count_data_files = [&]() {
-    int n = 0;
-    for (const auto &e : std::filesystem::directory_iterator{db_path}) {
-      if (e.path().extension() == ".data") ++n;
+  // Record the .data file holding dead v1 before vacuum drops it.
+  std::filesystem::path victim_path;
+  {
+    const auto st = db.engine_state();
+    for (const auto [fid, fs] : st->file_stats.all()) {
+      if (fid != st->active_file_id && fs.live_bytes == 0 &&
+          fs.change_marker_bytes == 0 && fs.total_bytes > 0) {
+        victim_path = (*st->files.get(fid))->path();
+        break;
+      }
     }
-    return n;
-  };
-  const int files_before = count_data_files();
+  }
+  REQUIRE_FALSE(victim_path.empty());
 
   {
     // Take a snapshot that references the old file.
     auto snap = db.snapshot();
 
-    // Vacuum compacts the dead file and unlinks it immediately.
+    // Vacuum drops the dead file and unlinks it immediately (installing a
+    // 20-byte header-only floor file to persist vacuum_floor).
     REQUIRE(db.vacuum({.fragmentation_threshold = 0.0}));
 
     // The old .data file is gone from the directory.
-    CHECK(count_data_files() < files_before);
+    CHECK_FALSE(std::filesystem::exists(victim_path));
 
     // The key is still readable from the live DB.
     auto v = get_val(db, to_bytes("k"));
@@ -7384,7 +7407,7 @@ auto raw_entry_offsets(const std::filesystem::path &data)
   std::ifstream f{data, std::ios::binary};
   const auto size = std::filesystem::file_size(data);
   std::vector<std::uint64_t> offsets;
-  for (std::uint64_t off = 0; off + 19 <= size;) {
+  for (std::uint64_t off = bytecask::kDataFileHeaderSize; off + 19 <= size;) {
     std::array<unsigned char, 15> hdr{};
     f.seekg(static_cast<std::streamoff>(off));
     f.read(reinterpret_cast<char *>(hdr.data()), std::ssize(hdr));
@@ -13060,18 +13083,21 @@ TEST_CASE("File ids: a server that keeps rotating and vacuuming reuses the "
     auto &ids = db.test_file_id_pool();
     db.put({}, to_bytes("a"), to_bytes(value(0)));
     db.put({}, to_bytes("a"), to_bytes(value(1)));
-    // No id that was never used is left: every rotation below takes one
-    // that a removed file gave back.
-    db.test_set_next_file_id(E::kMaxFileId + 1);
-    REQUIRE(ids.left() == 0);
+    // Leave 2 unused ids: 1 for the steady-state 20-byte header-only floor
+    // file that persists vacuum_floor, and 1 transient id for swapping the
+    // old floor file for the new one on each cycle. Over 40 cycles, every
+    // dropped file and superseded floor file returns its id (zero leak).
+    db.test_set_next_file_id(E::kMaxFileId - 1);
+    REQUIRE(ids.left() == 2);
     for (int i = 2; i < kCycles; ++i) {
       REQUIRE(db.vacuum({.fragmentation_threshold = 0.0}));
       release_old_states(db);
-      CHECK(ids.left() == 1);
+      CHECK(ids.left() == 2);
       db.put({}, to_bytes("a"), to_bytes(value(i)));
-      CHECK(ids.left() == 0);
+      CHECK(ids.left() == 1);
       CHECK(get_str(db, to_bytes("a")) == value(i));
-      CHECK(db.engine_state()->active_file_id < 4);
+      const auto active_id = *db.engine_state()->active_file_id;
+      CHECK((active_id < 6 || active_id >= E::kMaxFileId - 1));
       CHECK_FALSE(db.is_degraded());
     }
   }
@@ -13128,12 +13154,15 @@ TEST_CASE("File ids: a snapshot or a write plan holds the ids of the files it "
   db.put({}, to_bytes("a"), to_bytes(v1));  // sealed in a file of its own
   auto snap = std::make_optional(db.snapshot());
   db.put({}, to_bytes("a"), to_bytes(v2));
-  db.test_set_next_file_id(E::kMaxFileId + 1);
+  // 1 unused id left: taken by the 20-byte header-only floor file created
+  // when v1's dead file is removed.
+  db.test_set_next_file_id(E::kMaxFileId);
 
-  // That file holds nothing live: vacuum removes it, and the snapshot still
-  // reads it. Left: the marker's file, v2's and the active one.
+  // That file holds nothing live: vacuum removes it (installing the floor
+  // file), and the snapshot still reads it. Left: the marker's file, v2's,
+  // the active one, and the 20-byte floor file.
   REQUIRE(db.vacuum({.fragmentation_threshold = 0.0}));
-  REQUIRE(db.file_stats().size() == 3);
+  REQUIRE(db.file_stats().size() == 4);
   release_old_states(db);
   CHECK(ids.left() == 0);
   bytecask::Bytes out;
@@ -13176,7 +13205,8 @@ TEST_CASE("File ids: a file that reuses an id never reads the buffer pool "
   (void)db.del({}, to_bytes("d"));
   const auto left = ids.left();
 
-  // Only `first` is all dead: it goes, and vacuum releases its frames.
+  // Only `first` is all dead: it goes (replaced by a 20-byte floor file),
+  // and vacuum releases its frames.
   REQUIRE(db.vacuum({.fragmentation_threshold = 0.99}));
   REQUIRE_FALSE(db.file_stats().contains(first));
   // A reader still on the old state reads it into the pool again.
@@ -13185,10 +13215,11 @@ TEST_CASE("File ids: a file that reuses an id never reads the buffer pool "
   CHECK(to_string(out) == a1);
   snap.reset();
   release_old_states(db);
-  REQUIRE(ids.left() == left + 1);
+  // The floor file took 1 new id, and releasing snap returned `first`'s id.
+  REQUIRE(ids.left() == left);
 
   // Compacting [d, e] takes the id `first` gave back; its first record, e,
-  // sits where a1 sat.
+  // sits where a1 sat (and the floor file is superseded and dropped too).
   REQUIRE(db.vacuum({.fragmentation_threshold = 0.0}));
   CHECK(db.file_stats().contains(first));
   CHECK(get_str(db, to_bytes("e")) == e);
@@ -13555,6 +13586,7 @@ TEST_CASE("stats: all expected keys are present in dump",
       "bytecask.vacuum_bytes_reclaimed",
       "bytecask.vacuum_files_unlinked",
       "bytecask.vacuum_longest_hold_us",
+      "bytecask.vacuum_floor",
       "bytecask.vacuum_tombstones_dropped",
       "bytecask.tombstones_needed",
       "bytecask.recovery_files",
@@ -17137,14 +17169,16 @@ TEST_CASE("File ids: applying a plan on a read point holds the files its keys "
   const auto r = commit_after(db, std::move(plan), [&] {
     db.put({}, to_bytes("a"), to_bytes(v2));
     left = ids.left();
-    REQUIRE(db.vacuum({.fragmentation_threshold = 0.0}));  // removes v1's file
+    REQUIRE(db.vacuum({.fragmentation_threshold = 0.0}));  // removes v1's file, adds floor file
     release_old_states(db);
-    CHECK(ids.left() == left);
+    // Floor file took 1 id; v1's id is still pinned by the plan.
+    CHECK(ids.left() == left - 1);
   });
   REQUIRE_FALSE(r.has_value());
   CHECK(r.error() == bytecask::PlanRefusal::Conflict);
   release_old_states(db);
-  CHECK(ids.left() == left + 1);
+  // Plan finished and released v1's id.
+  CHECK(ids.left() == left);
   CHECK(get_str(db, to_bytes("a")) == v2);
 }
 
@@ -17166,7 +17200,8 @@ TEST_CASE("File ids: a write without a read point holds no state while it "
     const auto left = ids.left();
     REQUIRE(db.vacuum({.fragmentation_threshold = 0.0}));
     release_old_states(db);
-    CHECK(ids.left() == left + 1);
+    // Floor file took 1 id and v1's id was freed immediately (not pinned by plan).
+    CHECK(ids.left() == left);
   });
   REQUIRE(r.has_value());
   CHECK(get_str(db, to_bytes("b")) == "mine");

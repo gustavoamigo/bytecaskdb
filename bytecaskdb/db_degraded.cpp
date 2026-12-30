@@ -4,6 +4,7 @@
 // ByteCaskDB — the degraded state: syncing the active file, degrading and resume()
 
 module;
+#include <array>
 #include <atomic>
 #include <chrono>
 #include <cstddef>
@@ -78,48 +79,71 @@ void DB::seal_recovered_active_file(TransientEngineState &t) {
   // until cold restart. The scan goes through read_raw, a pread of the page
   // cache on every back-end — never the buffer pool's frames, which hold what
   // was appended rather than what the rewrite found and made durable.
-  Offset valid_offset = 0;
-  std::vector<ResumeEntry> committed;
-  try {
-    auto iter = CommittedEntryIterator{DataFileIterator{file}};
-    while (!(iter == std::default_sentinel)) {
-      const auto &[entry, entry_off] = *iter;
-      // Batch markers are collected like everything else. They have no key
-      // directory effect — apply_resume says so once, in its switch — but
-      // they do consume sequences, and the file's min/max bounds have to
-      // count them or resume reports a min_sequence above a sequence the
-      // file really contains. Hint files carry markers for the same reason,
-      // so dropping them here made resume and a cold open disagree.
-      // A range tombstone carries its exclusive upper bound in the value,
-      // and apply_resume needs both bounds to suppress the range.
-      auto range_end = entry.entry_type == EntryType::RangeDel
-                           ? std::vector<std::byte>{entry.value.begin(),
-                                                    entry.value.end()}
-                           : std::vector<std::byte>{};
-      committed.push_back({entry.sequence, entry.entry_type, entry_off,
-                           narrow<std::uint32_t>(entry.value.size()),
-                           {entry.key.begin(), entry.key.end()},
-                           std::move(range_end),
-                           entry.entry_type == EntryType::ChangeMarker
-                               ? decode_marker_id(entry.value)
-                               : 0});
-      // Every entry yielded lies below the iterator's committed offset, so
-      // recording it here keeps valid_offset in step with `committed` even
-      // when the next entry is corrupt and ++iter throws.
-      valid_offset = iter.committed_offset();
-      ++iter;
-    }
-  } catch (const std::system_error &) {
-    // An I/O error says nothing about the bytes — the next attempt may read
-    // them fine. Truncating on it would destroy data over a transient fault.
-    throw;  // stays degraded
-  } catch (const std::runtime_error &) {
-    // The scan stopped at an entry that does not parse. valid_offset is the
-    // end of the last committed entry or batch before it; whether that is
-    // a torn tail to trim or damage to refuse is decided below.
-  }
   const auto active_stats = t.file_stats_.get(t.active_file_id());
-  const auto published_extent = active_stats ? active_stats->total_bytes : 0;
+  const auto published_entries = active_stats ? active_stats->total_bytes : 0;
+  const auto published_extent = kDataFileHeaderSize + published_entries;
+
+  Offset valid_offset = kDataFileHeaderSize;
+  std::vector<ResumeEntry> committed;
+  std::array<std::byte, kDataFileHeaderSize> hdr_buf{};
+  const auto hdr_got = file.read_raw(0, hdr_buf);
+  const auto parsed_hdr =
+      hdr_got == kDataFileHeaderSize
+          ? try_parse_data_file_header(std::span<const std::byte>{hdr_buf})
+          : std::nullopt;
+  if (!parsed_hdr) {
+    if (published_entries > 0) {
+      throw std::runtime_error{std::format(
+          "resume: active file '{}' has a damaged or missing V02 header inside "
+          "data already published (up to {}); refusing to truncate it. Reopen "
+          "the database to recover what the file holds",
+          file.path().string(), published_extent)};
+    }
+    // Nothing was ever published to this active file (its first write failed
+    // and its header page was evicted to zeros): rewrite a fresh V02 header
+    // before truncating to kDataFileHeaderSize and sealing.
+    file.reset_empty_header();
+  } else {
+    try {
+      auto iter = CommittedEntryIterator{
+          DataFileIterator{file, kDataFileHeaderSize}};
+      while (!(iter == std::default_sentinel)) {
+        const auto &[entry, entry_off] = *iter;
+        // Batch markers are collected like everything else. They have no key
+        // directory effect — apply_resume says so once, in its switch — but
+        // they do consume sequences, and the file's min/max bounds have to
+        // count them or resume reports a min_sequence above a sequence the
+        // file really contains. Hint files carry markers for the same reason,
+        // so dropping them here made resume and a cold open disagree.
+        // A range tombstone carries its exclusive upper bound in the value,
+        // and apply_resume needs both bounds to suppress the range.
+        auto range_end = entry.entry_type == EntryType::RangeDel
+                             ? std::vector<std::byte>{entry.value.begin(),
+                                                      entry.value.end()}
+                             : std::vector<std::byte>{};
+        committed.push_back({entry.sequence, entry.entry_type, entry_off,
+                             narrow<std::uint32_t>(entry.value.size()),
+                             {entry.key.begin(), entry.key.end()},
+                             std::move(range_end),
+                             entry.entry_type == EntryType::ChangeMarker
+                                 ? decode_marker_id(entry.value)
+                                 : 0});
+        // Every entry yielded lies below the iterator's committed offset, so
+        // recording it here keeps valid_offset in step with `committed` even
+        // when the next entry is corrupt and ++iter throws.
+        valid_offset = iter.committed_offset();
+        ++iter;
+      }
+    } catch (const std::system_error &) {
+      // An I/O error says nothing about the bytes — the next attempt may read
+      // them fine. Truncating on it would destroy data over a transient fault.
+      throw;  // stays degraded
+    } catch (const std::runtime_error &) {
+      // The scan stopped at an entry that does not parse. valid_offset is the
+      // end of the last committed entry or batch before it; whether that is
+      // a torn tail to trim or damage to refuse is decided below.
+    }
+  }
   // resume() trims what a failed write left behind: bytes appended but never
   // published. Everything below the published extent was acknowledged, and a
   // scan that stops short of it has found bytes readers were served that the

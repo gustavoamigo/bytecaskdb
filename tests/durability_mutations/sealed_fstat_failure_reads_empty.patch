@@ -5,18 +5,16 @@ fault sweep does (#317).
 Guarded-by: "fault sweep: write across a rotation"
 
 diff --git a/bytecaskdb/data_file.cppm b/bytecaskdb/data_file.cppm
-index e4835fc..347e0e4 100644
+index c1712072..7e238c0a 100644
 --- a/bytecaskdb/data_file.cppm
 +++ b/bytecaskdb/data_file.cppm
-@@ -1164,13 +1164,7 @@ export using WritableBufferPoolDataFile = WritablePosixFile<PoolIo>;
+@@ -1259,11 +1259,7 @@ export using WritableBufferPoolDataFile = WritablePosixFile<PoolIo>;
                                             const std::filesystem::path &path)
      -> Offset {
    struct stat st {};
 -  if (::fstat(fd, &st) != 0) {
--    const auto err = errno;
--    ::close(fd);
 -    throw std::system_error{
--        err, std::generic_category(),
+-        errno, std::generic_category(),
 -        std::format("sealed_file_size: cannot stat '{}'", path.string())};
 -  }
 +  if (::fstat(fd, &st) != 0) return 0;

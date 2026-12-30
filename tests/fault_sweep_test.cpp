@@ -133,7 +133,8 @@ auto same_stats(const bytecask::FileStats &a, const bytecask::FileStats &b)
   return a.live_bytes == b.live_bytes && a.total_bytes == b.total_bytes &&
          a.min_sequence == b.min_sequence && a.max_sequence == b.max_sequence &&
          a.tombstone_bytes == b.tombstone_bytes &&
-         a.marker_bytes == b.marker_bytes;
+         a.marker_bytes == b.marker_bytes &&
+         a.vacuum_floor == b.vacuum_floor;
 }
 
 // Opens two copies of what a clean close left in `dir`, one with serial
@@ -437,6 +438,15 @@ TEST_CASE("fault sweep: vacuum", "[fault_sweep]") {
   sweep(vacuum_operation());
 }
 
+TEST_CASE("fault sweep: vacuum with committed_snap", "[fault_sweep]") {
+  sweep(vacuum_committed_snap_operation());
+}
+
+TEST_CASE("fault sweep: vacuum whole-file drop and floor sweep",
+          "[fault_sweep]") {
+  sweep(vacuum_floor_drop_and_sweep_operation());
+}
+
 TEST_CASE("fault sweep: create_manifest", "[fault_sweep]") {
   sweep(manifest_operation());
 }
@@ -623,6 +633,87 @@ TEST_CASE("fault sweep: open after a crash", "[fault_sweep]") {
              with_backend("open (crashed, serial)", backend));
   sweep_open(shape, expected, parallel,
              with_backend("open (crashed, parallel)", backend));
+}
+
+// Offline DB::truncate_after under fault, deleting newer files in descending
+// sequence order and truncating a spanning file. Whatever call fails, a power
+// cut always leaves a valid prefix >= target_seq with no holes, and retrying
+// truncate_after converges to the exact state at target_seq.
+TEST_CASE("fault sweep: truncate_after", "[fault_sweep][truncate_after]") {
+  const Options opts{.max_file_bytes = 120};
+  TempDir td_shape;
+  const auto shape = td_shape.path / "shape";
+  std::uint64_t target_seq = 0;
+  bytecask::ChangeMarker target_marker{};
+  KeyValues expected;
+  {
+    auto db = DB::open(shape, opts);
+    for (int i = 0; i < 10; ++i) {
+      const auto r =
+          db.put({.sync = true}, to_bytes(std::format("k{:02d}", i)),
+                 to_bytes(std::format("val_{:02d}_payload", i)));
+      if (i == 3) {
+        target_seq = r.sequence;
+        target_marker = db.snapshot().marker();
+        expected = key_values(db);
+      }
+    }
+    db.close();
+  }
+
+  for (const auto &pass : kPasses) {
+    for (int n = 1;; ++n) {
+      REQUIRE(n <= kMaxCalls);
+      TempDir td;
+      const auto dir = td.path / "db";
+      const auto cut = td.path / "cut";
+      std::filesystem::copy(shape, dir);
+      bytecask::testing::ScopedPageCacheModel cache;
+
+      SyscallFaultReport rep;
+      bool threw = false;
+      bool ok = false;
+      {
+        ScopedSyscallFaults faults{dir, pass.mode, n, pass.cascade};
+        try {
+          ok = DB::truncate_after(dir, target_seq, target_marker);
+        } catch (const std::exception &) {
+          threw = true;
+        }
+        rep = faults.report();
+      }
+      trace("truncate_after", pass, n, rep, threw);
+      INFO("truncate_after, fault " << pass.name << ", N = " << n << ": "
+                                    << (rep.fired ? rep.what : "not reached"));
+      if (!rep.fired) {
+        REQUIRE_FALSE(threw);
+        REQUIRE(ok);
+      }
+      cache.model.copy_device(dir, cut);  // power cut
+
+      // Whatever the power cut left must open cleanly with durable_sequence >=
+      // target_seq, and if truncate_after returned true it must ALREADY equal
+      // expected; otherwise retrying truncate_after on the cut must converge.
+      {
+        auto recovered = bytecask::testing::open_to_check(cut, opts);
+        CHECK(recovered.durable_sequence() >= target_seq);
+        assert_consistent(recovered);
+        if (!threw && ok) {
+          check_key_values(key_values(recovered), expected,
+                           "power cut after successful truncate_after");
+          CHECK(recovered.durable_sequence() == target_seq);
+        }
+      }
+      REQUIRE(DB::truncate_after(cut, target_seq, target_marker));
+      assert_reopens(cut, expected, target_seq + 1, opts);
+
+      // Retrying on dir itself always converges, serial and parallel.
+      REQUIRE(DB::truncate_after(dir, target_seq, target_marker));
+      assert_reopens(dir, expected, target_seq + 1, opts);
+
+      if (!rep.fired) break;
+    }
+  }
 }
 
 // ---- Chained counted faults (#355) ---------------------------------------

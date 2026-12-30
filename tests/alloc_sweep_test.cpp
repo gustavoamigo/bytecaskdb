@@ -806,6 +806,15 @@ TEST_CASE("alloc sweep: vacuum", "[alloc_sweep]") {
   alloc_sweep(vacuum_operation());
 }
 
+TEST_CASE("alloc sweep: vacuum with committed_snap", "[alloc_sweep]") {
+  alloc_sweep(vacuum_committed_snap_operation());
+}
+
+TEST_CASE("alloc sweep: vacuum whole-file drop and floor sweep",
+          "[alloc_sweep]") {
+  alloc_sweep(vacuum_floor_drop_and_sweep_operation());
+}
+
 TEST_CASE("alloc sweep: vacuum in steps", "[alloc_sweep]") {
   alloc_sweep(vacuum_steps_operation());
 }
@@ -1037,6 +1046,95 @@ TEST_CASE("alloc sweep: open", "[alloc_sweep]") {
           tally);
     }, /*strict=*/true);
   }
+}
+
+TEST_CASE("alloc sweep: truncate_after", "[alloc_sweep][truncate_after]") {
+  TempDir td;
+  const auto src = td.path / "src";
+  const Options opts{.max_file_bytes = 120};
+  std::uint64_t target_seq = 0;
+  bytecask::ChangeMarker target_marker{};
+  KeyValues expected;
+  {
+    auto db = open_db(src, opts);
+    for (int i = 0; i < 10; ++i) {
+      const auto r =
+          db->put({.sync = true}, to_bytes(std::format("k{:02d}", i)),
+                  to_bytes(std::format("val_{:02d}_payload", i)));
+      if (i == 3) {
+        target_seq = r.sequence;
+        target_marker = db->snapshot().marker();
+        expected = key_values(*db);
+      }
+    }
+    db->close();
+  }
+
+  sweep_passes(
+      "truncate_after",
+      [&](const Pass &pass, long n, Tally &tally) {
+        return run_forked(
+            std::format("truncate_after [{}] N = {}", pass.name, n),
+            [&](const std::filesystem::path &dir) {
+              Outcome out;
+              try {
+                std::filesystem::copy(src, dir);
+                bool ok = false;
+                std::exception_ptr thrown;
+                {
+                  ScopedAllocFaults faults{n, pass.cascade};
+                  try {
+                    ok = DB::truncate_after(dir, target_seq, target_marker);
+                  } catch (...) {
+                    thrown = std::current_exception();
+                  }
+                  out.fired = faults.report().fired;
+                }
+                if (thrown) {
+                  try {
+                    std::rethrow_exception(thrown);
+                  } catch (const std::bad_alloc &) {
+                  } catch (const std::exception &e) {
+                    throw CheckFailed{std::format(
+                        "truncate_after threw non-bad_alloc: {}", e.what())};
+                  } catch (...) {
+                    throw CheckFailed{
+                        "truncate_after threw non-std::exception"};
+                  }
+                  expect(out.fired,
+                         "the fault was not reached, yet truncate_after threw");
+                  out.kind = "threw";
+                } else {
+                  expect(ok, "truncate_after returned false unexpectedly");
+                  out.kind = "returned";
+                }
+                expect(DB::truncate_after(dir, target_seq, target_marker),
+                       "retry truncate_after returned false");
+                expect_reopens(dir, expected, opts, "after truncate_after");
+              } catch (const CheckFailed &f) {
+                out = {.kind = "error", .detail = f.what, .fired = true};
+              } catch (const std::exception &e) {
+                out = {.kind = "error",
+                       .detail = std::format("a check threw: {}", e.what()),
+                       .fired = true};
+              }
+              return out;
+            },
+            [&](const std::filesystem::path &dir) -> std::string {
+              try {
+                if (!DB::truncate_after(dir, target_seq, target_marker))
+                  return "retry truncate_after returned false after death";
+                expect_reopens(dir, expected, opts, "after process died");
+              } catch (const CheckFailed &f) {
+                return f.what;
+              } catch (const std::exception &e) {
+                return std::format("reopen after death threw: {}", e.what());
+              }
+              return {};
+            },
+            tally);
+      },
+      /*strict=*/true);
 }
 
 
@@ -1937,12 +2035,14 @@ TEST_CASE("alloc sweep: an append that throws for want of memory has "
     if (other) std::rethrow_exception(other);
     if (failed) {
       ++threw;
-      CHECK(file->size() == 0);
+      CHECK(file->size() == bytecask::kDataFileHeaderSize);
       std::ifstream in{path, std::ios::binary};
       const std::string bytes{std::istreambuf_iterator<char>{in}, {}};
-      CHECK(bytes.find_first_not_of('\0') == std::string::npos);
+      CHECK(bytes.size() >= bytecask::kDataFileHeaderSize);
+      CHECK(bytes.find_first_not_of('\0', bytecask::kDataFileHeaderSize) ==
+            std::string::npos);
     } else {
-      CHECK(file->size() > 0);
+      CHECK(file->size() > bytecask::kDataFileHeaderSize);
     }
     file.reset();
     if (!fired) break;
