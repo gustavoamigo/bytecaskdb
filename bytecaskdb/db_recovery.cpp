@@ -232,12 +232,11 @@ auto DB::recovery_prepare_files(EngineState &s, bool strict,
     try {
       data_file = recovery_prepare_single_file(p, dir_, data_paths,
                                                io_backend_, pool_, id);
-    } catch (const std::exception &e) {
-      const auto *se = dynamic_cast<const std::system_error *>(&e);
-      const bool file_damage =
-          se ? se->code() == std::errc::io_error
-             : dynamic_cast<const std::runtime_error *>(&e) != nullptr;
-      if (strict || !had_hint || !file_damage) throw;
+    } catch (const std::system_error &) {
+      throw;
+    } catch (const std::runtime_error &e) {
+      if (strict) throw;
+      if (!had_hint) throw;
       skipped_files = true;
       std::fprintf(stderr,
                    "bytecask: skipping corrupt data file '%s': %s\n",
@@ -300,6 +299,19 @@ struct OtherTailInfo {
   bool has_torn_tail{false};
 };
 
+// Throws if `path` has >= kDataFileHeaderSize bytes with a non-zero invalid
+// V02 header (corruption or unsupported V01 file), as opposed to a torn <20B
+// header write or an all-zero first page whose later page survived.
+void check_header_not_corrupt(const std::filesystem::path &path,
+                              std::span<const std::byte> prefix) {
+  const auto sz = std::filesystem::file_size(path);
+  const auto prefix_all_zero = std::ranges::all_of(
+      prefix, [](std::byte b) { return b == std::byte{0}; });
+  if (sz >= kDataFileHeaderSize && !prefix_all_zero) {
+    (void)parse_data_file_header(prefix, path.string());
+  }
+}
+
 // Inspects another .data file in the directory during tail/header validation.
 // Handles hintless empty/all-zero/torn-<20B files without throwing on them,
 // while still rejecting genuinely corrupt headers (non-zero invalid header on
@@ -315,13 +327,7 @@ auto inspect_other_file_tail(const std::filesystem::path &other)
   const auto prefix = read_raw_header_prefix(other);
   if (!try_parse_data_file_header(prefix)) {
     if (file_is_all_zero(other)) return {0, false};
-    const auto sz = std::filesystem::file_size(other);
-    const auto prefix_all_zero = std::ranges::all_of(
-        prefix, [](std::byte b) { return b == std::byte{0}; });
-    if (sz >= kDataFileHeaderSize && !prefix_all_zero) {
-      // Corrupt V02 header or V01 file — throw the header parse error.
-      (void)parse_data_file_header(prefix, other.string());
-    }
+    check_header_not_corrupt(other, prefix);
     return {0, true};
   }
   const auto other_file = openUnregisteredDataFileForRead(other);
@@ -403,15 +409,7 @@ void DB::recovery_check_torn_header(
     const std::filesystem::path &path,
     const std::vector<std::filesystem::path> &data_paths) {
   const auto prefix = read_raw_header_prefix(path);
-  const auto sz = std::filesystem::file_size(path);
-  const auto prefix_all_zero = std::ranges::all_of(
-      prefix, [](std::byte b) { return b == std::byte{0}; });
-  // Non-zero bytes in [0..19] on a file >= kDataFileHeaderSize that fail V02
-  // header validation are corruption (or an unsupported V01 file), never a
-  // torn newly-created active file.
-  if (sz >= kDataFileHeaderSize && !prefix_all_zero) {
-    (void)parse_data_file_header(prefix, path.string());
-  }
+  check_header_not_corrupt(path, prefix);
   // A 0-byte or all-zero file is an unsynced newly-created active file with
   // no data at all.
   if (file_is_all_zero(path)) return;

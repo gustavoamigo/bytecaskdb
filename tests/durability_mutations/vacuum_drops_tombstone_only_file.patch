@@ -3,10 +3,10 @@ they shadow in an older file comes back. Reverts #171 (#166).
 Guarded-by: "vacuum keeps a tombstone-only file that shadows an older put"
 
 diff --git a/bytecaskdb/db_vacuum.cpp b/bytecaskdb/db_vacuum.cpp
-index ffbd3e98..37d615e2 100644
+index 8d97cc4a..ccb3baac 100644
 --- a/bytecaskdb/db_vacuum.cpp
 +++ b/bytecaskdb/db_vacuum.cpp
-@@ -155,7 +155,7 @@ auto DB::vacuum(VacuumOptions opts) -> bool {
+@@ -156,7 +156,7 @@ auto DB::vacuum(VacuumOptions opts) -> bool {
      // tombstones can go. Nor may a file go whole while it holds an entry
      // above effective_retain_after, or a change marker, which is kept for ever.
      if (!committed_older_than_head &&

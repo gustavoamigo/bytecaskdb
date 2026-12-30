@@ -4,10 +4,10 @@ truncated .data alongside the stale .hint pointing past EOF.
 Guarded-by: "truncate_after: durability fault sites (io_dir_sync_truncate_delete and io_dir_sync_truncate_hint)"
 
 diff --git a/bytecaskdb/db_truncate.cpp b/bytecaskdb/db_truncate.cpp
-index 4e22d092..b52af9e1 100644
+index 9707ed4e..65f430d1 100644
 --- a/bytecaskdb/db_truncate.cpp
 +++ b/bytecaskdb/db_truncate.cpp
-@@ -215,7 +215,6 @@ auto DB::truncate_after(const std::filesystem::path &dir,
+@@ -220,7 +220,6 @@ auto DB::truncate_after(const std::filesystem::path &dir,
      FAULT_INJECTION(io_truncate_unlink_hint);
  #endif
      std::filesystem::remove(f.hint_path);

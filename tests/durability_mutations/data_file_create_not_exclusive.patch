@@ -4,7 +4,7 @@ Reverts #35.
 Guarded-by: "createDataFileForWrite panics when the data file already exists"
 
 diff --git a/bytecaskdb/data_file.cppm b/bytecaskdb/data_file.cppm
-index c1712072..22437b9e 100644
+index a58d4432..f1833566 100644
 --- a/bytecaskdb/data_file.cppm
 +++ b/bytecaskdb/data_file.cppm
 @@ -1058,7 +1058,7 @@ private:
@@ -16,7 +16,7 @@ index c1712072..22437b9e 100644
                         0644)};
      if (fd.fd == -1) {
        // Only O_EXCL reports EEXIST, so this is an exclusive create.
-@@ -1215,7 +1215,7 @@ private:
+@@ -1224,7 +1224,7 @@ private:
                      bool exclusive, Io io, std::uint64_t vacuum_floor)
        : WritableDataFile{std::move(path)}, ops_{std::move(io)} {
      ScopedFd fd{::open(path_.c_str(),

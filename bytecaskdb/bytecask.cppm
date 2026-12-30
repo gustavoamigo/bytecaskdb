@@ -1730,8 +1730,7 @@ private:
   // Drops any header-only floor files (total_bytes == 0, vacuum_floor > 0)
   // superseded by another sealed file with vacuum_floor >= theirs, after
   // syncing the directory so any preceding unlink is durable first.
-  void vacuum_sweep_redundant_floor_files(
-      std::optional<std::uint32_t> keep_id = std::nullopt);
+  void vacuum_sweep_redundant_floor_files();
 
   // State access helpers — raw state_ access is confined here.
   // Per-thread read cache behind load_state_for_read (see ReadCacheSlot).

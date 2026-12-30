@@ -4,10 +4,10 @@ committed_snap.
 Guarded-by: "vacuum with committed_snap skips fast-path whole-file drop when committed_snap < head"
 
 diff --git a/bytecaskdb/db_vacuum.cpp b/bytecaskdb/db_vacuum.cpp
-index ffbd3e98..9faa33d4 100644
+index 8d97cc4a..4e781752 100644
 --- a/bytecaskdb/db_vacuum.cpp
 +++ b/bytecaskdb/db_vacuum.cpp
-@@ -154,8 +154,7 @@ auto DB::vacuum(VacuumOptions opts) -> bool {
+@@ -155,8 +155,7 @@ auto DB::vacuum(VacuumOptions opts) -> bool {
      // it shadows in an older file, and only compaction decides which
      // tombstones can go. Nor may a file go whole while it holds an entry
      // above effective_retain_after, or a change marker, which is kept for ever.

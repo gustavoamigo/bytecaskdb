@@ -2,10 +2,10 @@ ingest ignores a failed final fdatasync and publishes the slice as durable.
 Guarded-by: "prove_repl__*"
 
 diff --git a/bytecaskdb/db_replication.cpp b/bytecaskdb/db_replication.cpp
-index 3b6205fb..aa045295 100644
+index b3d17f54..c2e5c6a9 100644
 --- a/bytecaskdb/db_replication.cpp
 +++ b/bytecaskdb/db_replication.cpp
-@@ -531,8 +531,7 @@ void DB::ingest(const ChangeHeader &header,
+@@ -526,8 +526,7 @@ void DB::ingest(const ChangeHeader &header,
        t.apply_sync(t.next_seq() - 1);
      } catch (...) {
        counters_.io_errors.fetch_add(1, std::memory_order_relaxed);
@@ -14,4 +14,4 @@ index 3b6205fb..aa045295 100644
 +      t.apply_sync(t.next_seq() - 1);
      }
  
-     assert(t.active_file().size() <= rotation_threshold_);
+     assert(t.active_file().size() <=

@@ -1070,21 +1070,30 @@ private:
 #ifndef __APPLE__
     ::posix_fadvise(fd.fd, 0, 0, POSIX_FADV_RANDOM);
 #endif
-    ops_.fd_ = fd.fd;
-    vacuum_floor_ = ops_.adopt(std::filesystem::file_size(path_), capacity,
-                               vacuum_floor, path_);
-    if (capacity > 0) {
-      // NOLINTNEXTLINE(performance-no-int-to-ptr)
-      auto *ptr = ::mmap(nullptr, capacity, PROT_READ, MAP_SHARED, fd.fd, 0);
-      if (ptr == MAP_FAILED) {
-        ops_.fd_ = -1;
-        throw std::system_error{errno, std::generic_category(),
-                                "WritableMmapDataFile: mmap failed"};
+    try {
+      ops_.fd_ = fd.fd;
+      vacuum_floor_ = ops_.adopt(std::filesystem::file_size(path_), capacity,
+                                 vacuum_floor, path_);
+      if (capacity > 0) {
+        // NOLINTNEXTLINE(performance-no-int-to-ptr)
+        auto *ptr = ::mmap(nullptr, capacity, PROT_READ, MAP_SHARED, fd.fd, 0);
+        if (ptr == MAP_FAILED) {
+          ops_.fd_ = -1;
+          throw std::system_error{errno, std::generic_category(),
+                                  "WritableMmapDataFile: mmap failed"};
+        }
+        mmap_base_ = static_cast<std::byte *>(ptr);
+        mmap_len_ = capacity;
+        mmap_end_.store(capacity, std::memory_order_release);
+        ::madvise(mmap_base_, mmap_len_, MADV_RANDOM);
       }
-      mmap_base_ = static_cast<std::byte *>(ptr);
-      mmap_len_ = capacity;
-      mmap_end_.store(capacity, std::memory_order_release);
-      ::madvise(mmap_base_, mmap_len_, MADV_RANDOM);
+    } catch (...) {
+      ops_.fd_ = -1;
+      if (exclusive) {
+        std::error_code ec;
+        std::filesystem::remove(path_, ec);
+      }
+      throw;
     }
     ops_.fd_ = fd.release();
   }
@@ -1227,9 +1236,18 @@ private:
 #ifndef __APPLE__
     ::posix_fadvise(fd.fd, 0, 0, POSIX_FADV_RANDOM);
 #endif
-    ops_.fd_ = fd.fd;
-    vacuum_floor_ = ops_.adopt(std::filesystem::file_size(path_), capacity,
-                               vacuum_floor, path_);
+    try {
+      ops_.fd_ = fd.fd;
+      vacuum_floor_ = ops_.adopt(std::filesystem::file_size(path_), capacity,
+                                 vacuum_floor, path_);
+    } catch (...) {
+      ops_.fd_ = -1;
+      if (exclusive) {
+        std::error_code ec;
+        std::filesystem::remove(path_, ec);
+      }
+      throw;
+    }
     ops_.fd_ = fd.release();
   }
 
@@ -1626,11 +1644,8 @@ template <typename F>
   }
 #ifndef __EMSCRIPTEN__
   if (backend == IoBackend::Mmap) {
-    struct stat st {};
-    if (::stat(path.c_str(), &st) == 0 && st.st_size > 0) {
-      return with_id<DataFile>(ReadOnlyMmapDataFile::openForRead(std::move(path)),
-                               std::move(id));
-    }
+    return with_id<DataFile>(ReadOnlyMmapDataFile::openForRead(std::move(path)),
+                             std::move(id));
   }
 #endif
   return with_id<DataFile>(ReadOnlyPosixDataFile::openForRead(std::move(path)),

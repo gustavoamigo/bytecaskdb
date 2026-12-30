@@ -5,10 +5,10 @@ so ingest compares the wrong identity (#397).
 Guarded-by: "vacuum keeps a change marker: compaction leaves it in a file of its own\, and never removes that file"
 
 diff --git a/bytecaskdb/db_vacuum.cpp b/bytecaskdb/db_vacuum.cpp
-index ffbd3e98..ec75f4c6 100644
+index 8d97cc4a..5ce746cf 100644
 --- a/bytecaskdb/db_vacuum.cpp
 +++ b/bytecaskdb/db_vacuum.cpp
-@@ -156,7 +156,6 @@ auto DB::vacuum(VacuumOptions opts) -> bool {
+@@ -157,7 +157,6 @@ auto DB::vacuum(VacuumOptions opts) -> bool {
      // above effective_retain_after, or a change marker, which is kept for ever.
      if (!committed_older_than_head &&
          target.live_bytes == 0 && target.tombstone_bytes == 0 &&

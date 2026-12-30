@@ -5,6 +5,7 @@
 
 module;
 #include <algorithm>
+#include <cassert>
 #include <atomic>
 #include <chrono>
 #include <cstddef>
@@ -86,13 +87,13 @@ auto DB::vacuum(VacuumOptions opts) -> bool {
     const auto &cs = opts.committed_snap->named_state();
     const auto head = load_state_for_write();
     const auto cseq = cs.next_seq - 1;
-    if (!cs.same_open(head->recent_writes.get()) ||
-        cseq >= head->next_seq ||
-        head->marker_at(cseq) != cs.marker_at(cseq)) {
+    if (!cs.same_open(head->recent_writes.get())) {
       throw std::invalid_argument{
           "vacuum: committed_snap does not belong to this open database's "
           "history"};
     }
+    assert(cseq < head->next_seq &&
+           head->marker_at(cseq) == cs.marker_at(cseq));
     committed_seq = cseq;
   }
 
@@ -388,7 +389,7 @@ void DB::vacuum_run_remap() {
   counters_.files_opened.fetch_add(1, std::memory_order_relaxed);
   // Now that source is unlinked, sync the directory before unlinking any
   // older 20-byte header-only floor files whose vacuum_floor is <= copy's.
-  vacuum_sweep_redundant_floor_files(done.copy->id());
+  vacuum_sweep_redundant_floor_files();
 }
 
 // Unlinks the old data and hint files from the filesystem. Existing readers
@@ -587,8 +588,8 @@ void DB::vacuum_remove_file(std::uint32_t file_id, std::uint64_t decision_seq) {
   bool covered_by_other = (new_floor == 0);
   if (!covered_by_other) {
     for (const auto [fid, fs] : snap->file_stats.all()) {
-      if (fid == file_id || fid == snap->active_file_id ||
-          snap->is_vacuum_copy(fid)) {
+      assert(!snap->is_vacuum_copy(fid));
+      if (fid == file_id || fid == snap->active_file_id) {
         continue;
       }
       if (fs.vacuum_floor >= new_floor) {
@@ -664,7 +665,6 @@ void DB::vacuum_remove_file(std::uint32_t file_id, std::uint64_t decision_seq) {
   auto floor_file = openDataFileForRead(final_data_path, io_backend_, pool_,
                                         std::move(dest_id));
   flush_hints_for(floor_file, dir_);
-  const auto floor_id = floor_file->id();
 
   {
     WriteBarrier barrier{*this};
@@ -683,16 +683,16 @@ void DB::vacuum_remove_file(std::uint32_t file_id, std::uint64_t decision_seq) {
 
   // Now that source is unlinked, sync the directory and drop any older
   // header-only floor files superseded by new_floor.
-  vacuum_sweep_redundant_floor_files(floor_id);
+  vacuum_sweep_redundant_floor_files();
 }
 
-void DB::vacuum_sweep_redundant_floor_files(
-    std::optional<std::uint32_t> keep_id) {
+void DB::vacuum_sweep_redundant_floor_files() {
   auto find_redundant = [&](const EngineState &s) {
     std::uint64_t max_non_floor = 0;
     std::vector<std::pair<std::uint32_t, std::uint64_t>> floor_files;
     for (const auto [fid, fs] : s.file_stats.all()) {
-      if (fid == s.active_file_id || s.is_vacuum_copy(fid)) continue;
+      assert(!s.is_vacuum_copy(fid));
+      if (fid == s.active_file_id) continue;
       if (fs.total_bytes > 0) {
         max_non_floor = std::max(max_non_floor, fs.vacuum_floor);
       } else if (fs.vacuum_floor > 0) {
@@ -701,13 +701,12 @@ void DB::vacuum_sweep_redundant_floor_files(
     }
     std::vector<std::uint32_t> redundant;
     if (floor_files.empty()) return redundant;
-    // Find the single highest header-only floor file above max_non_floor to
-    // keep (if any); every other header-only floor file is redundant.
+    // Keep at most one header-only floor file — the highest one strictly above
+    // max_non_floor (if any); every other header-only floor file is redundant.
     std::optional<std::uint32_t> survivor;
     std::uint64_t best_floor = max_non_floor;
     for (const auto &[fid, fl] : floor_files) {
-      if (fl > best_floor || (fl == best_floor && fl > max_non_floor &&
-                              keep_id && fid == *keep_id)) {
+      if (fl > best_floor) {
         best_floor = fl;
         survivor = fid;
       }
@@ -731,7 +730,8 @@ void DB::vacuum_sweep_redundant_floor_files(
   {
     WriteBarrier barrier{*this};
     const auto current = load_state_for_write();
-    if (current->closed || refused(*current)) return;
+    assert(!current->closed);
+    if (refused(*current)) return;
     const auto redundant = find_redundant(*current);
     if (redundant.empty()) return;
     auto t = current->transient();

@@ -4,10 +4,10 @@ could undo the new compacted file while keeping the old floor file gone.
 Guarded-by: "vacuum superseded floor file cleanup syncs directory before unlinking old floor file"
 
 diff --git a/bytecaskdb/db_vacuum.cpp b/bytecaskdb/db_vacuum.cpp
-index ffbd3e98..d2a090b0 100644
+index 8d97cc4a..663a75fe 100644
 --- a/bytecaskdb/db_vacuum.cpp
 +++ b/bytecaskdb/db_vacuum.cpp
-@@ -722,10 +722,7 @@ void DB::vacuum_sweep_redundant_floor_files(
+@@ -721,10 +721,7 @@ void DB::vacuum_sweep_redundant_floor_files() {
    // header-only floor files pay zero directory syncs.
    if (find_redundant(*load_state()).empty()) return;
  

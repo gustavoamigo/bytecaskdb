@@ -171,7 +171,7 @@ void flip_byte(const std::filesystem::path &p, std::uint64_t off) {
 // left intact so the entry still frames correctly and fails on its CRC —
 // which is what a rescan of the file has to hit for the rescan to fail.
 void corrupt_first_entry_key(const std::filesystem::path &data) {
-  flip_byte(data, 15);
+  flip_byte(data, bytecask::kDataFileHeaderSize + 15);
 }
 
 // Damages a hint file AND the data file behind it: the one state in which

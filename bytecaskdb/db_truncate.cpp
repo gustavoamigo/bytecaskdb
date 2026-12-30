@@ -151,11 +151,16 @@ auto DB::truncate_after(const std::filesystem::path &dir,
   for (const auto &s : summaries) {
     if (s.min_sequence > sequence) {
       above_cut.push_back(s);
-    } else if (sequence == 0 && s.min_sequence == 0 && s.vacuum_floor == 0) {
+    } else if (sequence == 0) {
+      // The first branch excluded s.min_sequence > 0, and
+      // sequence >= max_vacuum_floor guarantees s.vacuum_floor == 0 here.
+      assert(s.min_sequence == 0 && s.vacuum_floor == 0);
       // Remove empty 0-entry active files when rewinding completely to 0.
       above_cut.push_back(s);
-    } else if (s.min_sequence > 0 && s.min_sequence <= sequence &&
-               sequence < s.max_sequence) {
+    } else if (s.min_sequence > 0 && sequence < s.max_sequence) {
+      // The first branch excluded s.min_sequence > sequence, so
+      // s.min_sequence <= sequence < s.max_sequence holds here.
+      assert(s.min_sequence <= sequence);
       assert(!spanning.has_value());
       spanning = s;
     }

@@ -16,7 +16,7 @@ Expected: NOT caught.
 Guarded-by: "*__truncate_fails_after_cut"
 
 diff --git a/bytecaskdb/data_file.cppm b/bytecaskdb/data_file.cppm
-index c1712072..a98f812a 100644
+index a58d4432..6a7f5c2c 100644
 --- a/bytecaskdb/data_file.cppm
 +++ b/bytecaskdb/data_file.cppm
 @@ -789,8 +789,6 @@ struct WritableFileOps {

@@ -11,10 +11,10 @@ Expected: caught (rare).
 Guarded-by: "DB recovery: a hint-less file's tail is truncated only in the newest file"
 
 diff --git a/bytecaskdb/db_recovery.cpp b/bytecaskdb/db_recovery.cpp
-index 7280a4e2..904d2ba1 100644
+index 7016d233..8b2ac529 100644
 --- a/bytecaskdb/db_recovery.cpp
 +++ b/bytecaskdb/db_recovery.cpp
-@@ -289,9 +289,6 @@ auto first_sequence(const DataFile &file) -> std::uint64_t {
+@@ -288,9 +288,6 @@ auto first_sequence(const DataFile &file) -> std::uint64_t {
    std::array<std::byte, kHeaderSize> hdr{};
    if (file.read_raw(kDataFileHeaderSize, hdr) < kHeaderSize) return 0;
    const auto h = read_header(hdr);

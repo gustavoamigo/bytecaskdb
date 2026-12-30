@@ -5,10 +5,10 @@ fault sweep does (#317).
 Guarded-by: "fault sweep: write across a rotation"
 
 diff --git a/bytecaskdb/data_file.cppm b/bytecaskdb/data_file.cppm
-index c1712072..7e238c0a 100644
+index a58d4432..b3087253 100644
 --- a/bytecaskdb/data_file.cppm
 +++ b/bytecaskdb/data_file.cppm
-@@ -1259,11 +1259,7 @@ export using WritableBufferPoolDataFile = WritablePosixFile<PoolIo>;
+@@ -1277,11 +1277,7 @@ export using WritableBufferPoolDataFile = WritablePosixFile<PoolIo>;
                                             const std::filesystem::path &path)
      -> Offset {
    struct stat st {};

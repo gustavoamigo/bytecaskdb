@@ -149,8 +149,14 @@ void DB::store_state(const std::shared_ptr<const EngineState> &old_state,
           loc.file_id()));
       return;
     }
-    if (loc.file_offset() < kDataFileHeaderSize ||
-        loc.file_offset() >= kDataFileHeaderSize + fs->total_bytes) {
+    if (loc.file_offset() < kDataFileHeaderSize) {
+      deem_as_degraded(std::format(
+          "invariant violation: key in file_id {} starts at {} inside V02 "
+          "file header [0, {})",
+          loc.file_id(), loc.file_offset(), kDataFileHeaderSize));
+      return;
+    }
+    if (loc.file_offset() >= kDataFileHeaderSize + fs->total_bytes) {
       deem_as_degraded(std::format(
           "invariant violation: key in file_id {} starts at {} outside "
           "committed extent [{}, {})",
@@ -261,7 +267,13 @@ void DB::validate_state_consistency(const EngineState &s) const {
     const auto entry_end = entry.file_offset() + size;
     const auto extent =
         kDataFileHeaderSize + s.file_stats.get(entry.file_id())->total_bytes;
-    if (entry.file_offset() < kDataFileHeaderSize || entry_end > extent) {
+    if (entry.file_offset() < kDataFileHeaderSize) {
+      throw std::runtime_error{std::format(
+          "state consistency: key in file_id {} starts at {} inside V02 file "
+          "header [0, {})",
+          entry.file_id(), entry.file_offset(), kDataFileHeaderSize)};
+    }
+    if (entry_end > extent) {
       throw std::runtime_error{std::format(
           "state consistency: key in file_id {} spans [{}, {}) outside the "
           "file's committed extent [{}, {})",

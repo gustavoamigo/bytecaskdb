@@ -169,6 +169,9 @@ TEST_CASE("V02 .data header: round-trip across all I/O backends",
           "[v02][data_file]") {
   const auto backend =
       GENERATE(IoBackend::Pread, IoBackend::Mmap, IoBackend::BufferPool);
+#ifdef __EMSCRIPTEN__
+  if (backend == IoBackend::Mmap) SKIP("Mmap is not supported on Emscripten");
+#endif
   TempDir td;
   const auto dir = td.path / "db";
 
@@ -205,6 +208,9 @@ TEST_CASE("V02 .data header: corrupt magic, version, or CRC is refused on open",
           "[v02][data_file][corruption]") {
   const auto backend =
       GENERATE(IoBackend::Pread, IoBackend::Mmap, IoBackend::BufferPool);
+#ifdef __EMSCRIPTEN__
+  if (backend == IoBackend::Mmap) SKIP("Mmap is not supported on Emscripten");
+#endif
   const auto mode = GENERATE(0, 1, 2, 3);  // magic, version=1, version=99, crc
 
   TempDir td;
@@ -239,6 +245,13 @@ TEST_CASE("V02 .data header: corrupt magic, version, or CRC is refused on open",
   write_file_bytes(files[0], bytes);
 
   CHECK_THROWS_AS(DB::open(dir, opts_for(backend)), std::runtime_error);
+  if (mode == 3) {
+    // Lenient mode skips a hinted file with a corrupt V02 header cleanly.
+    auto lenient = opts_for(backend);
+    lenient.fail_recovery_on_crc_errors = false;
+    auto db = DB::open(dir, lenient);
+    CHECK_FALSE(db.contains_key({}, to_bytes("k1")));
+  }
 }
 
 TEST_CASE("V02 .data header: truncated <20B newest hintless file recovers as "
@@ -270,6 +283,17 @@ TEST_CASE("V02 .data header: truncated <20B newest hintless file recovers as "
     write_file_bytes(bad, bogus);
 
     CHECK_THROWS_AS(DB::open(dir, {.max_file_bytes = 64}), std::runtime_error);
+  }
+
+  SECTION("zeroed header page with surviving later bytes recovers as empty") {
+    const auto lost_hdr = dir / "data_20990101000000_0000000000000003_V02.data";
+    std::vector<std::byte> page(64, std::byte{0});
+    page[32] = std::byte{0x55};
+    write_file_bytes(lost_hdr, page);
+
+    auto db = DB::open(dir, {.max_file_bytes = 64});
+    CHECK(get_str(db, "k1") == "v1");
+    CHECK(std::filesystem::file_size(lost_hdr) == kDataFileHeaderSize);
   }
 }
 
@@ -778,6 +802,20 @@ TEST_CASE("vacuum superseded floor file cleanup syncs directory before "
   // Next vacuum sweeps the redundant floor file cleanly.
   (void)db.vacuum({.fragmentation_threshold = 0.0});
   CHECK(count_header_only_floor_files(db) == 1);
+
+  // Now create a file with a live + dead key and compact it with
+  // committed_snap AT head (decision_seq == head_seq): the compacted non-floor
+  // file carries a higher vacuum_floor, so ALL header-only floor files are
+  // swept away!
+  db.put({.sync = true}, to_bytes("stay"), to_bytes("s1"));
+  db.put({.sync = true}, to_bytes("go"), to_bytes("g1"));
+  db.put({.sync = true}, to_bytes("go"), to_bytes("g2"));
+  (void)db.create_manifest();
+  const auto head_snap = db.snapshot();
+  REQUIRE(db.vacuum({.fragmentation_threshold = 0.0,
+                     .committed_snap = &head_snap}));
+  CHECK(count_header_only_floor_files(db) == 0);
+  CHECK(db.vacuum_floor() == head_snap.sequence());
   assert_consistent(db);
 }
 
@@ -792,11 +830,13 @@ TEST_CASE("truncate_after: missing directory and open DB throw system_error",
       (void)DB::truncate_after(td.path / "nonexistent", 0, kOriginMarker),
       std::system_error);
 
+#ifndef __EMSCRIPTEN__
   const auto dir = td.path / "db";
   auto db = DB::open(dir);
   db.put({.sync = true}, to_bytes("k"), to_bytes("v"));
   CHECK_THROWS_AS((void)DB::truncate_after(dir, 0, kOriginMarker),
                   std::system_error);
+#endif
 }
 
 TEST_CASE("truncate_after: multi-file delete, spanning file truncate, "
@@ -847,7 +887,14 @@ TEST_CASE("truncate_after: multi-file delete, spanning file truncate, "
   REQUIRE(DB::truncate_after(dir, seq_mid, marker_mid));
   check_serial_and_parallel_reopen(dir, kv_mid, seq_mid, 0);
 
-  // Rewind all the way to 0 with kOriginMarker clears everything.
+  // Rewind all the way to 0 with kOriginMarker clears everything (including
+  // any 0-entry empty data file with vacuum_floor == 0).
+  {
+    const auto empty_f = dir / "data_20990101000000_0000000000000099_V02.data";
+    std::array<std::byte, kDataFileHeaderSize> hdr{};
+    bytecask::write_data_file_header(hdr, 0);
+    write_file_bytes(empty_f, hdr);
+  }
   CHECK_FALSE(DB::truncate_after(dir, 0, marker_mid));  // wrong marker for 0
   REQUIRE(DB::truncate_after(dir, 0, kOriginMarker));
   CHECK(list_ext(dir, ".data").empty());
@@ -1151,19 +1198,26 @@ TEST_CASE("truncate_after: pre-pass resolves .tmp files, torn hintless tail, "
 
   const auto data_files = list_ext(dir, ".data");
   REQUIRE(data_files.size() >= 2);
-  // 1. Stale .data.tmp and .hint.tmp
+  // 1. Stale .data.tmp and .hint.tmp (plus an unrelated .tmp that must stay)
   write_file_bytes(dir / "data_20260101000000_0000000000000001_V02.data.tmp",
                    {});
   write_file_bytes(dir / "data_20260101000000_0000000000000001_V02.hint.tmp",
                    {});
-  // 2. Corrupt the first hint file
+  const auto keep_tmp = dir / "other.tmp";
+  write_file_bytes(keep_tmp, {});
+  // 2. Duplicate the first data file to simulate an interrupted vacuum pair
+  //    (source + compacted copy with overlapping sequences)
+  const auto dup_copy =
+      dir / "data_20990101000000_00000000000000aa_V02.data";
+  std::filesystem::copy_file(data_files.front(), dup_copy);
+  // 3. Corrupt the first hint file
   auto first_hint = data_files.front();
   first_hint.replace_extension(".hint");
   auto hint_bytes = read_file_bytes(first_hint);
   REQUIRE_FALSE(hint_bytes.empty());
   hint_bytes[0] ^= std::byte{0xFF};
   write_file_bytes(first_hint, hint_bytes);
-  // 3. Drop the newest hint and append a torn garbage tail to the newest data
+  // 4. Drop the newest hint and append a torn garbage tail to the newest data
   auto newest = bytecask::testing::newest_data_file(dir);
   REQUIRE(newest.has_value());
   auto newest_hint = *newest;
@@ -1177,7 +1231,9 @@ TEST_CASE("truncate_after: pre-pass resolves .tmp files, torn hintless tail, "
   }
 
   REQUIRE(DB::truncate_after(dir, target_seq, target_marker));
-  CHECK(list_ext(dir, ".tmp").empty());
+  CHECK(list_ext(dir, ".tmp") == std::vector<std::filesystem::path>{keep_tmp});
+  CHECK_FALSE((std::filesystem::exists(data_files.front()) &&
+               std::filesystem::exists(dup_copy)));
   check_serial_and_parallel_reopen(dir, target_kv, target_seq, 0);
 }
 
@@ -1254,9 +1310,14 @@ TEST_CASE("Model-based: vacuum(committed_snap) + truncate_after restores "
   for (int trial = 0; trial < 8; ++trial) {
     TempDir td;
     const auto dir = td.path / "db";
+#ifdef __EMSCRIPTEN__
+    const auto backend =
+        (trial % 2 == 0) ? IoBackend::Pread : IoBackend::BufferPool;
+#else
     const auto backend = (trial % 3 == 0)   ? IoBackend::Pread
                          : (trial % 3 == 1) ? IoBackend::Mmap
                                             : IoBackend::BufferPool;
+#endif
     const auto opts = opts_for(backend, 180);
 
     std::map<std::string, Bytes> oracle;

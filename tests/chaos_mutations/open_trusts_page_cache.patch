@@ -7,10 +7,10 @@ Expected: caught.
 Guarded-by: "open makes a hint-less file durable before it indexes it: a process killed before its sync"
 
 diff --git a/bytecaskdb/db_recovery.cpp b/bytecaskdb/db_recovery.cpp
-index 7280a4e2..e934a61d 100644
+index 7016d233..3bfa56a2 100644
 --- a/bytecaskdb/db_recovery.cpp
 +++ b/bytecaskdb/db_recovery.cpp
-@@ -356,7 +356,6 @@ auto DB::recovery_prepare_single_file(
+@@ -362,7 +362,6 @@ auto DB::recovery_prepare_single_file(
    // of them says which one was active.
    // No writer says where its entries end, so the whole file.
    if (hintless) {
@@ -18,7 +18,7 @@ index 7280a4e2..e934a61d 100644
      const auto prefix = read_raw_header_prefix(p);
      if (!try_parse_data_file_header(prefix)) {
        recovery_check_torn_header(p, data_paths);
-@@ -383,7 +382,7 @@ auto DB::recovery_prepare_single_file(
+@@ -389,7 +388,7 @@ auto DB::recovery_prepare_single_file(
          // Closed across the cut, so no mapping or open file spans the
          // bytes that go.
          data_file.reset();
