@@ -91,7 +91,7 @@ request.
 | After a restart a node shows nothing until everything it recovered is committed | *What a read shows* | `World.p` Open | `tcReadAllAfterRestart` | Readers see a recovered write that is lost with the next leader. |
 | A copy shows nothing newer until the committed position has reached it | *A node on an abandoned history* | `World.p` PutInPlace | `tcShownAtOnce` | The node swaps in a copy with an uncommitted write and shows it; the next leader lacks it. |
 | `catch_up()` confirms the term on a majority after settling and taking end of log | *Settling `Unknown` with `wait()` and `catch_up()`* | `World.p` Answer, QuestionArrives | `tcAnswerUnconfirmed`, `tcNoSettle`, `tcAnswerKnownCommit`, `tcAnswerCommitted`, `tcAnswerPositionLast` | A replaced leader answers or misses an inherited/uncommitted write. |
-| A forked follower rewinds via `DB::truncate_after` only to the common prefix with a registered leader of its current term and never past `max_vacuum_floor` | *A node on an abandoned history* | `World.p` CanRewind, Rewind, Vacuum | `tcRewindUnregistered`, `tcRewindPastVacuum` | Rewinding against a stale leader drops an acknowledged commit, or rewinding past a vacuumed floor loses superseded committed values. |
+| A forked follower rewinds via `DB::truncate_after` only to the common prefix with a registered leader of its current term, never past `max_vacuum_floor`, and vacuum clamps `effective_retain_after = min(retain_after, committed_snap.sequence())` | *A node on an abandoned history*, *Vacuum under failover* | `World.p` CanRewind, Rewind, CanVacuum, Vacuum | `tcRewindUnregistered`, `tcRewindPastVacuum`, `tcVacuumUnclamped` | Rewinding against a stale leader drops an acknowledged commit, or unclamped/unchecked vacuum loses superseded values on rewind. |
 | A copy is given up before the node leads or ingests, is of one directory, clears leftover `.copy-old`, and uses two synced POSIX renames (`.copy-staging` -> `.copy-ready` -> live / `.copy-old`) | *A node on an abandoned history* | `World.p` GiveUpCopy, CopiesFrom, PutInPlace; `Dirs.p` | `tcCopyKeptOnLead`, `tcCopyKeptOnIngest`, `tcCopyKeptOnThrow`, `tcCopyOfTwoDirectories`, `tcDirsOldNotCleared`, `tcDirsSyncedAtRemoval`; proof: `copy_over_an_ingest`, `copy_kept_when_ingest_throws` | An old copy overwrites a newer commit, hits `ENOTEMPTY`, or mixes two histories. |
 | Vacuum bound resets to 0 after swap; leader uses only reports of this term | *Vacuum under failover* | `World.p` PutInPlace, StepDown, RetainAfter | `tcBoundKept`, `tcReportsKept` | On five nodes, a node vacuums past a slower member, which silently misses a delete. |
 | Membership changes one at a time by CAS after a majority holds the leader's marker and committed position | *Adding and removing members* | `World.p` MayChange, ChangeList, HoldsNext | `tcChangeBeforeMarker`, `tcChangeBeforeAcked`, `tcCommittedGoesBack`, `tcTwoAtOnce`, `tcChangeUnfenced`, `tcLeaderRemovesItself`, `tcWithoutNext`; proof: `change_below_the_marker`, `change_forgets_committed`, `changed_by_more_than_one`, `changed_without_comparing`, `changed_in_an_old_term` | Two lists have disjoint majorities, losing a commit or wedging the cluster. |
@@ -111,6 +111,14 @@ request.
 | Each node uses a unique, never-reused hidden row-id node number (allocated in `TermRecord`) and seeds past older snapshots | *Hidden row ids that nodes cannot share* | `RowIds.p` | `tcIdSharedRange`, `tcIdSeedLatestOnly`, `tcIdNumberMoved` | Concurrent or post-restart inserts collide with 23505 or 40001 on a PK-less table. |
 
 ## Running the checks
+
+*Scope note:* The P models above verify majority-committed safety, committed-only
+`node.snapshot()` visibility, uncommitted `db()->snapshot()` base/wait safety
+(`B1`–`B3`), offline tail rewind + vacuum-floor clamping, and SQL `LiveCatalog`
+/ connection-wait / row-id safety. `Ack::Caller` fast-path durability,
+`max_uncommitted_writes` / `max_uncommitted_bytes` backpressure caps, and
+on-disk whole-file `vacuum_floor` persistence are verified in engine and cluster
+integration/crash tests when those components are implemented.
 
 ```
 bytecaskdb-cluster/model-check/run.py                    # everything

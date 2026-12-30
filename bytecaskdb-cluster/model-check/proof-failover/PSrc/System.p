@@ -255,9 +255,8 @@ machine Store {
         baseBy[ver] = m.majority;
       }
     }
-    // Prune, allowed when "the caller is the leader, markers[term] is committed on a
-    // majority of members, no Change in flight" (m.ver == ver). Removes markers with
-    // term < term from the live record.
+    // Prune, allowed when the caller is the leader and markers[term] is committed on a
+    // majority of members (CAS guards record version m.ver == ver). Removes markers < term.
     on ePrune do (m: (term: int, leader: Node, marker: tMarker, ver: int, at: int, majority: int)) {
       if ($) { send this, ePrune, m; }
       if (m.term == term && term in leaders && leaders[term] == m.leader && term in markers

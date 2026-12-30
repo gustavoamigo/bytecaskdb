@@ -97,6 +97,7 @@ enum tVariant {
   NoUnitBoundarySnapshots,// ingest() takes only one snapshot at slice end, not per commit unit above committed
   RewindUnregistered,     // a forked follower rewinds against a stale leader of another term
   RewindPastVacuum,       // vacuum drops values superseded by uncommitted writes and rewind skips the floor check
+  VacuumUnclamped,        // vacuum fails to clamp retain_after <= committed_snap, losing entries in (committed_snap, retain_after] on rewind
 
   // Handing over.
   HandoverEarly,          // the leader does not wait for the node it hands over to
@@ -396,7 +397,7 @@ type tSlice = (entries: seq[int], committed: int, bound: int);
 // rename that is not on the disk yet has put it out of use, and a power cut brings
 // it back; never so by the text, which syncs every rename at once. from: the leader it is
 // a copy of.
-type tCopy = (entries: seq[int], dropped: int, complete: bool, undone: bool, from: int);
+type tCopy = (entries: seq[int], dropped: int, vfloor: int, complete: bool, undone: bool, from: int);
 
 // The question in progress: catch_up(), or a plan that is refused or wrote
 // nothing, which is answered in the same way.

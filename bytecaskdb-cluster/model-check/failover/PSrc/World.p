@@ -40,6 +40,8 @@ machine World {
   var log: seq[seq[int]];
   var has: seq[bool];               // "a node has data when its directory holds a complete database"
   var dropped: seq[int];            // the highest retain_after a vacuum used here
+  var vfloor: seq[int];             // the highest vacuum_floor recorded in data files here
+  var unclampedDrop: seq[bool];     // VacuumUnclamped: vacuum dropped entries in (shows, retain_after] above vfloor
   var copy: map[int, tCopy];        // a directory beside its own
 
   // In each node's memory.
@@ -301,7 +303,7 @@ machine World {
     while (i < c.nodes) { none += (i, 0); i = i + 1; }
     i = 0;
     while (i < c.nodes) {
-      log += (i, l); has += (i, true); dropped += (i, 0); term += (i, 1);
+      log += (i, l); has += (i, true); dropped += (i, 0); vfloor += (i, 0); unclampedDrop += (i, false); term += (i, 1);
       role += (i, Following); leads += (i, 0); tried += (i, 0); reported += (i, none);
       shows += (i, 1); snaps += (i, no); bound += (i, 0); carries += (i, 0); seen += (i, 1);
       i = i + 1;
@@ -572,7 +574,7 @@ machine World {
         Can(kRegister, n, 0);
       }
       if (Serves(n) && TakesPlans(n) && !(n in hidden) && writes < c.writes) { Can(kWrite, n, 0); }
-      if (vacuums < c.vacuums && has[n] && (RetainAfter(n) > dropped[n] || (Is(RewindPastVacuum) && sizeof(log[n]) > dropped[n]))) { Can(kVacuum, n, 0); }
+      if (vacuums < c.vacuums && has[n] && CanVacuum(n)) { Can(kVacuum, n, 0); }
       if (Is(ResumeAndLead) && role[n] == Leading && ghost == 0) { Can(kResumeAndLead, n, 0); }
       n = n + 1;
     }
@@ -1413,7 +1415,7 @@ machine World {
   }
 
   fun CopyOf(x: int): tCopy {
-    return (entries = log[x], dropped = dropped[x], complete = false, undone = false, from = x);
+    return (entries = log[x], dropped = dropped[x], vfloor = vfloor[x], complete = false, undone = false, from = x);
   }
 
   // The node has a copy that may be swapped in.
@@ -1456,11 +1458,13 @@ machine World {
     taken = copy[n];
     copy -= (n);
     if (Is(RenamesUnsynced) && has[n]) {
-      copy[n] = (entries = log[n], dropped = dropped[n], complete = true, undone = true, from = n);
+      copy[n] = (entries = log[n], dropped = dropped[n], vfloor = vfloor[n], complete = true, undone = true, from = n);
     }
     if (c.deny == RcCopiedVotes && !has[n]) { ghost = n * 2 + 1; }
     log[n] = taken.entries;
     dropped[n] = taken.dropped;
+    vfloor[n] = taken.vfloor;
+    unclampedDrop[n] = false;
     has[n] = true;
     hidden -= (n);
     doubted -= (n);
@@ -1489,7 +1493,7 @@ machine World {
     if (s <= 0 || s >= sizeof(log[n])) { return false; }
     if (s < dropped[x]) { return false; }
     if (s < shows[n]) { return false; }
-    if (s < dropped[n] && !Is(RewindPastVacuum)) { return false; }
+    if (s < vfloor[n] && !Is(RewindPastVacuum)) { return false; }
     return true;
   }
 
@@ -1499,7 +1503,7 @@ machine World {
   fun Rewind(n: int, x: int) {
     var s: int;
     s = Agree(log[n], log[x], 0);
-    assert s >= dropped[n], "V1 rewind past vacuum floor lost superseded data";
+    assert s >= vfloor[n] && !unclampedDrop[n], "V1 rewind past vacuum floor lost superseded data";
     assert s >= shows[n], "A2 rewind dropped a committed entry already shown";
     Reach(RcRewound);
     GiveUpCopy(n);
@@ -1517,6 +1521,8 @@ machine World {
   fun Empty(n: int) {
     log[n] = default(seq[int]);
     dropped[n] = 0;
+    vfloor[n] = 0;
+    unclampedDrop[n] = false;
     has[n] = Is(EmptyNodeCounts) || Is(RemoveForkedCounts);
     copy -= (n);
   }
@@ -2402,6 +2408,7 @@ machine World {
   fun Reached(n: int, m: int) {
     log[n] = log[m];
     dropped[n] = Max(dropped[n], dropped[m]);
+    vfloor[n] = Max(vfloor[n], vfloor[m]);
     has[n] = true;
   }
 
@@ -2641,12 +2648,35 @@ machine World {
     return lo;
   }
 
+  fun CanVacuum(n: int): bool {
+    if (Is(RewindPastVacuum)) { return sizeof(log[n]) > dropped[n]; }
+    if (c.reads) {
+      if (shows[n] <= 0) { return false; }
+      if (Is(VacuumUnclamped)) { return RetainAfter(n) > dropped[n]; }
+      return Min(RetainAfter(n), shows[n]) > dropped[n] || shows[n] > vfloor[n];
+    }
+    return RetainAfter(n) > dropped[n];
+  }
+
   fun Vacuum(n: int) {
+    var r: int;
     vacuums = vacuums + 1;
     if (Is(RewindPastVacuum)) {
       dropped[n] = sizeof(log[n]);
+      vfloor[n] = sizeof(log[n]);
+    } else if (c.reads) {
+      r = RetainAfter(n);
+      if (Is(VacuumUnclamped)) {
+        dropped[n] = Max(dropped[n], r);
+        vfloor[n] = Max(vfloor[n], shows[n]);
+        if (r > shows[n]) { unclampedDrop[n] = true; }
+      } else {
+        dropped[n] = Max(dropped[n], Min(r, shows[n]));
+        vfloor[n] = Max(vfloor[n], shows[n]);
+      }
     } else {
       dropped[n] = RetainAfter(n);
+      vfloor[n] = dropped[n];
     }
   }
 
@@ -3006,7 +3036,8 @@ machine World {
     foreach (m in keys(pullsAgain)) { if (NodeOf(m) == n) { k = k + 23003 * TermOf(m); } }
     foreach (m in keys(slicesAgain)) { if (NodeOf(m) == n) { k = k + 29009 * TermOf(m); } }
     foreach (m in keys(copiesAgain)) { if (NodeOf(m) == n) { k = k + 31013 * TermOf(m); } }
-    return k + carries[n] * 40009 + dropped[n] * 3001 + bound[n] * 5003 + seen[n] * 9001;
+    if (unclampedDrop[n]) { k = k + 370003; }
+    return k + carries[n] * 40009 + dropped[n] * 3001 + vfloor[n] * 7001 + bound[n] * 5003 + seen[n] * 9001;
   }
 
   fun ListKey(n: int): int {
@@ -3084,7 +3115,8 @@ machine World {
     f = has[a]; has[a] = has[b]; has[b] = f;
     r = role[a]; role[a] = role[b]; role[b] = r;
     ss = snaps[a]; snaps[a] = snaps[b]; snaps[b] = ss;
-    dropped = SwapInts(dropped, a, b); term = SwapInts(term, a, b);
+    dropped = SwapInts(dropped, a, b); vfloor = SwapInts(vfloor, a, b);
+    unclampedDrop = SwapBools(unclampedDrop, a, b); term = SwapInts(term, a, b);
     leads = SwapInts(leads, a, b); tried = SwapInts(tried, a, b);
     shows = SwapInts(shows, a, b); seen = SwapInts(seen, a, b);
     bound = SwapInts(bound, a, b); carries = SwapInts(carries, a, b);

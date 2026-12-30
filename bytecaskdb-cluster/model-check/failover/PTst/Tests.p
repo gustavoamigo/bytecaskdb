@@ -740,16 +740,33 @@ test tcDirsOldNotCleared [main=TestDirsOldNotCleared]: { TestDirsOldNotCleared, 
 machine TestDirsReached { start state S { entry { new Dirs((rule = DirReached, writes = 1, copies = 1, crashes = 1, empties = 0)); } } }
 test tcDirsReached [main=TestDirsReached]: { TestDirsReached, Dirs };
 
+// Node 0 writes w1; nodes 1 and 2 ingest w1 before learning it committed (so
+// shows[1] == 1); node 1 is then promoted in term 2 while nodes 0 and 2 hold
+// w1 at pos 2 (so RetainAfter(1) reaches 2 > shows[1] == 1 before m2 commits).
+fun PromotedAboveShows(): seq[tStep] {
+  var s: seq[tStep];
+  s = Then(s, kWrite, 0, 0);
+  s = Then(s, kPull, 1, 0);
+  s = Then(s, kPull, 2, 0);
+  s = Then(s, kRaise, 0, 0); s = Then(s, kPromise, 1, 0); s = Then(s, kPromise, 2, 0);
+  s = Then(s, kName, 1, 0); s = Then(s, kPromote, 1, 2);
+  return s;
+}
+
 // Offline tail rewind via DB::truncate_after (PSrc/World.p).
 machine TestRewind { start state S { entry { var c: tCfg; c = Cfg(3, 2); c.rewind = true; c.restarts = 1; new World(c); } } }
 test tcRewind [main=TestRewind]: { TestRewind, World };
 machine TestRewindReads { start state S { entry { var c: tCfg; c = Cfg(2, 1); c.rewind = true; c.reads = true; c.asks = 1; new World(c); } } }
 test tcRewindReads [main=TestRewindReads]: { TestRewindReads, World };
-machine TestRewindVacuum { start state S { entry { var c: tCfg; c = Cfg(2, 1); c.rewind = true; c.vacuums = 1; c.restarts = 1; new World(c); } } }
+machine TestRewindVacuum { start state S { entry { var c: tCfg; c = Cfg(2, 1); c.rewind = true; c.reads = true; c.vacuums = 1; c.restarts = 1; new World(c); } } }
 test tcRewindVacuum [main=TestRewindVacuum]: { TestRewindVacuum, World };
+machine TestRewindVacuumPromoted { start state S { entry { var c: tCfg; c = Cfg(3, 1); c.rewind = true; c.reads = true; c.vacuums = 1; c.script = PromotedAboveShows(); new World(c); } } }
+test tcRewindVacuumPromoted [main=TestRewindVacuumPromoted]: { TestRewindVacuumPromoted, World };
 machine TestRewindUnregistered { start state S { entry { var c: tCfg; c = Var(RewindUnregistered, 3, 2); c.rewind = true; new World(c); } } }
 test tcRewindUnregistered [main=TestRewindUnregistered]: { TestRewindUnregistered, World };
 machine TestRewindPastVacuum { start state S { entry { var c: tCfg; c = Var(RewindPastVacuum, 2, 1); c.rewind = true; c.vacuums = 1; new World(c); } } }
 test tcRewindPastVacuum [main=TestRewindPastVacuum]: { TestRewindPastVacuum, World };
+machine TestVacuumUnclamped { start state S { entry { var c: tCfg; c = Var(VacuumUnclamped, 3, 1); c.rewind = true; c.reads = true; c.vacuums = 1; c.script = PromotedAboveShows(); new World(c); } } }
+test tcVacuumUnclamped [main=TestVacuumUnclamped]: { TestVacuumUnclamped, World };
 machine TestReachRewound { start state S { entry { var c: tCfg; c = Deny(RcRewound, 2, 1); c.rewind = true; new World(c); } } }
 test tcReachRewound [main=TestReachRewound]: { TestReachRewound, World };
