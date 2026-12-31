@@ -132,7 +132,7 @@ TEST_CASE("DataFile::append: B3 full write + error return — file throws",
 
   // Full entry on disk but writev reported an error — append threw.
   // No silent recovery is attempted; the engine degrades and resume() handles it.
-  CHECK(file->size() == 0); // offset_ not advanced — append threw before updating it
+  CHECK(file->size() == bytecask::kDataFileHeaderSize); // offset_ not advanced — append threw before updating it
 
   std::filesystem::remove(path);
 }
@@ -155,7 +155,7 @@ TEST_CASE("DataFile::append: B2 partial write — file throws",
                       std::system_error);
   }
 
-  CHECK(file->size() == 0);
+  CHECK(file->size() == bytecask::kDataFileHeaderSize);
 
   std::filesystem::remove(path);
 }
@@ -182,12 +182,13 @@ TEST_CASE("DataFile::append_entries batches multiple entries into one writev",
   file->append_entries(entries, offsets, kScratchBytes);
   file->sync();
 
-  // Offsets must be sequential and start at 0.
-  CHECK(offsets[0] == 0);
+  // Offsets must be sequential and start at kDataFileHeaderSize.
+  constexpr auto kHdr = bytecask::kDataFileHeaderSize;
+  CHECK(offsets[0] == kHdr);
   const auto sz0 = bytecask::kHeaderSize + k0.size() + v0.size() + bytecask::kCrcSize;
-  CHECK(offsets[1] == sz0);
+  CHECK(offsets[1] == kHdr + sz0);
   const auto sz1 = bytecask::kHeaderSize + k1.size() + v1.size() + bytecask::kCrcSize;
-  CHECK(offsets[2] == sz0 + sz1);
+  CHECK(offsets[2] == kHdr + sz0 + sz1);
 
   // Round-trip: scan each entry and verify contents.
   auto r0 = scan_at(*file, offsets[0]);
@@ -210,9 +211,9 @@ TEST_CASE("DataFile::append_entries batches multiple entries into one writev",
   CHECK(std::equal(r2->first.key.begin(), r2->first.key.end(), k2.begin()));
   CHECK(r2->first.value.empty());
 
-  // file.size() must equal total bytes written.
+  // file.size() must equal header + total bytes written.
   const auto sz2 = bytecask::kHeaderSize + k2.size() + bytecask::kCrcSize;
-  CHECK(file->size() == sz0 + sz1 + sz2);
+  CHECK(file->size() == kHdr + sz0 + sz1 + sz2);
 
   std::filesystem::remove(path);
 }
@@ -312,14 +313,14 @@ TEST_CASE("WritableDataFile constructor: fresh file with no buffer",
   std::filesystem::remove(path);
 
   auto file = bytecask::WritablePosixDataFile::create(path, 0);
-  CHECK(file->size() == 0);
+  CHECK(file->size() == bytecask::kDataFileHeaderSize);
   CHECK(std::filesystem::exists(path));
 
   // Can append and read back.
   const auto key = to_bytes("k");
   const auto val = to_bytes("v");
   (void)file->append_entry(1, bytecask::EntryType::Put, key, val);
-  CHECK(file->size() == bytecask::kHeaderSize + key.size() + val.size() + bytecask::kCrcSize);
+  CHECK(file->size() == bytecask::kDataFileHeaderSize + bytecask::kHeaderSize + key.size() + val.size() + bytecask::kCrcSize);
 
   std::filesystem::remove(path);
 }
@@ -344,11 +345,11 @@ TEST_CASE("WritableDataFile constructor: reopens existing file",
   }
 
   auto file = bytecask::WritableMmapDataFile::create(path, 4096);
-  CHECK(file->size() == entry_size);
+  CHECK(file->size() == bytecask::kDataFileHeaderSize + entry_size);
 
   std::vector<std::byte> io_buf;
   bytecask::FrameLease lease;
-  auto view = file->lend_record(0, static_cast<std::uint32_t>(val.size()),
+  auto view = file->lend_record(bytecask::kDataFileHeaderSize, static_cast<std::uint32_t>(val.size()),
                                /*verify=*/false, io_buf, lease);
   CHECK(view.sequence == 1);
   CHECK(view.entry_type == bytecask::EntryType::Put);
@@ -387,7 +388,7 @@ TEST_CASE("WritableDataFile::lend_record with mmap request",
 
   std::vector<std::byte> io_buf;
   bytecask::FrameLease lease;
-  auto view = file->lend_record(0, static_cast<std::uint32_t>(val.size()),
+  auto view = file->lend_record(bytecask::kDataFileHeaderSize, static_cast<std::uint32_t>(val.size()),
                                /*verify=*/false, io_buf, lease);
 
   CHECK(view.sequence == 42);
@@ -451,7 +452,7 @@ TEST_CASE("WritableDataFile: fresh file has no unwritten extents",
   auto file = bytecask::createDataFileForWrite(
       std::filesystem::temp_directory_path(), "bc_test_zero_fill", ".data",
       kCapacity, io_backend, pool, bytecask::FileId::unpooled(1));
-  CHECK(file->size() == 0);
+  CHECK(file->size() == bytecask::kDataFileHeaderSize);
   // Zero-filled one chunk ahead, not to capacity.
   CHECK(std::filesystem::file_size(path) == bytecask::kZeroFillChunkBytes);
 
@@ -463,10 +464,10 @@ TEST_CASE("WritableDataFile: fresh file has no unwritten extents",
   }
 
   // The zero tail must still read as end-of-data.
-  CHECK(!scan_at(*file, 0).has_value());
+  CHECK(!scan_at(*file, bytecask::kDataFileHeaderSize).has_value());
   (void)file->append_entry(1, bytecask::EntryType::Put, to_bytes("k"),
                            to_bytes("v"));
-  auto first = scan_at(*file, 0);
+  auto first = scan_at(*file, bytecask::kDataFileHeaderSize);
   REQUIRE(first.has_value());
   CHECK(first->first.sequence == 1);
   CHECK(!scan_at(*file, first->second).has_value());
@@ -495,7 +496,7 @@ TEST_CASE("WritableDataFile::lend_record pread fallback",
 
   std::vector<std::byte> io_buf;
   bytecask::FrameLease lease;
-  auto view = file->lend_record(0, static_cast<std::uint32_t>(val.size()),
+  auto view = file->lend_record(bytecask::kDataFileHeaderSize, static_cast<std::uint32_t>(val.size()),
                                /*verify=*/false, io_buf, lease);
 
   CHECK(view.sequence == 7);
@@ -524,7 +525,7 @@ TEST_CASE("WritablePosixDataFile::lend_record long key triggers retry",
 
   std::vector<std::byte> io_buf;
   bytecask::FrameLease lease;
-  auto view = file->lend_record(0, static_cast<std::uint32_t>(val.size()),
+  auto view = file->lend_record(bytecask::kDataFileHeaderSize, static_cast<std::uint32_t>(val.size()),
                                /*verify=*/false, io_buf, lease);
 
   CHECK(view.sequence == 42);
@@ -558,7 +559,7 @@ TEST_CASE("ReadOnlyPosixDataFile::lend_record short key",
   auto file = bytecask::ReadOnlyPosixDataFile::openForRead(path);
   std::vector<std::byte> io_buf;
   bytecask::FrameLease lease;
-  auto view = file->lend_record(0, static_cast<std::uint32_t>(val.size()),
+  auto view = file->lend_record(bytecask::kDataFileHeaderSize, static_cast<std::uint32_t>(val.size()),
                                /*verify=*/false, io_buf, lease);
 
   CHECK(view.sequence == 10);
@@ -588,7 +589,7 @@ TEST_CASE("ReadOnlyPosixDataFile::lend_record long key triggers retry",
   auto file = bytecask::ReadOnlyPosixDataFile::openForRead(path);
   std::vector<std::byte> io_buf;
   bytecask::FrameLease lease;
-  auto view = file->lend_record(0, static_cast<std::uint32_t>(val.size()),
+  auto view = file->lend_record(bytecask::kDataFileHeaderSize, static_cast<std::uint32_t>(val.size()),
                                /*verify=*/false, io_buf, lease);
 
   CHECK(view.sequence == 99);
@@ -622,7 +623,7 @@ TEST_CASE("ReadOnlyMmapDataFile::lend_record",
   auto file = bytecask::ReadOnlyMmapDataFile::openForRead(path);
   std::vector<std::byte> io_buf;
   bytecask::FrameLease lease;
-  auto view = file->lend_record(0, static_cast<std::uint32_t>(val.size()),
+  auto view = file->lend_record(bytecask::kDataFileHeaderSize, static_cast<std::uint32_t>(val.size()),
                                /*verify=*/false, io_buf, lease);
 
   CHECK(view.sequence == 55);
@@ -657,7 +658,7 @@ TEST_CASE("WritableMmapDataFile: lend_record pread fallback beyond mmap",
   // A header beyond the mapping is read with pread.
   std::vector<std::byte> io_buf;
   bytecask::FrameLease lease;
-  auto view = file->lend_record(0, static_cast<std::uint32_t>(val.size()),
+  auto view = file->lend_record(bytecask::kDataFileHeaderSize, static_cast<std::uint32_t>(val.size()),
                                verify, io_buf, lease);
 
   CHECK(view.sequence == 10);
@@ -755,11 +756,12 @@ TEST_CASE("Sweep over ReadOnlyMmapDataFile ends at truncated header",
     w->sync();
   }
 
-  // Truncate to less than kHeaderSize bytes — scan at offset 0 should return nullopt.
-  std::filesystem::resize_file(path, bytecask::kHeaderSize - 1);
+  // Truncate to less than kDataFileHeaderSize + kHeaderSize bytes — scan at
+  // kDataFileHeaderSize should return nullopt.
+  std::filesystem::resize_file(path, bytecask::kDataFileHeaderSize + bytecask::kHeaderSize - 1);
 
   auto file = bytecask::ReadOnlyMmapDataFile::openForRead(path);
-  auto result = scan_at(*file, 0);
+  auto result = scan_at(*file, bytecask::kDataFileHeaderSize);
   CHECK(!result.has_value());
 
   std::filesystem::remove(path);
@@ -773,7 +775,7 @@ TEST_CASE("Sweep over ReadOnlyMmapDataFile ends at truncated entry body",
 
   const auto key = to_bytes("bkey");
   const auto val = to_bytes("bodyval");
-  const auto full_size =
+  const auto full_size = bytecask::kDataFileHeaderSize +
       bytecask::kHeaderSize + key.size() + val.size() + bytecask::kCrcSize;
   {
     auto w = bytecask::WritablePosixDataFile::create(path, 0);
@@ -785,7 +787,7 @@ TEST_CASE("Sweep over ReadOnlyMmapDataFile ends at truncated entry body",
   std::filesystem::resize_file(path, full_size - 2);
 
   auto file = bytecask::ReadOnlyMmapDataFile::openForRead(path);
-  auto result = scan_at(*file, 0);
+  auto result = scan_at(*file, bytecask::kDataFileHeaderSize);
   CHECK(!result.has_value());
 
   std::filesystem::remove(path);
@@ -963,8 +965,11 @@ TEST_CASE("DataFile::read_raw stops at size()", "[data_file][iterator]") {
 
   std::vector<std::byte> buf(end + 64, std::byte{0x7f});
   REQUIRE(file->read_raw(0, buf) == end);
-  // The bytes are the file's: the first header decodes to sequence 1.
-  CHECK(bytecask::read_header(std::span{buf}.first(bytecask::kHeaderSize))
+  // The bytes are the file's: the V02 header sits at [0..19], and the first
+  // entry header at offset kDataFileHeaderSize decodes to sequence 1.
+  CHECK(bytecask::read_header(
+            std::span{buf}.subspan(bytecask::kDataFileHeaderSize,
+                                   bytecask::kHeaderSize))
             .sequence == 1);
   CHECK(file->read_raw(end - 5, std::span{buf}.first(10)) == 5);
   CHECK(file->read_raw(end, std::span{buf}.first(10)) == 0);
@@ -1064,7 +1069,7 @@ TEST_CASE("createDataFileForWrite panics when the data file already exists",
   const auto dir = std::filesystem::temp_directory_path() / "bc_test_stem_data";
   std::filesystem::remove_all(dir);
   std::filesystem::create_directories(dir);
-  const std::string stem = "data_20260912164544_deadbeef_V01";
+  const std::string stem = "data_20260912164544_deadbeef_V02";
 
   // A sealed file from an earlier rotation, with content past the threshold.
   {
@@ -1093,7 +1098,7 @@ TEST_CASE("createDataFileForWrite panics when the stem was already hinted",
   const auto dir = std::filesystem::temp_directory_path() / "bc_test_stem_hint";
   std::filesystem::remove_all(dir);
   std::filesystem::create_directories(dir);
-  const std::string stem = "data_20260912164544_cafebabe_V01";
+  const std::string stem = "data_20260912164544_cafebabe_V02";
 
   // The data file is gone (vacuumed), but its hint marks the stem as sealed.
   { std::ofstream hint{dir / (stem + ".hint")}; }
@@ -1116,10 +1121,10 @@ TEST_CASE("createDataFileForWrite accepts an unused stem", "[data_file]") {
   const auto dir = std::filesystem::temp_directory_path() / "bc_test_stem_ok";
   std::filesystem::remove_all(dir);
   std::filesystem::create_directories(dir);
-  const std::string stem = "data_20260912164544_00000001_V01";
+  const std::string stem = "data_20260912164544_00000001_V02";
 
   auto file = bytecask::createUnregisteredDataFileForWrite(dir, stem, ".data", 0, bytecask::IoBackend::Pread);
-  CHECK(file->size() == 0);
+  CHECK(file->size() == bytecask::kDataFileHeaderSize);
   CHECK(file->path() == dir / (stem + ".data"));
   CHECK(std::filesystem::exists(dir / (stem + ".data")));
 
@@ -1179,7 +1184,7 @@ TEST_CASE("createDataFileForWrite writes an empty mmap file with pread",
   std::filesystem::remove_all(dir);
   std::filesystem::create_directories(dir);
   const auto file = bytecask::createUnregisteredDataFileForWrite(
-      dir, "data_20260912164544_00000002_V01", ".data", 0,
+      dir, "data_20260912164544_00000002_V02", ".data", 0,
       bytecask::IoBackend::Mmap);
   CHECK(dynamic_cast<bytecask::WritablePosixDataFile *>(file.get()) != nullptr);
   std::filesystem::remove_all(dir);
@@ -1338,14 +1343,14 @@ TEST_CASE("sync_directory takes EINVAL as done and throws on other errors",
 
 TEST_CASE("ReadOnlyMmapDataFile::openForRead refuses an empty file",
           "[data_file]") {
-  // There is nothing to map.
+  // There is no V02 header and nothing to map.
   const auto dir = std::filesystem::temp_directory_path() / "bc_test_mmap_empty";
   std::filesystem::remove_all(dir);
   std::filesystem::create_directories(dir);
   const auto path = dir / "empty.data";
   { std::ofstream f{path}; }
   CHECK_THROWS_AS(bytecask::ReadOnlyMmapDataFile::openForRead(path),
-                  std::system_error);
+                  std::runtime_error);
   std::filesystem::remove_all(dir);
 }
 
@@ -1480,15 +1485,18 @@ TEST_CASE("DataFile::lend_record rejects a damaged record when verifying",
   }
   {
     std::fstream f{path, std::ios::in | std::ios::out | std::ios::binary};
-    f.seekp(static_cast<std::streamoff>(bytecask::kHeaderSize + 1));  // "k[e]y"
+    f.seekp(static_cast<std::streamoff>(bytecask::kDataFileHeaderSize +
+                                        bytecask::kHeaderSize + 1));  // "k[e]y"
     f.put('E');
   }
   auto file = bytecask::openDataFileForRead(path, io_backend, pool, bytecask::FileId::unpooled(9));
   std::vector<std::byte> io_buf;
   bytecask::FrameLease lease;
-  CHECK_THROWS_AS(file->lend_record(0, 0, true, io_buf, lease),
-                  std::runtime_error);
-  const auto view = file->lend_record(0, 0, false, io_buf, lease);
+  CHECK_THROWS_AS(
+      file->lend_record(bytecask::kDataFileHeaderSize, 0, true, io_buf, lease),
+      std::runtime_error);
+  const auto view =
+      file->lend_record(bytecask::kDataFileHeaderSize, 0, false, io_buf, lease);
   CHECK(view.key.size() == 3);
   lease.reset();
   file.reset();
@@ -1859,7 +1867,7 @@ auto write_straddlers(bytecask::WritableDataFile &writer,
   constexpr std::size_t kOverhead = bytecask::kHeaderSize + bytecask::kCrcSize;
   std::vector<bytecask::Offset> offsets;
   std::uint64_t seq = 1;
-  std::size_t cur = 0;
+  std::size_t cur = bytecask::kDataFileHeaderSize;
   for (std::size_t i = 0; i < recs.size(); ++i) {
     const auto boundary = (4 * i + 1) * kFrame;
     const auto start = boundary - recs[i].before;

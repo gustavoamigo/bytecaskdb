@@ -63,6 +63,9 @@ export struct FileStats {
   // removed whole and compaction publishes it even when the marker is all it
   // kept (#397).
   std::uint64_t change_marker_bytes{0};
+  // Highest sequence up to which vacuum made drop decisions reflected in this
+  // file (from the V02 .data file header; 0 on uncompacted active files).
+  std::uint64_t vacuum_floor{0};
 
   // Dead Put bytes: what compacting this file is sure to reclaim. Vacuum
   // selects files by it, so a file that is mostly tombstones or markers is
@@ -85,6 +88,9 @@ struct FileStats {
   // removed whole and compaction publishes it even when the marker is all it
   // kept (#397).
   std::uint64_t change_marker_bytes{0};
+  // Highest sequence up to which vacuum made drop decisions reflected in this
+  // file (from the V02 .data file header; 0 on uncompacted active files).
+  std::uint64_t vacuum_floor{0};
 
   // Dead Put bytes: what compacting this file is sure to reclaim. Vacuum
   // selects files by it, so a file that is mostly tombstones or markers is
@@ -1269,6 +1275,9 @@ export struct EngineState {
   // sync_requested_seq exceeds its durable_seq owes an fdatasync and must
   // not be published — store_state enforces durable_seq >= sync_requested_seq.
   std::uint64_t sync_requested_seq{0};
+  // Highest vacuum_floor across all data files in this database. Monotonic:
+  // DB::truncate_after refuses any sequence below it.
+  std::uint64_t max_vacuum_floor{0};
   Mode mode{Mode::Leader};
   bool degraded{false};
   std::string degraded_reason;
@@ -1353,6 +1362,7 @@ export struct EngineState {
     s->next_seq = next_seq;
     s->durable_seq = durable_seq;
     s->sync_requested_seq = sync_requested_seq;
+    s->max_vacuum_floor = max_vacuum_floor;
     s->mode = mode;
     s->degraded = degraded;
     s->degraded_reason = degraded_reason;

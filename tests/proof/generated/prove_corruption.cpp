@@ -96,9 +96,9 @@ TEST_CASE("prove_corruption__first_entry__crc", "[prove_corruption]") {
     }
     REQUIRE(db.is_degraded());
 
-    // Damage the crc field of the entry at byte 27.
-    flip_byte_at(dir, 42);
-    damaged = data_file_prefix(dir, 188);
+    // Damage the crc field of the entry at byte 47.
+    flip_byte_at(dir, 62);
+    damaged = data_file_prefix(dir, 208);
 
     // No consistent state to resume into: refuse, twice, and leave
     // every byte where it was — the published extent and the
@@ -107,7 +107,7 @@ TEST_CASE("prove_corruption__first_entry__crc", "[prove_corruption]") {
       INFO("resume attempt " << attempt);
       CHECK(resume_refuses_over_damage(db));
       CHECK(db.is_degraded());
-      CHECK(data_file_prefix(dir, 188) == damaged);
+      CHECK(data_file_prefix(dir, 208) == damaged);
     }
   }
   // A cold open cannot refuse the same way: the damaged file is the
@@ -125,7 +125,7 @@ TEST_CASE("prove_corruption__first_entry__crc", "[prove_corruption]") {
     CHECK(!db.contains_key({}, to_bytes("k5")));
     CHECK(!db.contains_key({}, to_bytes("zz")));
   }
-  CHECK(std::filesystem::file_size(data) == 27u);
+  CHECK(std::filesystem::file_size(data) == 47u);
 }
 
 TEST_CASE("prove_corruption__first_entry__value_size", "[prove_corruption]") {
@@ -155,9 +155,9 @@ TEST_CASE("prove_corruption__first_entry__value_size", "[prove_corruption]") {
     }
     REQUIRE(db.is_degraded());
 
-    // Damage the value_size field of the entry at byte 27.
-    poke_huge_value_size(dir, 38);
-    damaged = data_file_prefix(dir, 188);
+    // Damage the value_size field of the entry at byte 47.
+    poke_huge_value_size(dir, 58);
+    damaged = data_file_prefix(dir, 208);
 
     // No consistent state to resume into: refuse, twice, and leave
     // every byte where it was — the published extent and the
@@ -166,7 +166,7 @@ TEST_CASE("prove_corruption__first_entry__value_size", "[prove_corruption]") {
       INFO("resume attempt " << attempt);
       CHECK(resume_refuses_over_damage(db));
       CHECK(db.is_degraded());
-      CHECK(data_file_prefix(dir, 188) == damaged);
+      CHECK(data_file_prefix(dir, 208) == damaged);
     }
   }
   // A cold open cannot refuse the same way: the damaged file is the
@@ -184,7 +184,7 @@ TEST_CASE("prove_corruption__first_entry__value_size", "[prove_corruption]") {
     CHECK(!db.contains_key({}, to_bytes("k5")));
     CHECK(!db.contains_key({}, to_bytes("zz")));
   }
-  CHECK(std::filesystem::file_size(data) == 27u);
+  CHECK(std::filesystem::file_size(data) == 47u);
 }
 
 TEST_CASE("prove_corruption__first_entry__entry_type", "[prove_corruption]") {
@@ -214,9 +214,9 @@ TEST_CASE("prove_corruption__first_entry__entry_type", "[prove_corruption]") {
     }
     REQUIRE(db.is_degraded());
 
-    // Damage the entry_type field of the entry at byte 27.
-    poke_invalid_entry_type(dir, 35);
-    damaged = data_file_prefix(dir, 188);
+    // Damage the entry_type field of the entry at byte 47.
+    poke_invalid_entry_type(dir, 55);
+    damaged = data_file_prefix(dir, 208);
 
     // No consistent state to resume into: refuse, twice, and leave
     // every byte where it was — the published extent and the
@@ -225,7 +225,7 @@ TEST_CASE("prove_corruption__first_entry__entry_type", "[prove_corruption]") {
       INFO("resume attempt " << attempt);
       CHECK(resume_refuses_over_damage(db));
       CHECK(db.is_degraded());
-      CHECK(data_file_prefix(dir, 188) == damaged);
+      CHECK(data_file_prefix(dir, 208) == damaged);
     }
   }
   // A cold open cannot refuse the same way: the damaged file is the
@@ -243,7 +243,7 @@ TEST_CASE("prove_corruption__first_entry__entry_type", "[prove_corruption]") {
     CHECK(!db.contains_key({}, to_bytes("k5")));
     CHECK(!db.contains_key({}, to_bytes("zz")));
   }
-  CHECK(std::filesystem::file_size(data) == 27u);
+  CHECK(std::filesystem::file_size(data) == 47u);
 }
 
 TEST_CASE("prove_corruption__first_entry__sequence", "[prove_corruption]") {
@@ -273,9 +273,9 @@ TEST_CASE("prove_corruption__first_entry__sequence", "[prove_corruption]") {
     }
     REQUIRE(db.is_degraded());
 
-    // Damage the sequence field of the entry at byte 27.
-    poke_zero_sequence(dir, 27);
-    damaged = data_file_prefix(dir, 188);
+    // Damage the sequence field of the entry at byte 47.
+    poke_zero_sequence(dir, 47);
+    damaged = data_file_prefix(dir, 208);
 
     // No consistent state to resume into: refuse, twice, and leave
     // every byte where it was — the published extent and the
@@ -284,7 +284,7 @@ TEST_CASE("prove_corruption__first_entry__sequence", "[prove_corruption]") {
       INFO("resume attempt " << attempt);
       CHECK(resume_refuses_over_damage(db));
       CHECK(db.is_degraded());
-      CHECK(data_file_prefix(dir, 188) == damaged);
+      CHECK(data_file_prefix(dir, 208) == damaged);
     }
   }
   // A cold open cannot refuse the same way: the damaged file is the
@@ -302,7 +302,7 @@ TEST_CASE("prove_corruption__first_entry__sequence", "[prove_corruption]") {
     CHECK(!db.contains_key({}, to_bytes("k5")));
     CHECK(!db.contains_key({}, to_bytes("zz")));
   }
-  CHECK(std::filesystem::file_size(data) == 27u);
+  CHECK(std::filesystem::file_size(data) == 47u);
 }
 
 TEST_CASE("prove_corruption__mid_file__crc", "[prove_corruption]") {
@@ -332,9 +332,9 @@ TEST_CASE("prove_corruption__mid_file__crc", "[prove_corruption]") {
     }
     REQUIRE(db.is_degraded());
 
-    // Damage the crc field of the entry at byte 73.
-    flip_byte_at(dir, 88);
-    damaged = data_file_prefix(dir, 188);
+    // Damage the crc field of the entry at byte 93.
+    flip_byte_at(dir, 108);
+    damaged = data_file_prefix(dir, 208);
 
     // No consistent state to resume into: refuse, twice, and leave
     // every byte where it was — the published extent and the
@@ -343,7 +343,7 @@ TEST_CASE("prove_corruption__mid_file__crc", "[prove_corruption]") {
       INFO("resume attempt " << attempt);
       CHECK(resume_refuses_over_damage(db));
       CHECK(db.is_degraded());
-      CHECK(data_file_prefix(dir, 188) == damaged);
+      CHECK(data_file_prefix(dir, 208) == damaged);
     }
   }
   // A cold open cannot refuse the same way: the damaged file is the
@@ -361,7 +361,7 @@ TEST_CASE("prove_corruption__mid_file__crc", "[prove_corruption]") {
     CHECK(!db.contains_key({}, to_bytes("k5")));
     CHECK(!db.contains_key({}, to_bytes("zz")));
   }
-  CHECK(std::filesystem::file_size(data) == 73u);
+  CHECK(std::filesystem::file_size(data) == 93u);
 }
 
 TEST_CASE("prove_corruption__mid_file__value_size", "[prove_corruption]") {
@@ -391,9 +391,9 @@ TEST_CASE("prove_corruption__mid_file__value_size", "[prove_corruption]") {
     }
     REQUIRE(db.is_degraded());
 
-    // Damage the value_size field of the entry at byte 73.
-    poke_huge_value_size(dir, 84);
-    damaged = data_file_prefix(dir, 188);
+    // Damage the value_size field of the entry at byte 93.
+    poke_huge_value_size(dir, 104);
+    damaged = data_file_prefix(dir, 208);
 
     // No consistent state to resume into: refuse, twice, and leave
     // every byte where it was — the published extent and the
@@ -402,7 +402,7 @@ TEST_CASE("prove_corruption__mid_file__value_size", "[prove_corruption]") {
       INFO("resume attempt " << attempt);
       CHECK(resume_refuses_over_damage(db));
       CHECK(db.is_degraded());
-      CHECK(data_file_prefix(dir, 188) == damaged);
+      CHECK(data_file_prefix(dir, 208) == damaged);
     }
   }
   // A cold open cannot refuse the same way: the damaged file is the
@@ -420,7 +420,7 @@ TEST_CASE("prove_corruption__mid_file__value_size", "[prove_corruption]") {
     CHECK(!db.contains_key({}, to_bytes("k5")));
     CHECK(!db.contains_key({}, to_bytes("zz")));
   }
-  CHECK(std::filesystem::file_size(data) == 73u);
+  CHECK(std::filesystem::file_size(data) == 93u);
 }
 
 TEST_CASE("prove_corruption__mid_file__entry_type", "[prove_corruption]") {
@@ -450,9 +450,9 @@ TEST_CASE("prove_corruption__mid_file__entry_type", "[prove_corruption]") {
     }
     REQUIRE(db.is_degraded());
 
-    // Damage the entry_type field of the entry at byte 73.
-    poke_invalid_entry_type(dir, 81);
-    damaged = data_file_prefix(dir, 188);
+    // Damage the entry_type field of the entry at byte 93.
+    poke_invalid_entry_type(dir, 101);
+    damaged = data_file_prefix(dir, 208);
 
     // No consistent state to resume into: refuse, twice, and leave
     // every byte where it was — the published extent and the
@@ -461,7 +461,7 @@ TEST_CASE("prove_corruption__mid_file__entry_type", "[prove_corruption]") {
       INFO("resume attempt " << attempt);
       CHECK(resume_refuses_over_damage(db));
       CHECK(db.is_degraded());
-      CHECK(data_file_prefix(dir, 188) == damaged);
+      CHECK(data_file_prefix(dir, 208) == damaged);
     }
   }
   // A cold open cannot refuse the same way: the damaged file is the
@@ -479,7 +479,7 @@ TEST_CASE("prove_corruption__mid_file__entry_type", "[prove_corruption]") {
     CHECK(!db.contains_key({}, to_bytes("k5")));
     CHECK(!db.contains_key({}, to_bytes("zz")));
   }
-  CHECK(std::filesystem::file_size(data) == 73u);
+  CHECK(std::filesystem::file_size(data) == 93u);
 }
 
 TEST_CASE("prove_corruption__mid_file__sequence", "[prove_corruption]") {
@@ -509,9 +509,9 @@ TEST_CASE("prove_corruption__mid_file__sequence", "[prove_corruption]") {
     }
     REQUIRE(db.is_degraded());
 
-    // Damage the sequence field of the entry at byte 73.
-    poke_zero_sequence(dir, 73);
-    damaged = data_file_prefix(dir, 188);
+    // Damage the sequence field of the entry at byte 93.
+    poke_zero_sequence(dir, 93);
+    damaged = data_file_prefix(dir, 208);
 
     // No consistent state to resume into: refuse, twice, and leave
     // every byte where it was — the published extent and the
@@ -520,7 +520,7 @@ TEST_CASE("prove_corruption__mid_file__sequence", "[prove_corruption]") {
       INFO("resume attempt " << attempt);
       CHECK(resume_refuses_over_damage(db));
       CHECK(db.is_degraded());
-      CHECK(data_file_prefix(dir, 188) == damaged);
+      CHECK(data_file_prefix(dir, 208) == damaged);
     }
   }
   // A cold open cannot refuse the same way: the damaged file is the
@@ -538,7 +538,7 @@ TEST_CASE("prove_corruption__mid_file__sequence", "[prove_corruption]") {
     CHECK(!db.contains_key({}, to_bytes("k5")));
     CHECK(!db.contains_key({}, to_bytes("zz")));
   }
-  CHECK(std::filesystem::file_size(data) == 73u);
+  CHECK(std::filesystem::file_size(data) == 93u);
 }
 
 TEST_CASE("prove_corruption__last_entry__crc", "[prove_corruption]") {
@@ -568,9 +568,9 @@ TEST_CASE("prove_corruption__last_entry__crc", "[prove_corruption]") {
     }
     REQUIRE(db.is_degraded());
 
-    // Damage the crc field of the entry at byte 142.
-    flip_byte_at(dir, 157);
-    damaged = data_file_prefix(dir, 188);
+    // Damage the crc field of the entry at byte 162.
+    flip_byte_at(dir, 177);
+    damaged = data_file_prefix(dir, 208);
 
     // No consistent state to resume into: refuse, twice, and leave
     // every byte where it was — the published extent and the
@@ -579,7 +579,7 @@ TEST_CASE("prove_corruption__last_entry__crc", "[prove_corruption]") {
       INFO("resume attempt " << attempt);
       CHECK(resume_refuses_over_damage(db));
       CHECK(db.is_degraded());
-      CHECK(data_file_prefix(dir, 188) == damaged);
+      CHECK(data_file_prefix(dir, 208) == damaged);
     }
   }
   // A cold open cannot refuse the same way: the damaged file is the
@@ -597,7 +597,7 @@ TEST_CASE("prove_corruption__last_entry__crc", "[prove_corruption]") {
     CHECK(!db.contains_key({}, to_bytes("k5")));
     CHECK(!db.contains_key({}, to_bytes("zz")));
   }
-  CHECK(std::filesystem::file_size(data) == 142u);
+  CHECK(std::filesystem::file_size(data) == 162u);
 }
 
 TEST_CASE("prove_corruption__last_entry__value_size", "[prove_corruption]") {
@@ -627,9 +627,9 @@ TEST_CASE("prove_corruption__last_entry__value_size", "[prove_corruption]") {
     }
     REQUIRE(db.is_degraded());
 
-    // Damage the value_size field of the entry at byte 142.
-    poke_huge_value_size(dir, 153);
-    damaged = data_file_prefix(dir, 188);
+    // Damage the value_size field of the entry at byte 162.
+    poke_huge_value_size(dir, 173);
+    damaged = data_file_prefix(dir, 208);
 
     // No consistent state to resume into: refuse, twice, and leave
     // every byte where it was — the published extent and the
@@ -638,7 +638,7 @@ TEST_CASE("prove_corruption__last_entry__value_size", "[prove_corruption]") {
       INFO("resume attempt " << attempt);
       CHECK(resume_refuses_over_damage(db));
       CHECK(db.is_degraded());
-      CHECK(data_file_prefix(dir, 188) == damaged);
+      CHECK(data_file_prefix(dir, 208) == damaged);
     }
   }
   // A cold open cannot refuse the same way: the damaged file is the
@@ -656,7 +656,7 @@ TEST_CASE("prove_corruption__last_entry__value_size", "[prove_corruption]") {
     CHECK(!db.contains_key({}, to_bytes("k5")));
     CHECK(!db.contains_key({}, to_bytes("zz")));
   }
-  CHECK(std::filesystem::file_size(data) == 142u);
+  CHECK(std::filesystem::file_size(data) == 162u);
 }
 
 TEST_CASE("prove_corruption__last_entry__entry_type", "[prove_corruption]") {
@@ -686,9 +686,9 @@ TEST_CASE("prove_corruption__last_entry__entry_type", "[prove_corruption]") {
     }
     REQUIRE(db.is_degraded());
 
-    // Damage the entry_type field of the entry at byte 142.
-    poke_invalid_entry_type(dir, 150);
-    damaged = data_file_prefix(dir, 188);
+    // Damage the entry_type field of the entry at byte 162.
+    poke_invalid_entry_type(dir, 170);
+    damaged = data_file_prefix(dir, 208);
 
     // No consistent state to resume into: refuse, twice, and leave
     // every byte where it was — the published extent and the
@@ -697,7 +697,7 @@ TEST_CASE("prove_corruption__last_entry__entry_type", "[prove_corruption]") {
       INFO("resume attempt " << attempt);
       CHECK(resume_refuses_over_damage(db));
       CHECK(db.is_degraded());
-      CHECK(data_file_prefix(dir, 188) == damaged);
+      CHECK(data_file_prefix(dir, 208) == damaged);
     }
   }
   // A cold open cannot refuse the same way: the damaged file is the
@@ -715,7 +715,7 @@ TEST_CASE("prove_corruption__last_entry__entry_type", "[prove_corruption]") {
     CHECK(!db.contains_key({}, to_bytes("k5")));
     CHECK(!db.contains_key({}, to_bytes("zz")));
   }
-  CHECK(std::filesystem::file_size(data) == 142u);
+  CHECK(std::filesystem::file_size(data) == 162u);
 }
 
 TEST_CASE("prove_corruption__last_entry__sequence", "[prove_corruption]") {
@@ -745,9 +745,9 @@ TEST_CASE("prove_corruption__last_entry__sequence", "[prove_corruption]") {
     }
     REQUIRE(db.is_degraded());
 
-    // Damage the sequence field of the entry at byte 142.
-    poke_zero_sequence(dir, 142);
-    damaged = data_file_prefix(dir, 188);
+    // Damage the sequence field of the entry at byte 162.
+    poke_zero_sequence(dir, 162);
+    damaged = data_file_prefix(dir, 208);
 
     // No consistent state to resume into: refuse, twice, and leave
     // every byte where it was — the published extent and the
@@ -756,7 +756,7 @@ TEST_CASE("prove_corruption__last_entry__sequence", "[prove_corruption]") {
       INFO("resume attempt " << attempt);
       CHECK(resume_refuses_over_damage(db));
       CHECK(db.is_degraded());
-      CHECK(data_file_prefix(dir, 188) == damaged);
+      CHECK(data_file_prefix(dir, 208) == damaged);
     }
   }
   // A cold open cannot refuse the same way: the damaged file is the
@@ -774,7 +774,7 @@ TEST_CASE("prove_corruption__last_entry__sequence", "[prove_corruption]") {
     CHECK(!db.contains_key({}, to_bytes("k5")));
     CHECK(!db.contains_key({}, to_bytes("zz")));
   }
-  CHECK(std::filesystem::file_size(data) == 142u);
+  CHECK(std::filesystem::file_size(data) == 162u);
 }
 
 TEST_CASE("prove_corruption__inside_batch__crc", "[prove_corruption]") {
@@ -806,9 +806,9 @@ TEST_CASE("prove_corruption__inside_batch__crc", "[prove_corruption]") {
     }
     REQUIRE(db.is_degraded());
 
-    // Damage the crc field of the entry at byte 92.
-    flip_byte_at(dir, 107);
-    damaged = data_file_prefix(dir, 180);
+    // Damage the crc field of the entry at byte 112.
+    flip_byte_at(dir, 127);
+    damaged = data_file_prefix(dir, 200);
 
     // No consistent state to resume into: refuse, twice, and leave
     // every byte where it was — the published extent and the
@@ -817,7 +817,7 @@ TEST_CASE("prove_corruption__inside_batch__crc", "[prove_corruption]") {
       INFO("resume attempt " << attempt);
       CHECK(resume_refuses_over_damage(db));
       CHECK(db.is_degraded());
-      CHECK(data_file_prefix(dir, 180) == damaged);
+      CHECK(data_file_prefix(dir, 200) == damaged);
     }
   }
   // A cold open cannot refuse the same way: the damaged file is the
@@ -833,7 +833,7 @@ TEST_CASE("prove_corruption__inside_batch__crc", "[prove_corruption]") {
     CHECK(!db.contains_key({}, to_bytes("b1")));
     CHECK(!db.contains_key({}, to_bytes("zz")));
   }
-  CHECK(std::filesystem::file_size(data) == 73u);
+  CHECK(std::filesystem::file_size(data) == 93u);
 }
 
 TEST_CASE("prove_corruption__inside_batch__value_size", "[prove_corruption]") {
@@ -865,9 +865,9 @@ TEST_CASE("prove_corruption__inside_batch__value_size", "[prove_corruption]") {
     }
     REQUIRE(db.is_degraded());
 
-    // Damage the value_size field of the entry at byte 92.
-    poke_huge_value_size(dir, 103);
-    damaged = data_file_prefix(dir, 180);
+    // Damage the value_size field of the entry at byte 112.
+    poke_huge_value_size(dir, 123);
+    damaged = data_file_prefix(dir, 200);
 
     // No consistent state to resume into: refuse, twice, and leave
     // every byte where it was — the published extent and the
@@ -876,7 +876,7 @@ TEST_CASE("prove_corruption__inside_batch__value_size", "[prove_corruption]") {
       INFO("resume attempt " << attempt);
       CHECK(resume_refuses_over_damage(db));
       CHECK(db.is_degraded());
-      CHECK(data_file_prefix(dir, 180) == damaged);
+      CHECK(data_file_prefix(dir, 200) == damaged);
     }
   }
   // A cold open cannot refuse the same way: the damaged file is the
@@ -892,7 +892,7 @@ TEST_CASE("prove_corruption__inside_batch__value_size", "[prove_corruption]") {
     CHECK(!db.contains_key({}, to_bytes("b1")));
     CHECK(!db.contains_key({}, to_bytes("zz")));
   }
-  CHECK(std::filesystem::file_size(data) == 73u);
+  CHECK(std::filesystem::file_size(data) == 93u);
 }
 
 TEST_CASE("prove_corruption__inside_batch__entry_type", "[prove_corruption]") {
@@ -924,9 +924,9 @@ TEST_CASE("prove_corruption__inside_batch__entry_type", "[prove_corruption]") {
     }
     REQUIRE(db.is_degraded());
 
-    // Damage the entry_type field of the entry at byte 92.
-    poke_invalid_entry_type(dir, 100);
-    damaged = data_file_prefix(dir, 180);
+    // Damage the entry_type field of the entry at byte 112.
+    poke_invalid_entry_type(dir, 120);
+    damaged = data_file_prefix(dir, 200);
 
     // No consistent state to resume into: refuse, twice, and leave
     // every byte where it was — the published extent and the
@@ -935,7 +935,7 @@ TEST_CASE("prove_corruption__inside_batch__entry_type", "[prove_corruption]") {
       INFO("resume attempt " << attempt);
       CHECK(resume_refuses_over_damage(db));
       CHECK(db.is_degraded());
-      CHECK(data_file_prefix(dir, 180) == damaged);
+      CHECK(data_file_prefix(dir, 200) == damaged);
     }
   }
   // A cold open cannot refuse the same way: the damaged file is the
@@ -951,7 +951,7 @@ TEST_CASE("prove_corruption__inside_batch__entry_type", "[prove_corruption]") {
     CHECK(!db.contains_key({}, to_bytes("b1")));
     CHECK(!db.contains_key({}, to_bytes("zz")));
   }
-  CHECK(std::filesystem::file_size(data) == 73u);
+  CHECK(std::filesystem::file_size(data) == 93u);
 }
 
 TEST_CASE("prove_corruption__inside_batch__sequence", "[prove_corruption]") {
@@ -983,9 +983,9 @@ TEST_CASE("prove_corruption__inside_batch__sequence", "[prove_corruption]") {
     }
     REQUIRE(db.is_degraded());
 
-    // Damage the sequence field of the entry at byte 92.
-    poke_zero_sequence(dir, 92);
-    damaged = data_file_prefix(dir, 180);
+    // Damage the sequence field of the entry at byte 112.
+    poke_zero_sequence(dir, 112);
+    damaged = data_file_prefix(dir, 200);
 
     // No consistent state to resume into: refuse, twice, and leave
     // every byte where it was — the published extent and the
@@ -994,7 +994,7 @@ TEST_CASE("prove_corruption__inside_batch__sequence", "[prove_corruption]") {
       INFO("resume attempt " << attempt);
       CHECK(resume_refuses_over_damage(db));
       CHECK(db.is_degraded());
-      CHECK(data_file_prefix(dir, 180) == damaged);
+      CHECK(data_file_prefix(dir, 200) == damaged);
     }
   }
   // A cold open cannot refuse the same way: the damaged file is the
@@ -1010,5 +1010,5 @@ TEST_CASE("prove_corruption__inside_batch__sequence", "[prove_corruption]") {
     CHECK(!db.contains_key({}, to_bytes("b1")));
     CHECK(!db.contains_key({}, to_bytes("zz")));
   }
-  CHECK(std::filesystem::file_size(data) == 73u);
+  CHECK(std::filesystem::file_size(data) == 93u);
 }

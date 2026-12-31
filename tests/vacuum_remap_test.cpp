@@ -412,7 +412,9 @@ TEST_CASE("changes_since and create_manifest between the steps of a vacuum see "
     const auto dest = td.path / std::format("replica_{}", steps);
     std::filesystem::create_directories(dest);
     for (const auto &f : manifest.files) {
-      if (std::filesystem::file_size(f.data_path) == 0) continue;
+      if (std::filesystem::file_size(f.data_path) <=
+          bytecask::kDataFileHeaderSize)
+        continue;
       listed.insert(f.data_path.filename());
       std::filesystem::copy(f.data_path, dest / f.data_path.filename());
       std::filesystem::copy(f.hint_path, dest / f.hint_path.filename());

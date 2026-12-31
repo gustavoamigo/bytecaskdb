@@ -1,0 +1,25 @@
+DB::vacuum_remove_file skips sync_directory when another sealed file covers
+new_floor > 0, so a power cut can persist unlink(source) while losing the
+prior unlink of the covering copy's source, letting recovery undo the covering
+copy and regress vacuum_floor() to 0.
+Guarded-by: "whole-file drop covered by compacted copy syncs directory before unlinking source"
+
+diff --git a/bytecaskdb/db_vacuum.cpp b/bytecaskdb/db_vacuum.cpp
+index 04ee0aea..c1838e8f 100644
+--- a/bytecaskdb/db_vacuum.cpp
++++ b/bytecaskdb/db_vacuum.cpp
+@@ -616,14 +616,6 @@ void DB::vacuum_remove_file(std::uint32_t file_id, std::uint64_t decision_seq) {
+   }
+ 
+   if (covered_by_other) {
+-    if (new_floor > 0) {
+-      // Ensure the covering sealed file (and any prior unlink of its own
+-      // compaction source) is durable BEFORE dropping and unlinking file_id:
+-      // on a filesystem that persists unlink(file_id) without persisting an
+-      // earlier unlink(source), recovery would undo the covering copy and
+-      // regress vacuum_floor() back to 0.
+-      sync_directory(dir_, "io_dir_sync_vacuum_covered_drop");
+-    }
+     {
+       WriteBarrier barrier{*this};
+       vacuum_make_durable(*snap);

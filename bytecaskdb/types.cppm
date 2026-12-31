@@ -149,4 +149,15 @@ export struct RangeGuardView {
   std::span<const std::byte> to;
 };
 
+// V02 data file header constants (fixed 20 bytes at offset 0..19 of every
+// .data file; entries start at kDataFileHeaderSize):
+//   0..3:  magic        "BCDF"
+//   4..7:  version      u32 LE (2)
+//   8..15: vacuum_floor u64 LE
+//   16..19: crc32c      u32 LE over bytes 0..15
+export inline constexpr std::array<std::byte, 4> kDataFileMagic{
+    std::byte{'B'}, std::byte{'C'}, std::byte{'D'}, std::byte{'F'}};
+export inline constexpr std::uint32_t kDataFileFormatVersion = 2;
+export inline constexpr std::size_t kDataFileHeaderSize = 20;
+
 } // namespace bytecask

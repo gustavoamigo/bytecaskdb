@@ -121,6 +121,57 @@ TEST_CASE("header API: a moved-from Snapshot throws instead of reading a "
 
   // The snapshot it moved into still reads.
   CHECK(kept.get({}, bytes("k"), out));
+  CHECK_THROWS_AS((void)db.vacuum({.fragmentation_threshold = 0.0,
+                                   .committed_snap = &snap}),
+                  std::logic_error);
+}
+
+TEST_CASE("header API: vacuum(committed_snap), vacuum_floor(), and "
+          "truncate_after() round-trip",
+          "[hpp][vacuum_floor][truncate_after]") {
+  TempDir td;
+  const auto dir = td.path / "db";
+  std::uint64_t commit_seq = 0;
+  bytecask::ChangeMarker commit_marker{};
+
+  {
+    auto db = bytecask::DB::open(dir, {.max_file_bytes = 128});
+    CHECK(db.vacuum_floor() == 0);
+    db.put({.sync = true}, bytes("k1"), bytes("v1_old"));
+    db.put({.sync = true}, bytes("k1"), bytes("v1_committed"));
+    db.put({.sync = true}, bytes("k2"), bytes("v2_committed"));
+    (void)db.create_manifest();
+
+    auto csnap = db.snapshot();
+    commit_seq = csnap.sequence();
+    commit_marker = csnap.marker();
+
+    db.put({.sync = true}, bytes("k2"), bytes("v2_uncommitted"));
+    (void)db.create_manifest();
+
+    bool compacted = false;
+    while (db.vacuum({.fragmentation_threshold = 0.0,
+                      .committed_snap = &csnap})) {
+      compacted = true;
+    }
+    REQUIRE(compacted);
+    CHECK(db.vacuum_floor() == commit_seq);
+    db.close();
+    CHECK_THROWS_AS((void)db.vacuum_floor(), bytecask::DbClosed);
+  }
+
+  CHECK_FALSE(bytecask::DB::truncate_after(dir, commit_seq - 1, commit_marker));
+  REQUIRE(bytecask::DB::truncate_after(dir, commit_seq, commit_marker));
+
+  auto db = bytecask::DB::open(dir);
+  bytecask::Bytes out;
+  REQUIRE(db.get({}, bytes("k1"), out));
+  CHECK(std::string(reinterpret_cast<const char *>(out.data()), out.size()) ==
+        "v1_committed");
+  REQUIRE(db.get({}, bytes("k2"), out));
+  CHECK(std::string(reinterpret_cast<const char *>(out.data()), out.size()) ==
+        "v2_committed");
+  CHECK(db.vacuum_floor() == commit_seq);
 }
 
 TEST_CASE("header API: WritePlan const accessors borrow without copying",

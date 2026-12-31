@@ -1,0 +1,20 @@
+DB::vacuum_remove_file creates and installs the 20-byte header-only floor file
+without calling vacuum_make_durable(*snap) first, allowing a power cut to leave
+vacuum_floor above durable_sequence().
+Guarded-by: "whole-file drop floor file durability: syncs unsynced writes before creating floor file\, syncs floor file\, and syncs dir before dropping source"
+
+diff --git a/bytecaskdb/db_vacuum.cpp b/bytecaskdb/db_vacuum.cpp
+index 04ee0aea..1619e7ce 100644
+--- a/bytecaskdb/db_vacuum.cpp
++++ b/bytecaskdb/db_vacuum.cpp
+@@ -644,10 +644,6 @@ void DB::vacuum_remove_file(std::uint32_t file_id, std::uint64_t decision_seq) {
+   // Make every write in snap (including decision_seq) durable BEFORE the
+   // header-only floor file appears under its final name, so a power cut can
+   // never leave a floor file whose vacuum_floor exceeds durable_seq.
+-  {
+-    WriteBarrier barrier{*this};
+-    vacuum_make_durable(*snap);
+-  }
+ 
+   const auto stem = make_data_file_stem();
+   const auto tmp_data_path = dir_ / (stem + ".data.tmp");

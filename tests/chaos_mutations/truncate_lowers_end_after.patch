@@ -16,19 +16,19 @@ Expected: NOT caught.
 Guarded-by: "*__truncate_fails_after_cut"
 
 diff --git a/bytecaskdb/data_file.cppm b/bytecaskdb/data_file.cppm
-index 60dfeeaa..1f708a7c 100644
+index a58d4432..6a7f5c2c 100644
 --- a/bytecaskdb/data_file.cppm
 +++ b/bytecaskdb/data_file.cppm
-@@ -672,8 +672,6 @@ struct WritableFileOps {
+@@ -789,8 +789,6 @@ struct WritableFileOps {
    // past EOF once the cut lands (#246).
    void truncate(Offset new_size) {
-     assert(new_size <= logical_end());
+     assert(new_size >= kDataFileHeaderSize && new_size <= logical_end());
 -    set_logical_end(new_size);
 -    zeroed_end_ = new_size;
      const auto rc = ::ftruncate(fd_, narrow<off_t>(new_size));
      const auto err = errno;
  #ifdef BYTECASK_TESTING
-@@ -686,6 +684,8 @@ struct WritableFileOps {
+@@ -803,6 +801,8 @@ struct WritableFileOps {
        throw std::system_error{err, std::system_category(),
                                "WritableFileOps::truncate: ftruncate failed"};
      }

@@ -116,6 +116,12 @@ void DB::store_state(const std::shared_ptr<const EngineState> &old_state,
         new_state->sync_requested_seq, new_state->durable_seq));
     return;
   }
+  if (new_state->max_vacuum_floor < old_state->max_vacuum_floor) {
+    deem_as_degraded(std::format(
+        "invariant violation: max_vacuum_floor regressed from {} to {}",
+        old_state->max_vacuum_floor, new_state->max_vacuum_floor));
+    return;
+  }
 
   const auto durable_advanced =
       new_state->durable_seq > old_state->durable_seq;
@@ -143,11 +149,19 @@ void DB::store_state(const std::shared_ptr<const EngineState> &old_state,
           loc.file_id()));
       return;
     }
-    if (loc.file_offset() >= fs->total_bytes) {
+    if (loc.file_offset() < kDataFileHeaderSize) {
       deem_as_degraded(std::format(
-          "invariant violation: key in file_id {} starts at {} but the "
-          "file's committed extent is {}",
-          loc.file_id(), loc.file_offset(), fs->total_bytes));
+          "invariant violation: key in file_id {} starts at {} inside V02 "
+          "file header [0, {})",
+          loc.file_id(), loc.file_offset(), kDataFileHeaderSize));
+      return;
+    }
+    if (loc.file_offset() >= kDataFileHeaderSize + fs->total_bytes) {
+      deem_as_degraded(std::format(
+          "invariant violation: key in file_id {} starts at {} outside "
+          "committed extent [{}, {})",
+          loc.file_id(), loc.file_offset(), kDataFileHeaderSize,
+          kDataFileHeaderSize + fs->total_bytes));
       return;
     }
   }
@@ -251,12 +265,20 @@ void DB::validate_state_consistency(const EngineState &s) const {
     // Check 4 put every registered file in file_stats.
     const auto size = entry_size(key_span.size(), entry.value_size());
     const auto entry_end = entry.file_offset() + size;
-    if (entry_end > s.file_stats.get(entry.file_id())->total_bytes) {
+    const auto extent =
+        kDataFileHeaderSize + s.file_stats.get(entry.file_id())->total_bytes;
+    if (entry.file_offset() < kDataFileHeaderSize) {
       throw std::runtime_error{std::format(
-          "state consistency: key in file_id {} ends at {} but the file's "
-          "committed extent is {}",
-          entry.file_id(), entry_end,
-          s.file_stats.get(entry.file_id())->total_bytes)};
+          "state consistency: key in file_id {} starts at {} inside V02 file "
+          "header [0, {})",
+          entry.file_id(), entry.file_offset(), kDataFileHeaderSize)};
+    }
+    if (entry_end > extent) {
+      throw std::runtime_error{std::format(
+          "state consistency: key in file_id {} spans [{}, {}) outside the "
+          "file's committed extent [{}, {})",
+          entry.file_id(), entry.file_offset(), entry_end,
+          kDataFileHeaderSize, extent)};
     }
     computed_live[entry.file_id()] += size;
     if (entry.sequence() > max_seq) max_seq = entry.sequence();
@@ -279,7 +301,8 @@ void DB::validate_state_consistency(const EngineState &s) const {
   }
 #endif
 
-  // 6. min_sequence / max_sequence coherence.
+  // 6. min_sequence / max_sequence coherence and vacuum_floor consistency.
+  std::uint64_t computed_max_floor = 0;
   for (const auto [file_id, fs] : s.file_stats.all()) {
     if ((fs.min_sequence == 0) != (fs.max_sequence == 0)) {
       throw std::runtime_error{std::format(
@@ -293,6 +316,20 @@ void DB::validate_state_consistency(const EngineState &s) const {
           "state consistency: file_id {} min_sequence {} > max_sequence {}",
           file_id, fs.min_sequence, fs.max_sequence)};
     }
+    if (const auto *fp = s.files.get(file_id)) {
+      if (fs.vacuum_floor != (*fp)->vacuum_floor()) {
+        throw std::runtime_error{std::format(
+            "state consistency: file_id {} file_stats vacuum_floor {} != "
+            "header vacuum_floor {}",
+            file_id, fs.vacuum_floor, (*fp)->vacuum_floor())};
+      }
+    }
+    computed_max_floor = std::max(computed_max_floor, fs.vacuum_floor);
+  }
+  if (s.max_vacuum_floor != computed_max_floor) {
+    throw std::runtime_error{std::format(
+        "state consistency: max_vacuum_floor {} != max across files {}",
+        s.max_vacuum_floor, computed_max_floor)};
   }
 }
 

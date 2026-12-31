@@ -44,7 +44,7 @@ public:
   CommittedEntryIterator() = default;
 
   explicit CommittedEntryIterator(DataFileIterator cur)
-      : cur_{std::move(cur)} {
+      : cur_{std::move(cur)}, committed_offset_{cur_.start_offset()} {
     advance();
   }
 
@@ -153,7 +153,8 @@ private:
   bool step_pending_{false};
 };
 
-export inline auto scan_committed(const DataFile& file, Offset start = 0,
+export inline auto scan_committed(const DataFile& file,
+                                  Offset start = kDataFileHeaderSize,
                                   OnDamage on_damage = OnDamage::Throw)
     -> std::ranges::subrange<CommittedEntryIterator, std::default_sentinel_t> {
   return {CommittedEntryIterator{DataFileIterator{file, start, on_damage}},

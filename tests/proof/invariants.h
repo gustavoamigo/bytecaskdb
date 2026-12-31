@@ -383,6 +383,7 @@ inline void assert_matches_recovery(const std::filesystem::path &dir,
     CHECK(it->second.max_sequence == fs.max_sequence);
     CHECK(it->second.tombstone_bytes == fs.tombstone_bytes);
     CHECK(it->second.marker_bytes == fs.marker_bytes);
+    CHECK(it->second.vacuum_floor == fs.vacuum_floor);
   }
 }
 
@@ -531,6 +532,7 @@ inline auto newest_data_file(const std::filesystem::path &dir)
     std::string raw(8, '\0');
     {
       std::ifstream f{p, std::ios::binary};
+      f.seekg(static_cast<std::streamoff>(kDataFileHeaderSize));
       f.read(raw.data(), static_cast<std::streamsize>(raw.size()));
       if (f.gcount() != static_cast<std::streamsize>(raw.size())) continue;
     }
@@ -768,11 +770,11 @@ inline void assert_vacuum_success(const DB &db, const VacuumBaseline &before,
     }
   }
 
-  // total_bytes for active file must match actual file size.
+  // total_bytes for active file must match actual entry bytes (size minus V02 header).
   if (const auto active_id = state->active_file_id) {
     auto actual_size = (*state->files.get(*active_id))->size();
     INFO("active file total_bytes staleness check");
-    CHECK(state->file_stats.get(*active_id)->total_bytes == actual_size);
+    CHECK(kDataFileHeaderSize + state->file_stats.get(*active_id)->total_bytes == actual_size);
   }
 
   assert_structural_entries_preserved(db, before);
@@ -814,12 +816,12 @@ inline void assert_vacuum_no_change(const DB &db, const VacuumBaseline &before,
     }
   }
 
-  // total_bytes for active file must match actual file size (no dead bytes
+  // total_bytes for active file must match actual entry bytes (no dead bytes
   // were written without updating stats).
   if (const auto active_id = state->active_file_id) {
     auto actual_size = (*state->files.get(*active_id))->size();
     INFO("active file total_bytes staleness check after failed vacuum");
-    CHECK(state->file_stats.get(*active_id)->total_bytes == actual_size);
+    CHECK(kDataFileHeaderSize + state->file_stats.get(*active_id)->total_bytes == actual_size);
   }
 
   assert_structural_entries_preserved(db, before);

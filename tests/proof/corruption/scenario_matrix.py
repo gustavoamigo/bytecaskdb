@@ -35,6 +35,8 @@ from dataclasses import dataclass
 from enum import Enum
 from typing import Generator, List, Tuple
 
+# V02 20-byte data file header preceding all entries.
+FILE_HEADER_BYTES = 20
 # 15 header + 2 key + 2 value + 4 crc
 ENTRY_BYTES = 23
 MARKER_BYTES = 19  # header + crc, no key or value
@@ -91,9 +93,9 @@ class CorruptionShape:
     def corrupt_offset(self) -> int:
         """Byte offset of the corrupted entry's start."""
         if self.position == Position.IN_BATCH:
-            # k0, k1, then BulkBegin, then the first batch entry.
-            return OPEN_MARKER_BYTES + 2 * ENTRY_BYTES + MARKER_BYTES
-        return OPEN_MARKER_BYTES + self.corrupt_entry_index * ENTRY_BYTES
+            # 20-byte header, open marker, k0, k1, BulkBegin, then first batch entry.
+            return FILE_HEADER_BYTES + OPEN_MARKER_BYTES + 2 * ENTRY_BYTES + MARKER_BYTES
+        return FILE_HEADER_BYTES + OPEN_MARKER_BYTES + self.corrupt_entry_index * ENTRY_BYTES
 
     @property
     def committed_before(self) -> int:
@@ -101,7 +103,7 @@ class CorruptionShape:
         open truncates the file to. Inside the batch that is where the batch
         begins: an incomplete batch is dropped whole."""
         if self.position == Position.IN_BATCH:
-            return OPEN_MARKER_BYTES + 2 * ENTRY_BYTES
+            return FILE_HEADER_BYTES + OPEN_MARKER_BYTES + 2 * ENTRY_BYTES
         return self.corrupt_offset
 
     @property
@@ -115,9 +117,9 @@ class CorruptionShape:
     def published_extent(self) -> int:
         """Bytes published before the damage — what resume() must not cut."""
         if self.position == Position.IN_BATCH:
-            # k0, k1, then BulkBegin, b0, b1, BulkEnd.
-            return OPEN_MARKER_BYTES + 4 * ENTRY_BYTES + 2 * MARKER_BYTES
-        return OPEN_MARKER_BYTES + 6 * ENTRY_BYTES
+            # 20-byte header, open marker, k0, k1, BulkBegin, b0, b1, BulkEnd.
+            return FILE_HEADER_BYTES + OPEN_MARKER_BYTES + 4 * ENTRY_BYTES + 2 * MARKER_BYTES
+        return FILE_HEADER_BYTES + OPEN_MARKER_BYTES + 6 * ENTRY_BYTES
 
 
 CORRUPTION_SHAPES = [

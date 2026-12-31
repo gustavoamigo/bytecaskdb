@@ -3,15 +3,15 @@ full copy per retry under a persistent fault. Reverts #247 (#235).
 Guarded-by: "prove_vacuum_compact__*"
 
 diff --git a/bytecaskdb/db_vacuum.cpp b/bytecaskdb/db_vacuum.cpp
-index 056e1d5..224be5d 100644
+index 04ee0aea..a513f8cc 100644
 --- a/bytecaskdb/db_vacuum.cpp
 +++ b/bytecaskdb/db_vacuum.cpp
-@@ -264,7 +264,7 @@ auto DB::vacuum_compact_file(std::uint32_t file_id, std::uint64_t retain_after)
-   // source at open; it must not replace the exception in flight.
-   struct CopyCleanup {
-     std::vector<std::filesystem::path> paths;
--    bool armed{true};
-+    bool armed{false};
-     ~CopyCleanup() {
-       if (!armed) return;
-       std::error_code ec;
+@@ -423,7 +423,7 @@ namespace {
+ // fault, or that a power cut loses, is left to recovery.
+ struct VacuumCopyCleanup {
+   std::vector<std::filesystem::path> paths;
+-  bool armed{true};
++  bool armed{false};
+   ~VacuumCopyCleanup() {
+     if (!armed) return;
+     std::error_code ec;

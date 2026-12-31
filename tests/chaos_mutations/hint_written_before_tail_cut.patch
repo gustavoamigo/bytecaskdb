@@ -8,30 +8,30 @@ Guarded-by test fails the cut after the hint is written and sees the hint.
 Guarded-by: "DB recovery: open fails when the cut of a torn tail cannot be made or synced*"
 
 diff --git a/bytecaskdb/db_recovery.cpp b/bytecaskdb/db_recovery.cpp
-index fc41fa59..7708c4de 100644
+index 35a9df2f..4ef79528 100644
 --- a/bytecaskdb/db_recovery.cpp
 +++ b/bytecaskdb/db_recovery.cpp
-@@ -246,16 +246,16 @@ auto DB::recovery_prepare_files(EngineState &s)
-       // cuts its file, so a hint over a file whose cut failed, or that a
-       // crash interrupted, would keep the tail for good.
-       auto cut = false;
-+      Offset ruled_end = 0;
-       flush_hints_for(data_file, dir_, [&](Offset end) {
-         recovery_check_tail(*data_file, end, data_paths);
--        if (end < data_file->size()) {
--          // Closed across the cut, so no mapping or open file spans the
--          // bytes that go.
--          data_file.reset();
--          truncate_durably(p, end);
--          cut = true;
--        }
-+        ruled_end = end;
-       });
-+      if (ruled_end < data_file->size()) {
-+        data_file.reset();
-+        truncate_durably(p, ruled_end);
-+        cut = true;
-+      }
-       if (cut) {
-         // Same FileId as the open above, so the same serial, deliberately.
-         // Under the buffer pool that open's hint scan may have admitted
+@@ -407,16 +407,16 @@ auto DB::recovery_prepare_single_file(
+     // hint and never cuts its file, so a hint over a file whose cut failed,
+     // or that a crash interrupted, would keep the tail for good.
+     auto cut = false;
++    Offset ruled_end = 0;
+     flush_hints_for(data_file, dir, [&](Offset end) {
+       recovery_check_tail(*data_file, end, data_paths);
+-      if (end < data_file->size()) {
+-        // Closed across the cut, so no mapping or open file spans the
+-        // bytes that go.
+-        data_file.reset();
+-        truncate_durably(p, end);
+-        cut = true;
+-      }
++      ruled_end = end;
+     });
++    if (ruled_end < data_file->size()) {
++      data_file.reset();
++      truncate_durably(p, ruled_end);
++      cut = true;
++    }
+     if (cut) {
+       // Same FileId as the open above, so the same serial, deliberately.
+       // Under the buffer pool that open's hint scan may have admitted

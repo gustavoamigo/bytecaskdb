@@ -117,8 +117,14 @@ auto DB::execute_slot(TransientEngineState &t, EngineSlot &slot,
         entries.back().sequence, KeyDirEntry::kMaxSequence)});
     return false;
   }
+  const auto entry_limit = std::min<std::uint64_t>(
+      rotation_threshold_, kMaxFileBytes - kDataFileHeaderSize);
   if (!can_rotate &&
-      running_offset + slot.plan.write_bytes() >= rotation_threshold_) {
+      (running_offset > kDataFileHeaderSize
+           ? running_offset - kDataFileHeaderSize
+           : 0) +
+              slot.plan.write_bytes() >=
+          entry_limit) {
     slot.err = std::make_exception_ptr(file_ids_exhausted());
     return false;
   }
@@ -428,7 +434,10 @@ void DB::commit_appended(TransientEngineState &t,
   if (any_sync) t.note_sync_requested(batch_max_seq);
 
   if (!t.is_rotation_needed(rotation_threshold_)) {
-    assert(t.active_file().size() <= rotation_threshold_);
+    assert(t.active_file().size() <=
+           kDataFileHeaderSize +
+               std::min<std::uint64_t>(rotation_threshold_,
+                                       kMaxFileBytes - kDataFileHeaderSize));
     advance_head(std::move(t).persistent());
     // durable is filled in by commit_wait once the flush covering this
     // batch has landed.
@@ -513,7 +522,10 @@ void DB::commit_appended(TransientEngineState &t,
     }
   }
 
-  assert(t.active_file().size() <= rotation_threshold_);
+  assert(t.active_file().size() <=
+         kDataFileHeaderSize +
+             std::min<std::uint64_t>(rotation_threshold_,
+                                     kMaxFileBytes - kDataFileHeaderSize));
   const auto final_durable_seq = t.durable_seq();
   store_state(published, std::move(t).persistent());
   for (auto *s : batch) {

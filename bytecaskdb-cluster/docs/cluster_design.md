@@ -130,7 +130,7 @@ ceiling, and the first step measures it (*Order of work*).
 | Concern | Owner |
 |---|---|
 | Checking and applying a plan (including snapshot history check), sequences, change markers, shipping a slice | engine, as today |
-| `WritePlan` read-back accessors, `DB::markers()`, post-`sync()` unit-boundary snapshots in `ingest()`, `DB::vacuum(committed_snap)` + `EntryType::VacuumFloor`, and offline `DB::truncate_after()` | engine: 5 additions (*What the design rests on*) |
+| `WritePlan` read-back accessors, `DB::markers()`, post-`sync()` unit-boundary snapshots in `ingest()`, `DB::vacuum(committed_snap)` + V02 `.data` header `vacuum_floor`, and offline `DB::truncate_after()` | engine: 5 additions (*What the design rests on*) |
 | Encoding a plan, sending it, its outcome, waiting for a position, terms, promises, confirmations, majority commits, committed snapshots, the pull loop, retention, copying a database | package (`Node`) |
 | Detecting failed leaders, raising terms, collecting promises, naming a leader, backoff, driving handover and rolling upgrades | external stateless controller |
 | Keeping the term record with linearizable reads and compare-and-swap | `TermStore` (etcd, Kubernetes) |
@@ -1174,30 +1174,27 @@ So vacuum runs through `Node::vacuum` on every node with two bounds:
     the fast-path whole-file drop (`live_bytes == 0` in `head`) and scans the
     file against `committed_snap` so keys still live at `committed_snap` are
     not dropped.
-  - **Durable `vacuum_floor` in V01 `.data` files (`EntryType::VacuumFloor = 0x07`,
-    no file header and no sidecars):** because V01 `.data` files are pure
-    append-only record streams with no file header (`docs/file_format.md`),
-    `DB::vacuum` records `vacuum_floor = committed_snap.sequence()` (or
-    `head.durable_sequence()` when called without `committed_snap`) as a
-    leading `EntryType::VacuumFloor = 0x07` record at offset 0 of the compacted
-    file (`sequence = old_file.min_sequence`, `key_size = 0`, `value = 8-byte
-    LE vacuum_floor`, 27 bytes total — the same V01 entry-type extension
-    pattern as `ChangeMarker = 0x06`). Because every compacted/dropped file has
-    `old_file.min_sequence <= effective_retain_after <= vacuum_floor <= S`, the
-    record stays strictly within `old_file`'s disjoint sequence interval (never
-    overlapping another file, `first_sequence() != 0`, O(1) read at offset 0,
-    skipped by `ChangeIterator`, and never truncated away by a valid
-    `DB::truncate_after(dir, S, marker)`). Recovery's `is_compaction_of` skips
-    a leading `VacuumFloor` entry and checks both file directions when
-    resolving an interrupted vacuum. If a file is dropped whole
-    (`scan.total_bytes == 0` or fast path) and raises `max_vacuum_floor` above
-    what existing data files already record, `DB::vacuum` writes, syncs, and
-    dir-syncs a single-entry 27-byte `VacuumFloor` `.data` file (at
-    `sequence = old_file.min_sequence`) before unlinking the dropped file; any
-    older standalone floor file whose floor is `<=` another durable file's
-    `vacuum_floor` is dropped whole (so at most one standalone floor file ever
-    exists). `DB::truncate_after(dir, S, marker)` refuses any rewind with
-    `S < max_vacuum_floor`.
+  - **Durable `vacuum_floor` in the V02 `.data` file header (20 bytes, fixed,
+    CRC-protected, zero sidecars):** every V02 `.data` file starts with a
+    20-byte header (`"BCDF"`, `version = 2`, `vacuum_floor` u64 LE, `crc32c`
+    over bytes `0..15`), and entries start at offset 20 (`docs/file_format.md`).
+    `DB::vacuum` writes `new_floor = max(old_file.vacuum_floor, decision_seq)`
+    (where `decision_seq = committed_snap.sequence()`, or `head_seq` made
+    durable when called without `committed_snap`) into the compacted file's
+    header. Reading `vacuum_floor` is O(1) on open (`DataFile::vacuum_floor()`),
+    adds zero entry types and zero per-file overhead beyond the fixed header,
+    and keeps `is_compaction_of` unchanged (`file_size(copy) <= file_size(source)`).
+    If a file is dropped whole (`scan.total_bytes == 0` or fast path) and raises
+    `max_vacuum_floor` above what remaining sealed files already record,
+    `DB::vacuum` first makes `decision_seq` durable and then writes, syncs,
+    exclusively renames, dir-syncs, hints, and installs a 20-byte header-only
+    floor `.data` file (`vacuum_floor = new_floor`, 0 entries) before unlinking
+    the dropped file; after dir-syncing the source unlink, any older header-only
+    floor file superseded by a newer floor is removed (so at most one
+    header-only floor file exists at rest). `DB::truncate_after(dir, S, marker)`
+    refuses any rewind with `S < max_vacuum_floor`, and if a compacted file
+    carries `vacuum_floor > 0` with `min_sequence > S`, truncates it to its
+    20-byte header rather than unlinking it so `max_vacuum_floor` never decreases.
 
 A majority is not enough for `retain_after`: the left-out member would miss a
 delete.
@@ -1426,9 +1423,8 @@ follower (or via an explicit `CONFIRM` round-trip).
      `effective_retain_after = min(retain_after, committed_snap.sequence())`,
      matching `committed_snap` liveness by `sequence`, skipping fast-path
      whole-file drop when `committed_snap < head`, and durably recording
-     `vacuum_floor` via `EntryType::VacuumFloor = 0x07` at offset 0 of
-     compacted/floor `.data` files — a V01 record-type extension matching
-     `ChangeMarker = 0x06`, with no file header); and
+     `vacuum_floor` in the fixed 20-byte V02 `.data` file header of
+     compacted/floor files); and
   5. offline `DB::truncate_after(dir, sequence, marker)` rewinds a closed
      database by mutually disjoint `[min_sequence, max_sequence]` file intervals
      to a commit-unit boundary `>= max_vacuum_floor` (refusing if vacuum ever

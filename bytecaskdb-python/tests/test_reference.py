@@ -61,13 +61,13 @@ def test_sequences_framing_and_dump(tmp_path, capsys):
     lines = [line for line in capsys.readouterr().out.splitlines() if not line.endswith(".data")]
     # The trace in the module docstring, plus the delete.
     assert lines == [
-        f"       0  seq 1  CHANGE_MARKER id {opened.value.hex()}",
-        "      27  seq 2  PUT           b'a' b'1'",
-        "      48  seq 3  BULK_BEGIN",
-        "      67  seq 4  PUT           b'b' b'2'",
-        "      88  seq 5  PUT           b'c' b'3'",
-        "     109  seq 6  BULK_END",
-        "     128  seq 7  DELETE        b'a'",
+        f"      20  seq 1  CHANGE_MARKER id {opened.value.hex()}",
+        "      47  seq 2  PUT           b'a' b'1'",
+        "      68  seq 3  BULK_BEGIN",
+        "      87  seq 4  PUT           b'b' b'2'",
+        "     108  seq 5  PUT           b'c' b'3'",
+        "     129  seq 6  BULK_END",
+        "     148  seq 7  DELETE        b'a'",
     ]
 
 
@@ -160,10 +160,12 @@ def test_torn_batch_in_newest_file_is_cut(tmp_path):
     with ref.DB.open(tmp_path, FOLLOWER) as db:  # a follower's open appends nothing
         assert list(db.keys_from()) == [b"a"]
     marker = ref.Entry(1, T.CHANGE_MARKER, b"", bytes(8))
-    assert path.stat().st_size == len(marker.encode()) + len(ref.Entry(2, T.PUT, b"a", b"1").encode())
+    assert path.stat().st_size == (
+        ref.FILE_HEADER_SIZE + len(marker.encode()) + len(ref.Entry(2, T.PUT, b"a", b"1").encode())
+    )
 
 
-@pytest.mark.parametrize("torn_to", [10, 20])
+@pytest.mark.parametrize("torn_to", [ref.FILE_HEADER_SIZE + 10, ref.FILE_HEADER_SIZE + 20])
 def test_a_torn_first_write_of_a_file_is_cut(tmp_path, torn_to):
     """A file torn inside its first header has no first sequence. Nothing in
     it survives, so it goes whole, as in the engine. A leader's first write starts a
@@ -177,7 +179,7 @@ def test_a_torn_first_write_of_a_file_is_cut(tmp_path, torn_to):
         f.truncate(torn_to)
     with ref.DB.open(tmp_path) as db:
         assert list(db.keys_from()) == [b"a"]
-    assert second.stat().st_size == 0
+    assert second.stat().st_size == ref.FILE_HEADER_SIZE
 
 
 def test_a_first_write_that_landed_one_byte_is_cut(tmp_path):
@@ -192,10 +194,10 @@ def test_a_first_write_that_landed_one_byte_is_cut(tmp_path):
     with ref.DB.open(tmp_path) as db:
         db.put(b"z", b"2")  # the marker at 7, z at 8
     third = file_starting_at(tmp_path, 7)
-    third.write_bytes(b"\x01" + bytes(4095))  # reads as 1, below the second's 3
+    third.write_bytes(ref.encode_file_header(0) + b"\x01" + bytes(4095))  # reads as 1, below the second's 3
     with ref.DB.open(tmp_path) as db:
         assert list(db.keys_from()) == [b"a", b"k0", b"k1", b"k2"]
-    assert third.stat().st_size == 0
+    assert third.stat().st_size == ref.FILE_HEADER_SIZE
 
 
 def test_a_damaged_first_type_byte_before_intact_records_is_refused(tmp_path):
@@ -209,7 +211,7 @@ def test_a_damaged_first_type_byte_before_intact_records_is_refused(tmp_path):
         db.put(b"z", b"2")
     first = file_starting_at(tmp_path, 1)
     raw = bytearray(first.read_bytes())
-    raw[8] = 0x7F
+    raw[ref.FILE_HEADER_SIZE + 8] = 0x7F
     first.write_bytes(bytes(raw))
     with pytest.raises(RuntimeError, match="corrupt"):
         ref.DB.open(tmp_path)
@@ -226,11 +228,11 @@ def test_a_file_whose_first_page_was_lost_is_cut(tmp_path):
             db.put(f"k{i}".encode(), b"v", NO_SYNC)  # the marker at 3, k0..k4 at 4..8
     second = file_starting_at(tmp_path, 3)
     raw = bytearray(second.read_bytes())
-    raw[:8] = bytes(8)
+    raw[ref.FILE_HEADER_SIZE:ref.FILE_HEADER_SIZE + 8] = bytes(8)
     second.write_bytes(bytes(raw))
     with ref.DB.open(tmp_path) as db:
         assert list(db.keys_from()) == [b"a"]
-    assert second.stat().st_size == 0
+    assert second.stat().st_size == ref.FILE_HEADER_SIZE
 
 
 def test_two_files_with_data_past_their_end_are_refused(tmp_path):
@@ -244,7 +246,7 @@ def test_two_files_with_data_past_their_end_are_refused(tmp_path):
         db.put(b"z", b"2")
     older, newest = file_starting_at(tmp_path, 1), file_starting_at(tmp_path, 7)
     raw = bytearray(older.read_bytes())
-    raw[:8] = bytes(8)
+    raw[ref.FILE_HEADER_SIZE:ref.FILE_HEADER_SIZE + 8] = bytes(8)
     older.write_bytes(bytes(raw))
     with open(newest, "r+b") as f:
         f.truncate(newest.stat().st_size - 5)

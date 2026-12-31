@@ -483,20 +483,21 @@ def test_malformed_slices_and_wrong_modes_are_refused(tmp_path):
 def test_on_disk_a_marker_inside_a_batch_and_an_unknown_type_are_damage():
     good = [Entry(1, T.PUT, b"a", b"1"), Entry(2, T.CHANGE_MARKER, value=bytes(8))]
     bad_batch = [Entry(3, T.BULK_BEGIN), Entry(4, T.CHANGE_MARKER, value=bytes(8)), Entry(5, T.BULK_END)]
-    buf = b"".join(e.encode() for e in good + bad_batch)
+    hdr = ref.encode_file_header(0)
+    buf = hdr + b"".join(e.encode() for e in good + bad_batch)
     committed, end = ref.scan_committed(buf)
     assert [p.entry for p in committed] == good
-    assert end == sum(e.size() for e in good)
+    assert end == ref.FILE_HEADER_SIZE + sum(e.size() for e in good)
 
     unknown = ref._HEADER.pack(3, 9, 0, 0)
     unknown += ref._CRC.pack(ref.crc32c(unknown))
-    committed, end = ref.scan_committed(b"".join(e.encode() for e in good) + unknown)
-    assert [p.entry for p in committed] == good and end == sum(e.size() for e in good)
+    committed, end = ref.scan_committed(hdr + b"".join(e.encode() for e in good) + unknown)
+    assert [p.entry for p in committed] == good and end == ref.FILE_HEADER_SIZE + sum(e.size() for e in good)
 
     # A marker with a key, or without its 8-byte id, is damage too.
     for bad in (Entry(3, T.CHANGE_MARKER, b"k", bytes(8)), Entry(3, T.CHANGE_MARKER, value=bytes(4))):
-        committed, end = ref.scan_committed(b"".join(e.encode() for e in [*good, bad]))
-        assert [p.entry for p in committed] == good and end == sum(e.size() for e in good)
+        committed, end = ref.scan_committed(hdr + b"".join(e.encode() for e in [*good, bad]))
+        assert [p.entry for p in committed] == good and end == ref.FILE_HEADER_SIZE + sum(e.size() for e in good)
 
 
 # ---------------------------------------------------------------------------

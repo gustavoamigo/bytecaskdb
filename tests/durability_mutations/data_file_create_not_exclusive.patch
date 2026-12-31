@@ -4,24 +4,24 @@ Reverts #35.
 Guarded-by: "createDataFileForWrite panics when the data file already exists"
 
 diff --git a/bytecaskdb/data_file.cppm b/bytecaskdb/data_file.cppm
-index 60dfeeaa..9c4bbd96 100644
+index a58d4432..f1833566 100644
 --- a/bytecaskdb/data_file.cppm
 +++ b/bytecaskdb/data_file.cppm
-@@ -947,7 +947,7 @@ private:
-                        bool exclusive)
+@@ -1058,7 +1058,7 @@ private:
+                        bool exclusive, std::uint64_t vacuum_floor)
        : WritableDataFile{std::move(path)} {
-     ops_.fd_ = ::open(path_.c_str(),
--                      O_RDWR | O_CREAT | O_CLOEXEC | (exclusive ? O_EXCL : 0),
-+                      O_RDWR | O_CREAT | O_CLOEXEC,
-                       0644);
-     if (ops_.fd_ == -1) {
-       if (exclusive && errno == EEXIST) panic_on_reused_path(path_);
-@@ -1176,7 +1176,7 @@ private:
-                     bool exclusive, Io io)
+     ScopedFd fd{::open(path_.c_str(),
+-                       O_RDWR | O_CREAT | O_CLOEXEC | (exclusive ? O_EXCL : 0),
++                       O_RDWR | O_CREAT | O_CLOEXEC,
+                        0644)};
+     if (fd.fd == -1) {
+       // Only O_EXCL reports EEXIST, so this is an exclusive create.
+@@ -1224,7 +1224,7 @@ private:
+                     bool exclusive, Io io, std::uint64_t vacuum_floor)
        : WritableDataFile{std::move(path)}, ops_{std::move(io)} {
-     ops_.fd_ = ::open(path_.c_str(),
--                      O_RDWR | O_CREAT | O_CLOEXEC | (exclusive ? O_EXCL : 0),
-+                      O_RDWR | O_CREAT | O_CLOEXEC,
-                       0644);
-     if (ops_.fd_ == -1) {
-       if (exclusive && errno == EEXIST) panic_on_reused_path(path_);
+     ScopedFd fd{::open(path_.c_str(),
+-                       O_RDWR | O_CREAT | O_CLOEXEC | (exclusive ? O_EXCL : 0),
++                       O_RDWR | O_CREAT | O_CLOEXEC,
+                        0644)};
+     if (fd.fd == -1) {
+       // Only O_EXCL reports EEXIST, so this is an exclusive create.

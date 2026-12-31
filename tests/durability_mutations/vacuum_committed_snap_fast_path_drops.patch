@@ -1,0 +1,19 @@
+DB::vacuum takes the fast-path whole-file drop even when committed_snap is
+older than head, dropping keys that are dead in head but still live in
+committed_snap.
+Guarded-by: "vacuum with committed_snap skips fast-path whole-file drop when committed_snap < head"
+
+diff --git a/bytecaskdb/db_vacuum.cpp b/bytecaskdb/db_vacuum.cpp
+index 04ee0aea..7a14e789 100644
+--- a/bytecaskdb/db_vacuum.cpp
++++ b/bytecaskdb/db_vacuum.cpp
+@@ -155,8 +155,7 @@ auto DB::vacuum(VacuumOptions opts) -> bool {
+     // it shadows in an older file, and only compaction decides which
+     // tombstones can go. Nor may a file go whole while it holds an entry
+     // above effective_retain_after, or a change marker, which is kept for ever.
+-    if (!committed_older_than_head &&
+-        target.live_bytes == 0 && target.tombstone_bytes == 0 &&
++    if (target.live_bytes == 0 && target.tombstone_bytes == 0 &&
+         target.change_marker_bytes == 0 &&
+         target.max_sequence <= effective_retain_after) {
+       const auto decision_seq = committed_seq.value_or(head_seq);
