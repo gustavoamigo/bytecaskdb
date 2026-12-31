@@ -3,10 +3,10 @@ reported durable as if the sync had succeeded. Reverts BC-155.
 Guarded-by: "class G: key not visible after rotation sync failure"
 
 diff --git a/bytecaskdb/db_commit.cpp b/bytecaskdb/db_commit.cpp
-index 07f87ad..6ea587a 100644
+index 6859a279..0d61f0de 100644
 --- a/bytecaskdb/db_commit.cpp
 +++ b/bytecaskdb/db_commit.cpp
-@@ -294,6 +294,9 @@ void DB::commit_appended(TransientEngineState &t,
+@@ -467,6 +467,9 @@ void DB::commit_appended(TransientEngineState &t,
      counters_.fsyncs.fetch_add(1, std::memory_order_relaxed);
      t.apply_sync(batch_max_seq);
    } catch (...) {
@@ -14,5 +14,5 @@ index 07f87ad..6ea587a 100644
 +  }
 +  if (false) {
      auto ex = std::current_exception();
-     auto err_s = published->degraded_copy(std::format(
-         "rotation fdatasync failed on '{}': bytes in page cache but "
+     counters_.io_errors.fetch_add(1, std::memory_order_relaxed);
+     degrade_from(published, [&] {

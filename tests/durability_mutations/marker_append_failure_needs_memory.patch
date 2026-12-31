@@ -4,12 +4,12 @@ no state holds. Reverts #618.
 Guarded-by: "alloc sweep: set_mode(Leader) whose marker append fails"
 
 diff --git a/bytecaskdb/db_replication.cpp b/bytecaskdb/db_replication.cpp
-index a979c820..ae594c4a 100644
+index 2664a386..3fb0f8d3 100644
 --- a/bytecaskdb/db_replication.cpp
 +++ b/bytecaskdb/db_replication.cpp
-@@ -50,8 +50,8 @@ void DB::append_promotion_marker(
+@@ -56,8 +56,8 @@ void DB::append_promotion_marker(
+     // (#955, see execute_group).
      const auto ex = std::current_exception();
-     try { file.sync(); } catch (...) {}
      counters_.io_errors.fetch_add(1, std::memory_order_relaxed);
 -    degrade_from(current, "set_mode(Leader) marker append IO error: call "
 -                          "resume() to recover.");

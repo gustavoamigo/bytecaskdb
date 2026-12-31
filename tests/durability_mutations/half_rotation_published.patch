@@ -4,14 +4,14 @@ rotated. Reverts #364.
 Guarded-by: "refuse writes: a rotation that fails in memory publishes nothing"
 
 diff --git a/bytecaskdb/db_commit.cpp b/bytecaskdb/db_commit.cpp
-index 07f87ad..26a5919 100644
+index 6859a279..4ff871ab 100644
 --- a/bytecaskdb/db_commit.cpp
 +++ b/bytecaskdb/db_commit.cpp
-@@ -309,6 +309,7 @@ void DB::commit_appended(TransientEngineState &t,
+@@ -483,6 +483,7 @@ void DB::commit_appended(TransientEngineState &t,
    PreparedRotation rotation;
    try {
      rotation = prepare_rotation(t);
 +    finish_rotation(t, std::move(rotation));
    } catch (...) {
      auto ex = std::current_exception();
-     t.apply_degrade(std::format(
+     counters_.io_errors.fetch_add(1, std::memory_order_relaxed);
