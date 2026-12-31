@@ -110,8 +110,8 @@ jobs:
           if run_sql:
               entries.append({"name": "sql", "args": "sql"})
           if run_failover:
-              entries.append({"name": "failover-pr-1", "args": "failover --tier pr --shard 1/2"})
-              entries.append({"name": "failover-pr-2", "args": "failover --tier pr --shard 2/2"})
+              for i in range(1, 5):
+                  entries.append({"name": f"failover-pr-{i}", "args": f"failover --tier pr --shard {i}/4"})
 
           with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as out:
               out.write(f"outcomes={'true' if run_outcomes else 'false'}\n")
@@ -125,7 +125,7 @@ jobs:
     needs: contract-and-quotes
     if: ${{ needs.contract-and-quotes.outputs.has_models == 'true' }}
     runs-on: ubuntu-latest
-    timeout-minutes: 35
+    timeout-minutes: 60
     strategy:
       fail-fast: false
       matrix: ${{ fromJSON(needs.contract-and-quotes.outputs.matrix) }}

@@ -143,7 +143,7 @@ of the whole run on a machine that does other work.
 CI runs `.github/workflows/cluster-contract.yml` on PRs touching cluster docs, contract,
 or models (`scripts/check_cluster_contract.py`, `scripts/check_cluster_quotes.py`,
 `run.py --validate-only`, plus parallel jobs for `outcomes`, `sql`, and
-`failover --tier pr --shard 1/2` and `2/2`), and
+`failover --tier pr --shard 1/4` to `4/4`), and
 `.github/workflows/cluster-models-nightly.yml` runs the full sharded `failover` suite and
 both PVerifier proofs nightly. Running PEx/PVerifier locally needs:
 
