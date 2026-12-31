@@ -2242,6 +2242,19 @@ public:
   // vacuum_mu_ alone. A test throws from it to stop the move there.
   std::function<void()> test_after_vacuum_step_;
   void test_set_vacuum_step_keys(std::size_t n) { vacuum_step_keys_ = n; }
+  // Data file paths tracked by an in-progress vacuum remap (source and copy),
+  // if any. Lets sweep invariants distinguish active vacuum files from leaked
+  // uncommitted files on disk.
+  [[nodiscard]] auto test_vacuum_remap_paths() const
+      -> std::vector<std::filesystem::path> {
+    std::lock_guard<std::mutex> vg{*vacuum_mu_};
+    std::vector<std::filesystem::path> out;
+    if (vacuum_remap_) {
+      if (vacuum_remap_->source) out.push_back(vacuum_remap_->source->path());
+      if (vacuum_remap_->copy) out.push_back(vacuum_remap_->copy->path());
+    }
+    return out;
+  }
   // Called for each entry vacuum's scan reads, before it is copied.
   std::function<void()> test_vacuum_scan_entry_;
   // Called under durable_mu_ each time a thread blocked in wait_published or

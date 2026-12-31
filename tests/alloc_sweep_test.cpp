@@ -377,6 +377,14 @@ auto run_in_child(const Operation &op, const Pass &pass, long n,
       out.kind = "returned";
     }
     expect_consistent(*db, "after the fault");
+    if (degraded || !op.is_vacuum) {
+      const auto mismatch =
+          bytecask::testing::data_file_mismatch_errors(dir, *db);
+      if (!mismatch.empty()) {
+        throw CheckFailed{std::format("data files mismatch after fault: {}",
+                                      mismatch.front())};
+      }
+    }
 
     if (op.retry) {
       op.retry(*db);
@@ -2477,9 +2485,9 @@ TEST_CASE("refuse writes: set_mode(Leader)'s rotation cannot create a file",
 
 // A slice that rotates and then fails its next rotation: the degraded state
 // is the one before the slice, which does not know the file the slice
-// created. resume() replays the active file it does know, and re-delivery
-// writes the rest again into a new file, so the first copy stays on disk
-// outside the state until a reopen reads it. Nothing is lost or seen twice.
+// created. resume() unlinks uncommitted data files created past the last
+// published state and replays the active file it knows, so re-delivery writes
+// the rest into a fresh file and no orphan data file remains on disk.
 TEST_CASE("refuse writes: a slice that fails its second rotation resumes, "
           "takes re-delivery and reopens whole",
           "[refuse_writes]") {
@@ -2507,11 +2515,15 @@ TEST_CASE("refuse writes: a slice that fails its second rotation resumes, "
     }
     INFO(checkpoint);
     CHECK(value_of(*db, "r00") == "<absent>");
-    std::size_t on_disk = 0;
-    for (const auto &e : std::filesystem::directory_iterator{dir})
-      if (e.path().extension() == ".data") ++on_disk;
-    CHECK(on_disk > db->file_stats().size());  // the file the slice created
+    auto count_data_files = [&] {
+      std::size_t n = 0;
+      for (const auto &e : std::filesystem::directory_iterator{dir})
+        if (e.path().extension() == ".data") ++n;
+      return n;
+    };
+    CHECK(count_data_files() > db->file_stats().size());  // the file the slice created
     REQUIRE_NOTHROW(db->resume());
+    CHECK(count_data_files() == db->file_stats().size());  // uncommitted files unlinked
     bytecask::testing::assert_consistent(*db);
     db->ingest(slice.header, slice.views());
     for (int i = 0; i < 12; ++i)

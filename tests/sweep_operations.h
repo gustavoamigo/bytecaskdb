@@ -92,6 +92,9 @@ struct Operation {
   std::function<KeyValues(KeyValues)> transition;
   // False for a follower, which takes no writes but ingest.
   bool takes_writes{true};
+  // True for vacuum operations, whose non-degrading cascade failures may
+  // leave an unremoved copy or source for recovery at the next open.
+  bool is_vacuum{false};
   // States short of the whole transition that resume() or a power cut may
   // leave after a failure: an operation that puts several atomic units in
   // the file can fail with the first of them complete. Empty for an
@@ -423,7 +426,8 @@ inline auto vacuum_operation() -> Operation {
           .run = [](DB &db) {
             return db.vacuum({.fragmentation_threshold = 0.0});
           },
-          .transition = [](KeyValues kv) { return kv; }};
+          .transition = [](KeyValues kv) { return kv; },
+          .is_vacuum = true};
 }
 
 // Vacuum with a committed_snap older than head: compacts a file with dead
@@ -459,7 +463,8 @@ inline auto vacuum_committed_snap_operation() -> Operation {
                 return db.vacuum({.fragmentation_threshold = 0.0,
                                   .committed_snap = &*(*holder)});
               },
-          .transition = [](KeyValues kv) { return kv; }};
+          .transition = [](KeyValues kv) { return kv; },
+          .is_vacuum = true};
 }
 
 // Whole-file drop that stages a new 20-byte header-only floor file, unlinks
@@ -484,7 +489,8 @@ inline auto vacuum_floor_drop_and_sweep_operation() -> Operation {
           .run = [](DB &db) {
             return db.vacuum({.fragmentation_threshold = 0.0});
           },
-          .transition = [](KeyValues kv) { return kv; }};
+          .transition = [](KeyValues kv) { return kv; },
+          .is_vacuum = true};
 }
 
 // A vacuum that moves its keys in several steps, in a tree with inner nodes,
@@ -512,6 +518,7 @@ inline auto vacuum_steps_operation() -> Operation {
             return db.vacuum({.fragmentation_threshold = 0.2});
           },
           .transition = [](KeyValues kv) { return kv; },
+          .is_vacuum = true,
           .retry = [](DB &db) {
             (void)db.vacuum({.fragmentation_threshold = 0.2});
             CHECK_FALSE(db.engine_state()->vacuum_copy);
@@ -581,6 +588,82 @@ inline auto ingest_operation(IngestSlices slices = ingest_slices())
                 return std::vector<KeyValues>{put_only};
               },
           .retry = [second](DB &db) { db.ingest(second->header, second->views()); }};
+}
+
+// A follower ingest whose slice spans 2+ file rotations (F1 -> F2 -> F3 ->
+// final sync): standalone puts fill two files and a trailing mixed_plan()
+// batch lands after the second rotation.
+inline auto ingest_rotation_operation() -> Operation {
+  IngestSlices slices;
+  {
+    TempDir td;
+    auto leader = DB::open(td.path / "leader");
+    seed(leader);
+    const auto upto = leader.durable_sequence();
+    {
+      const auto snap = leader.snapshot();
+      *slices.first = collect_changes(leader.changes_since(snap, 0));
+    }
+    for (int i = 0; i < 4; ++i) {
+      leader.put({.sync = true}, to_bytes(std::format("r{}", i)),
+                 to_bytes(std::string(90, static_cast<char>('a' + i))));
+    }
+    REQUIRE(leader.apply_batch({.sync = true}, mixed_plan()));
+    const auto snap = leader.snapshot();
+    *slices.second = collect_changes(leader.changes_since(snap, upto));
+  }
+  REQUIRE_FALSE(slices.first->entries.empty());
+  REQUIRE_FALSE(slices.second->entries.empty());
+
+  const auto [first, second] = std::move(slices);
+  return {
+      .name = "ingest across a rotation",
+      .opts = {.max_file_bytes = 200, .initial_mode = Mode::Follower},
+      .setup = [first](DB &db) { db.ingest(first->header, first->views()); },
+      .run =
+          [second](DB &db) {
+            auto views = [&] {
+              const SuspendSyscallFaults inputs;
+              return second->views();
+            }();
+            std::size_t files_before = 0;
+            {
+              const SuspendSyscallFaults inputs;
+              files_before = db.file_stats().size();
+            }
+            db.ingest(second->header, views);
+            const SuspendSyscallFaults check;
+            return db.durable_sequence() == second->entries.back().sequence &&
+                   db.file_stats().size() >= files_before + 2;
+          },
+      .transition =
+          [second](KeyValues kv) {
+            for (const auto &e : second->entries) {
+              apply_replicated(kv, e.entry_type, e.key, e.value);
+            }
+            return kv;
+          },
+      .takes_writes = false,
+      .partial =
+          [second](const KeyValues &baseline) {
+            std::vector<KeyValues> prefixes;
+            auto cur = baseline;
+            bool in_batch = false;
+            for (std::size_t i = 0; i < second->entries.size(); ++i) {
+              const auto &e = second->entries[i];
+              apply_replicated(cur, e.entry_type, e.key, e.value);
+              if (e.entry_type == EntryType::BulkBegin) {
+                in_batch = true;
+              } else if (e.entry_type == EntryType::BulkEnd) {
+                in_batch = false;
+                if (i + 1 < second->entries.size()) prefixes.push_back(cur);
+              } else if (!in_batch) {
+                if (i + 1 < second->entries.size()) prefixes.push_back(cur);
+              }
+            }
+            return prefixes;
+          },
+      .retry = [second](DB &db) { db.ingest(second->header, second->views()); }};
 }
 
 inline auto ingest_boundary_snaps_operation() -> Operation {
@@ -947,6 +1030,7 @@ inline auto vacuum_failed_sync_operation() -> Operation {
             return db.vacuum({.fragmentation_threshold = 0.0});
           },
           .transition = [](KeyValues kv) { return kv; },
+          .is_vacuum = true,
           .io_fault = failed_sync_fault};
 }
 

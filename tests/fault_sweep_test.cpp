@@ -50,6 +50,7 @@ using bytecask::DB;
 using bytecask::Options;
 using bytecask::WritePlan;
 using bytecask::testing::assert_consistent;
+using bytecask::testing::assert_data_files_match;
 using bytecask::testing::assert_hints_durable;
 using bytecask::testing::assert_power_loss_outcome;
 using bytecask::testing::assert_resumable;
@@ -59,6 +60,7 @@ using bytecask::testing::EngineFingerprint;
 using bytecask::testing::fingerprint;
 using bytecask::testing::key_values;
 using bytecask::testing::ScopedSyscallFaults;
+using bytecask::testing::sorted_paths;
 using bytecask::testing::SyscallFault;
 using bytecask::testing::SyscallFaultReport;
 using bytecask::testing::to_bytes;
@@ -178,9 +180,92 @@ auto one_of(const KeyValues &got, const std::vector<KeyValues> &states)
   return std::ranges::find(states, got) != states.end();
 }
 
+auto on_disk_data_files(const std::filesystem::path &dir)
+    -> std::vector<std::filesystem::path> {
+  return sorted_paths(dir, ".data");
+}
+
+struct SweepReach {
+  int post_rotation_failures{0};
+  int post_rotation_sync_failures{0};
+  int diverged_runs{0};
+};
+
+// General Rule 2: after a follower op degrades, resume() must leave the
+// directory clean enough to diverge onto another history (promotion + write)
+// instead of re-delivering the same slice, and reopen cleanly (serial,
+// parallel, and after a power cut).
+void sweep_step_diverge(const Operation &op, const Pass &pass, int n,
+                        SweepReach *reach) {
+  TempDir td;
+  const auto dir = td.path / "db";
+  const auto cut_resumed = td.path / "cut_resumed";
+  bytecask::testing::ScopedPageCacheModel cache;
+
+  SyscallFaultReport rep;
+  KeyValues div_state;
+  std::uint64_t div_next_seq = 0;
+  bool did_diverge = false;
+  {
+    auto db = open_db(dir, op.opts);
+    op.setup(*db);
+    wait_hints_idle(*db);
+    const auto baseline = key_values(*db);
+    const auto after = op.transition(baseline);
+    const auto partial_states =
+        op.partial ? op.partial(baseline) : std::vector<KeyValues>{};
+
+    {
+      ScopedSyscallFaults faults{dir, pass.mode, n, pass.cascade};
+      try {
+        (void)op.run(*db);
+      } catch (const std::exception &) {
+      }
+      wait_hints_idle(*db);
+      rep = faults.report();
+    }
+    if (!db->is_degraded()) return;
+
+    INFO(op.name << " (divergent history), fault " << pass.name << ", N = "
+                 << n << ": " << (rep.fired ? rep.what : "not reached"));
+    assert_resumable(*db);
+    assert_data_files_match(dir, *db);
+    const auto resumed = key_values(*db);
+    if (resumed != baseline && !one_of(resumed, partial_states)) {
+      check_key_values(resumed, after,
+                       "resume() keeps or completes the transition");
+    }
+
+    db->set_mode(bytecask::Mode::Leader);
+    const auto r =
+        db->put({.sync = true}, to_bytes("~diverged"), to_bytes("d"));
+    CHECK(r.durable);
+    assert_consistent(*db);
+    assert_data_files_match(dir, *db);
+    div_state = key_values(*db);
+    div_next_seq = db->engine_state()->next_seq;
+    cache.model.copy_device(dir, cut_resumed);
+    did_diverge = true;
+    if (reach != nullptr) ++reach->diverged_runs;
+  }
+  if (!did_diverge) return;
+  INFO(op.name << " (divergent history), fault " << pass.name << ", N = " << n
+               << ": " << (rep.fired ? rep.what : "not reached"));
+  assert_hints_durable(cache.model);
+  assert_reopens(dir, div_state, div_next_seq, op.opts);
+  {
+    INFO("the cut taken after diverging");
+    auto recovered = bytecask::testing::open_to_check(cut_resumed, op.opts);
+    check_key_values(key_values(recovered), div_state,
+                     "the device after diverging");
+    assert_consistent(recovered);
+  }
+}
+
 // One run of `op` with its n-th call failing. Returns false once the
 // operation completes without reaching the fault.
-auto sweep_step(const Operation &op, const Pass &pass, int n) -> bool {
+auto sweep_step(const Operation &op, const Pass &pass, int n,
+                SweepReach *reach = nullptr) -> bool {
   TempDir td;
   const auto dir = td.path / "db";
   const auto cut = td.path / "cut";
@@ -194,6 +279,7 @@ auto sweep_step(const Operation &op, const Pass &pass, int n) -> bool {
   std::vector<KeyValues> partial_states;
   std::uint64_t final_next_seq = 0;
   bytecask::testing::PowerLossExpectation at_cut;
+  bool was_degraded = false;
   {
     auto db = open_db(dir, op.opts);
     op.setup(*db);
@@ -201,6 +287,7 @@ auto sweep_step(const Operation &op, const Pass &pass, int n) -> bool {
     baseline = key_values(*db);
     after = op.transition(baseline);
     if (op.partial) partial_states = op.partial(baseline);
+    const auto files_before = on_disk_data_files(dir).size();
 
     bool threw = false;
     bool did_work = false;
@@ -213,6 +300,13 @@ auto sweep_step(const Operation &op, const Pass &pass, int n) -> bool {
       }
       wait_hints_idle(*db);
       rep = faults.report();
+    }
+    if (reach != nullptr && threw &&
+        on_disk_data_files(dir).size() > files_before) {
+      ++reach->post_rotation_failures;
+      if (rep.what.starts_with("fdatasync(")) {
+        ++reach->post_rotation_sync_failures;
+      }
     }
     trace(op.name, pass, n, rep, threw);
     INFO(op.name << ", fault " << pass.name << ", N = " << n << ": "
@@ -246,8 +340,10 @@ auto sweep_step(const Operation &op, const Pass &pass, int n) -> bool {
     }
     cache.model.copy_device(dir, cut);  // power cut
 
-    if (db->is_degraded()) {
+    was_degraded = db->is_degraded();
+    if (was_degraded) {
       assert_resumable(*db);
+      assert_data_files_match(dir, *db);
       const auto resumed = key_values(*db);
       if (live == baseline &&
           (resumed == baseline || one_of(resumed, partial_states))) {
@@ -255,6 +351,8 @@ auto sweep_step(const Operation &op, const Pass &pass, int n) -> bool {
       } else {
         check_key_values(resumed, after, "resume() keeps or completes the transition");
       }
+    } else if (!op.is_vacuum) {
+      assert_data_files_match(dir, *db);
     }
 
     if (op.retry) {
@@ -295,21 +393,29 @@ auto sweep_step(const Operation &op, const Pass &pass, int n) -> bool {
     check_key_values(key_values(recovered), final_state, "the device at the end");
     assert_consistent(recovered);
   }
+  if (!op.takes_writes && was_degraded) {
+    sweep_step_diverge(op, pass, n, reach);
+  }
   return rep.fired;
 }
 
-void sweep(Operation op) {
+auto sweep_with_reach(Operation op) -> std::map<std::string, SweepReach> {
   const auto backend = GENERATE(from_range(kBackends));
   op.name = with_backend(op.name, backend);
   op.opts = on_backend(op.opts, backend);
+  std::map<std::string, SweepReach> reaches;
   for (const auto &pass : kPasses) {
+    auto &reach = reaches[pass.name];
     int n = 1;
-    while (sweep_step(op, pass, n)) {
+    while (sweep_step(op, pass, n, &reach)) {
       ++n;
       REQUIRE(n <= kMaxCalls);
     }
   }
+  return reaches;
 }
+
+void sweep(Operation op) { (void)sweep_with_reach(std::move(op)); }
 
 }  // namespace
 
@@ -453,6 +559,19 @@ TEST_CASE("fault sweep: create_manifest", "[fault_sweep]") {
 
 TEST_CASE("fault sweep: ingest", "[fault_sweep]") {
   sweep(ingest_operation());
+}
+
+TEST_CASE("fault sweep: ingest across a rotation", "[fault_sweep]") {
+  const auto reaches = sweep_with_reach(ingest_rotation_operation());
+  for (const auto &pass : kPasses) {
+    const auto &r = reaches.at(pass.name);
+    INFO("pass " << pass.name);
+    CHECK(r.post_rotation_failures > 0);
+    if (pass.mode != SyscallFault::short_io) {
+      CHECK(r.post_rotation_sync_failures > 0);
+    }
+    CHECK(r.diverged_runs > 0);
+  }
 }
 
 TEST_CASE("fault sweep: first write", "[fault_sweep]") {
@@ -1070,7 +1189,12 @@ void run_chain(const Backend &backend, std::uint64_t seed, int faults) {
 
       // A write after the fault lands, and the sequence a dropped transition
       // advanced is represented on disk.
-      if (!db->is_degraded()) probe_after_fault(*db, state, cache.model);
+      if (!db->is_degraded()) {
+        if (fault_in_resume || (step.op != nullptr && !step.op->is_vacuum)) {
+          assert_data_files_match(dir, *db);
+        }
+        probe_after_fault(*db, state, cache.model);
+      }
       next_seq = db->engine_state()->next_seq;
 
       if (sampled && !db->is_degraded()) {
@@ -1084,6 +1208,7 @@ void run_chain(const Backend &backend, std::uint64_t seed, int faults) {
     if (db->is_degraded()) {
       INFO("the chain ends degraded; resume() must recover it");
       assert_resumable(*db);
+      assert_data_files_match(dir, *db);
       const auto live = suspended_key_values(*db);
       REQUIRE((live == model ||
                (state.pending && live == state.pending_after)));

@@ -7306,6 +7306,250 @@ TEST_CASE("directory sync: a failed sync in vacuum keeps the source",
   CHECK(std::ranges::includes(data_files_in(db_path), before_vacuum));
 }
 
+TEST_CASE("directory sync: resume() syncs directory after unlinking "
+          "uncommitted data files",
+          "[dir_sync][degraded][resume]") {
+  TempDir td;
+  struct OwnedEntry {
+    std::uint64_t sequence;
+    bytecask::EntryType entry_type;
+    bytecask::Bytes key;
+    bytecask::Bytes value;
+  };
+  auto export_changes = [](const bytecask::DB &src, std::uint64_t from) {
+    const auto snap = src.snapshot();
+    auto batch = src.changes_since(snap, from);
+    std::vector<OwnedEntry> owned;
+    for (const auto &e : batch.entries) {
+      owned.push_back({e.sequence, e.entry_type,
+                       bytecask::Bytes{e.key.begin(), e.key.end()},
+                       bytecask::Bytes{e.value.begin(), e.value.end()}});
+    }
+    return std::pair{batch.header, std::move(owned)};
+  };
+  auto make_views = [](const std::vector<OwnedEntry> &owned) {
+    std::vector<bytecask::DataEntryView> views;
+    views.reserve(owned.size());
+    for (const auto &o : owned) {
+      views.push_back({o.sequence, o.entry_type, o.key, o.value});
+    }
+    return views;
+  };
+
+  auto leader = bytecask::DB::open(td.path / "leader");
+  leader.put({.sync = true}, to_bytes("base"), to_bytes("b0"));
+  const auto base_seq = leader.durable_sequence();
+  const auto [hdr1, slice1] = export_changes(leader, 0);
+  for (int i = 0; i < 6; ++i) {
+    leader.put({.sync = true}, to_bytes(std::format("r{:02d}", i)),
+               to_bytes(std::string(80, static_cast<char>('a' + i))));
+  }
+  const auto [hdr2, slice2] = export_changes(leader, base_seq);
+
+  const auto dir = td.path / "follower";
+  const bytecask::Options opts{.max_file_bytes = 200,
+                               .initial_mode = bytecask::Mode::Follower};
+  bytecask::testing::ScopedPageCacheModel cache;
+  {
+    auto db = bytecask::DB::open(dir, opts);
+    db.ingest(hdr1, make_views(slice1));
+    {
+      bytecask::testing::ScopedFaultInjector fi{"io_data_file_sync"};
+      fi.inj.fail_on_nth_match = 2;
+      REQUIRE_THROWS_AS(db.ingest(hdr2, make_views(slice2)), std::system_error);
+      REQUIRE(fi.inj.fired);
+    }
+    REQUIRE(db.is_degraded());
+    REQUIRE(data_files_in(dir).size() > db.file_stats().size());
+
+    // Fail the directory sync after unlinking the uncommitted data file:
+    // resume() must throw and remain degraded.
+    {
+      bytecask::testing::ScopedFaultInjector fi{"io_dir_sync_resume_cleanup"};
+      REQUIRE_THROWS_AS(db.resume(), std::system_error);
+      REQUIRE(fi.inj.fired);
+    }
+    CHECK(db.is_degraded());
+
+    // Even though the file is already unlinked on disk, retrying resume() must
+    // still sync the directory before clearing degraded.
+    {
+      bytecask::testing::ScopedFaultInjector fi{"io_dir_sync_resume_cleanup"};
+      REQUIRE_THROWS_AS(db.resume(), std::system_error);
+      REQUIRE(fi.inj.fired);
+    }
+    CHECK(db.is_degraded());
+
+    // Once the directory sync succeeds, resume() clears degraded and leaves no
+    // uncommitted data files behind.
+    REQUIRE_NOTHROW(db.resume());
+    CHECK_FALSE(db.is_degraded());
+    CHECK(data_files_in(dir).size() == db.file_stats().size());
+
+    // Diverge and verify a power-cut copy reopens cleanly.
+    db.set_mode(bytecask::Mode::Leader);
+    REQUIRE(db.put({.sync = true}, to_bytes("div"), to_bytes("val")).durable);
+    const auto expected_kv = collect_kv(db);
+    const auto cut = td.path / "cut";
+    cache.model.copy_device(dir, cut);
+    auto recovered = bytecask::DB::open(
+        cut, {.max_file_bytes = 200, .initial_mode = bytecask::Mode::Follower});
+    CHECK(collect_kv(recovered) == expected_kv);
+  }
+}
+
+TEST_CASE("resume() cleans up uncommitted data files from failed "
+          "multi-rotation ingest so promotion and divergent-leader ingest "
+          "reopen cleanly",
+          "[degraded][resume][replication]") {
+  const auto checkpoint = GENERATE(std::string{"io_data_file_sync"},
+                                   std::string{"io_rotate_file_creation"});
+  TempDir td;
+  struct OwnedEntry {
+    std::uint64_t sequence;
+    bytecask::EntryType entry_type;
+    bytecask::Bytes key;
+    bytecask::Bytes value;
+  };
+  auto export_changes = [](const bytecask::DB &src, std::uint64_t from) {
+    const auto snap = src.snapshot();
+    auto batch = src.changes_since(snap, from);
+    std::vector<OwnedEntry> owned;
+    for (const auto &e : batch.entries) {
+      owned.push_back({e.sequence, e.entry_type,
+                       bytecask::Bytes{e.key.begin(), e.key.end()},
+                       bytecask::Bytes{e.value.begin(), e.value.end()}});
+    }
+    return std::pair{batch.header, std::move(owned)};
+  };
+  auto make_views = [](const std::vector<OwnedEntry> &owned) {
+    std::vector<bytecask::DataEntryView> views;
+    views.reserve(owned.size());
+    for (const auto &o : owned) {
+      views.push_back({o.sequence, o.entry_type, o.key, o.value});
+    }
+    return views;
+  };
+
+  auto leader1 = bytecask::DB::open(td.path / "leader1");
+  leader1.put({.sync = true}, to_bytes("base"), to_bytes("b0"));
+  const auto base_seq = leader1.durable_sequence();
+  const auto [hdr1, slice1] = export_changes(leader1, 0);
+  for (int i = 0; i < 8; ++i) {
+    leader1.put({.sync = true}, to_bytes(std::format("old_{:02d}", i)),
+                to_bytes(std::string(70, static_cast<char>('a' + i))));
+  }
+  const auto [hdr2, slice2] = export_changes(leader1, base_seq);
+
+  const auto dir = td.path / "follower";
+  const bytecask::Options opts{.max_file_bytes = 200,
+                               .initial_mode = bytecask::Mode::Follower};
+
+  auto reopen_and_check = [&](const std::map<std::string, std::string> &want_kv,
+                              std::uint64_t want_seq,
+                              const std::vector<bytecask::ChangeMarker> &want_m) {
+    for (const unsigned threads : {1U, 4U}) {
+      const auto copy = td.path / std::format("reopen_{}", threads);
+      std::filesystem::remove_all(copy);
+      std::filesystem::copy(dir, copy);
+      auto ro = opts;
+      ro.recovery_threads = threads;
+      auto reopened = bytecask::DB::open(copy, ro);
+      CHECK(collect_kv(reopened) == want_kv);
+      CHECK(reopened.durable_sequence() == want_seq);
+      CHECK(reopened.markers() == want_m);
+      CHECK(data_files_in(copy).size() == reopened.file_stats().size());
+    }
+  };
+
+  SECTION("promotion and writes after resume()") {
+    std::map<std::string, std::string> expected_kv;
+    std::uint64_t expected_seq = 0;
+    std::vector<bytecask::ChangeMarker> expected_markers;
+    {
+      auto db = bytecask::DB::open(dir, opts);
+      db.ingest(hdr1, make_views(slice1));
+      {
+        bytecask::testing::ScopedFaultInjector fi{checkpoint};
+        fi.inj.fail_on_nth_match = 2;
+        REQUIRE_THROWS_AS(db.ingest(hdr2, make_views(slice2)),
+                          std::system_error);
+        REQUIRE(fi.inj.fired);
+      }
+      REQUIRE(db.is_degraded());
+      REQUIRE(data_files_in(dir).size() > db.file_stats().size());
+
+      REQUIRE_NOTHROW(db.resume());
+      CHECK_FALSE(db.is_degraded());
+      CHECK(data_files_in(dir).size() == db.file_stats().size());
+
+      db.set_mode(bytecask::Mode::Leader);
+      for (int i = 0; i < 4; ++i) {
+        REQUIRE(db.put({.sync = true}, to_bytes(std::format("new_{:02d}", i)),
+                       to_bytes(std::format("promoted_{}", i)))
+                    .durable);
+      }
+      expected_kv = collect_kv(db);
+      expected_seq = db.durable_sequence();
+      expected_markers = db.markers();
+      db.close();
+    }
+    reopen_and_check(expected_kv, expected_seq, expected_markers);
+  }
+
+  SECTION("ingesting from a divergent leader after resume()") {
+    std::map<std::string, std::string> expected_kv;
+    std::uint64_t expected_seq = 0;
+    std::vector<bytecask::ChangeMarker> expected_markers;
+    {
+      auto db = bytecask::DB::open(dir, opts);
+      db.ingest(hdr1, make_views(slice1));
+      {
+        bytecask::testing::ScopedFaultInjector fi{checkpoint};
+        fi.inj.fail_on_nth_match = 2;
+        REQUIRE_THROWS_AS(db.ingest(hdr2, make_views(slice2)),
+                          std::system_error);
+        REQUIRE(fi.inj.fired);
+      }
+      REQUIRE(db.is_degraded());
+      REQUIRE(data_files_in(dir).size() > db.file_stats().size());
+
+      REQUIRE_NOTHROW(db.resume());
+      CHECK_FALSE(db.is_degraded());
+      CHECK(data_files_in(dir).size() == db.file_stats().size());
+
+      // Build a second leader that shares history up to db.durable_sequence(),
+      // then promotes onto a divergent history reusing the abandoned sequences.
+      const auto resumed_seq = db.durable_sequence();
+      auto leader2 = bytecask::DB::open(
+          td.path / "leader2", {.initial_mode = bytecask::Mode::Follower});
+      const auto [l1_hdr, l1_all] = export_changes(leader1, 0);
+      std::vector<OwnedEntry> prefix;
+      for (const auto &e : l1_all) {
+        if (e.sequence <= resumed_seq) prefix.push_back(e);
+      }
+      leader2.ingest(l1_hdr, make_views(prefix));
+      REQUIRE(leader2.durable_sequence() == resumed_seq);
+      leader2.set_mode(bytecask::Mode::Leader);
+      for (int i = 0; i < 4; ++i) {
+        REQUIRE(leader2.put({.sync = true},
+                            to_bytes(std::format("div_{:02d}", i)),
+                            to_bytes(std::format("leader2_{}", i)))
+                    .durable);
+      }
+      const auto [div_hdr, div_slice] = export_changes(leader2, resumed_seq);
+      REQUIRE_NOTHROW(db.ingest(div_hdr, make_views(div_slice)));
+      CHECK(data_files_in(dir).size() == db.file_stats().size());
+
+      expected_kv = collect_kv(db);
+      expected_seq = db.durable_sequence();
+      expected_markers = db.markers();
+      db.close();
+    }
+    reopen_and_check(expected_kv, expected_seq, expected_markers);
+  }
+}
+
 TEST_CASE("resume() replays unpublished entries from active file",
           "[degraded][resume]") {
   TempDir td;
