@@ -19,6 +19,7 @@ module;
 #include <ranges>
 #include <span>
 #include <stdexcept>
+#include <string>
 #include <system_error>
 #include <utility>
 #include <vector>
@@ -66,11 +67,16 @@ auto DB::reserve_file_id() -> std::shared_ptr<const FileId> {
 auto DB::create_active_file(std::shared_ptr<const FileId> id,
                             const char *checkpoint)
     -> std::shared_ptr<WritableDataFile> {
-  auto file = createDataFileForWrite(dir_, make_data_file_stem(), ".data",
+  const auto stem = make_data_file_stem();
+  // Record before creating on disk so an OOM or I/O failure cannot leave an
+  // untracked data file behind; pruned once store_state publishes it.
+  uncommitted_files_.push_back({dir_ / (stem + ".data"), false});
+  auto file = createDataFileForWrite(dir_, stem, ".data",
                                      rotation_threshold_, io_backend_, pool_,
                                      std::move(id));
   // On failure the created file is left behind empty, which is the state a
-  // crash right after the create leaves too; the next open recovers it.
+  // crash right after the create leaves too; resume() removes uncommitted
+  // files, and the next open recovers it if the process crashes first.
   sync_directory(dir_, checkpoint);
   return file;
 }

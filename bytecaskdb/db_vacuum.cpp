@@ -416,22 +416,56 @@ void DB::vacuum_unlink_old_file(const DataFile &old_file) {
   counters_.vacuum_files_unlinked.fetch_add(1, std::memory_order_relaxed);
 }
 
-namespace {
-
 // Removes staged/placed vacuum files on any early exit or failure before the
-// copy becomes part of published state. A removal that fails under the same
-// fault, or that a power cut loses, is left to recovery.
-struct VacuumCopyCleanup {
+// copy becomes part of published state. If removing a placed .data file fails
+// under the same fault (e.g. cascade), hands it to DB::uncommitted_files_ so
+// resume() unlinks it if the failure also degraded the engine; otherwise a
+// power cut or the next open handles it.
+struct DB::VacuumCopyCleanup {
+  DB *db;
   std::vector<std::filesystem::path> paths;
   bool armed{true};
   ~VacuumCopyCleanup() {
     if (!armed) return;
-    std::error_code ec;
-    for (const auto &p : paths) std::filesystem::remove(p, ec);
+    for (const auto &p : paths) {
+      std::error_code ec;
+      std::filesystem::remove(p, ec);
+      if (ec) {
+        if (p.extension() == ".data") db->record_unremoved_vacuum_file(p);
+      }
+    }
   }
 };
 
-} // namespace
+void DB::record_unremoved_vacuum_file(
+    const std::filesystem::path &path) noexcept {
+  try {
+    std::lock_guard<std::mutex> lk{*write_mu_};
+    uncommitted_files_.push_back({path, false});
+  } catch (...) {
+    // Called while unwinding ~VacuumCopyCleanup: if memory is exhausted,
+    // recovery at the next open still undoes the orphaned copy.
+  }
+}
+
+void DB::rename_vacuum_copy(const std::filesystem::path &tmp_data_path,
+                            const std::filesystem::path &final_data_path) {
+  try {
+    renameDataFileExclusive(tmp_data_path, final_data_path);
+  } catch (...) {
+    // If renameat2 failed after moving tmp_data_path to final_data_path,
+    // tmp_data_path is already gone (remove returns false with !ec) and
+    // final_data_path is ours to clean up. (EEXIST already panicked.)
+    std::error_code ec;
+    if (!std::filesystem::remove(tmp_data_path, ec)) {
+      if (!ec) {
+        std::filesystem::remove(final_data_path, ec);
+        if (ec) record_unremoved_vacuum_file(final_data_path);
+      }
+    }
+    throw;
+  }
+}
 
 // Rewrites a sealed file into a new sealed file containing only live
 // entries, markers and the tombstones still needed. Called under vacuum_mu_,
@@ -475,7 +509,7 @@ auto DB::vacuum_compact_file(std::uint32_t file_id, const VacuumOptions &opts)
   // reads it. A removal that fails under the same fault, or that a power cut
   // loses, is left to recovery, which deletes a .data.tmp and a placed copy
   // beside its source at open; it must not replace the exception in flight.
-  VacuumCopyCleanup cleanup{{tmp_data_path}};
+  VacuumCopyCleanup cleanup{this, {tmp_data_path}};
 
   VacuumScanResult scan;
   {
@@ -535,7 +569,7 @@ auto DB::vacuum_compact_file(std::uint32_t file_id, const VacuumOptions &opts)
   // holding only vacuum_mu_, so a concurrent rotation can mint this stem
   // between here and the staging create. renameDataFileExclusive refuses the
   // target instead of replacing it.
-  renameDataFileExclusive(tmp_data_path, final_data_path);
+  rename_vacuum_copy(tmp_data_path, final_data_path);
   // Placed: from here the copy is the final file and the hint flush_hints_for
   // writes for it, staged or renamed, hint first as recovery removes them.
   // Only once the rename succeeded: until then the final name may be a file
@@ -653,7 +687,7 @@ void DB::vacuum_remove_file(std::uint32_t file_id, std::uint64_t decision_seq) {
   const auto tmp_data_path = dir_ / (stem + ".data.tmp");
   const auto final_data_path = dir_ / (stem + ".data");
 
-  VacuumCopyCleanup cleanup{{tmp_data_path}};
+  VacuumCopyCleanup cleanup{this, {tmp_data_path}};
 
   {
 #ifdef BYTECASK_TESTING
@@ -667,7 +701,7 @@ void DB::vacuum_remove_file(std::uint32_t file_id, std::uint64_t decision_seq) {
 #ifdef BYTECASK_TESTING
   FAULT_INJECTION(io_vacuum_compact_rename);
 #endif
-  renameDataFileExclusive(tmp_data_path, final_data_path);
+  rename_vacuum_copy(tmp_data_path, final_data_path);
   cleanup.paths = {dir_ / (stem + ".hint.tmp"), dir_ / (stem + ".hint"),
                    final_data_path};
   sync_directory(dir_, "io_dir_sync_vacuum");

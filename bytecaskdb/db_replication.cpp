@@ -92,15 +92,17 @@ void DB::open_active_file() {
                           "resume() to recover.");
     throw;
   }
-  auto t = current->transient();
-  const auto serial = file->serial();
-  t.apply_open_active_file(std::move(file));
-  const auto opened = std::move(t).persistent();
-  // Once the state naming the file is published a leader's next group takes
-  // its marker for written, so a failure refuses writes: resume() seals the
-  // file, and the next write starts over.
+  // Once the file exists on disk, a failure before it is published leaves an
+  // uncommitted file behind, and once published a leader's next group takes
+  // its marker for written, so any failure refuses writes: resume() removes
+  // or seals it, and the next write starts over.
   try {
+    auto t = current->transient();
+    const auto serial = file->serial();
+    t.apply_open_active_file(std::move(file));
+    const auto opened = std::move(t).persistent();
     store_state(current, opened);
+    prune_committed_files(*load_state());
     if (pool_) pool_->set_active_file(serial);
     counters_.files_opened.fetch_add(1, std::memory_order_relaxed);
   } catch (...) {
@@ -169,6 +171,7 @@ void DB::set_mode(Mode mode) {
       }
       t.apply_set_mode(mode);
       store_state(current, std::move(t).persistent());
+      prune_committed_files(*load_state());
     } catch (...) {
       refuse_writes();
       throw;
@@ -197,13 +200,15 @@ void DB::seal_for_manifest(const std::shared_ptr<const EngineState> &current) {
   }
   try {
     finish_rotation(t, std::move(rotation));
+    store_state(current, std::move(t).persistent());
+    prune_committed_files(*load_state());
   } catch (...) {
-    // The active file is sealed on disk and t half rotated: refused, so
-    // nothing is appended to the sealed file before resume().
+    // The active file is sealed on disk and t half rotated (or store_state
+    // failed after the next file was created): refused, so nothing is
+    // appended to the sealed file and resume() cleans up the uncommitted file.
     refuse_writes();
     throw;
   }
-  store_state(current, std::move(t).persistent());
 }
 
 auto DB::create_manifest() -> FileManifest {
@@ -760,9 +765,11 @@ void DB::ingest(const ChangeHeader &header,
         out.push_back(Snapshot{std::move(s), size_limits_});
       out.push_back(Snapshot{final_state, size_limits_});
       store_state(current, std::move(final_state));
+      prune_committed_files(*load_state());
       *boundary_snaps = std::move(out);
     } else {
       store_state(current, std::move(t).persistent());
+      prune_committed_files(*load_state());
     }
   } catch (...) {
     if (appended) refuse_writes();

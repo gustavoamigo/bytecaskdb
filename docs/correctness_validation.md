@@ -1875,6 +1875,7 @@ their own opens, probes, fills and maps.
 | `vacuum` | a sealed file with a dead entry | 29, 28, 27 |
 | `create_manifest` | one file | 21, 23, 23 |
 | `ingest` of a put and a batch | a follower holding the first slice | 15, 5, 5 |
+| `ingest` across a rotation | a follower holding the first slice, `max_file_bytes = 200`, slice spanning 2+ rotations | ~70, ~60, ~60 |
 | `resume()` | degraded by a failed commit sync: the entry whole, unsynced | 46, 29, 29 |
 | `resume()` | degraded by a short append: the entry torn | 44, 29, 29 |
 | `close()` | an unsynced batch behind it | 13, 13, 13 |
@@ -1897,9 +1898,20 @@ what makes an operation cheap to add. After a failure at any N:
   and the transition if the operation returned (`assert_consistent`);
 - a degraded engine resumes once the fault is lifted (`assert_resumable`),
   and `resume()` keeps or completes the transition;
-- for `ingest`, whose slice is two atomic units, `resume()` or a power cut
-  may also leave the first unit without the second, and delivering the
-  slice again completes it (`CONTRACT.md`, `ingest`);
+- on-disk `.data` files match the engine's known data files
+  (`assert_data_files_match`: `engine_state()->files` plus any active
+  `vacuum_remap_` source/copy) after `resume()` on every operation (including
+  `vacuum`), and on every settled non-vacuum fault step in `sweep_step`,
+  `run_chain`, and the allocation sweep's `run_in_child`;
+- for `ingest`, whose slice is multiple atomic units, `resume()` or a power
+  cut may also leave any complete commit-unit prefix of the slice, and
+  delivering the slice again completes it (`CONTRACT.md`, `ingest`);
+- for follower operations (`ingest`, `first ingest`, `ingest across a
+  rotation`), whenever a fault degrades the engine, `sweep_step` also tests
+  the divergent-history path (`sweep_step_diverge`): skipping same-history
+  re-delivery, calling `resume()`, verifying `assert_data_files_match`,
+  promoting with `set_mode(Mode::Leader)` and writing `"~diverged"`, and
+  verifying clean serial/parallel reopen and power-cut recovery;
 - for `create_manifest`, every data file a returned manifest lists
   exists, and the listed files, with whichever hints exist, open to the
   manifest's state; a hint the worker failed to write may be missing
@@ -3049,6 +3061,8 @@ A site whose break nothing has to catch says why instead.
 | an I/O error in the scan truncates nothing | `resume() rethrows an I/O error from its scan and truncates nothing` | `resume_truncates_on_io_error` | #136 |
 | `WritableFileOps::truncate`: the logical end is lowered before `ftruncate` | `*__truncate_fails_after_cut` (`prove_resume`) | `truncate_lowers_end_after` (chaos, not caught by the rig) | #248 (#236) |
 | the `fdatasync` after the truncate | `resume() stays degraded when the sync after its truncate fails` | `resume_skips_sync_after_truncate` | — |
+| `cleanup_uncommitted_files`: unlinks uncommitted `.data` files (and companion hints) in reverse creation order before clearing degraded | `resume() cleans up uncommitted data files from failed multi-rotation ingest so promotion and divergent-leader ingest reopen cleanly`, `fault sweep: ingest across a rotation` | `resume_leaves_unknown_data_files` | #981 |
+| `cleanup_uncommitted_files`: directory sync (`io_dir_sync_resume_cleanup`) after unlinking each uncommitted file, before popping it and clearing degraded | `directory sync: resume() syncs directory after unlinking uncommitted data files` | `resume_cleanup_skips_dir_sync` | #981 |
 | `apply_resume`: range tombstones are replayed | `prove_resume__degrade_F_range__*` | `resume_ignores_range_del` | #135 |
 
 ### Open and recovery

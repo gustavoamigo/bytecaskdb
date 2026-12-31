@@ -7,13 +7,13 @@ Guarded-by: "directory sync: a failed sync at the first write after resume() deg
 Guarded-by: "directory sync: a failed sync at the first write degrades before the new file takes it"
 
 diff --git a/bytecaskdb/db_rotation.cpp b/bytecaskdb/db_rotation.cpp
-index 79e54d3..5b85b14 100644
+index 6b38e73c..b794a6ca 100644
 --- a/bytecaskdb/db_rotation.cpp
 +++ b/bytecaskdb/db_rotation.cpp
-@@ -63,7 +63,7 @@ auto DB::create_active_file(std::uint32_t file_id, const char *checkpoint)
-                                      file_id);
+@@ -77,7 +77,7 @@ auto DB::create_active_file(std::shared_ptr<const FileId> id,
    // On failure the created file is left behind empty, which is the state a
-   // crash right after the create leaves too; the next open recovers it.
+   // crash right after the create leaves too; resume() removes uncommitted
+   // files, and the next open recovers it if the process crashes first.
 -  sync_directory(dir_, checkpoint);
 +  (void)checkpoint;
    return file;

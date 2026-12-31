@@ -1721,6 +1721,26 @@ private:
                         std::string_view caller);
   // Unlinks the old data and hint files. Open fds survive (POSIX).
   void vacuum_unlink_old_file(const DataFile &old_file);
+  // RAII cleanup for staged/placed vacuum files; hands unremoved .data files
+  // to uncommitted_files_ on failure. Defined in db_vacuum.cpp.
+  struct VacuumCopyCleanup;
+  // Hands a placed vacuum .data file whose immediate cleanup unlink failed
+  // to uncommitted_files_ so resume() removes it. Acquires write_mu_ (valid
+  // under vacuum_mu_: lock order is vacuum_mu_ -> write_mu_). Never throws.
+  void record_unremoved_vacuum_file(const std::filesystem::path &path) noexcept;
+  // Places a staged vacuum .data.tmp under its final .data name via
+  // renameDataFileExclusive. If the rename fails *after* moving the file
+  // (e.g. post-rename EIO), removes final_data_path (or hands it to
+  // uncommitted_files_ if removal also fails) before rethrowing.
+  void rename_vacuum_copy(const std::filesystem::path &tmp_data_path,
+                          const std::filesystem::path &final_data_path);
+  // Removes any entry from uncommitted_files_ whose path is now present in
+  // state.files. Caller holds write_mu_.
+  void prune_committed_files(const EngineState &state) noexcept;
+  // Unlinks all remaining uncommitted data files (and any companion hint
+  // files) in reverse creation order, syncing the directory after each
+  // unlink before popping it. Called by resume() under WriteBarrier.
+  void cleanup_uncommitted_files(const EngineState &state);
   // Rewrites a sealed file into a new sealed file containing only live entries.
   [[nodiscard]] auto vacuum_compact_file(std::uint32_t file_id,
                                          const VacuumOptions &opts) -> bool;
@@ -2183,6 +2203,18 @@ private:
   std::atomic<bool> write_fault_{false};
   // Serialises writers (put, del, apply_batch). Readers never acquire this.
   std::unique_ptr<std::mutex> write_mu_{std::make_unique<std::mutex>()};
+  // Data files created on disk that have not yet been committed into a
+  // published EngineState (plus any vacuum .data file whose cleanup unlink
+  // failed). Guarded strictly by write_mu_ — never touch vacuum_mu_ from
+  // resume(). Recorded before createDataFileForWrite so an OOM cannot leak
+  // a file created on disk, pruned after store_state succeeds, and unlinked
+  // in reverse creation order by resume() with a directory sync before
+  // popping.
+  struct UncommittedFile {
+    std::filesystem::path path;
+    bool unlinked{false};
+  };
+  std::vector<UncommittedFile> uncommitted_files_;
   // Serialises vacuum() calls. Separate from write_mu_ so vacuum I/O does
   // not block normal writes.
   std::unique_ptr<std::mutex> vacuum_mu_{std::make_unique<std::mutex>()};

@@ -29,6 +29,47 @@ module bytecask;
 
 namespace bytecask {
 
+namespace {
+
+auto state_has_file_path(const EngineState &state,
+                         const std::filesystem::path &path) noexcept -> bool {
+  for (const auto [_, file] : state.files) {
+    if (file->path().native() == path.native()) return true;
+  }
+  return false;
+}
+
+}  // namespace
+
+void DB::prune_committed_files(const EngineState &state) noexcept {
+  if (uncommitted_files_.empty()) return;
+  std::erase_if(uncommitted_files_, [&](const UncommittedFile &entry) noexcept {
+    return state_has_file_path(state, entry.path);
+  });
+}
+
+void DB::cleanup_uncommitted_files(const EngineState &state) {
+  // Walk in reverse creation order (descending sequence order) so a power cut
+  // at any point leaves a contiguous sequence prefix with no holes.
+  while (!uncommitted_files_.empty()) {
+    auto &entry = uncommitted_files_.back();
+    if (state_has_file_path(state, entry.path)) {
+      uncommitted_files_.pop_back();
+      continue;
+    }
+    const auto stem = entry.path.stem().string();
+    const auto hint_tmp = dir_ / (stem + ".hint.tmp");
+    const auto hint = dir_ / (stem + ".hint");
+    if (std::filesystem::remove(hint_tmp)) entry.unlinked = true;
+    if (std::filesystem::remove(hint)) entry.unlinked = true;
+    if (std::filesystem::remove(entry.path)) entry.unlinked = true;
+    if (entry.unlinked) {
+      sync_directory(dir_, "io_dir_sync_resume_cleanup");
+    }
+    uncommitted_files_.pop_back();
+  }
+}
+
 void DB::sync_active_file(TransientEngineState &t,
                           const std::shared_ptr<const EngineState> &current,
                           std::string_view caller) {
@@ -226,11 +267,15 @@ void DB::resume() {
 
   // resume() seals the active file like a rotation does.
   wait_for_hint_backlog();
+  // Drain the hint worker before removing uncommitted files so no background
+  // hint task is still reading or renaming hints for them.
+  if (!uncommitted_files_.empty()) worker_.drain();
 
   auto t = current->transient();
   // None when the first write since the open or the last resume() could not
   // create it.
   if (t.has_active_file()) seal_recovered_active_file(t);
+  cleanup_uncommitted_files(*current);
   t.apply_clear_degraded();
   auto resumed = std::move(t).persistent();
 #ifdef BYTECASK_TESTING

@@ -604,9 +604,9 @@ inline auto ingest_rotation_operation() -> Operation {
       const auto snap = leader.snapshot();
       *slices.first = collect_changes(leader.changes_since(snap, 0));
     }
-    for (int i = 0; i < 4; ++i) {
+    for (int i = 0; i < 2; ++i) {
       leader.put({.sync = true}, to_bytes(std::format("r{}", i)),
-                 to_bytes(std::string(90, static_cast<char>('a' + i))));
+                 to_bytes(std::string(180, static_cast<char>('a' + i))));
     }
     REQUIRE(leader.apply_batch({.sync = true}, mixed_plan()));
     const auto snap = leader.snapshot();
