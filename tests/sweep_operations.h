@@ -523,13 +523,39 @@ inline auto ingest_operation(IngestSlices slices = ingest_slices())
 }
 
 inline auto ingest_boundary_snaps_operation() -> Operation {
-  const auto [first, second] = ingest_slices();
+  IngestSlices slices;
+  std::uint64_t u1_seq = 0;
+  std::uint64_t u2_seq = 0;
+  std::uint64_t u3_seq = 0;
+  const std::string over2(80, 'o');
+  {
+    TempDir td;
+    auto leader = DB::open(td.path / "leader");
+    seed(leader);
+    const auto upto = leader.durable_sequence();
+    {
+      const auto snap = leader.snapshot();
+      *slices.first = collect_changes(leader.changes_since(snap, 0));
+    }
+    // Two overwrites of k1 in the same chunk (PendingRecords across freeze)
+    // followed by a rotation-crossing batch with captured non-empty.
+    u1_seq = leader.put({.sync = true}, to_bytes("k1"), to_bytes("over1"))
+                 .sequence;
+    u2_seq = leader.put({.sync = true}, to_bytes("k1"), to_bytes(over2))
+                 .sequence;
+    const auto res = leader.apply_batch({.sync = true}, mixed_plan());
+    REQUIRE(res.has_value());
+    u3_seq = res->sequence;
+    const auto snap = leader.snapshot();
+    *slices.second = collect_changes(leader.changes_since(snap, upto));
+  }
+  const auto [first, second] = std::move(slices);
   return {
       .name = "ingest with boundary_snaps",
-      .opts = {.initial_mode = Mode::Follower},
+      .opts = {.max_file_bytes = 200, .initial_mode = Mode::Follower},
       .setup = [first](DB &db) { db.ingest(first->header, first->views()); },
       .run =
-          [second](DB &db) {
+          [second, u1_seq, u2_seq, u3_seq](DB &db) {
             auto views = [&] {
               const SuspendSyscallFaults inputs;
               return second->views();
@@ -548,11 +574,11 @@ inline auto ingest_boundary_snaps_operation() -> Operation {
               REQUIRE(snaps.front().sequence() == pre_seq);
               throw;
             }
-            // second holds 2 commit units: standalone put("k1","over") + mixed_plan batch.
-            REQUIRE(snaps.size() == 2);
-            REQUIRE(snaps[0].sequence() == second->entries.front().sequence);
-            REQUIRE(snaps[1].sequence() == second->entries.back().sequence);
-            return db.durable_sequence() == second->entries.back().sequence;
+            REQUIRE(snaps.size() == 3);
+            REQUIRE(snaps[0].sequence() == u1_seq);
+            REQUIRE(snaps[1].sequence() == u2_seq);
+            REQUIRE(snaps[2].sequence() == u3_seq);
+            return db.durable_sequence() == u3_seq;
           },
       .transition =
           [second](KeyValues kv) {
@@ -563,10 +589,12 @@ inline auto ingest_boundary_snaps_operation() -> Operation {
           },
       .takes_writes = false,
       .partial =
-          [](const KeyValues &baseline) {
-            auto put_only = baseline;
-            put_only["k1"] = bytes("over");
-            return std::vector<KeyValues>{put_only};
+          [over2](const KeyValues &baseline) {
+            auto after_u1 = baseline;
+            after_u1["k1"] = bytes("over1");
+            auto after_u2 = baseline;
+            after_u2["k1"] = bytes(over2);
+            return std::vector<KeyValues>{after_u1, after_u2};
           },
       .retry =
           [second](DB &db) {

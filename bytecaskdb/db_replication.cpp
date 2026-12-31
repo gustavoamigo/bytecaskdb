@@ -281,7 +281,7 @@ auto DB::markers(const std::filesystem::path &dir)
   };
   ScopedLockFd lock_fd;
   const auto lock_path = dir / ".lock";
-  const int fd = ::open(lock_path.c_str(), O_RDONLY | O_CLOEXEC);
+  const int fd = ::open(lock_path.c_str(), O_RDONLY | O_CLOEXEC | O_NONBLOCK);
   if (fd != -1) {
     lock_fd.fd = fd;
     if (::flock(lock_fd.fd, LOCK_SH | LOCK_NB) == -1) {
@@ -307,7 +307,11 @@ auto DB::markers(const std::filesystem::path &dir)
   }
   std::ranges::sort(data_paths);
 
-  std::vector<ChangeMarker> all_markers;
+  struct FoundMarker {
+    ChangeMarker marker;
+    const std::filesystem::path *file;
+  };
+  std::vector<FoundMarker> all_markers;
   std::vector<ChangeMarker> file_markers;
   const auto scan_data_file = [&](const std::filesystem::path &path,
                                   OnDamage on_damage, bool check_tail) {
@@ -339,6 +343,12 @@ auto DB::markers(const std::filesystem::path &dir)
           if (!he) break;
           switch (he->entry_type) {
           case EntryType::ChangeMarker:
+            if (he->sequence == 0) {
+              throw std::runtime_error{std::format(
+                  "DB::markers: corrupt hint '{}' has change marker with "
+                  "sequence 0",
+                  hint_path.string())};
+            }
             file_markers.push_back({he->sequence, he->marker_id});
             break;
           case EntryType::BulkBegin:
@@ -359,16 +369,17 @@ auto DB::markers(const std::filesystem::path &dir)
     } else {
       scan_data_file(p, OnDamage::Stop, /*check_tail=*/true);
     }
-    all_markers.insert(all_markers.end(), file_markers.begin(),
-                       file_markers.end());
+    for (const auto &m : file_markers) all_markers.push_back({m, &p});
   }
 
-  std::ranges::sort(all_markers, {}, [](const ChangeMarker &m) {
-    return std::tie(m.since_sequence, m.id);
+  std::ranges::sort(all_markers, {}, [](const FoundMarker &fm) {
+    return std::tie(fm.marker.since_sequence, fm.marker.id);
   });
   std::vector<ChangeMarker> deduped;
   deduped.reserve(all_markers.size());
-  for (const auto &m : all_markers) {
+  const std::filesystem::path *prev_file = nullptr;
+  for (const auto &found : all_markers) {
+    const auto &m = found.marker;
     if (!deduped.empty() && deduped.back().since_sequence == m.since_sequence) {
       if (deduped.back().id != m.id) {
         throw std::runtime_error{std::format(
@@ -376,9 +387,29 @@ auto DB::markers(const std::filesystem::path &dir)
             "sequence {} ({:#x} vs {:#x})",
             m.since_sequence, deduped.back().id, m.id)};
       }
-      continue;  // identical (since_sequence, id) from an interrupted vacuum copy
+      // Identical (since_sequence, id) is valid only for an interrupted
+      // vacuum pair where one file is a compacted copy of the other.
+      if (prev_file == found.file) {
+        throw std::runtime_error{std::format(
+            "DB::markers: corrupt database — duplicate change marker at "
+            "sequence {} in '{}'",
+            m.since_sequence, found.file->string())};
+      }
+      const auto a_smaller = std::filesystem::file_size(*prev_file) <=
+                             std::filesystem::file_size(*found.file);
+      const auto &copy = a_smaller ? *prev_file : *found.file;
+      const auto &source = a_smaller ? *found.file : *prev_file;
+      if (!is_compaction_of(copy, source)) {
+        throw std::runtime_error{std::format(
+            "DB::markers: corrupt database — data files '{}' and '{}' hold "
+            "duplicate change marker at sequence {}, and neither is a "
+            "compacted copy of the other",
+            prev_file->string(), found.file->string(), m.since_sequence)};
+      }
+      continue;
     }
     deduped.push_back(m);
+    prev_file = found.file;
   }
   return deduped;
 }

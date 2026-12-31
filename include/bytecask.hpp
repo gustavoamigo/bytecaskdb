@@ -706,8 +706,9 @@ public:
   // Strictly read-only inspection of a closed database directory: returns all
   // change markers sorted ascending by since_sequence without creating,
   // modifying, truncating, or deleting any file. Throws std::system_error
-  // (EWOULDBLOCK) if a live DB holds the directory lock, and
-  // std::runtime_error on data corruption or conflicting marker ids.
+  // (EWOULDBLOCK) if a live DB holds the directory lock (not enforced on
+  // WASM/Emscripten, where flock is a no-op), and std::runtime_error on data
+  // corruption or conflicting/unrelated duplicate markers.
   [[nodiscard]] static auto markers(const std::filesystem::path& dir)
       -> std::vector<ChangeMarker>;
 
@@ -718,7 +719,10 @@ public:
   // When boundary_snaps is non-null, captures durable post-sync Snapshots at
   // every commit-unit boundary u_seq >= min_snapshot_seq plus the end-of-slice
   // boundary (with no duplicates). On an empty or all-duplicate slice, clears
-  // *boundary_snaps; on any throw, leaves *boundary_snaps untouched.
+  // *boundary_snaps; on any throw, leaves *boundary_snaps untouched. If
+  // wrapping the returned Snapshot handles throws std::bad_alloc after ingest
+  // synced and published, *boundary_snaps stays untouched while the ingest
+  // itself is durable (durable_sequence()).
   void ingest(const ChangeHeader& header,
               std::span<const DataEntryView> entries,
               std::uint64_t min_snapshot_seq = 0,

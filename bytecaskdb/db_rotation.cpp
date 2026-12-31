@@ -109,10 +109,10 @@ void DB::dispatch_hint(std::shared_ptr<DataFile> file) {
 // already exists.
 // True when the error says a file's bytes are bad or cannot be delivered — a
 // CRC or parse failure, EIO, a short read — which a rebuild answers for a
-// hint and a skip for a data file. False for an error of the process or the
-// environment (EMFILE, ENOMEM, EACCES), which says nothing about the file:
-// acting on the file would turn a transient failure into a lost index, or a
-// lost file.
+// hint, a data-file fallback for DB::markers(dir), and a skip for lenient
+// recovery. False for an error of the process or the environment (EMFILE,
+// ENOMEM, EACCES), which says nothing about the file: acting on the file
+// would turn a transient failure into a lost index, or a lost file.
 auto is_file_damage(const std::exception &e) noexcept -> bool {
   if (const auto *se = dynamic_cast<const std::system_error *>(&e))
     return se->code() == std::errc::io_error;

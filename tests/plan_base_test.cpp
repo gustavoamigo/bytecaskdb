@@ -286,6 +286,17 @@ TEST_CASE("WritePlan const accessors reflect base, writes, guards and range "
     auto moved = std::move(p);
     CHECK_FALSE(p.read_sequence().has_value());  // NOLINT(bugprone-use-after-move)
     CHECK_FALSE(p.read_marker().has_value());
+    CHECK(p.empty());
+    CHECK(p.writes().empty());
+    CHECK(p.guards().empty());
+    CHECK(p.range_guards().empty());
+    CHECK_THROWS_AS(p.ensure_unchanged(to_bytes("k")), std::logic_error);
+    CHECK_THROWS_AS(p.ensure_range_unchanged(to_bytes("a"), to_bytes("b")),
+                    std::logic_error);
+    const auto moved_res = db.apply_batch({}, std::move(p));
+    REQUIRE(moved_res.has_value());
+    CHECK(moved_res->sequence == 0);
+    CHECK(moved_res->durable);
     CHECK(moved.read_sequence() == snap_seq);
     CHECK(moved.read_marker() == snap_marker);
 
@@ -293,6 +304,8 @@ TEST_CASE("WritePlan const accessors reflect base, writes, guards and range "
     assigned = std::move(moved);
     CHECK_FALSE(moved.read_sequence().has_value());  // NOLINT(bugprone-use-after-move)
     CHECK_FALSE(moved.read_marker().has_value());
+    CHECK(moved.empty());
+    CHECK_THROWS_AS(moved.ensure_unchanged(to_bytes("k")), std::logic_error);
     CHECK(assigned.read_sequence() == snap_seq);
     CHECK(assigned.read_marker() == snap_marker);
   }
@@ -362,6 +375,17 @@ TEST_CASE("WritePlan const accessors reflect base, writes, guards and range "
     auto moved = std::move(p);
     CHECK_FALSE(p.read_sequence().has_value());  // NOLINT(bugprone-use-after-move)
     CHECK_FALSE(p.read_marker().has_value());
+    CHECK(p.empty());
+    CHECK(p.writes().empty());
+    CHECK(p.guards().empty());
+    CHECK(p.range_guards().empty());
+    CHECK_THROWS_AS(p.ensure_unchanged(to_bytes("k")), std::logic_error);
+    CHECK_THROWS_AS(p.ensure_range_unchanged(to_bytes("a"), to_bytes("b")),
+                    std::logic_error);
+    const auto moved_res = db.apply_batch({}, std::move(p));
+    REQUIRE(moved_res.has_value());
+    CHECK(moved_res->sequence == 0);
+    CHECK(moved_res->durable);
     CHECK(moved.read_sequence() == snap_seq);
     CHECK(moved.read_marker() == snap_marker);
 
@@ -369,6 +393,8 @@ TEST_CASE("WritePlan const accessors reflect base, writes, guards and range "
     assigned = std::move(moved);
     CHECK_FALSE(moved.read_sequence().has_value());  // NOLINT(bugprone-use-after-move)
     CHECK_FALSE(moved.read_marker().has_value());
+    CHECK(moved.empty());
+    CHECK_THROWS_AS(moved.ensure_unchanged(to_bytes("k")), std::logic_error);
     CHECK(assigned.read_sequence() == snap_seq);
     CHECK(assigned.read_marker() == snap_marker);
   }

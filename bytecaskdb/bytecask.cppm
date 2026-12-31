@@ -1444,8 +1444,9 @@ public:
   // Strictly read-only inspection of a closed database directory: returns all
   // change markers sorted ascending by since_sequence without creating,
   // modifying, truncating, or deleting any file. Throws std::system_error
-  // (EWOULDBLOCK) if a live DB holds the directory lock, and
-  // std::runtime_error on data corruption or conflicting marker ids.
+  // (EWOULDBLOCK) if a live DB holds the directory lock (not enforced on
+  // WASM/Emscripten, where flock is a no-op), and std::runtime_error on data
+  // corruption or conflicting/unrelated duplicate markers.
   [[nodiscard]] static auto markers(const std::filesystem::path &dir)
       -> std::vector<ChangeMarker>;
 
@@ -2366,26 +2367,31 @@ public:
     Snapshot snap;
   };
   struct SequenceBase {
-    std::uint64_t read_seq{0};
-    ChangeMarker marker{};  // the reader's marker at read_seq
-    bool valid{true};
-    SequenceBase(std::uint64_t r, ChangeMarker m) noexcept
-        : read_seq{r}, marker{m}, valid{true} {}
-    SequenceBase(const SequenceBase &) = delete;
-    auto operator=(const SequenceBase &) -> SequenceBase & = delete;
-    SequenceBase(SequenceBase &&other) noexcept
-        : read_seq{other.read_seq}, marker{other.marker},
-          valid{std::exchange(other.valid, false)} {}
-    auto operator=(SequenceBase &&other) noexcept -> SequenceBase & {
+    std::uint64_t read_seq;
+    ChangeMarker marker;  // the reader's marker at read_seq
+  };
+  using Base = std::variant<NoBase, SnapshotBase, SequenceBase>;
+
+  // Wraps Base so moving a WritePlan always resets the source's base to
+  // NoBase (covering both SnapshotBase and SequenceBase while keeping
+  // WritePlan's defaulted move operations).
+  struct PlanBase {
+    Base value;
+    PlanBase() = default;
+    explicit PlanBase(Base b) noexcept : value{std::move(b)} {}
+    PlanBase(const PlanBase &) = delete;
+    auto operator=(const PlanBase &) -> PlanBase & = delete;
+    PlanBase(PlanBase &&other) noexcept : value{std::move(other.value)} {
+      other.value.emplace<NoBase>();
+    }
+    auto operator=(PlanBase &&other) noexcept -> PlanBase & {
       if (this != &other) {
-        read_seq = other.read_seq;
-        marker = other.marker;
-        valid = std::exchange(other.valid, false);
+        value = std::move(other.value);
+        other.value.emplace<NoBase>();
       }
       return *this;
     }
   };
-  using Base = std::variant<NoBase, SnapshotBase, SequenceBase>;
 
   WritePlan() = default;
   explicit WritePlan(SizeLimits limits) : limits_{limits} {}
@@ -2478,12 +2484,11 @@ public:
   // plan.
   [[nodiscard]] auto read_sequence() const noexcept
       -> std::optional<std::uint64_t> {
-    if (const auto *b = std::get_if<SnapshotBase>(&base_)) {
-      if (!b->snap.state_) return std::nullopt;
+    if (const auto *b = std::get_if<SnapshotBase>(&base_.value)) {
       return b->snap.sequence();
     }
-    if (const auto *b = std::get_if<SequenceBase>(&base_)) {
-      return b->valid ? std::optional{b->read_seq} : std::nullopt;
+    if (const auto *b = std::get_if<SequenceBase>(&base_.value)) {
+      return b->read_seq;
     }
     return std::nullopt;
   }
@@ -2493,12 +2498,11 @@ public:
   // plan.
   [[nodiscard]] auto read_marker() const noexcept
       -> std::optional<ChangeMarker> {
-    if (const auto *b = std::get_if<SnapshotBase>(&base_)) {
-      if (!b->snap.state_) return std::nullopt;
+    if (const auto *b = std::get_if<SnapshotBase>(&base_.value)) {
       return b->snap.state_->marker_at(b->snap.state_->next_seq - 1);
     }
-    if (const auto *b = std::get_if<SequenceBase>(&base_)) {
-      return b->valid ? std::optional{b->marker} : std::nullopt;
+    if (const auto *b = std::get_if<SequenceBase>(&base_.value)) {
+      return b->marker;
     }
     return std::nullopt;
   }
@@ -2522,7 +2526,7 @@ public:
 
 private:
   [[nodiscard]] auto has_base() const noexcept -> bool {
-    return !std::holds_alternative<NoBase>(base_);
+    return !std::holds_alternative<NoBase>(base_.value);
   }
 
   [[nodiscard]] auto write_count() const noexcept -> std::size_t {
@@ -2642,7 +2646,7 @@ private:
   }
 
   SizeLimits limits_;
-  Base base_;
+  PlanBase base_;
   std::vector<WriteOp> writes_;
   std::map<Bytes, KeyGuard> guards_;
   std::vector<RangeGuard> range_guards_;
@@ -2725,6 +2729,12 @@ auto recovery_key_cmp(std::span<const std::byte> a,
 // CRC or parse failure, EIO, a short read — rather than an error of the
 // process or environment (EMFILE, ENOMEM, EACCES).
 [[nodiscard]] auto is_file_damage(const std::exception &e) noexcept -> bool;
+
+// True if every committed entry of `copy` appears in `source`, in order, with
+// the same sequence, type, key and value.
+[[nodiscard]] auto is_compaction_of(const std::filesystem::path &copy,
+                                    const std::filesystem::path &source)
+    -> bool;
 
 // Generates a unique data file stem; used by rotation and vacuum.
 // Format: "data_{YYYYMMDDHHmmss}_{RRRRRRRRRRRRRRRR}_V01"

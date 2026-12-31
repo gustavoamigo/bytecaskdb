@@ -24,6 +24,11 @@
 #include <system_error>
 #include <tuple>
 #include <vector>
+#ifndef __EMSCRIPTEN__
+#include <fcntl.h>
+#include <sys/file.h>
+#include <unistd.h>
+#endif
 
 #include <catch2/catch_test_macros.hpp>
 #include <catch2/matchers/catch_matchers_string.hpp>
@@ -1195,10 +1200,18 @@ TEST_CASE("DB::markers() online and offline inspect markers without mutating "
     CHECK(snapshot_dir(dir).empty());
   }
 
-  SECTION("non-existent directory throws std::system_error") {
+  SECTION("non-existent directory or regular file throws std::system_error") {
     TempDir td;
     CHECK_THROWS_AS((void)bytecask::DB::markers(td.path / "missing"),
                     std::system_error);
+    const auto reg = td.path / "regular_file";
+    { std::ofstream{reg} << "not a dir"; }
+    try {
+      (void)bytecask::DB::markers(reg);
+      FAIL("expected std::system_error for regular file");
+    } catch (const std::system_error &e) {
+      CHECK(e.code() == std::errc::not_a_directory);
+    }
   }
 
   SECTION("online markers work across modes/degraded, throw after close; "
@@ -1244,6 +1257,16 @@ TEST_CASE("DB::markers() online and offline inspect markers without mutating "
     const auto before = snapshot_dir(dir);
     CHECK(bytecask::DB::markers(dir) == m2);
     CHECK(snapshot_dir(dir) == before);
+
+#ifndef __EMSCRIPTEN__  // Emscripten does not enforce flock()
+    // Concurrent LOCK_SH holders do not block offline DB::markers(dir).
+    const int sh_fd =
+        ::open((dir / ".lock").c_str(), O_RDONLY | O_CLOEXEC | O_NONBLOCK);
+    REQUIRE(sh_fd != -1);
+    REQUIRE(::flock(sh_fd, LOCK_SH | LOCK_NB) == 0);
+    CHECK(bytecask::DB::markers(dir) == m2);
+    ::close(sh_fd);
+#endif  // __EMSCRIPTEN__
   }
 
   SECTION("offline ignores .tmp files, falls back on corrupt hint, tolerates "
@@ -1304,11 +1327,18 @@ TEST_CASE("DB::markers() online and offline inspect markers without mutating "
     CHECK(std::filesystem::exists(dir / "stale.data.tmp"));
     CHECK(std::filesystem::exists(dir / "stale.hint.tmp"));
 
-    // Remove oldest hint and append torn tail to older file -> refused!
+    // Two hint-less files: older clean + newer torn tail succeeds read-only.
     {
       auto hint0 = oldest_data;
       hint0.replace_extension(".hint");
       std::filesystem::remove(hint0);
+    }
+    const auto before_two_hintless = snapshot_dir(dir);
+    CHECK(bytecask::DB::markers(dir) == expected);
+    CHECK(snapshot_dir(dir) == before_two_hintless);
+
+    // Append torn tail to older hint-less file -> refused!
+    {
       std::ofstream f{oldest_data, std::ios::binary | std::ios::app};
       const std::array<char, 9> torn{9, 8, 7, 6, 5, 4, 3, 2, 1};
       f.write(torn.data(), static_cast<std::streamsize>(torn.size()));
@@ -1316,10 +1346,27 @@ TEST_CASE("DB::markers() online and offline inspect markers without mutating "
     const auto before_err = snapshot_dir(dir);
     CHECK_THROWS_AS((void)bytecask::DB::markers(dir), std::runtime_error);
     CHECK(snapshot_dir(dir) == before_err);
+
+    // Corrupt hint + corrupt data file -> fallback scan throws runtime_error.
+    {
+      auto hint0 = oldest_data;
+      hint0.replace_extension(".hint");
+      std::ofstream{hint0, std::ios::binary | std::ios::trunc} << "bad hint";
+      // Flip a byte inside a committed record of oldest_data so CRC fails.
+      std::fstream f{oldest_data,
+                     std::ios::binary | std::ios::in | std::ios::out};
+      char b = 0;
+      f.seekg(20);
+      f.read(&b, 1);
+      b ^= 0x5A;
+      f.seekp(20);
+      f.write(&b, 1);
+    }
+    CHECK_THROWS_AS((void)bytecask::DB::markers(dir), std::runtime_error);
   }
 
-  SECTION("offline deduplicates identical markers from interrupted vacuum copy "
-          "and throws on conflicting ids at the same sequence") {
+  SECTION("offline deduplicates interrupted vacuum copy and rejects "
+          "conflicting or non-compaction duplicate markers") {
     TempDir td;
     const auto dir = td.path / "db";
     std::vector<ChangeMarker> expected;
@@ -1344,7 +1391,23 @@ TEST_CASE("DB::markers() online and offline inspect markers without mutating "
     CHECK(bytecask::DB::markers(dir) == expected);
     CHECK(snapshot_dir(dir) == before);
 
-    // Replace dup_data with a conflicting ChangeMarker at the same sequence.
+    // Two unrelated non-compaction files sharing identical (since_sequence, id) -> refused!
+    {
+      const auto m_rec = bytecask::serialize_entry(
+          expected[0].since_sequence, EntryType::ChangeMarker, {},
+          bytecask::encode_marker_id(expected[0].id));
+      const auto other_put = bytecask::serialize_entry(
+          expected[0].since_sequence + 1, EntryType::Put, to_bytes("other_key"),
+          to_bytes("different_val"));
+      std::ofstream f{dup_data, std::ios::binary | std::ios::trunc};
+      f.write(reinterpret_cast<const char *>(m_rec.data()),
+              static_cast<std::streamsize>(m_rec.size()));
+      f.write(reinterpret_cast<const char *>(other_put.data()),
+              static_cast<std::streamsize>(other_put.size()));
+    }
+    CHECK_THROWS_AS((void)bytecask::DB::markers(dir), std::runtime_error);
+
+    // Replace dup_data with a conflicting ChangeMarker at the same sequence -> refused!
     const auto conflict_rec = bytecask::serialize_entry(
         expected[0].since_sequence, EntryType::ChangeMarker, {},
         bytecask::encode_marker_id(expected[0].id ^ 0x12345678ULL));
@@ -1352,6 +1415,21 @@ TEST_CASE("DB::markers() online and offline inspect markers without mutating "
       std::ofstream f{dup_data, std::ios::binary | std::ios::trunc};
       f.write(reinterpret_cast<const char *>(conflict_rec.data()),
               static_cast<std::streamsize>(conflict_rec.size()));
+    }
+    CHECK_THROWS_AS((void)bytecask::DB::markers(dir), std::runtime_error);
+
+    // Duplicate identical (since_sequence, id) within the same file -> refused!
+    std::filesystem::remove(dup_data);
+    auto orig_hint = orig_data;
+    orig_hint.replace_extension(".hint");
+    std::filesystem::remove(orig_hint);
+    {
+      const auto m_rec = bytecask::serialize_entry(
+          expected[0].since_sequence, EntryType::ChangeMarker, {},
+          bytecask::encode_marker_id(expected[0].id));
+      std::ofstream f{orig_data, std::ios::binary | std::ios::app};
+      f.write(reinterpret_cast<const char *>(m_rec.data()),
+              static_cast<std::streamsize>(m_rec.size()));
     }
     CHECK_THROWS_AS((void)bytecask::DB::markers(dir), std::runtime_error);
   }
@@ -1378,14 +1456,18 @@ TEST_CASE("ingest boundary_snaps captures durable commit-unit snapshots across "
   for (const auto backend : backends) {
     TempDir td;
     auto leader = bytecask::DB::open(td.path / "leader");
-    // Unit 1: leader open marker (seq 1) + standalone put (seq 2) -> actually
-    // open marker is its own unit (seq 1), put("k1","v1") is unit at seq 2.
+    // Unit 1: leader open marker (seq 1); Unit 2: standalone put (seq 2).
     const auto s1 = leader.put({}, to_bytes("k1"), to_bytes("v1")).sequence;
     const auto kv_after_1 = kv(leader);
-    // Unit 3: overwrite k1 in same chunk (exercises PendingRecords!).
+    // Unit 3: overwrite k1 in same chunk (exercises PendingRecords).
     const auto s2 = leader.put({}, to_bytes("k1"), to_bytes("v2_over")).sequence;
     const auto kv_after_2 = kv(leader);
-    // Unit 4: put r1, r2 in a multi-op batch.
+    // Unit 4: mid-slice promotion marker (proves boundary_snaps marker() transitions).
+    leader.set_mode(Mode::Follower);
+    leader.set_mode(Mode::Leader);
+    const auto promo_seq = leader.durable_sequence();
+    const auto kv_after_promo = kv(leader);
+    // Unit 5: put r1, r2 and del k1 in a multi-op batch.
     bytecask::WritePlan batch_plan;
     batch_plan.put(to_bytes("r1"), to_bytes(std::string(60, 'a')));
     batch_plan.put(to_bytes("r2"), to_bytes(std::string(60, 'b')));
@@ -1394,11 +1476,11 @@ TEST_CASE("ingest boundary_snaps captures durable commit-unit snapshots across "
     REQUIRE(batch_res.has_value());
     const auto s3 = batch_res->sequence;
     const auto kv_after_3 = kv(leader);
-    // Unit 5: range delete covering r1..r2 (exercises PendingRecords range scan).
+    // Unit 6: range delete covering r1..r2 (exercises PendingRecords range scan).
     const auto s4 =
         leader.del_range({}, to_bytes("r0"), to_bytes("r9")).sequence;
     const auto kv_after_4 = kv(leader);
-    // Unit 6: standalone put after range delete.
+    // Unit 7: standalone put after range delete.
     const auto s5 =
         leader.put({}, to_bytes("final"), to_bytes(std::string(60, 'z')))
             .sequence;
@@ -1406,8 +1488,9 @@ TEST_CASE("ingest boundary_snaps captures durable commit-unit snapshots across "
 
     const auto full_slice = slice(leader, 0);
     const auto leader_markers = leader.markers();
-    REQUIRE(leader_markers.size() == 1);
+    REQUIRE(leader_markers.size() == 2);
     const auto m_seq = leader_markers[0].since_sequence;
+    CHECK(leader_markers[1].since_sequence == promo_seq);
 
     bytecask::Options fopts = follower_opts(160);
     fopts.io_backend = backend;
@@ -1421,33 +1504,53 @@ TEST_CASE("ingest boundary_snaps captures durable commit-unit snapshots across "
       std::vector<bytecask::Snapshot> snaps;
       follower.ingest(full_slice.header, full_slice.views(), 0, &snaps);
 
-      // Units: ChangeMarker(1), Put(2), Put(3), Batch(BulkEnd), RangeDel, Put.
-      REQUIRE(snaps.size() == 6);
+      // Units: OpenMarker, Put, Put, PromoMarker, Batch(BulkEnd), RangeDel, Put.
+      REQUIRE(snaps.size() == 7);
       CHECK(snaps[0].sequence() == m_seq);
       CHECK(snaps[0].marker() == leader_markers[0]);
       CHECK(snap_kv(snaps[0]).empty());
 
       CHECK(snaps[1].sequence() == s1);
+      CHECK(snaps[1].marker() == leader_markers[0]);
       CHECK(snap_kv(snaps[1]) == kv_after_1);
 
       CHECK(snaps[2].sequence() == s2);
+      CHECK(snaps[2].marker() == leader_markers[0]);
       CHECK(snap_kv(snaps[2]) == kv_after_2);
 
-      CHECK(snaps[3].sequence() == s3);
-      CHECK(snap_kv(snaps[3]) == kv_after_3);
+      CHECK(snaps[3].sequence() == promo_seq);
+      CHECK(snaps[3].marker() == leader_markers[1]);
+      CHECK(snap_kv(snaps[3]) == kv_after_promo);
 
-      CHECK(snaps[4].sequence() == s4);
-      CHECK(snap_kv(snaps[4]) == kv_after_4);
+      CHECK(snaps[4].sequence() == s3);
+      CHECK(snaps[4].marker() == leader_markers[1]);
+      CHECK(snap_kv(snaps[4]) == kv_after_3);
 
-      CHECK(snaps[5].sequence() == s5);
-      CHECK(snap_kv(snaps[5]) == kv_after_5);
+      CHECK(snaps[5].sequence() == s4);
+      CHECK(snaps[5].marker() == leader_markers[1]);
+      CHECK(snap_kv(snaps[5]) == kv_after_4);
 
-      // changes_since(boundary_snap, 0) yields durable entries up to each
-      // boundary snapshot's sequence and nothing past it.
+      CHECK(snaps[6].sequence() == s5);
+      CHECK(snaps[6].marker() == leader_markers[1]);
+      CHECK(snap_kv(snaps[6]) == kv_after_5);
+
+      // changes_since(boundary_snap, 0) yields the exact durable prefix of
+      // full_slice up to each boundary snapshot's sequence and matching header.
       for (const auto &bs : snaps) {
         const auto ch = collect_changes(follower.changes_since(bs, 0));
-        REQUIRE_FALSE(ch.entries.empty());
-        CHECK(ch.entries.back().sequence == bs.sequence());
+        CHECK(ch.header.from_sequence == 0);
+        CHECK(ch.header.marker == kOriginMarker);
+        OwnedEntries expected_prefix;
+        expected_prefix.header = ch.header;
+        for (const auto &e : full_slice.entries) {
+          if (e.sequence > bs.sequence()) break;
+          expected_prefix.entries.push_back(e);
+        }
+        CHECK(same_history(ch, expected_prefix));
+        if (bs.sequence() >= promo_seq) {
+          const auto post = follower.changes_since(bs, promo_seq);
+          CHECK(post.header.marker == leader_markers[1]);
+        }
       }
 
       // Snapshots survive subsequent vacuum and DB close/destruction.
@@ -1456,20 +1559,25 @@ TEST_CASE("ingest boundary_snaps captures durable commit-unit snapshots across "
       follower.close();
       CHECK(snap_kv(snaps[1]) == kv_after_1);
       CHECK(snap_kv(snaps[2]) == kv_after_2);
-      CHECK(snap_kv(snaps[3]) == kv_after_3);
-      CHECK(snap_kv(snaps[4]) == kv_after_4);
-      CHECK(snap_kv(snaps[5]) == kv_after_5);
+      CHECK(snap_kv(snaps[3]) == kv_after_promo);
+      CHECK(snap_kv(snaps[4]) == kv_after_3);
+      CHECK(snap_kv(snaps[5]) == kv_after_4);
+      CHECK(snap_kv(snaps[6]) == kv_after_5);
     }
 
     // 2. min_snapshot_seq pointing inside the batch captures BulkEnd onward.
     {
       auto follower = bytecask::DB::open(td.path / "f_mid", fopts);
       std::vector<bytecask::Snapshot> snaps;
-      follower.ingest(full_slice.header, full_slice.views(), s2 + 1, &snaps);
+      follower.ingest(full_slice.header, full_slice.views(), promo_seq + 1,
+                      &snaps);
       REQUIRE(snaps.size() == 3);
       CHECK(snaps[0].sequence() == s3);
+      CHECK(snaps[0].marker() == leader_markers[1]);
       CHECK(snaps[1].sequence() == s4);
+      CHECK(snaps[1].marker() == leader_markers[1]);
       CHECK(snaps[2].sequence() == s5);
+      CHECK(snaps[2].marker() == leader_markers[1]);
       CHECK(snap_kv(snaps[0]) == kv_after_3);
       CHECK(snap_kv(snaps[1]) == kv_after_4);
       CHECK(snap_kv(snaps[2]) == kv_after_5);
@@ -1484,6 +1592,7 @@ TEST_CASE("ingest boundary_snaps captures durable commit-unit snapshots across "
       follower.ingest(full_slice.header, full_slice.views(), min_seq, &snaps);
       REQUIRE(snaps.size() == 1);
       CHECK(snaps[0].sequence() == s5);
+      CHECK(snaps[0].marker() == leader_markers[1]);
       CHECK(snap_kv(snaps[0]) == kv_after_5);
 
       // All-duplicate re-delivery clears boundary_snaps.
@@ -1492,7 +1601,7 @@ TEST_CASE("ingest boundary_snaps captures durable commit-unit snapshots across "
 
       // Empty slice clears boundary_snaps.
       snaps.push_back(follower.snapshot());
-      const bytecask::ChangeHeader empty_hdr{leader_markers[0], s5};
+      const bytecask::ChangeHeader empty_hdr{leader_markers[1], s5};
       follower.ingest(empty_hdr, {}, 0, &snaps);
       CHECK(snaps.empty());
     }
@@ -1540,6 +1649,25 @@ TEST_CASE("ingest boundary_snaps is untouched on every failure path and "
     REQUIRE(follower.is_degraded());
     REQUIRE_NOTHROW(follower.resume());
     CHECK(follower.durable_sequence() == full.entries.back().sequence);
+  }
+
+  SECTION("mid-slice rotation fdatasync failure leaves boundary_snaps untouched "
+          "and resumes cleanly") {
+    auto follower = bytecask::DB::open(td.path / "f_rot_sync", follower_opts(128));
+    std::vector<bytecask::Snapshot> snaps;
+    snaps.push_back(follower.snapshot());
+    {
+      bytecask::testing::ScopedFaultInjector fi{"io_data_file_sync"};
+      CHECK_THROWS_AS(follower.ingest(full.header, full.views(), 0, &snaps),
+                      std::system_error);
+    }
+    REQUIRE(snaps.size() == 1);
+    CHECK(snaps[0].sequence() == 0);
+    REQUIRE(follower.is_degraded());
+    REQUIRE_NOTHROW(follower.resume());
+    follower.ingest(full.header, full.views(), 0, &snaps);
+    CHECK(follower.durable_sequence() == full.entries.back().sequence);
+    CHECK(kv(follower) == kv(leader));
   }
 
   SECTION("in-memory rotation failure leaves boundary_snaps untouched and "

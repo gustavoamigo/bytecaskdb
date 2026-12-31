@@ -304,8 +304,10 @@ public:
     // Strictly read-only inspection of a closed database directory: returns all
     // committed change markers sorted ascending by since_sequence without
     // creating, modifying, truncating or deleting any file. Throws
-    // std::system_error (EWOULDBLOCK) if an open DB holds the directory lock,
-    // and std::runtime_error on corruption or conflicting marker ids.
+    // std::system_error (EWOULDBLOCK) if an open DB holds the directory lock
+    // (not enforced on WASM/Emscripten, where flock is a no-op), and
+    // std::runtime_error on corruption or conflicting/unrelated duplicate
+    // markers.
     [[nodiscard]] static auto markers(const std::filesystem::path& dir)
         -> std::vector<ChangeMarker>;
 
@@ -322,7 +324,10 @@ public:
     // When boundary_snaps is non-null, captures post-sync durable Snapshots at
     // every commit-unit boundary >= min_snapshot_seq plus the end-of-slice
     // boundary (no duplicates). Clears *boundary_snaps on an empty or
-    // all-duplicate slice; leaves *boundary_snaps untouched on any throw.
+    // all-duplicate slice; leaves *boundary_snaps untouched on any throw. In
+    // the C++20 header wrapper, if wrapping the returned Snapshot handles
+    // throws std::bad_alloc after ingest synced and published, *boundary_snaps
+    // stays untouched while the ingest itself is durable (durable_sequence()).
     void ingest(const ChangeHeader& header,
                 std::span<const DataEntryView> entries,
                 std::uint64_t min_snapshot_seq = 0,
@@ -454,9 +459,9 @@ class ApplyResult;
 // A guardless plan without a base always commits (no conflict possible).
 // apply_batch consumes the plan, whether it returns or throws: build a new one
 // to retry. With include/bytecask.hpp every method of a moved-from plan, and
-// apply_batch given one, throws std::logic_error; read_sequence() returns
-// nullopt instead. `import bytecask;` does not check: applying a moved-from
-// plan can report success and write nothing.
+// apply_batch given one, throws std::logic_error; read_sequence() and
+// read_marker() return nullopt instead. `import bytecask;` does not check:
+// applying a moved-from plan can report success and write nothing.
 enum class WriteOpKind : std::uint8_t { Put, Del, RangeDel };
 // Spans borrow from the WritePlan; valid until it is mutated, moved, or destroyed.
 struct WriteOpView { WriteOpKind kind; BytesView key; BytesView value; };

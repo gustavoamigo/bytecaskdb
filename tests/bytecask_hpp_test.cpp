@@ -155,17 +155,26 @@ TEST_CASE("header API: WritePlan const accessors borrow without copying",
   plan.ensure_range_unchanged(bytes("r0"), bytes("r1"));
   CHECK_FALSE(plan.empty());
 
+  const auto as_str = [](bytecask::BytesView v) {
+    return std::string{reinterpret_cast<const char *>(v.data()), v.size()};
+  };
+
   const auto w1 = plan.writes();
   const auto w2 = plan.writes();
   REQUIRE(w1.size() == 3);
   REQUIRE(w2.size() == 3);
   CHECK(w1[0].kind == bytecask::WriteOpKind::Put);
+  CHECK(as_str(w1[0].key) == "k2");
+  CHECK(as_str(w1[0].value) == "v2");
   CHECK(w1[0].key.data() == w2[0].key.data());
   CHECK(w1[0].value.data() == w2[0].value.data());
   CHECK(w1[1].kind == bytecask::WriteOpKind::Del);
+  CHECK(as_str(w1[1].key) == "k1");
   CHECK(w1[1].key.data() == w2[1].key.data());
   CHECK(w1[1].value.empty());
   CHECK(w1[2].kind == bytecask::WriteOpKind::RangeDel);
+  CHECK(as_str(w1[2].key) == "m");
+  CHECK(as_str(w1[2].value) == "z");
   CHECK(w1[2].key.data() == w2[2].key.data());
   CHECK(w1[2].value.data() == w2[2].value.data());
 
@@ -173,8 +182,11 @@ TEST_CASE("header API: WritePlan const accessors borrow without copying",
   const auto g2 = plan.guards();
   REQUIRE(g1.size() == 3);
   CHECK(g1[0].kind == bytecask::GuardKind::Present);
+  CHECK(as_str(g1[0].key) == "g_a");
   CHECK(g1[1].kind == bytecask::GuardKind::Unchanged);
+  CHECK(as_str(g1[1].key) == "g_m");
   CHECK(g1[2].kind == bytecask::GuardKind::Absent);
+  CHECK(as_str(g1[2].key) == "g_z");
   for (std::size_t i = 0; i < g1.size(); ++i) {
     CHECK(g1[i].key.data() == g2[i].key.data());
   }
@@ -182,6 +194,10 @@ TEST_CASE("header API: WritePlan const accessors borrow without copying",
   const auto rg1 = plan.range_guards();
   const auto rg2 = plan.range_guards();
   REQUIRE(rg1.size() == 2);
+  CHECK(as_str(rg1[0].from) == "r2");
+  CHECK(as_str(rg1[0].to) == "r3");
+  CHECK(as_str(rg1[1].from) == "r0");
+  CHECK(as_str(rg1[1].to) == "r1");
   CHECK(rg1[0].from.data() == rg2[0].from.data());
   CHECK(rg1[0].to.data() == rg2[0].to.data());
   CHECK(rg1[1].from.data() == rg2[1].from.data());
