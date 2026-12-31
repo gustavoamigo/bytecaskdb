@@ -1285,7 +1285,8 @@ TEST_CASE("DB::markers() online and offline inspect markers without mutating "
       const auto manifest = db.create_manifest();
       std::vector<std::filesystem::path> non_empty;
       for (const auto &fi : manifest.files) {
-        if (std::filesystem::file_size(fi.data_path) > 0) {
+        if (std::filesystem::file_size(fi.data_path) >
+            bytecask::kDataFileHeaderSize) {
           non_empty.push_back(fi.data_path);
         }
       }
@@ -1356,10 +1357,10 @@ TEST_CASE("DB::markers() online and offline inspect markers without mutating "
       std::fstream f{oldest_data,
                      std::ios::binary | std::ios::in | std::ios::out};
       char b = 0;
-      f.seekg(20);
+      f.seekg(static_cast<std::streamoff>(bytecask::kDataFileHeaderSize));
       f.read(&b, 1);
       b ^= 0x5A;
-      f.seekp(20);
+      f.seekp(static_cast<std::streamoff>(bytecask::kDataFileHeaderSize));
       f.write(&b, 1);
     }
     CHECK_THROWS_AS((void)bytecask::DB::markers(dir), std::runtime_error);
@@ -1385,11 +1386,14 @@ TEST_CASE("DB::markers() online and offline inspect markers without mutating "
     REQUIRE_FALSE(orig_data.empty());
 
     // Duplicate the data file (simulating interrupted vacuum copy with same marker).
-    const auto dup_data = dir / "data_99999999999999_0000000000000001_V01.data";
+    const auto dup_data = dir / "data_99999999999999_0000000000000001_V02.data";
     std::filesystem::copy_file(orig_data, dup_data);
     const auto before = snapshot_dir(dir);
     CHECK(bytecask::DB::markers(dir) == expected);
     CHECK(snapshot_dir(dir) == before);
+
+    std::array<std::byte, bytecask::kDataFileHeaderSize> v02_hdr{};
+    bytecask::write_data_file_header(v02_hdr, 0);
 
     // Two unrelated non-compaction files sharing identical (since_sequence, id) -> refused!
     {
@@ -1400,6 +1404,8 @@ TEST_CASE("DB::markers() online and offline inspect markers without mutating "
           expected[0].since_sequence + 1, EntryType::Put, to_bytes("other_key"),
           to_bytes("different_val"));
       std::ofstream f{dup_data, std::ios::binary | std::ios::trunc};
+      f.write(reinterpret_cast<const char *>(v02_hdr.data()),
+              static_cast<std::streamsize>(v02_hdr.size()));
       f.write(reinterpret_cast<const char *>(m_rec.data()),
               static_cast<std::streamsize>(m_rec.size()));
       f.write(reinterpret_cast<const char *>(other_put.data()),
@@ -1413,6 +1419,8 @@ TEST_CASE("DB::markers() online and offline inspect markers without mutating "
         bytecask::encode_marker_id(expected[0].id ^ 0x12345678ULL));
     {
       std::ofstream f{dup_data, std::ios::binary | std::ios::trunc};
+      f.write(reinterpret_cast<const char *>(v02_hdr.data()),
+              static_cast<std::streamsize>(v02_hdr.size()));
       f.write(reinterpret_cast<const char *>(conflict_rec.data()),
               static_cast<std::streamsize>(conflict_rec.size()));
     }

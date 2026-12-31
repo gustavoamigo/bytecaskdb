@@ -8,7 +8,7 @@ Guarded-by test fails the cut after the hint is written and sees the hint.
 Guarded-by: "DB recovery: open fails when the cut of a torn tail cannot be made or synced*"
 
 diff --git a/bytecaskdb/db_recovery.cpp b/bytecaskdb/db_recovery.cpp
-index 7016d233..bf82fecd 100644
+index bf845ff4..33c3aab3 100644
 --- a/bytecaskdb/db_recovery.cpp
 +++ b/bytecaskdb/db_recovery.cpp
 @@ -383,16 +383,16 @@ auto DB::recovery_prepare_single_file(

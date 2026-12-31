@@ -7,7 +7,7 @@ Expected: caught.
 Guarded-by: "open makes a hint-less file durable before it indexes it: a process killed before its sync"
 
 diff --git a/bytecaskdb/db_recovery.cpp b/bytecaskdb/db_recovery.cpp
-index 7016d233..3bfa56a2 100644
+index bf845ff4..fb20bb56 100644
 --- a/bytecaskdb/db_recovery.cpp
 +++ b/bytecaskdb/db_recovery.cpp
 @@ -362,7 +362,6 @@ auto DB::recovery_prepare_single_file(

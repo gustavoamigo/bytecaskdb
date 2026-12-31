@@ -11,7 +11,7 @@ Expected: caught (rare).
 Guarded-by: "DB recovery: a hint-less file's tail is truncated only in the newest file"
 
 diff --git a/bytecaskdb/db_recovery.cpp b/bytecaskdb/db_recovery.cpp
-index 7016d233..8b2ac529 100644
+index bf845ff4..e7503f32 100644
 --- a/bytecaskdb/db_recovery.cpp
 +++ b/bytecaskdb/db_recovery.cpp
 @@ -288,9 +288,6 @@ auto first_sequence(const DataFile &file) -> std::uint64_t {

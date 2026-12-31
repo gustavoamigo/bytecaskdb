@@ -316,8 +316,15 @@ auto DB::markers(const std::filesystem::path &dir)
   const auto scan_data_file = [&](const std::filesystem::path &path,
                                   OnDamage on_damage, bool check_tail) {
     file_markers.clear();
+    if (check_tail) {
+      const auto prefix = read_raw_header_prefix(path);
+      if (!try_parse_data_file_header(prefix)) {
+        recovery_check_torn_header(path, data_paths);
+        return;
+      }
+    }
     const auto f = openUnregisteredDataFileForRead(path);
-    auto committed = scan_committed(*f, 0, on_damage);
+    auto committed = scan_committed(*f, kDataFileHeaderSize, on_damage);
     auto it = committed.begin();
     for (; it != std::default_sentinel; ++it) {
       const auto &[entry, off] = *it;

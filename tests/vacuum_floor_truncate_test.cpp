@@ -1448,3 +1448,62 @@ TEST_CASE("Model-based: vacuum(committed_snap) + truncate_after restores "
     }
   }
 }
+
+TEST_CASE("DB::markers(dir) works read-only on V02 compacted files, 20-byte "
+          "floor files, torn <20B headers, and after DB::truncate_after()",
+          "[v02][vacuum_floor][truncate_after][change_marker]") {
+  TempDir td;
+  const auto dir = td.path / "db";
+  std::uint64_t seq_before_m2 = 0;
+  ChangeMarker m1{};
+  std::vector<ChangeMarker> two_markers;
+
+  {
+    auto db = DB::open(dir, {.max_file_bytes = 4096});
+    db.put({.sync = true}, to_bytes("k_anchor"), to_bytes("anchor"));
+    (void)db.create_manifest();  // F1: m1 + k_anchor
+    db.put({.sync = true}, to_bytes("k_drop"), to_bytes("old_payload"));
+    (void)db.create_manifest();  // F2: k_drop only (will drop whole -> floor file)
+    const auto r_keep =
+        db.put({.sync = true}, to_bytes("k_drop"), to_bytes("new_payload"));
+    (void)db.create_manifest();  // F3: replacement k_drop
+
+    // Drop F2 whole -> creates a 20-byte header-only floor file.
+    REQUIRE(db.vacuum({.fragmentation_threshold = 0.0}));
+    REQUIRE(db.vacuum_floor() >= r_keep.sequence);
+    REQUIRE(count_header_only_floor_files(db) == 1);
+
+    seq_before_m2 = db.durable_sequence();
+    m1 = db.snapshot().marker();
+
+    // Promote once to append m2 above seq_before_m2.
+    db.set_mode(Mode::Follower);
+    db.set_mode(Mode::Leader);
+    db.put({.sync = true}, to_bytes("k_after"), to_bytes("v_after"));
+    two_markers = db.markers();
+    REQUIRE(two_markers.size() == 2);
+    REQUIRE(two_markers[0] == m1);
+    db.close();
+  }
+
+  // Offline DB::markers(dir) handles V02 compacted + 20-byte floor files.
+  CHECK(DB::markers(dir) == two_markers);
+
+  // Add a newest hint-less file with a torn <20B header: DB::markers(dir) must
+  // accept it read-only without modifying or deleting the file.
+  const auto torn = dir / "data_20990101000000_0000000000000099_V02.data";
+  const std::array<std::byte, 8> partial{
+      std::byte{'B'}, std::byte{'C'}, std::byte{'D'}, std::byte{'F'},
+      std::byte{0x02}, std::byte{0x00}, std::byte{0x00}, std::byte{0x00}};
+  write_file_bytes(torn, partial);
+  CHECK(DB::markers(dir) == two_markers);
+  REQUIRE(std::filesystem::exists(torn));
+  CHECK(std::filesystem::file_size(torn) == partial.size());
+
+  // Remove the torn file, then truncate_after(seq_before_m2) to drop m2.
+  std::filesystem::remove(torn);
+  REQUIRE(DB::truncate_after(dir, seq_before_m2, m1));
+  const auto after_trunc = DB::markers(dir);
+  REQUIRE(after_trunc.size() == 1);
+  CHECK(after_trunc[0] == m1);
+}

@@ -4,7 +4,7 @@ zeroed first header beside a torn newest file, is cut as two torn tails.
 Guarded-by: "DB recovery: a hint-less file's tail is truncated only in the newest file"
 
 diff --git a/bytecaskdb/db_recovery.cpp b/bytecaskdb/db_recovery.cpp
-index 7016d233..6a1b3570 100644
+index bf845ff4..065a4f89 100644
 --- a/bytecaskdb/db_recovery.cpp
 +++ b/bytecaskdb/db_recovery.cpp
 @@ -320,7 +320,7 @@ auto inspect_other_file_tail(const std::filesystem::path &other)
