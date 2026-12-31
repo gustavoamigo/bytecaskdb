@@ -136,13 +136,14 @@ bytecaskdb-cluster/model-check/run.py sql --sch-pex bfs       # override PEx sch
 
 It exits with 1 if any row is not as expected. It builds in
 `build/cluster-model-check/` and leaves nothing here. `failover` alone takes about two
-and a half hours (sharded 1/4..4/4 in `.github/workflows/cluster-models-nightly.yml`).
+and a half hours (sharded 1/6..6/6 in `.github/workflows/cluster-models-nightly.yml`).
 One exhaustive check may use 4 GB, and one runs for every four cores, so limit the memory
 of the whole run on a machine that does other work.
 
 CI runs `.github/workflows/cluster-contract.yml` on PRs touching cluster docs, contract,
 or models (`scripts/check_cluster_contract.py`, `scripts/check_cluster_quotes.py`,
-`run.py --validate-only`, plus `outcomes`, `sql`, and `failover --tier pr`), and
+`run.py --validate-only`, plus parallel jobs for `outcomes`, `sql`, and
+`failover --tier pr --shard 1/2` and `2/2`), and
 `.github/workflows/cluster-models-nightly.yml` runs the full sharded `failover` suite and
 both PVerifier proofs nightly. Running PEx/PVerifier locally needs:
 

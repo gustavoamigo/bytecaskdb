@@ -37,16 +37,22 @@ jobs:
             args: sql
             needs_uclid: false
           - name: failover-shard-1
-            args: failover --shard 1/4
+            args: failover --shard 1/6
             needs_uclid: false
           - name: failover-shard-2
-            args: failover --shard 2/4
+            args: failover --shard 2/6
             needs_uclid: false
           - name: failover-shard-3
-            args: failover --shard 3/4
+            args: failover --shard 3/6
             needs_uclid: false
           - name: failover-shard-4
-            args: failover --shard 4/4
+            args: failover --shard 4/6
+            needs_uclid: false
+          - name: failover-shard-5
+            args: failover --shard 5/6
+            needs_uclid: false
+          - name: failover-shard-6
+            args: failover --shard 6/6
             needs_uclid: false
           - name: proof-outcomes
             args: proof-outcomes

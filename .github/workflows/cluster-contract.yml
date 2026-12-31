@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: MIT
 # Cluster contract, design-doc quote alignment, static model validation, and
-# PR-tier PEx model checks. Full sharded failover + PVerifier proofs run in
-# cluster-models-nightly.yml.
+# parallel PR-tier PEx model checks. Full sharded failover + PVerifier proofs
+# run in cluster-models-nightly.yml.
 
 name: Cluster contract and PR models
 
@@ -37,8 +37,16 @@ concurrency:
 jobs:
   contract-and-quotes:
     runs-on: ubuntu-latest
+    outputs:
+      run_outcomes: ${{ steps.affected.outputs.outcomes }}
+      run_sql: ${{ steps.affected.outputs.sql }}
+      run_failover: ${{ steps.affected.outputs.failover }}
+      has_models: ${{ steps.affected.outputs.has_models }}
+      matrix: ${{ steps.affected.outputs.matrix }}
     steps:
       - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
 
       - name: Check bytecaskdb-cluster/CONTRACT.md tokens and checks.txt rows
         run: python3 scripts/check_cluster_contract.py
@@ -52,72 +60,91 @@ jobs:
       - name: Static validation of models, Proof.p soundness, and mutant patches
         run: python3 bytecaskdb-cluster/model-check/run.py --validate-only
 
-  pr-models:
-    needs: contract-and-quotes
-    runs-on: ubuntu-latest
-    timeout-minutes: 45
-    steps:
-      - uses: actions/checkout@v4
-        with:
-          fetch-depth: 0
-
       - name: Determine affected models
         id: affected
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
         run: |
-          run_outcomes=false
-          run_sql=false
-          run_failover=false
+          python3 - <<'PY'
+          import json, os, re, subprocess
 
-          if [ "${{ github.event_name }}" != "pull_request" ]; then
-            run_outcomes=true
-            run_sql=true
-            run_failover=true
-          else
-            BASE="${{ github.event.pull_request.base.sha }}"
-            CHANGED=$(git diff --name-only "$BASE" HEAD)
-            echo "Changed files:"
-            echo "$CHANGED"
-            if echo "$CHANGED" | grep -qE '^(bytecaskdb-cluster/model-check/run\.py|bytecaskdb-cluster/docs/cluster_design\.md|\.github/workflows/cluster-contract\.yml)$'; then
-              run_outcomes=true
-              run_sql=true
-              run_failover=true
-            else
-              if echo "$CHANGED" | grep -qE '^bytecaskdb-cluster/model-check/outcomes/'; then
-                run_outcomes=true
-              fi
-              if echo "$CHANGED" | grep -qE '^(bytecaskdb-cluster/model-check/sql/|bytecaskdb-sql-layer/docs/cluster_design\.md)$'; then
-                run_sql=true
-              fi
-              if echo "$CHANGED" | grep -qE '^bytecaskdb-cluster/model-check/failover/'; then
-                run_failover=true
-              fi
-            fi
-          fi
+          event = os.environ["EVENT_NAME"]
+          run_outcomes = run_sql = run_failover = False
 
-          echo "outcomes=$run_outcomes" >> "$GITHUB_OUTPUT"
-          echo "sql=$run_sql" >> "$GITHUB_OUTPUT"
-          echo "failover=$run_failover" >> "$GITHUB_OUTPUT"
-          if [ "$run_outcomes" = "true" ] || [ "$run_sql" = "true" ] || [ "$run_failover" = "true" ]; then
-            echo "any=true" >> "$GITHUB_OUTPUT"
-          else
-            echo "any=false" >> "$GITHUB_OUTPUT"
-          fi
+          if event != "pull_request":
+              run_outcomes = run_sql = run_failover = True
+          else:
+              base = os.environ["BASE_SHA"]
+              changed = subprocess.check_output(
+                  ["git", "diff", "--name-only", base, "HEAD"], text=True
+              ).splitlines()
+              print("Changed files:")
+              for f in changed:
+                  print(f"  {f}")
+              all_pat = re.compile(
+                  r"^(bytecaskdb-cluster/model-check/run\.py"
+                  r"|bytecaskdb-cluster/docs/cluster_design\.md"
+                  r"|\.github/workflows/cluster-contract\.yml)$"
+              )
+              if any(all_pat.match(f) for f in changed):
+                  run_outcomes = run_sql = run_failover = True
+              else:
+                  run_outcomes = any(
+                      f.startswith("bytecaskdb-cluster/model-check/outcomes/")
+                      for f in changed
+                  )
+                  run_sql = any(
+                      f.startswith("bytecaskdb-cluster/model-check/sql/")
+                      or f == "bytecaskdb-sql-layer/docs/cluster_design.md"
+                      for f in changed
+                  )
+                  run_failover = any(
+                      f.startswith("bytecaskdb-cluster/model-check/failover/")
+                      for f in changed
+                  )
+
+          entries = []
+          if run_outcomes:
+              entries.append({"name": "outcomes", "args": "outcomes"})
+          if run_sql:
+              entries.append({"name": "sql", "args": "sql"})
+          if run_failover:
+              entries.append({"name": "failover-pr-1", "args": "failover --tier pr --shard 1/2"})
+              entries.append({"name": "failover-pr-2", "args": "failover --tier pr --shard 2/2"})
+
+          with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as out:
+              out.write(f"outcomes={'true' if run_outcomes else 'false'}\n")
+              out.write(f"sql={'true' if run_sql else 'false'}\n")
+              out.write(f"failover={'true' if run_failover else 'false'}\n")
+              out.write(f"has_models={'true' if entries else 'false'}\n")
+              out.write(f"matrix={json.dumps({'include': entries})}\n")
+          PY
+
+  pr-models:
+    needs: contract-and-quotes
+    if: ${{ needs.contract-and-quotes.outputs.has_models == 'true' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 35
+    strategy:
+      fail-fast: false
+      matrix: ${{ fromJSON(needs.contract-and-quotes.outputs.matrix) }}
+    name: pr-models (${{ matrix.name }})
+    steps:
+      - uses: actions/checkout@v4
 
       - name: Set up .NET 8
-        if: steps.affected.outputs.any == 'true'
         uses: actions/setup-dotnet@v4
         with:
           dotnet-version: "8.0.x"
 
       - name: Set up JDK 17
-        if: steps.affected.outputs.any == 'true'
         uses: actions/setup-java@v4
         with:
           distribution: temurin
           java-version: "17"
 
       - name: Cache Maven repository
-        if: steps.affected.outputs.any == 'true'
         uses: actions/cache@v4
         with:
           path: ~/.m2/repository
@@ -126,7 +153,6 @@ jobs:
             ${{ runner.os }}-m2-
 
       - name: Cache P 3.1.0 tool
-        if: steps.affected.outputs.any == 'true'
         id: p-cache
         uses: actions/cache@v4
         with:
@@ -134,30 +160,20 @@ jobs:
           key: p-tool-3.1.0-${{ runner.os }}
 
       - name: Install P 3.1.0
-        if: steps.affected.outputs.any == 'true' && steps.p-cache.outputs.cache-hit != 'true'
+        if: steps.p-cache.outputs.cache-hit != 'true'
         run: dotnet tool install --global P --version 3.1.0
 
       - name: Add P to PATH
-        if: steps.affected.outputs.any == 'true'
         run: echo "$HOME/.dotnet/tools" >> "$GITHUB_PATH"
 
-      - name: Run outcomes model
-        if: steps.affected.outputs.outcomes == 'true'
-        run: python3 bytecaskdb-cluster/model-check/run.py outcomes
-
-      - name: Run sql model
-        if: steps.affected.outputs.sql == 'true'
-        run: python3 bytecaskdb-cluster/model-check/run.py sql
-
-      - name: Run failover model (PR tier)
-        if: steps.affected.outputs.failover == 'true'
-        run: python3 bytecaskdb-cluster/model-check/run.py failover --tier pr
+      - name: Run ${{ matrix.name }}
+        run: python3 bytecaskdb-cluster/model-check/run.py ${{ matrix.args }}
 
       - name: Upload PChecker failure traces
-        if: failure() && steps.affected.outputs.any == 'true'
+        if: failure()
         uses: actions/upload-artifact@v4
         with:
-          name: cluster-pr-model-traces
+          name: cluster-pr-model-traces-${{ matrix.name }}
           path: |
             build/cluster-model-check/**/PCheckerOutput/**/*.txt
             build/cluster-model-check/**/PCheckerOutput/**/*.log
