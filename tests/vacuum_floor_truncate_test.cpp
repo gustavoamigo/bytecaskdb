@@ -6,6 +6,7 @@
 
 #include <catch2/catch_test_macros.hpp>
 #include <catch2/generators/catch_generators.hpp>
+#include <catch2/matchers/catch_matchers_string.hpp>
 
 #include <algorithm>
 #include <array>
@@ -32,6 +33,8 @@ import bytecask;
 import bytecask.batch_iterator;
 import bytecask.data_entry;
 import bytecask.data_file;
+import bytecask.hint_file;
+import bytecask.serialization;
 import bytecask.types;
 
 #include "proof/invariants.h"
@@ -226,26 +229,46 @@ TEST_CASE("V02 .data header: corrupt magic, version, or CRC is refused on open",
   auto bytes = read_file_bytes(files[0]);
   REQUIRE(bytes.size() > kDataFileHeaderSize);
 
+  auto recompute_header_crc = [](std::vector<std::byte> &buf) {
+    bytecask::Crc32 crc{};
+    crc.update(std::span{buf}.first(kDataFileHeaderSize - bytecask::kCrcSize));
+    bytecask::ByteWriter w{
+        std::span{buf}.subspan(kDataFileHeaderSize - bytecask::kCrcSize,
+                               bytecask::kCrcSize)};
+    w.put(crc.finalize());
+  };
+
   if (mode == 0) {
     // Bad magic (e.g. V01 file whose byte 0..3 is a sequence)
     bytes[0] = std::byte{0x01};
     bytes[1] = std::byte{0x00};
   } else if (mode == 1) {
-    // Version 1 instead of 2 (with updated CRC so only version mismatches)
+    // Version 1 instead of 2 (with valid CRC so only version mismatches)
     bytes[4] = std::byte{1};
     bytes[5] = std::byte{0};
     bytes[6] = std::byte{0};
     bytes[7] = std::byte{0};
+    recompute_header_crc(bytes);
   } else if (mode == 2) {
-    // Unsupported future version 99
+    // Unsupported future version 99 (with valid CRC so only version mismatches)
     bytes[4] = std::byte{99};
+    bytes[5] = std::byte{0};
+    bytes[6] = std::byte{0};
+    bytes[7] = std::byte{0};
+    recompute_header_crc(bytes);
   } else {
     // Flip a CRC byte
     bytes[19] ^= std::byte{0xFF};
   }
   write_file_bytes(files[0], bytes);
 
-  CHECK_THROWS_AS(DB::open(dir, opts_for(backend)), std::runtime_error);
+  if (mode == 1 || mode == 2) {
+    CHECK_THROWS_WITH(
+        DB::open(dir, opts_for(backend)),
+        Catch::Matchers::ContainsSubstring("unsupported data file version"));
+  } else {
+    CHECK_THROWS_AS(DB::open(dir, opts_for(backend)), std::runtime_error);
+  }
   if (mode == 3) {
     // Lenient mode skips a hinted file with a corrupt V02 header cleanly.
     auto lenient = opts_for(backend);
@@ -336,6 +359,49 @@ TEST_CASE("V02 .data header: truncated <20B newest hintless file recovers as "
     auto db = DB::open(dir, {.max_file_bytes = 64});
     CHECK(get_str(db, "k1") == "v1");
     CHECK(std::filesystem::file_size(lost_hdr) == kDataFileHeaderSize);
+  }
+}
+
+TEST_CASE("V02 .data header: reset_empty_data_file_durably syncs header "
+          "before open writes hint",
+          "[v02][recovery][corruption]") {
+  TempDir td;
+  const auto dir = td.path / "db";
+  {
+    auto db = DB::open(dir, {.max_file_bytes = 64});
+    db.put({.sync = true}, to_bytes("k1"), to_bytes("v1"));
+    db.close();
+  }
+  const auto torn = dir / "data_20990101000000_0000000000000004_V02.data";
+  const auto torn_hint = dir / "data_20990101000000_0000000000000004_V02.hint";
+  const std::array<std::byte, 6> partial{
+      std::byte{'B'}, std::byte{'C'}, std::byte{'D'},
+      std::byte{'F'}, std::byte{0x02}, std::byte{0x00}};
+  write_file_bytes(torn, partial);
+
+  SECTION("sync failure in reset_empty_data_file_durably throws before hint") {
+    // 1st io_rewrite_sync is rewrite_durably; 2nd is reset_empty_data_file_durably.
+    bytecask::testing::ScopedFaultInjector fi{"io_rewrite_sync"};
+    fi.inj.fail_on_nth_match = 2;
+    CHECK_THROWS_AS(DB::open(dir, {.max_file_bytes = 64}), std::system_error);
+    CHECK_FALSE(std::filesystem::exists(torn_hint));
+  }
+
+  SECTION("power cut after open preserves synced V02 header alongside hint") {
+    const auto cut = td.path / "cut";
+    {
+      bytecask::testing::ScopedPageCacheModel cache;
+      auto db = DB::open(dir, {.max_file_bytes = 64});
+      CHECK(get_str(db, "k1") == "v1");
+      REQUIRE(std::filesystem::exists(torn_hint));
+      db.close();
+      cache.model.copy_device(dir, cut);
+    }
+    auto reopened = DB::open(cut, {.max_file_bytes = 64});
+    CHECK(get_str(reopened, "k1") == "v1");
+    CHECK(std::filesystem::file_size(
+              cut / "data_20990101000000_0000000000000004_V02.data") ==
+          kDataFileHeaderSize);
   }
 }
 
@@ -1500,10 +1566,232 @@ TEST_CASE("DB::markers(dir) works read-only on V02 compacted files, 20-byte "
   REQUIRE(std::filesystem::exists(torn));
   CHECK(std::filesystem::file_size(torn) == partial.size());
 
-  // Remove the torn file, then truncate_after(seq_before_m2) to drop m2.
+  // Two hint-less torn <20B files -> refused read-only.
+  const auto torn2 = dir / "data_20990101000000_000000000000009a_V02.data";
+  write_file_bytes(torn2, partial);
+  CHECK_THROWS_AS((void)DB::markers(dir), std::runtime_error);
+  CHECK(std::filesystem::exists(torn));
+  CHECK(std::filesystem::exists(torn2));
+  std::filesystem::remove(torn2);
+
+  // Torn <20B file beside a valid-header hint-less file with a torn tail -> refused.
+  const std::string tail_stem = "data_20990101000000_000000000000009b_V02";
+  const auto tail_file = dir / (tail_stem + ".data");
+  {
+    auto wf = bytecask::createUnregisteredDataFileForWrite(
+        dir, tail_stem, ".data", 0, IoBackend::Pread, 0);
+    wf->sync();
+  }
+  {
+    auto raw = read_file_bytes(tail_file);
+    raw.insert(raw.end(), {std::byte{1}, std::byte{2}, std::byte{3},
+                           std::byte{4}, std::byte{5}, std::byte{6},
+                           std::byte{7}, std::byte{8}, std::byte{9}});
+    write_file_bytes(tail_file, raw);
+  }
+  CHECK_THROWS_AS((void)DB::markers(dir), std::runtime_error);
+  CHECK(std::filesystem::exists(torn));
+  CHECK(std::filesystem::exists(tail_file));
+  std::filesystem::remove(tail_file);
   std::filesystem::remove(torn);
+
+  // Hint-less file with a corrupt non-zero >=20B header -> refused read-only.
+  const auto corrupt_hdr = dir / "data_20990101000000_000000000000009c_V02.data";
+  write_file_bytes(corrupt_hdr, std::vector<std::byte>(32, std::byte{0xCD}));
+  CHECK_THROWS_AS((void)DB::markers(dir), std::runtime_error);
+  CHECK(std::filesystem::exists(corrupt_hdr));
+  CHECK(std::filesystem::file_size(corrupt_hdr) == 32);
+  std::filesystem::remove(corrupt_hdr);
+
+  // Truncate to seq_before_m2 to drop m2.
   REQUIRE(DB::truncate_after(dir, seq_before_m2, m1));
   const auto after_trunc = DB::markers(dir);
   REQUIRE(after_trunc.size() == 1);
   CHECK(after_trunc[0] == m1);
+}
+
+TEST_CASE("whole-file drop floor file durability: syncs unsynced writes "
+          "before creating floor file, syncs floor file, and syncs dir before "
+          "dropping source",
+          "[vacuum][vacuum_floor][durability]") {
+  SECTION("vacuum_make_durable syncs unsynced active write BEFORE creating "
+          "floor file") {
+    TempDir td;
+    const auto dir = td.path / "db";
+    auto db = DB::open(dir, {.max_file_bytes = 4096});
+    db.put({.sync = true}, to_bytes("anchor"), to_bytes("a"));
+    (void)db.create_manifest();  // F1: open marker + anchor
+    db.put({.sync = true}, to_bytes("k"), to_bytes("v1"));
+    (void)db.create_manifest();  // F2: k=v1 only (eligible for whole-file drop)
+
+    // Unsynced overwrite in active file: durable_sequence() < r_v2.sequence.
+    const auto r_v2 = db.put({.sync = false}, to_bytes("k"), to_bytes("v2"));
+    REQUIRE(db.durable_sequence() < r_v2.sequence);
+
+    // Fail right when creating the floor .data.tmp: vacuum_make_durable MUST
+    // already have made r_v2 durable before any floor file is created/renamed.
+    {
+      bytecask::testing::ScopedFaultInjector fi{"io_vacuum_compact_tmp_create"};
+      CHECK_THROWS_AS((void)db.vacuum({.fragmentation_threshold = 0.0}),
+                      std::system_error);
+    }
+    CHECK(db.durable_sequence() == r_v2.sequence);
+    CHECK(db.vacuum_floor() == 0);
+  }
+
+  SECTION("failed vacuum_make_durable degrades engine and creates no floor file") {
+    TempDir td;
+    const auto dir = td.path / "db";
+    auto db = DB::open(dir, {.max_file_bytes = 4096});
+    db.put({.sync = true}, to_bytes("anchor"), to_bytes("a"));
+    (void)db.create_manifest();
+    db.put({.sync = true}, to_bytes("k"), to_bytes("v1"));
+    (void)db.create_manifest();
+    const auto r_v2 = db.put({.sync = false}, to_bytes("k"), to_bytes("v2"));
+    REQUIRE(db.durable_sequence() < r_v2.sequence);
+
+    {
+      bytecask::testing::ScopedFaultInjector fi{"io_data_file_sync"};
+      CHECK_THROWS_AS((void)db.vacuum({.fragmentation_threshold = 0.0}),
+                      std::system_error);
+    }
+    CHECK(db.is_degraded());
+    CHECK(db.vacuum_floor() == 0);
+    CHECK(count_header_only_floor_files(db) == 0);
+  }
+
+  SECTION("tmp_file->sync() syncs staged floor file before rename") {
+    TempDir td;
+    const auto dir = td.path / "db";
+    auto db = DB::open(dir, {.max_file_bytes = 4096});
+    db.put({.sync = true}, to_bytes("anchor"), to_bytes("a"));
+    (void)db.create_manifest();
+    db.put({.sync = true}, to_bytes("k"), to_bytes("v1"));
+    (void)db.create_manifest();
+    db.put({.sync = true}, to_bytes("k"), to_bytes("v2"));
+    (void)db.create_manifest();  // durable_seq == head_seq (make_durable no-op)
+    const auto files_before = list_ext(dir, ".data");
+
+    {
+      bytecask::testing::ScopedFaultInjector fi{"io_data_file_sync"};
+      CHECK_THROWS_AS((void)db.vacuum({.fragmentation_threshold = 0.0}),
+                      std::system_error);
+    }
+    CHECK_FALSE(db.is_degraded());
+    CHECK(db.vacuum_floor() == 0);
+    CHECK(list_ext(dir, ".data") == files_before);
+  }
+
+  SECTION("sync_directory syncs renamed floor file before dropping source") {
+    TempDir td;
+    const auto dir = td.path / "db";
+    auto db = DB::open(dir, {.max_file_bytes = 4096});
+    db.put({.sync = true}, to_bytes("anchor"), to_bytes("a"));
+    (void)db.create_manifest();
+    db.put({.sync = true}, to_bytes("k"), to_bytes("v1"));
+    (void)db.create_manifest();
+    db.put({.sync = true}, to_bytes("k"), to_bytes("v2"));
+    (void)db.create_manifest();
+    const auto files_before = list_ext(dir, ".data");
+
+    {
+      bytecask::testing::ScopedFaultInjector fi{"io_dir_sync_vacuum"};
+      CHECK_THROWS_AS((void)db.vacuum({.fragmentation_threshold = 0.0}),
+                      std::system_error);
+    }
+    CHECK_FALSE(db.is_degraded());
+    CHECK(db.vacuum_floor() == 0);
+    CHECK(list_ext(dir, ".data") == files_before);
+  }
+}
+
+TEST_CASE("truncate_after: syncs directory after undoing interrupted vacuum "
+          "before unlinking files above cut",
+          "[truncate_after][recovery][durability]") {
+  TempDir td;
+  const auto dir = td.path / "db";
+  std::uint64_t target_seq = 0;
+  ChangeMarker target_marker{};
+  std::map<std::string, Bytes> target_kv;
+  std::filesystem::path source_above;
+  std::filesystem::path copy_above;
+
+  {
+    auto db = DB::open(dir, {.max_file_bytes = 4096});
+    const auto r1 = db.put({.sync = true}, to_bytes("k1"), to_bytes("v1"));
+    target_seq = r1.sequence;
+    target_marker = db.snapshot().marker();
+    target_kv = key_values(db);
+    (void)db.create_manifest();  // F1: <= target_seq
+
+    const auto r2 = db.put({.sync = true}, to_bytes("k2"), to_bytes("v2"));
+    const auto r3 = db.put({.sync = true}, to_bytes("k3"), to_bytes("v3"));
+    (void)db.create_manifest();  // F2: min > target_seq, vacuum_floor == 0
+    db.close();
+
+    // Find F2 (the non-empty file holding k2/k3) and stage a compacted copy
+    // holding a subset of F2 (r2 only) with vacuum_floor = r3.sequence > target_seq.
+    for (const auto &p : list_ext(dir, ".data")) {
+      auto ro = bytecask::openUnregisteredDataFileForRead(p);
+      for (const auto &[e, off] : bytecask::scan_committed(*ro)) {
+        if (e.sequence == r2.sequence) source_above = p;
+      }
+    }
+    REQUIRE_FALSE(source_above.empty());
+    const std::string copy_stem = "data_20990101000000_00000000000000c1_V02";
+    copy_above = dir / (copy_stem + ".data");
+    {
+      auto wf = bytecask::createUnregisteredDataFileForWrite(
+          dir, copy_stem, ".data", 0, IoBackend::Pread, r3.sequence);
+      (void)wf->append_entry(r2.sequence, bytecask::EntryType::Put,
+                             to_bytes("k2"), to_bytes("v2"));
+      wf->sync();
+    }
+    REQUIRE(std::filesystem::file_size(copy_above) <
+            std::filesystem::file_size(source_above));
+  }
+
+  // Inject failure on io_dir_sync_truncate_undo_vacuum: copy_above is unlinked,
+  // but source_above MUST still exist on disk (not unlinked before dir sync!).
+  {
+    bytecask::testing::ScopedFaultInjector fi{
+        "io_dir_sync_truncate_undo_vacuum"};
+    CHECK_THROWS_AS((void)DB::truncate_after(dir, target_seq, target_marker),
+                    std::system_error);
+  }
+  CHECK_FALSE(std::filesystem::exists(copy_above));
+  CHECK(std::filesystem::exists(source_above));
+
+  // Retry succeeds cleanly and restores target_kv with vacuum_floor == 0.
+  REQUIRE(DB::truncate_after(dir, target_seq, target_marker));
+  check_serial_and_parallel_reopen(dir, target_kv, target_seq, 0);
+}
+
+TEST_CASE("truncate_after: rejects hint containing ChangeMarker with "
+          "sequence 0",
+          "[truncate_after][corruption]") {
+  TempDir td;
+  const auto dir = td.path / "db";
+  std::uint64_t seq = 0;
+  ChangeMarker marker{};
+  {
+    auto db = DB::open(dir, {.max_file_bytes = 4096});
+    const auto r = db.put({.sync = true}, to_bytes("k1"), to_bytes("v1"));
+    seq = r.sequence;
+    marker = db.snapshot().marker();
+    db.close();
+  }
+  const auto files = list_ext(dir, ".data");
+  REQUIRE(files.size() == 1);
+  auto hint_path = files[0];
+  hint_path.replace_extension(".hint");
+  {
+    auto hf = bytecask::HintFile::OpenForWrite(hint_path);
+    hf.append_change_marker(0, kDataFileHeaderSize, 0x1234ULL);
+    hf.close();
+  }
+
+  CHECK_THROWS_WITH(
+      (void)DB::truncate_after(dir, seq, marker),
+      Catch::Matchers::ContainsSubstring("sequence 0"));
 }

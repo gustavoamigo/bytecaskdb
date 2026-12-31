@@ -110,6 +110,12 @@ auto DB::truncate_after(const std::filesystem::path &dir,
           s.min_sequence = he->sequence;
         s.max_sequence = std::max(s.max_sequence, he->sequence);
         if (he->entry_type == EntryType::ChangeMarker) {
+          if (he->sequence == 0) {
+            throw std::runtime_error{std::format(
+                "DB::truncate_after: corrupt hint '{}' has change marker with "
+                "sequence 0",
+                hint_path.string())};
+          }
           s.markers.push_back({he->sequence, he->marker_id});
         }
       }
@@ -120,6 +126,11 @@ auto DB::truncate_after(const std::filesystem::path &dir,
     if (!overlap) break;
     recovery_undo_interrupted_vacuum(summaries[overlap->first].data_path,
                                      summaries[overlap->second].data_path);
+    // Persist the removal of the interrupted vacuum copy BEFORE any later
+    // above-cut unlink of its source: otherwise a power cut could persist
+    // unlink(source) while losing unlink(copy), resurrecting entries past the
+    // cut and a higher vacuum_floor.
+    sync_directory(dir, "io_dir_sync_truncate_undo_vacuum");
   }
 
   // Compute max_vacuum_floor, durable_seq, and sorted marker list.

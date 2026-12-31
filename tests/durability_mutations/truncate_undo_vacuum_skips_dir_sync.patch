@@ -1,0 +1,17 @@
+DB::truncate_after skips sync_directory after recovery_undo_interrupted_vacuum
+unlinks the interrupted vacuum copy, so a power cut can persist a later
+above-cut unlink of the source while losing the copy unlink.
+Guarded-by: "truncate_after: syncs directory after undoing interrupted vacuum before unlinking files above cut"
+
+diff --git a/bytecaskdb/db_truncate.cpp b/bytecaskdb/db_truncate.cpp
+index 0e242005..7748474f 100644
+--- a/bytecaskdb/db_truncate.cpp
++++ b/bytecaskdb/db_truncate.cpp
+@@ -130,7 +130,6 @@ auto DB::truncate_after(const std::filesystem::path &dir,
+     // above-cut unlink of its source: otherwise a power cut could persist
+     // unlink(source) while losing unlink(copy), resurrecting entries past the
+     // cut and a higher vacuum_floor.
+-    sync_directory(dir, "io_dir_sync_truncate_undo_vacuum");
+   }
+ 
+   // Compute max_vacuum_floor, durable_seq, and sorted marker list.

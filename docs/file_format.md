@@ -52,9 +52,9 @@ outright: every data file is created with `O_EXCL`, any stem with an existing
 replacing whatever is there. Any of those firing aborts the process — see
 *Fatal invariants* in [`CONTRACT.md`](../CONTRACT.md).
 
-Salt width is not part of the parsing contract. Recovery keys on the `V{XX}`
-suffix and never parses the stem's interior, so files written by older versions
-with an 8-character salt remain readable.
+Salt width is not part of the parsing contract. Recovery validates the 20-byte
+V02 header and keys on the `V{XX}` suffix without parsing the stem's interior,
+so salt-length changes do not depend on a fixed stem length.
 
 Examples:
 - `data_20260407123456_a7f2b31e6c04d915_V02.data`

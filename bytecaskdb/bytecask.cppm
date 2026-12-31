@@ -757,7 +757,8 @@ public:
   // State transition: replay valid committed entries from a resume() scan.
   // Uses sequence-wins resolution to update key_dir and file_stats. Advances
   // next_seq past the highest sequence in the entries. Resets file_stats
-  // for file_id (total_bytes = valid_offset, min/max_sequence rebuilt from
+  // for file_id (total_bytes = valid_offset - kDataFileHeaderSize, or 0 when
+  // valid_offset <= kDataFileHeaderSize; min/max_sequence rebuilt from
   // entries) so the caller does not need mutable file_stats access.
   void apply_resume(std::uint32_t file_id,
                     const std::vector<ResumeEntry> &entries,

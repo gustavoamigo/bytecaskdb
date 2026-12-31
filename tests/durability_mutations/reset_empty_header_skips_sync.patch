@@ -1,0 +1,17 @@
+reset_empty_data_file_durably skips fdatasync after rewriting a fresh 20-byte
+V02 header, allowing a power cut to keep the new .hint while evicting the
+header bytes back to zeros.
+Guarded-by: "V02 .data header: reset_empty_data_file_durably syncs header before open writes hint"
+
+diff --git a/bytecaskdb/data_file.cppm b/bytecaskdb/data_file.cppm
+index 5364296c..ff34211a 100644
+--- a/bytecaskdb/data_file.cppm
++++ b/bytecaskdb/data_file.cppm
+@@ -2035,7 +2035,6 @@ export void reset_empty_data_file_durably(const std::filesystem::path &path) {
+ #endif
+   check_write(::pwrite(f.fd(), hdr.data(), hdr.size(), 0), hdr.size(),
+               std::format("bytecask: header reset of '{}'", path.string()));
+-  f.sync();
+ }
+ 
+ // What a sweep does at an entry that fails its CRC. Throw is the default:
