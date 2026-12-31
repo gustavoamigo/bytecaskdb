@@ -14,6 +14,7 @@ module;
 #include <iterator>
 #include <memory>
 #include <mutex>
+#include <optional>
 #include <stdexcept>
 #include <string>
 #include <string_view>
@@ -48,24 +49,40 @@ void DB::prune_committed_files(const EngineState &state) noexcept {
   });
 }
 
+void DB::prune_uncommitted_file(const std::filesystem::path &path) noexcept {
+  std::lock_guard<std::mutex> lk{*write_mu_};
+  if (uncommitted_files_.empty()) return;
+  std::erase_if(uncommitted_files_, [&](const UncommittedFile &entry) noexcept {
+    return entry.path.native() == path.native();
+  });
+}
+
 void DB::cleanup_uncommitted_files(const EngineState &state) {
   // Walk in reverse creation order (descending sequence order) so a power cut
   // at any point leaves a contiguous sequence prefix with no holes.
   while (!uncommitted_files_.empty()) {
-    auto &entry = uncommitted_files_.back();
+    const auto &entry = uncommitted_files_.back();
     if (state_has_file_path(state, entry.path)) {
       uncommitted_files_.pop_back();
       continue;
     }
+    if (pool_) {
+      if (entry.serial) {
+        std::error_code sz_ec;
+        const auto sz = std::filesystem::file_size(entry.path, sz_ec);
+        if (!sz_ec) pool_->release_file(*entry.serial, sz);
+      }
+    }
     const auto stem = entry.path.stem().string();
     const auto hint_tmp = dir_ / (stem + ".hint.tmp");
     const auto hint = dir_ / (stem + ".hint");
-    if (std::filesystem::remove(hint_tmp)) entry.unlinked = true;
-    if (std::filesystem::remove(hint)) entry.unlinked = true;
-    if (std::filesystem::remove(entry.path)) entry.unlinked = true;
-    if (entry.unlinked) {
-      sync_directory(dir_, "io_dir_sync_resume_cleanup");
-    }
+    (void)std::filesystem::remove(hint_tmp);
+    (void)std::filesystem::remove(hint);
+    (void)std::filesystem::remove(entry.path);
+    // Always sync the directory before popping: an earlier attempt may have
+    // unlinked a file and then failed (remove [after]), or vacuum cleanup may
+    // have already removed it, leaving remove() returning false here.
+    sync_directory(dir_, "io_dir_sync_resume_cleanup");
     uncommitted_files_.pop_back();
   }
 }

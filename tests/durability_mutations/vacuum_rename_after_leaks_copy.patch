@@ -1,0 +1,31 @@
+DB::rename_vacuum_copy does not remove final_data_path (or record it for retry)
+when renameDataFileExclusive throws after placing the copy, leaving an untracked
+.data file on disk when renameat2 fails post-placement or the link() fallback
+leaves both names behind.
+Guarded-by: "vacuum rename_vacuum_copy cleans up placed copy when renameat2 fails after landing and retries failed removal on next vacuum"
+
+diff --git a/bytecaskdb/db_vacuum.cpp b/bytecaskdb/db_vacuum.cpp
+index 5b9b432f..b2c9285c 100644
+--- a/bytecaskdb/db_vacuum.cpp
++++ b/bytecaskdb/db_vacuum.cpp
+@@ -519,19 +519,7 @@ void DB::record_unremoved_vacuum_file(
+ 
+ void DB::rename_vacuum_copy(const std::filesystem::path &tmp_data_path,
+                             const std::filesystem::path &final_data_path) {
+-  try {
+-    renameDataFileExclusive(tmp_data_path, final_data_path);
+-  } catch (...) {
+-    // If renameDataFileExclusive failed after placing final_data_path
+-    // (e.g. post-rename EIO, or link() fallback whose rollback unlink also
+-    // failed), remove final_data_path regardless of tmp_data_path's state —
+-    // EEXIST already panicked, so any file at final_data_path was placed by
+-    // this call.
+-    std::error_code ec;
+-    std::filesystem::remove(final_data_path, ec);
+-    if (ec) record_unremoved_vacuum_file(final_data_path);
+-    throw;
+-  }
++  renameDataFileExclusive(tmp_data_path, final_data_path);
+ }
+ 
+ // Rewrites a sealed file into a new sealed file containing only live

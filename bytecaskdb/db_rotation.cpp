@@ -68,9 +68,10 @@ auto DB::create_active_file(std::shared_ptr<const FileId> id,
                             const char *checkpoint)
     -> std::shared_ptr<WritableDataFile> {
   const auto stem = make_data_file_stem();
+  const auto serial = id->serial();
   // Record before creating on disk so an OOM or I/O failure cannot leave an
   // untracked data file behind; pruned once store_state publishes it.
-  uncommitted_files_.push_back({dir_ / (stem + ".data"), false});
+  uncommitted_files_.push_back({dir_ / (stem + ".data"), serial});
   auto file = createDataFileForWrite(dir_, stem, ".data",
                                      rotation_threshold_, io_backend_, pool_,
                                      std::move(id));

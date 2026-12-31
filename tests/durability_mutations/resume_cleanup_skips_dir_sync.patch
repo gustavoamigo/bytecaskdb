@@ -5,16 +5,17 @@ with the new history's sequences.
 Guarded-by: "directory sync: resume() syncs directory after unlinking uncommitted data files"
 
 diff --git a/bytecaskdb/db_degraded.cpp b/bytecaskdb/db_degraded.cpp
-index 366aad2c..ebba1d65 100644
+index cfb30624..0020ecd4 100644
 --- a/bytecaskdb/db_degraded.cpp
 +++ b/bytecaskdb/db_degraded.cpp
-@@ -63,9 +63,6 @@ void DB::cleanup_uncommitted_files(const EngineState &state) {
-     if (std::filesystem::remove(hint_tmp)) entry.unlinked = true;
-     if (std::filesystem::remove(hint)) entry.unlinked = true;
-     if (std::filesystem::remove(entry.path)) entry.unlinked = true;
--    if (entry.unlinked) {
--      sync_directory(dir_, "io_dir_sync_resume_cleanup");
--    }
+@@ -79,10 +79,6 @@ void DB::cleanup_uncommitted_files(const EngineState &state) {
+     (void)std::filesystem::remove(hint_tmp);
+     (void)std::filesystem::remove(hint);
+     (void)std::filesystem::remove(entry.path);
+-    // Always sync the directory before popping: an earlier attempt may have
+-    // unlinked a file and then failed (remove [after]), or vacuum cleanup may
+-    // have already removed it, leaving remove() returning false here.
+-    sync_directory(dir_, "io_dir_sync_resume_cleanup");
      uncommitted_files_.pop_back();
    }
  }

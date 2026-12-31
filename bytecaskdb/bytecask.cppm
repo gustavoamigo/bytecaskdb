@@ -1721,32 +1721,44 @@ private:
                         std::string_view caller);
   // Unlinks the old data and hint files. Open fds survive (POSIX).
   void vacuum_unlink_old_file(const DataFile &old_file);
-  // Tracks a dropped file in vacuum_pending_unlinks_ and unlinks it; if
-  // unlinking fails, the next vacuum() retries it. Caller holds vacuum_mu_
-  // and has reserved capacity in vacuum_pending_unlinks_.
+  // Tracks a dropped file in vacuum_pending_unlinks_ if unlinking fails so the
+  // next vacuum() retries it. Caller holds vacuum_mu_ and has reserved capacity
+  // in vacuum_pending_unlinks_.
   void vacuum_unlink_dropped_file(std::shared_ptr<DataFile> old_file);
-  // Unlinks every file in vacuum_pending_unlinks_, popping each only after
-  // vacuum_unlink_old_file succeeds. Caller holds vacuum_mu_.
-  void vacuum_drain_pending_unlinks();
+  struct DrainPendingResult {
+    bool any_unlinked{false};
+    std::exception_ptr first_error;
+  };
+  // Retries every entry in vacuum_pending_unlinks_, keeping any whose unlink
+  // throws and returning the first error without stopping the rest. Caller
+  // holds vacuum_mu_.
+  [[nodiscard]] auto vacuum_drain_pending_unlinks() -> DrainPendingResult;
   // RAII cleanup for staged/placed vacuum files; hands unremoved .data files
-  // to uncommitted_files_ on failure. Defined in db_vacuum.cpp.
+  // to vacuum_pending_unlinks_ and uncommitted_files_ on failure. Defined in
+  // db_vacuum.cpp.
   struct VacuumCopyCleanup;
-  // Hands a placed vacuum .data file whose immediate cleanup unlink failed
-  // to uncommitted_files_ so resume() removes it. Acquires write_mu_ (valid
-  // under vacuum_mu_: lock order is vacuum_mu_ -> write_mu_). Never throws.
+  // Hands a placed vacuum .data file whose immediate cleanup unlink failed to
+  // vacuum_pending_unlinks_ (retried by vacuum()) and uncommitted_files_
+  // (cleaned by resume() if degraded). Acquires write_mu_ (valid under
+  // vacuum_mu_: lock order is vacuum_mu_ -> write_mu_). Never throws.
   void record_unremoved_vacuum_file(const std::filesystem::path &path) noexcept;
   // Places a staged vacuum .data.tmp under its final .data name via
-  // renameDataFileExclusive. If the rename fails *after* moving the file
-  // (e.g. post-rename EIO), removes final_data_path (or hands it to
-  // uncommitted_files_ if removal also fails) before rethrowing.
+  // renameDataFileExclusive. If the rename fails *after* placing the file
+  // (e.g. post-rename EIO, or link() fallback leaving both names), removes
+  // final_data_path (or records it for retry if removal also fails) before
+  // rethrowing.
   void rename_vacuum_copy(const std::filesystem::path &tmp_data_path,
                           const std::filesystem::path &final_data_path);
   // Removes any entry from uncommitted_files_ whose path is now present in
   // state.files. Caller holds write_mu_.
   void prune_committed_files(const EngineState &state) noexcept;
+  // Removes one path from uncommitted_files_ once vacuum has unlinked it.
+  // Acquires write_mu_ (valid under vacuum_mu_). Never throws.
+  void prune_uncommitted_file(const std::filesystem::path &path) noexcept;
   // Unlinks all remaining uncommitted data files (and any companion hint
-  // files) in reverse creation order, syncing the directory after each
-  // unlink before popping it. Called by resume() under WriteBarrier.
+  // files) in reverse creation order, releasing any buffer pool frames and
+  // syncing the directory before popping each entry. Called by resume() under
+  // WriteBarrier.
   void cleanup_uncommitted_files(const EngineState &state);
   // Rewrites a sealed file into a new sealed file containing only live entries.
   [[nodiscard]] auto vacuum_compact_file(std::uint32_t file_id,
@@ -2219,7 +2231,9 @@ private:
   // popping.
   struct UncommittedFile {
     std::filesystem::path path;
-    bool unlinked{false};
+    // Buffer pool file key (FileId::serial()) when created by
+    // create_active_file; empty for paths handed off by vacuum copy cleanup.
+    std::optional<std::uint64_t> serial;
   };
   std::vector<UncommittedFile> uncommitted_files_;
   // Serialises vacuum() calls. Separate from write_mu_ so vacuum I/O does
@@ -2229,10 +2243,14 @@ private:
   // after one that failed before its source was unlinked. Guarded by
   // vacuum_mu_.
   std::optional<VacuumRemap> vacuum_remap_;
-  // Dropped sealed files (from vacuum_remove_file or
-  // vacuum_sweep_redundant_floor_files) whose unlink failed and is retried
-  // by the next vacuum(). Guarded by vacuum_mu_.
-  std::vector<std::shared_ptr<DataFile>> vacuum_pending_unlinks_;
+  // Dropped sealed files (file != nullptr) or placed vacuum copies whose
+  // immediate cleanup unlink failed (file == nullptr, path set) awaiting
+  // unlink retry by the next vacuum(). Guarded by vacuum_mu_.
+  struct PendingVacuumUnlink {
+    std::shared_ptr<DataFile> file;
+    std::filesystem::path path;
+  };
+  std::vector<PendingVacuumUnlink> vacuum_pending_unlinks_;
   // Keys moved per hold of write_mu_: about 0.1 ms.
   static constexpr std::size_t kVacuumStepKeys = 256;
 #ifdef BYTECASK_TESTING
@@ -2303,8 +2321,8 @@ public:
         out.pending_unlink.push_back(vacuum_remap_->source->path());
       }
     }
-    for (const auto &f : vacuum_pending_unlinks_) {
-      out.pending_unlink.push_back(f->path());
+    for (const auto &u : vacuum_pending_unlinks_) {
+      out.pending_unlink.push_back(u.file ? u.file->path() : u.path);
     }
     return out;
   }

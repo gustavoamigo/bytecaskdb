@@ -4,15 +4,21 @@ dropped .data file stays orphaned on disk until the next open.
 Guarded-by: "a whole-file drop that fails to unlink is finished by the next vacuum"
 
 diff --git a/bytecaskdb/db_vacuum.cpp b/bytecaskdb/db_vacuum.cpp
-index 2b2f13f2..5eff06d3 100644
+index 5b9b432f..ea195f2b 100644
 --- a/bytecaskdb/db_vacuum.cpp
 +++ b/bytecaskdb/db_vacuum.cpp
-@@ -435,8 +435,7 @@ void DB::vacuum_drain_pending_unlinks() {
+@@ -472,14 +472,7 @@ auto DB::vacuum_drain_pending_unlinks() -> DrainPendingResult {
  }
  
  void DB::vacuum_unlink_dropped_file(std::shared_ptr<DataFile> old_file) {
--  vacuum_pending_unlinks_.push_back(std::move(old_file));
--  vacuum_drain_pending_unlinks();
+-  try {
+-    vacuum_unlink_old_file(*old_file);
+-  } catch (...) {
+-    // Capacity was reserved before publishing the drop, so push_back cannot
+-    // allocate.
+-    vacuum_pending_unlinks_.push_back({std::move(old_file), {}});
+-    throw;
+-  }
 +  vacuum_unlink_old_file(*old_file);
  }
  

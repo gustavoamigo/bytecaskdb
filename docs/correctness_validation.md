@@ -3032,6 +3032,7 @@ A site whose break nothing has to catch says why instead.
 | `create_manifest`: the same | `changes_since and create_manifest between the steps of a vacuum see …` | `manifest_lists_vacuum_copy` | #337 |
 | `vacuum_run_remap`: a source the unlink failed on is unlinked by the next vacuum | `a vacuum that fails to unlink its source is finished by the next one, …` | `vacuum_forgets_unlink` | #337 |
 | `vacuum_remove_file` / `vacuum_sweep_redundant_floor_files`: a dropped file the unlink failed on is tracked in `vacuum_pending_unlinks_` and unlinked by the next vacuum | `a whole-file drop that fails to unlink is finished by the next vacuum` | `vacuum_remove_forgets_unlink` | #985 |
+| `rename_vacuum_copy`: removes `final_data_path` (or queues it in `vacuum_pending_unlinks_` and `uncommitted_files_` if removal also fails) when `renameDataFileExclusive` throws after placing the copy | `vacuum rename_vacuum_copy cleans up placed copy when renameat2 fails after landing and retries failed removal on next vacuum` | `vacuum_rename_after_leaks_copy` | #985 |
 | `renameDataFileExclusive`: the fallback takes its `link()` back when the staged name's `unlink()` fails | `renameDataFileExclusive takes the placement back …`, `*__fallback_unlink_fails` (`prove_vacuum_compact`) | `rename_fallback_keeps_placed_copy` | #258 |
 | `vacuum`: a file of tombstones only is not dropped whole | `vacuum keeps a tombstone-only file that shadows an older put` | `vacuum_drops_tombstone_only_file` | #171 (#166) |
 | `vacuum_compact_file`: a scan that misses live bytes the engine counts keeps the source | `vacuum keeps a file when its scan misses live bytes the engine counts` | `vacuum_trusts_short_scan` | #337 (#952) |
@@ -3065,7 +3066,7 @@ A site whose break nothing has to catch says why instead.
 | `WritableFileOps::truncate`: the logical end is lowered before `ftruncate` | `*__truncate_fails_after_cut` (`prove_resume`) | `truncate_lowers_end_after` (chaos, not caught by the rig) | #248 (#236) |
 | the `fdatasync` after the truncate | `resume() stays degraded when the sync after its truncate fails` | `resume_skips_sync_after_truncate` | — |
 | `cleanup_uncommitted_files`: unlinks uncommitted `.data` files (and companion hints) in reverse creation order before clearing degraded | `resume() cleans up uncommitted data files from failed multi-rotation ingest so promotion and divergent-leader ingest reopen cleanly`, `fault sweep: ingest across a rotation` | `resume_leaves_unknown_data_files` | #981 |
-| `cleanup_uncommitted_files`: directory sync (`io_dir_sync_resume_cleanup`) after unlinking each uncommitted file, before popping it and clearing degraded | `directory sync: resume() syncs directory after unlinking uncommitted data files` | `resume_cleanup_skips_dir_sync` | #981 |
+| `cleanup_uncommitted_files`: directory sync (`io_dir_sync_resume_cleanup`) after unlinking each uncommitted file (including retries after a post-unlink `remove` error), before popping it and clearing degraded | `directory sync: resume() syncs directory after unlinking uncommitted data files`, `directory sync: resume() still syncs directory on retry after remove() fails post-unlink` | `resume_cleanup_skips_dir_sync` | #981 |
 | `apply_resume`: range tombstones are replayed | `prove_resume__degrade_F_range__*` | `resume_ignores_range_del` | #135 |
 
 ### Open and recovery

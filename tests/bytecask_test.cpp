@@ -7548,6 +7548,29 @@ TEST_CASE("resume() cleans up uncommitted data files from failed "
     }
     reopen_and_check(expected_kv, expected_seq, expected_markers);
   }
+
+  SECTION("buffer pool releases frames of deleted uncommitted files on resume()") {
+    auto pool_opts = opts;
+    pool_opts.io_backend = bytecask::IoBackend::BufferPool;
+    pool_opts.buffer_pool.capacity_bytes = 256 * 1024;
+    auto db = bytecask::DB::open(dir, pool_opts);
+    db.ingest(hdr1, make_views(slice1));
+    {
+      bytecask::testing::ScopedFaultInjector fi{"io_data_file_sync"};
+      fi.inj.fail_on_nth_match = 2;
+      REQUIRE_THROWS_AS(db.ingest(hdr2, make_views(slice2)), std::system_error);
+      REQUIRE(fi.inj.fired);
+    }
+    REQUIRE(db.is_degraded());
+    REQUIRE(data_files_in(dir).size() > db.file_stats().size());
+
+    const auto released_before = db.stats().at("bytecask.pool_frames_released");
+    REQUIRE_NOTHROW(db.resume());
+    CHECK_FALSE(db.is_degraded());
+    CHECK(data_files_in(dir).size() == db.file_stats().size());
+    CHECK(db.stats().at("bytecask.pool_frames_released") > released_before);
+    db.close();
+  }
 }
 
 TEST_CASE("resume() replays unpublished entries from active file",
