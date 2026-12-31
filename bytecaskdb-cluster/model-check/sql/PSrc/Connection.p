@@ -12,14 +12,14 @@
 // The package is reduced to what its design promises: an outcome, a position, `here`, a
 // catch_up() that settles, a wait() that knows an abandoned history.
 //
-// How to read it: "What the design says" is the short part. After it come the steps, by
+// How to read it: `What the design says` is the short part. After it come the steps, by
 // who takes them: the leader, this node, the client, and crashes with the operator. Each
 // group has one function that lists its steps and one that takes them.
 //
 // S1   what a connection binds against and reads holds every commit of its own that
 //      returned success. Two exceptions: the client was told that it is lost, or the
-//      node had reached it and did not count in a replacement of the leader ("nobody is
-//      told"). A position that wait() calls reached is never one of an abandoned history
+//      node had reached it and did not count in a replacement of the leader (so its
+//      caller is not notified). A position that wait() calls reached is never one of an abandoned history
 // S2   a client that inserts again only after a read has shown the row absent, or after
 //      an answer that says the row was not written or is gone, never ends with two rows
 // S2c  such a read is conclusive: no INSERT is in the leader's log unseen, and none can
@@ -52,8 +52,9 @@
 //
 // Not modelled: a second replacement, how long anything takes, a request that the
 // server has not read when its connection breaks, a third attempt of an autocommit
-// statement, a Database that is closed and opened again on a Node that stays open, and that
-// "in the server such a wait holds no worker": here nothing ever waits for a free worker.
+// statement, a Database that is closed and opened again on a Node that stays open, and
+// worker-pool yielding (here nothing ever waits for a free worker):
+// > [sql] "In the server such a wait holds no worker: the session is queued again when the wait ends."
 // What a connection sees on a cluster with automatic failover.
 
 enum tConnRule {
@@ -71,7 +72,7 @@ enum tConnRule {
   ConnAskedOutlives,          // it also serves the node's next start
   ConnAskedOtherIsLimit,      // OtherHistory for it is a wait that ran out, and it stays
   ConnGoneUnknown,            // an Unknown whose connection is gone changes nothing
-  ConnRetriesUnknown,         // an Unknown is retried, or reported, as "nothing written"
+  ConnRetriesUnknown,         // an Unknown is retried, or reported, as NotApplied
   ConnParseDoesNotWait,       // only the snapshot waits
   // The package.
   ConnCatchUpSettlesNothing,  // catch_up() asks for the position only
@@ -81,7 +82,7 @@ enum tConnRule {
   // A connection's position.
   ConnForgetsNotHere,         // Committed with here = false leaves nothing
   ConnRefusalLeavesNothing,   // a refusal with here = false leaves nothing
-  ConnNotHereIsError,         // Committed with here = false is reported as "nothing written"
+  ConnNotHereIsError,         // Committed with here = false is reported as NotApplied
   ConnLockLeaves,             // a commit that wrote nothing leaves its position
   ConnCatchUpForPosition,     // a caller's position is dropped when the database is opened again
   ConnLostIsReached,          // OtherHistory lets the call go on, also for a commit
@@ -128,8 +129,9 @@ type tConnConfig = (
   // What goes wrong.
   leads: bool,           // this node is the leader at first
   // INSERTs refused by the leader and run again. On another node the leader has forgotten
-  // old deletes, TooOld. On the leader "a plan keeps the base it was built with", so none
-  // of its own is TooOld: there this stands for a Conflict, as with a DDL of the table.
+  // old deletes, TooOld.
+  // > [cluster] "On the leader a plan keeps the Snapshot base it was built with."
+  // So none of the leader's own is TooOld: there this stands for a Conflict, as with a DDL.
   tooOld: int,
   crashes: int,          // the leader stops and comes back
   throws: int,           // a write of the leader throws: it may come back with resume() or a restart
@@ -1081,7 +1083,7 @@ machine Connection {
     }
   }
 
-  // The new leader has the first `first` entries. "Start every node with the new leader."
+  // The new leader has the first `first` entries; every node starts on the new term.
   fun promote(first: int, self: bool) {
     var c: int;
     settleThrown(false);
@@ -1191,7 +1193,8 @@ machine Connection {
     a = conns[via].acked;
     if (a.at == 0) return;
     if (lost(a) && conns[via].held != NotHeld) {
-      // "Nobody is told if its node did not count in the replacement."
+      // Un-replicated commit lost when this node did not count in the replacement:
+      // once already held here, the caller is not notified.
       if (conns[via].held == HeldAtReturn) reach("R13 a commit that returned with here = true is gone, and its caller is not told");
       else reach("R24 a commit whose position was waited for is gone, and its caller is not told");
       forgetAcked(via);

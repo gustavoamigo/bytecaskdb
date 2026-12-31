@@ -26,7 +26,7 @@ enum tCatRule {
   CatPublishUnknown,       // a commit publishes its own after an Unknown
   CatPinStoresAny,         // pin() stores what it loaded, newer or not
   CatCommitStoresAny,      // a commit stores its own, newer or not
-  CatCheckThenStore,       // "newer" is checked, and the store is a step of its own
+  CatCheckThenStore,       // newer is checked, and the store is a step of its own
   CatPinKeepsPublished,    // pin() uses the published catalog once it has lost the swap
   CatPinTrustsPublished,   // pin() does not compare the versions of the catalog and the snapshot
   CatRunsOldPlan,          // a plan bound before a DDL arrived runs on the newer snapshot

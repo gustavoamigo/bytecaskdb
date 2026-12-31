@@ -173,6 +173,9 @@ def compile_model(directory, mode, timeout=600):
     return out
 
 
+VALID_PEX_STRATEGIES = ("dfs", "random")
+
+
 def parse_backend(spec):
     """Splits `pex`, `pex:<strategy>`, or `check` into (backend, strategy)."""
     if spec == "check":
@@ -180,7 +183,13 @@ def parse_backend(spec):
     if spec == "pex":
         return "pex", "dfs"
     if spec.startswith("pex:") and len(spec) > 4:
-        return "pex", spec.split(":", 1)[1]
+        strategy = spec.split(":", 1)[1]
+        if strategy not in VALID_PEX_STRATEGIES:
+            raise RuntimeError(
+                f"unknown PEx scheduler strategy {strategy!r} "
+                f"(expected one of {', '.join(VALID_PEX_STRATEGIES)})"
+            )
+        return "pex", strategy
     raise RuntimeError(f"unknown backend specification: {spec!r}")
 
 
@@ -428,13 +437,15 @@ def validate_model(model):
         if not patches:
             errors.append("no mutant patches found")
         patch_bin = shutil.which("patch")
+        if patch_bin is None:
+            errors.append("patch binary not found on PATH; cannot dry-run mutant patches")
         for patch in patches:
             m = re.search(r"^Breaks: (\S+)", patch.read_text(), re.M)
             if not m:
                 errors.append(f"{patch.name}: missing `Breaks:` header")
             elif m.group(1) not in invs:
                 errors.append(f"{patch.name}: Breaks `{m.group(1)}` not declared in Proof.p")
-            if patch_bin:
+            if patch_bin is not None:
                 r = subprocess.run([patch_bin, "--dry-run", "--fuzz=0", "-p1", "-i", str(patch.resolve())],
                                    cwd=model, capture_output=True, text=True)
                 if r.returncode != 0:
@@ -446,9 +457,11 @@ def validate_model(model):
 def check_model(model, only, pool, tier="all", shard=None, sch_pex=None):
     all_rows = list(read_checks(model / "checks.txt"))
     rows = filter_rows(model.name, all_rows, only=only, tier=tier, shard=shard)
-    yield from ambiguous_names(model, rows)
     if not rows:
+        yield Result(f"{model.name}", False,
+                     "no checks selected (check testcase / --tier / --shard)", 0)
         return
+    yield from ambiguous_names(model, rows)
     directory = stage(model, model.name)
     backends = {parse_backend(r[2])[0] for r in rows}
     for mode, backend in (("bugfinding", "check"), ("pex", "pex")):
@@ -467,8 +480,8 @@ def main():
                         help="Check tier: 'pr' runs curated PR subset for failover; 'all' runs every row")
     parser.add_argument("--shard", type=parse_shard, default=None,
                         help="1-indexed shard i/N across checks.txt rows (e.g. 1/4)")
-    parser.add_argument("--sch-pex", default=None,
-                        help="Override PEx scheduler strategy (e.g. dfs, bfs, random)")
+    parser.add_argument("--sch-pex", choices=VALID_PEX_STRATEGIES, default=None,
+                        help="Override PEx scheduler strategy (dfs or random)")
     args = parser.parse_args()
 
     models = sorted(p.parent for p in HERE.glob("*/*.pproj"))
@@ -476,6 +489,17 @@ def main():
         models = [m for m in models if m.name == args.model]
         if not models:
             parser.error(f"no model named {args.model}")
+
+    proof_models = [m.name for m in models if not (m / "checks.txt").exists()]
+    if proof_models:
+        if args.shard is not None:
+            parser.error(f"--shard is not supported for PVerifier proof(s): {', '.join(proof_models)}")
+        if args.tier != "all":
+            parser.error(f"--tier {args.tier} is not supported for PVerifier proof(s): {', '.join(proof_models)}")
+        if args.testcase is not None:
+            parser.error(f"testcase filter {args.testcase!r} is not supported for PVerifier proof(s): {', '.join(proof_models)}")
+        if args.sch_pex is not None:
+            parser.error(f"--sch-pex is not supported for PVerifier proof(s): {', '.join(proof_models)}")
 
     if args.validate_only:
         failed = 0

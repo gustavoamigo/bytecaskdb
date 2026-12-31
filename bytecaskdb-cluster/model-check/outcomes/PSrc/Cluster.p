@@ -13,7 +13,7 @@
 // had; history checks and OtherHistory are in ../failover and ../sql.
 //
 // A catch_up() that has its position and runs out of time returns it, and wait()
-// for it "completes the call". That is a call that has its position and goes on
+// for it completes the call. That is a call that has its position and goes on
 // waiting: whatever may happen in between may happen while it waits. The one
 // thing that would end the call and not the position is a restart of the node, so
 // a call that has its position outlives one here. It counts for the commits that
@@ -78,7 +78,7 @@ machine Cluster {
   var minAccepted: map[int, int];        // monotonic leader-side eviction watermark per session
   var openWaits: map[int, set[int]];     // running requests its OPEN waits for
   var replaces: map[int, int];           // the session its OPEN names, 0 for none
-  var refusedFor: map[int, int];         // refused: the session that is open, or -1 for "not the leader"
+  var refusedFor: map[int, int];         // refused: the session that is open, or -1 for not-the-leader
 
   // By node.
   var process: map[int, int];
@@ -705,9 +705,9 @@ machine Cluster {
     }
   }
 
-  // "A plan that lost to a write not yet published waits for that write to be
-  // published" (CONTRACT.md), so a plan conflicts only with a published one. Of
-  // these, the last is the one that asks most of the position.
+  // Per CONTRACT.md, a plan that lost to a write not yet published waits for
+  // that write to be published, so a plan conflicts only with a published one.
+  // Of these, the last is the one that asks most of the position.
   fun Winner(): int {
     if (Broken(ConflictWithUnpublished) && sizeof(file) > 0) { return file[sizeof(file) - 1]; }
     if (visible > 0) { return file[visible - 1]; }
@@ -737,9 +737,9 @@ machine Cluster {
     }
   }
 
-  // The fdatasync that covers every write appended so far fails. 1: "a write
-  // whose file rotation failed after the write itself was synced is visible and
-  // still thrown" (CONTRACT.md).
+  // The fdatasync that covers every write appended so far fails. 1: per
+  // CONTRACT.md, a write whose file rotation failed after the write itself was
+  // synced is visible and still thrown.
   fun FailFlush(published: int) {
     var p: int;
     failures = failures - 1;
@@ -792,7 +792,7 @@ machine Cluster {
     }
   }
 
-  // "What reached the file is kept; what did not is cut" (CONTRACT.md).
+  // Per CONTRACT.md, what reached the file is kept and what did not is cut.
   fun Recover(kept: int) {
     while (sizeof(file) > visible + kept) { file -= (sizeof(file) - 1); }
     visible = sizeof(file);
@@ -805,8 +805,8 @@ machine Cluster {
     Recover(kept);
   }
 
-  // The exception to "not after the OPEN that ended it is answered": the request
-  // has ended with a throw, and its write appears later.
+  // Exception to earlier-session requests finishing before OPEN is answered:
+  // the request ended with a throw, and resume() brings its write back later.
   fun LateThrown(kept: int) {
     var i: int;
     var s: int;
@@ -868,7 +868,7 @@ machine Cluster {
     if (s == Closed) { Reached("SETTLE in a closed session"); }
     if (s != Open) {
       // > [cluster] "A SETTLE for a non-running request below min_accepted, or in an unknown or ended session, returns Unknown."
-      // So must be the "not the leader" of one that does not lead any more.
+      // So must a not-the-leader reply from a node that no longer leads.
       if (!leads) {
         Reached("SETTLE at a leader that was replaced");
         if (Broken(NotLeaderSaysNotApplied)) {
@@ -1032,8 +1032,7 @@ machine Cluster {
       return;
     }
     if (!leads) {
-      // "A node that does not lead answers every request", this one too, with "not
-      // the leader".
+      // A node that no longer leads refuses OPEN as not-the-leader.
       if (awaited) { openCall[s] = Answered; refusedFor[s] = -1; }
       return;
     }
@@ -1064,7 +1063,7 @@ machine Cluster {
     }
   }
 
-  // The leader knows a node by its id: "an id belongs to one running process".
+  // The leader knows a node by its id (one running process per node id).
   fun SameId(n: int, m: int): bool {
     return n == m || (Broken(TwoProcessesOneId) && n != 0 && m != 0);
   }
@@ -1079,8 +1078,8 @@ machine Cluster {
     }
   }
 
-  // "One that was running when the session was ended may still be applied, but
-  // not after the OPEN that ended it is answered."
+  // > [cluster] "Opening a session ends the same node's earlier sessions immediately and is answered only once their running requests have ended."
+  // No earlier-session request may still be running when the new OPEN is answered.
   fun AnswerOpen(s: int) {
     var p: int;
     foreach (p in keys(thread)) {
@@ -1112,7 +1111,7 @@ machine Cluster {
     replaces[s] = 0;
   }
 
-  // "Not the leader", or the deadline passed with no session. Nothing was sent,
+  // Not-the-leader, or the deadline passed with no session. Nothing was sent,
   // so commit() is NotApplied. catch_up() is empty.
   fun NoSession(n: int) {
     var i: int;
@@ -1145,9 +1144,9 @@ machine Cluster {
     opening[k] = 0;
   }
 
-  // The process ends and another starts: "a node that has just started". What
-  // it had sent stays in the network. A commit() it was in never returned, so
-  // the application knows as little as after Unknown.
+  // The process ends and a fresh process starts. What it had sent stays in the
+  // network. A commit() it was in never returned, so the application knows as
+  // little as after Unknown.
   fun CrashNode(n: int) {
     var i: int;
     nodeCrashes = nodeCrashes - 1;
@@ -1236,8 +1235,9 @@ machine Cluster {
     }
   }
 
-  // "The leader refuses the question in a session that is not open." One that
-  // does not lead any more refuses it in any.
+  // > [cluster] "Run in an open session"
+  // A leader refuses the catch_up() position question in an unknown/ended
+  // session, and a node that no longer leads refuses it in any session.
   fun AskArrives(c: int) {
     if (!leads || (!Broken(AskInAnySession) && !Broken(CatchUpWithoutSession) &&
                    sessionMemory[askSession[c]] != Open)) {
@@ -1456,7 +1456,7 @@ machine Cluster {
     }
   }
 
-  // A "reach" row denies one situation, and must fail.
+  // A reachability row denies one situation, and must fail.
   fun Reached(situation: string) {
     assert cfg.deny != situation, format("reach {0}", situation);
   }

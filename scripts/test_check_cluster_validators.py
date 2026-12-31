@@ -214,6 +214,55 @@ class ClusterContractValidatorTest(unittest.TestCase):
             self.assertTrue(any("mutant `no_such_mutant` not found" in e for e in stats["errors"]), stats["errors"])
             self.assertTrue(any("heading *NoSuchSection* not found" in e for e in stats["errors"]), stats["errors"])
 
+    def test_catches_table_header_typo(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = pathlib.Path(tmp)
+            _make_mini_repo(root)
+            c = root / "bytecaskdb-cluster" / "CONTRACT.md"
+            c.write_text(
+                c.read_text().replace("| Guarantee | Proved by |", "| Guarantee | Proof |"),
+                encoding="utf-8",
+            )
+            stats = cc.check_contract(root, c)
+            self.assertTrue(
+                any("missing `Proved by` or `Backed by` column" in e for e in stats["errors"]),
+                stats["errors"],
+            )
+
+
+class RunPyValidationTest(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        import importlib.util
+        spec = importlib.util.spec_from_file_location(
+            "cluster_run",
+            REPO_ROOT / "bytecaskdb-cluster" / "model-check" / "run.py",
+        )
+        cls.mod = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(cls.mod)
+
+    def test_empty_selection_fails(self):
+        model = REPO_ROOT / "bytecaskdb-cluster" / "model-check" / "failover"
+        results = list(self.mod.check_model(model, only="tcCommits", pool=None, shard=(2, 4)))
+        self.assertEqual(len(results), 1)
+        self.assertFalse(results[0].ok)
+        self.assertIn("no checks selected", results[0].detail)
+
+    def test_invalid_sch_pex_rejected(self):
+        with self.assertRaises(RuntimeError):
+            self.mod.parse_backend("pex:bfs")
+        self.assertEqual(self.mod.parse_backend("pex"), ("pex", "dfs"))
+        self.assertEqual(self.mod.parse_backend("pex:random"), ("pex", "random"))
+
+    def test_missing_patch_binary_fails_validate_only(self):
+        import unittest.mock
+        model = REPO_ROOT / "bytecaskdb-cluster" / "model-check" / "proof-outcomes"
+        with unittest.mock.patch.object(self.mod.shutil, "which", return_value=None):
+            results = list(self.mod.validate_model(model))
+        self.assertEqual(len(results), 1)
+        self.assertFalse(results[0].ok)
+        self.assertIn("patch binary not found", results[0].detail)
+
 
 if __name__ == "__main__":
     unittest.main()

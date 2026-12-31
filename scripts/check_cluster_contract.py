@@ -231,7 +231,12 @@ def load_contract_headings(root: pathlib.Path) -> dict[str, set[str]]:
 
 
 def iter_contract_cells(text: str):
-    """Yields (lineno, section, col_kind, cell) for every Proved by / Backed by row."""
+    """Yields (lineno, section, col_kind, cell) for every Proved by / Backed by row.
+
+    When a Markdown table has no `Proved by` or `Backed by` column, yields
+    (header_lineno, section, None, header_line) so callers report an explicit
+    error instead of silently skipping the table.
+    """
     lines = text.splitlines()
     section = ""
     i = 0
@@ -255,6 +260,8 @@ def iter_contract_cells(text: str):
                 ),
                 None,
             )
+            if col is None:
+                yield i + 1, section, None, lines[i]
             col_kind = header[col] if col is not None else ""
             j = i + 2
             while j < len(lines) and lines[j].startswith("|"):
@@ -296,6 +303,11 @@ def check_contract(root: pathlib.Path, contract_path: pathlib.Path):
     }
 
     for lineno, section, col_kind, cell in iter_contract_cells(text):
+        if col_kind is None:
+            errors.append(
+                f"{rel_contract}:{lineno}: table header missing `Proved by` or `Backed by` column: {cell}"
+            )
+            continue
         is_assumption = col_kind.startswith("backed by")
         is_condition = section == "conditions"
         if is_assumption:

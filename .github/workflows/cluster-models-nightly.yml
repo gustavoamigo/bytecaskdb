@@ -10,9 +10,9 @@ on:
     - cron: "0 6 * * *"
   workflow_dispatch:
     inputs:
-      target:
-        description: "Optional single matrix name to run (empty = all)"
-        default: ""
+      model:
+        description: "Target to run (all, outcomes, sql, failover, failover-shard-1..6, proof-outcomes, proof-failover)"
+        default: "all"
 
 permissions:
   contents: read
@@ -23,45 +23,61 @@ env:
   Z3_VERSION: "4.12.2"
 
 jobs:
+  select:
+    runs-on: ubuntu-latest
+    outputs:
+      matrix: ${{ steps.build.outputs.matrix }}
+    steps:
+      - name: Build nightly model matrix
+        id: build
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          MODEL_INPUT: ${{ github.event.inputs.model }}
+        run: |
+          python3 - <<'PY'
+          import json, os, sys
+
+          all_entries = [
+              {"name": "outcomes", "args": "outcomes", "needs_uclid": False},
+              {"name": "sql", "args": "sql", "needs_uclid": False},
+              *[
+                  {
+                      "name": f"failover-shard-{i}",
+                      "args": f"failover --shard {i}/6",
+                      "needs_uclid": False,
+                  }
+                  for i in range(1, 7)
+              ],
+              {"name": "proof-outcomes", "args": "proof-outcomes", "needs_uclid": True},
+              {"name": "proof-failover", "args": "proof-failover", "needs_uclid": True},
+          ]
+
+          event = os.environ["EVENT_NAME"]
+          want = os.environ.get("MODEL_INPUT", "").strip()
+          if event != "workflow_dispatch" or want in ("", "all"):
+              selected = all_entries
+          elif want == "failover":
+              selected = [e for e in all_entries if e["name"].startswith("failover-shard-")]
+          else:
+              selected = [e for e in all_entries if e["name"] == want]
+
+          if not selected:
+              valid = ", ".join(["all", "failover"] + [e["name"] for e in all_entries])
+              print(f"Unknown model input {want!r}; expected one of: {valid}", file=sys.stderr)
+              sys.exit(1)
+
+          with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as out:
+              out.write(f"matrix={json.dumps({'include': selected})}\n")
+          PY
+
   models:
+    needs: select
     runs-on: ubuntu-latest
     timeout-minutes: 240
     strategy:
       fail-fast: false
-      matrix:
-        include:
-          - name: outcomes
-            args: outcomes
-            needs_uclid: false
-          - name: sql
-            args: sql
-            needs_uclid: false
-          - name: failover-shard-1
-            args: failover --shard 1/6
-            needs_uclid: false
-          - name: failover-shard-2
-            args: failover --shard 2/6
-            needs_uclid: false
-          - name: failover-shard-3
-            args: failover --shard 3/6
-            needs_uclid: false
-          - name: failover-shard-4
-            args: failover --shard 4/6
-            needs_uclid: false
-          - name: failover-shard-5
-            args: failover --shard 5/6
-            needs_uclid: false
-          - name: failover-shard-6
-            args: failover --shard 6/6
-            needs_uclid: false
-          - name: proof-outcomes
-            args: proof-outcomes
-            needs_uclid: true
-          - name: proof-failover
-            args: proof-failover
-            needs_uclid: true
+      matrix: ${{ fromJSON(needs.select.outputs.matrix) }}
     name: cluster-model (${{ matrix.name }})
-    if: ${{ github.event_name != 'workflow_dispatch' || github.event.inputs.target == '' || github.event.inputs.target == matrix.name }}
     steps:
       - uses: actions/checkout@v4
 

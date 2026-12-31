@@ -2759,8 +2759,10 @@ machine World {
     return -1;
   }
 
-  // > [cluster] "Among eligible candidates, prefer a healthy node; apply local controller cooldowns if a candidate repeatedly fails to register."
-  // -1 if none ranks as high as a majority.
+  // Prefers a healthy eligible candidate; when every eligible candidate says it
+  // cannot lead, approximates local controller cooldowns with deterministic
+  // term-modulo rotation turn[recTerm % sizeof(turn)]. -1 if none ranks as high
+  // as a majority.
   fun BestToName(away: int, waits: set[int]): int {
     var n: int; var best: int; var turn: seq[int];
     best = -1;

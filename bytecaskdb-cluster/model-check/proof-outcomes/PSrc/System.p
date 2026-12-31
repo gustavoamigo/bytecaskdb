@@ -4,7 +4,7 @@
 // SETTLE, the named OPEN, catch_up, a leader that restarts and one that degrades.
 // Any number of nodes, sessions, requests and restarts.
 //
-// "An id belongs to one running process": a Node is one id, and its restart ends the old
+// One running process per node id: a Node is one id, and its restart ends the old
 // process before the new one starts. Messages of the old one may still arrive.
 //
 // The verifier delivers a message in flight once, in any order, or never. A timeout is

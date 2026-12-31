@@ -131,7 +131,7 @@ bytecaskdb-cluster/model-check/run.py failover                # one model (all 3
 bytecaskdb-cluster/model-check/run.py failover --tier pr      # curated PR subset (~10-12 min)
 bytecaskdb-cluster/model-check/run.py failover --shard 1/4    # 1-indexed shard for parallel runs
 bytecaskdb-cluster/model-check/run.py failover tcCommits      # one check, with its output
-bytecaskdb-cluster/model-check/run.py sql --sch-pex bfs       # override PEx scheduler strategy
+bytecaskdb-cluster/model-check/run.py sql --sch-pex random    # override PEx scheduler strategy (dfs or random)
 ```
 
 It exits with 1 if any row is not as expected. It builds in
