@@ -1900,9 +1900,11 @@ what makes an operation cheap to add. After a failure at any N:
   and `resume()` keeps or completes the transition;
 - on-disk `.data` files match the engine's known data files
   (`assert_data_files_match`: `engine_state()->files` plus any active
-  `vacuum_remap_` source/copy) after `resume()` on every operation (including
-  `vacuum`), and on every settled non-vacuum fault step in `sweep_step`,
-  `run_chain`, and the allocation sweep's `run_in_child`;
+  `vacuum_remap_` copy as required, and any `vacuum_remap_` source or
+  `vacuum_pending_unlinks_` entry awaiting unlink retry as allowed) after
+  `resume()` on every operation (including `vacuum`), and on every settled
+  non-vacuum fault step in `sweep_step`, `run_chain`, and the allocation
+  sweep's `run_in_child`;
 - for `ingest`, whose slice is multiple atomic units, `resume()` or a power
   cut may also leave any complete commit-unit prefix of the slice, and
   delivering the slice again completes it (`CONTRACT.md`, `ingest`);
@@ -3029,6 +3031,7 @@ A site whose break nothing has to catch says why instead.
 | `ChangeIterator`: the copy is not read as log while keys move to it | `changes_since and create_manifest between the steps of a vacuum see …` | `changes_read_vacuum_copy` | #337 |
 | `create_manifest`: the same | `changes_since and create_manifest between the steps of a vacuum see …` | `manifest_lists_vacuum_copy` | #337 |
 | `vacuum_run_remap`: a source the unlink failed on is unlinked by the next vacuum | `a vacuum that fails to unlink its source is finished by the next one, …` | `vacuum_forgets_unlink` | #337 |
+| `vacuum_remove_file` / `vacuum_sweep_redundant_floor_files`: a dropped file the unlink failed on is tracked in `vacuum_pending_unlinks_` and unlinked by the next vacuum | `a whole-file drop that fails to unlink is finished by the next vacuum` | `vacuum_remove_forgets_unlink` | #985 |
 | `renameDataFileExclusive`: the fallback takes its `link()` back when the staged name's `unlink()` fails | `renameDataFileExclusive takes the placement back …`, `*__fallback_unlink_fails` (`prove_vacuum_compact`) | `rename_fallback_keeps_placed_copy` | #258 |
 | `vacuum`: a file of tombstones only is not dropped whole | `vacuum keeps a tombstone-only file that shadows an older put` | `vacuum_drops_tombstone_only_file` | #171 (#166) |
 | `vacuum_compact_file`: a scan that misses live bytes the engine counts keeps the source | `vacuum keeps a file when its scan misses live bytes the engine counts` | `vacuum_trusts_short_scan` | #337 (#952) |

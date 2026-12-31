@@ -774,6 +774,48 @@ TEST_CASE("a vacuum that fails to unlink its source is finished by the next one,
   check_reopens(dir, expected);
 }
 
+// A whole-file drop (vacuum_remove_file) whose unlink fails tracks the dropped
+// file in vacuum_pending_unlinks_ so the next vacuum() finishes unlinking it
+// instead of leaving an orphan .data file on disk until reopen.
+TEST_CASE("a whole-file drop that fails to unlink is finished by the next "
+          "vacuum",
+          "[vacuum][remap][recovery]") {
+  TempDir td;
+  const auto dir = td.path / "db";
+  auto db = DB::open(dir, {.max_file_bytes = 128});
+  seal_open_marker(db);
+  db.put({.sync = true}, to_bytes("k"), to_bytes(std::string(80, 'a')));
+  (void)db.create_manifest();
+  const auto before_drop = data_files(dir);
+  db.put({.sync = true}, to_bytes("k"), to_bytes(std::string(80, 'b')));
+  (void)db.create_manifest();
+  const auto expected = key_values(db);
+  {
+    const ScopedFaultInjector fault{"io_vacuum_compact_unlink"};
+    REQUIRE_THROWS_AS(vacuum(db), std::system_error);
+  }
+  CHECK_FALSE(db.is_degraded());
+  CHECK(std::ranges::includes(data_files(dir), before_drop));
+  bytecask::testing::assert_data_files_match(dir, db);
+
+  // Respects cancel while pending unlinks exist.
+  std::atomic<bool> cancelled{true};
+  CHECK_FALSE(
+      db.vacuum({.fragmentation_threshold = 1.0, .cancel = &cancelled}));
+  CHECK(std::ranges::includes(data_files(dir), before_drop));
+
+  // The next vacuum finishes unlinking the dropped file even at threshold 1.0.
+  CHECK(db.vacuum({.fragmentation_threshold = 1.0}));
+  CHECK_FALSE(std::ranges::includes(data_files(dir), before_drop));
+  CHECK(data_files(dir).size() == db.file_stats().size());
+  bytecask::testing::assert_data_files_match(dir, db);
+  CHECK_FALSE(db.vacuum({.fragmentation_threshold = 1.0}));
+  CHECK(key_values(db) == expected);
+  assert_consistent(db);
+  db.close();
+  check_reopens(dir, expected);
+}
+
 // CONTRACT.md: a kill between the rename and the unlink is undone. Here at
 // every step, as the device holds the files after a power cut.
 TEST_CASE("a power cut between any two steps of a vacuum loses nothing",

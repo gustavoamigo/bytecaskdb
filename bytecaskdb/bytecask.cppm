@@ -1721,6 +1721,13 @@ private:
                         std::string_view caller);
   // Unlinks the old data and hint files. Open fds survive (POSIX).
   void vacuum_unlink_old_file(const DataFile &old_file);
+  // Tracks a dropped file in vacuum_pending_unlinks_ and unlinks it; if
+  // unlinking fails, the next vacuum() retries it. Caller holds vacuum_mu_
+  // and has reserved capacity in vacuum_pending_unlinks_.
+  void vacuum_unlink_dropped_file(std::shared_ptr<DataFile> old_file);
+  // Unlinks every file in vacuum_pending_unlinks_, popping each only after
+  // vacuum_unlink_old_file succeeds. Caller holds vacuum_mu_.
+  void vacuum_drain_pending_unlinks();
   // RAII cleanup for staged/placed vacuum files; hands unremoved .data files
   // to uncommitted_files_ on failure. Defined in db_vacuum.cpp.
   struct VacuumCopyCleanup;
@@ -2222,6 +2229,10 @@ private:
   // after one that failed before its source was unlinked. Guarded by
   // vacuum_mu_.
   std::optional<VacuumRemap> vacuum_remap_;
+  // Dropped sealed files (from vacuum_remove_file or
+  // vacuum_sweep_redundant_floor_files) whose unlink failed and is retried
+  // by the next vacuum(). Guarded by vacuum_mu_.
+  std::vector<std::shared_ptr<DataFile>> vacuum_pending_unlinks_;
   // Keys moved per hold of write_mu_: about 0.1 ms.
   static constexpr std::size_t kVacuumStepKeys = 256;
 #ifdef BYTECASK_TESTING
@@ -2274,16 +2285,26 @@ public:
   // vacuum_mu_ alone. A test throws from it to stop the move there.
   std::function<void()> test_after_vacuum_step_;
   void test_set_vacuum_step_keys(std::size_t n) { vacuum_step_keys_ = n; }
-  // Data file paths tracked by an in-progress vacuum remap (source and copy),
-  // if any. Lets sweep invariants distinguish active vacuum files from leaked
-  // uncommitted files on disk.
-  [[nodiscard]] auto test_vacuum_remap_paths() const
-      -> std::vector<std::filesystem::path> {
+  // Data file paths tracked by vacuum outside engine_state()->files:
+  // `active` must exist on disk (an in-progress compaction copy before its
+  // first remap step), while `pending_unlink` may or may not still exist on
+  // disk (a dropped source or floor file whose unlink failed before or after
+  // the syscall landed and awaits the next vacuum() retry).
+  struct TestVacuumPaths {
+    std::vector<std::filesystem::path> active;
+    std::vector<std::filesystem::path> pending_unlink;
+  };
+  [[nodiscard]] auto test_vacuum_paths() const -> TestVacuumPaths {
     std::lock_guard<std::mutex> vg{*vacuum_mu_};
-    std::vector<std::filesystem::path> out;
+    TestVacuumPaths out;
     if (vacuum_remap_) {
-      if (vacuum_remap_->source) out.push_back(vacuum_remap_->source->path());
-      if (vacuum_remap_->copy) out.push_back(vacuum_remap_->copy->path());
+      if (vacuum_remap_->copy) out.active.push_back(vacuum_remap_->copy->path());
+      if (vacuum_remap_->source) {
+        out.pending_unlink.push_back(vacuum_remap_->source->path());
+      }
+    }
+    for (const auto &f : vacuum_pending_unlinks_) {
+      out.pending_unlink.push_back(f->path());
     }
     return out;
   }

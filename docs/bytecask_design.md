@@ -813,7 +813,7 @@ A file with no live entries but with tombstones goes through `vacuum_compact_fil
    a. Remove the file from the registry.
    b. Remove the file's entry from `file_stats_`.
    c. Publish the updated `EngineState`.
-3. **Unlink the files** — remove the `.data` and `.hint` files from the filesystem.
+3. **Unlink the files** — remove the `.hint` and `.data` files from the filesystem (`vacuum_unlink_dropped_file`). Capacity in `vacuum_pending_unlinks_` (guarded by `vacuum_mu_`) is reserved before publishing the drop so that if unlinking fails on a transient I/O error, the dropped file stays tracked and the next `vacuum()` call finishes unlinking it (and any pending floor-file sweep) before selecting new work, matching `vacuum_remap_`.
 
 This is a pure metadata operation — no scanning, no copying, no syncing. The file contained no live data and no tombstone that could still matter, so removing it has no effect on readable keys, now or after reopen.
 

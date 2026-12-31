@@ -5,10 +5,10 @@ copy and regress vacuum_floor() to 0.
 Guarded-by: "whole-file drop covered by compacted copy syncs directory before unlinking source"
 
 diff --git a/bytecaskdb/db_vacuum.cpp b/bytecaskdb/db_vacuum.cpp
-index 04ee0aea..c1838e8f 100644
+index 2b2f13f2..cdcb2920 100644
 --- a/bytecaskdb/db_vacuum.cpp
 +++ b/bytecaskdb/db_vacuum.cpp
-@@ -616,14 +616,6 @@ void DB::vacuum_remove_file(std::uint32_t file_id, std::uint64_t decision_seq) {
+@@ -673,14 +673,6 @@ void DB::vacuum_remove_file(std::uint32_t file_id, std::uint64_t decision_seq) {
    }
  
    if (covered_by_other) {
@@ -20,6 +20,6 @@ index 04ee0aea..c1838e8f 100644
 -      // regress vacuum_floor() back to 0.
 -      sync_directory(dir_, "io_dir_sync_vacuum_covered_drop");
 -    }
+     auto old_file = *snap->files.get(file_id);
+     vacuum_pending_unlinks_.reserve(vacuum_pending_unlinks_.size() + 1);
      {
-       WriteBarrier barrier{*this};
-       vacuum_make_durable(*snap);

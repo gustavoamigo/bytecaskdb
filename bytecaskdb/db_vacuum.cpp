@@ -107,6 +107,15 @@ auto DB::vacuum(VacuumOptions opts) -> bool {
     return true;
   }
 
+  // An earlier whole-file drop or floor sweep published its state change and
+  // then failed to unlink the dropped file(s): finish those unlinks first.
+  if (!vacuum_pending_unlinks_.empty()) {
+    if (vacuum_cancelled(opts)) return false;
+    vacuum_drain_pending_unlinks();
+    vacuum_sweep_redundant_floor_files();
+    return true;
+  }
+
   // Remove any already-redundant 20-byte header-only floor files left by a
   // previous vacuum or crash before selecting the next compaction candidate.
   vacuum_sweep_redundant_floor_files();
@@ -392,8 +401,10 @@ void DB::vacuum_run_remap() {
   vacuum_sweep_redundant_floor_files();
 }
 
-// Unlinks the old data and hint files from the filesystem. Existing readers
+// Unlinks the old hint and data files from the filesystem. Existing readers
 // continue via their open fds (POSIX: pread succeeds on unlinked files).
+// Removes .hint before .data (matching recovery, resume, and truncate_after)
+// so a failed hint unlink never leaves .hint behind after .data is gone.
 void DB::vacuum_unlink_old_file(const DataFile &old_file) {
 #ifdef BYTECASK_TESTING
   // The state is committed and the compacted file is on disk; failing here
@@ -402,8 +413,8 @@ void DB::vacuum_unlink_old_file(const DataFile &old_file) {
 #endif
   const auto old_hint_path =
       dir_ / (old_file.path().stem().string() + ".hint");
-  std::filesystem::remove(old_file.path());
   std::filesystem::remove(old_hint_path);
+  std::filesystem::remove(old_file.path());
   // Its frames would otherwise hold a frame each until the SIEVE hand came
   // round, which in a pool that rarely misses is a long time. Both caches key
   // by the file's serial: what a reader still on an older state adds after
@@ -414,6 +425,18 @@ void DB::vacuum_unlink_old_file(const DataFile &old_file) {
   }
   change_index_->forget(serial);
   counters_.vacuum_files_unlinked.fetch_add(1, std::memory_order_relaxed);
+}
+
+void DB::vacuum_drain_pending_unlinks() {
+  while (!vacuum_pending_unlinks_.empty()) {
+    vacuum_unlink_old_file(*vacuum_pending_unlinks_.back());
+    vacuum_pending_unlinks_.pop_back();
+  }
+}
+
+void DB::vacuum_unlink_dropped_file(std::shared_ptr<DataFile> old_file) {
+  vacuum_pending_unlinks_.push_back(std::move(old_file));
+  vacuum_drain_pending_unlinks();
 }
 
 // Removes staged/placed vacuum files on any early exit or failure before the
@@ -658,6 +681,8 @@ void DB::vacuum_remove_file(std::uint32_t file_id, std::uint64_t decision_seq) {
       // regress vacuum_floor() back to 0.
       sync_directory(dir_, "io_dir_sync_vacuum_covered_drop");
     }
+    auto old_file = *snap->files.get(file_id);
+    vacuum_pending_unlinks_.reserve(vacuum_pending_unlinks_.size() + 1);
     {
       WriteBarrier barrier{*this};
       vacuum_make_durable(*snap);
@@ -668,7 +693,7 @@ void DB::vacuum_remove_file(std::uint32_t file_id, std::uint64_t decision_seq) {
     }
     counters_.vacuum_bytes_reclaimed.fetch_add(
         static_cast<std::int64_t>(old_total), std::memory_order_relaxed);
-    vacuum_unlink_old_file(**snap->files.get(file_id));
+    vacuum_unlink_dropped_file(std::move(old_file));
     return;
   }
 
@@ -716,6 +741,8 @@ void DB::vacuum_remove_file(std::uint32_t file_id, std::uint64_t decision_seq) {
                                         std::move(dest_id));
   flush_hints_for(floor_file, dir_);
 
+  auto old_file = *snap->files.get(file_id);
+  vacuum_pending_unlinks_.reserve(vacuum_pending_unlinks_.size() + 1);
   {
     WriteBarrier barrier{*this};
     const auto current = load_state_for_write();
@@ -729,7 +756,7 @@ void DB::vacuum_remove_file(std::uint32_t file_id, std::uint64_t decision_seq) {
   counters_.vacuum_bytes_reclaimed.fetch_add(
       static_cast<std::int64_t>(old_total), std::memory_order_relaxed);
   counters_.files_opened.fetch_add(1, std::memory_order_relaxed);
-  vacuum_unlink_old_file(**snap->files.get(file_id));
+  vacuum_unlink_dropped_file(std::move(old_file));
 
   // Now that source is unlinked, sync the directory and drop any older
   // header-only floor files superseded by new_floor.
@@ -784,6 +811,9 @@ void DB::vacuum_sweep_redundant_floor_files() {
     if (refused(*current)) return;
     const auto redundant = find_redundant(*current);
     if (redundant.empty()) return;
+    to_unlink.reserve(redundant.size());
+    vacuum_pending_unlinks_.reserve(vacuum_pending_unlinks_.size() +
+                                    redundant.size());
     auto t = current->transient();
     for (const auto fid : redundant) {
       to_unlink.push_back(*current->files.get(fid));
@@ -794,9 +824,10 @@ void DB::vacuum_sweep_redundant_floor_files() {
     // invariant; the published one then still reads the superseded floor files.
     if (load_state()->files.contains(redundant.front())) return;
   }
-  for (const auto &f : to_unlink) {
-    vacuum_unlink_old_file(*f);
+  for (auto &f : to_unlink) {
+    vacuum_pending_unlinks_.push_back(std::move(f));
   }
+  vacuum_drain_pending_unlinks();
 }
 
 } // namespace bytecask
