@@ -1069,7 +1069,7 @@ TEST_CASE("createDataFileForWrite panics when the data file already exists",
   const auto dir = std::filesystem::temp_directory_path() / "bc_test_stem_data";
   std::filesystem::remove_all(dir);
   std::filesystem::create_directories(dir);
-  const std::string stem = "data_20260912164544_deadbeef_V01";
+  const std::string stem = "data_20260912164544_deadbeef_V02";
 
   // A sealed file from an earlier rotation, with content past the threshold.
   {
@@ -1098,7 +1098,7 @@ TEST_CASE("createDataFileForWrite panics when the stem was already hinted",
   const auto dir = std::filesystem::temp_directory_path() / "bc_test_stem_hint";
   std::filesystem::remove_all(dir);
   std::filesystem::create_directories(dir);
-  const std::string stem = "data_20260912164544_cafebabe_V01";
+  const std::string stem = "data_20260912164544_cafebabe_V02";
 
   // The data file is gone (vacuumed), but its hint marks the stem as sealed.
   { std::ofstream hint{dir / (stem + ".hint")}; }
@@ -1121,7 +1121,7 @@ TEST_CASE("createDataFileForWrite accepts an unused stem", "[data_file]") {
   const auto dir = std::filesystem::temp_directory_path() / "bc_test_stem_ok";
   std::filesystem::remove_all(dir);
   std::filesystem::create_directories(dir);
-  const std::string stem = "data_20260912164544_00000001_V01";
+  const std::string stem = "data_20260912164544_00000001_V02";
 
   auto file = bytecask::createUnregisteredDataFileForWrite(dir, stem, ".data", 0, bytecask::IoBackend::Pread);
   CHECK(file->size() == bytecask::kDataFileHeaderSize);
@@ -1184,7 +1184,7 @@ TEST_CASE("createDataFileForWrite writes an empty mmap file with pread",
   std::filesystem::remove_all(dir);
   std::filesystem::create_directories(dir);
   const auto file = bytecask::createUnregisteredDataFileForWrite(
-      dir, "data_20260912164544_00000002_V01", ".data", 0,
+      dir, "data_20260912164544_00000002_V02", ".data", 0,
       bytecask::IoBackend::Mmap);
   CHECK(dynamic_cast<bytecask::WritablePosixDataFile *>(file.get()) != nullptr);
   std::filesystem::remove_all(dir);

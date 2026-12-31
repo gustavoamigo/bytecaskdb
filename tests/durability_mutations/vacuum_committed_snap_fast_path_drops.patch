@@ -4,7 +4,7 @@ committed_snap.
 Guarded-by: "vacuum with committed_snap skips fast-path whole-file drop when committed_snap < head"
 
 diff --git a/bytecaskdb/db_vacuum.cpp b/bytecaskdb/db_vacuum.cpp
-index 8d97cc4a..4e781752 100644
+index 04ee0aea..7a14e789 100644
 --- a/bytecaskdb/db_vacuum.cpp
 +++ b/bytecaskdb/db_vacuum.cpp
 @@ -155,8 +155,7 @@ auto DB::vacuum(VacuumOptions opts) -> bool {

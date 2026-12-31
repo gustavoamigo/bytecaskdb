@@ -338,6 +338,7 @@ auto DB::markers(const std::filesystem::path &dir)
   };
 
   for (const auto &p : data_paths) {
+    check_data_file_version_suffix(p);
     file_markers.clear();
     const auto hint_path = dir / (p.stem().string() + ".hint");
     if (std::filesystem::exists(hint_path)) {

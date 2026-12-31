@@ -416,6 +416,23 @@ void DB::vacuum_unlink_old_file(const DataFile &old_file) {
   counters_.vacuum_files_unlinked.fetch_add(1, std::memory_order_relaxed);
 }
 
+namespace {
+
+// Removes staged/placed vacuum files on any early exit or failure before the
+// copy becomes part of published state. A removal that fails under the same
+// fault, or that a power cut loses, is left to recovery.
+struct VacuumCopyCleanup {
+  std::vector<std::filesystem::path> paths;
+  bool armed{true};
+  ~VacuumCopyCleanup() {
+    if (!armed) return;
+    std::error_code ec;
+    for (const auto &p : paths) std::filesystem::remove(p, ec);
+  }
+};
+
+} // namespace
+
 // Rewrites a sealed file into a new sealed file containing only live
 // entries, markers and the tombstones still needed. Called under vacuum_mu_,
 // not write_mu_.
@@ -458,15 +475,7 @@ auto DB::vacuum_compact_file(std::uint32_t file_id, const VacuumOptions &opts)
   // reads it. A removal that fails under the same fault, or that a power cut
   // loses, is left to recovery, which deletes a .data.tmp and a placed copy
   // beside its source at open; it must not replace the exception in flight.
-  struct CopyCleanup {
-    std::vector<std::filesystem::path> paths;
-    bool armed{true};
-    ~CopyCleanup() {
-      if (!armed) return;
-      std::error_code ec;
-      for (const auto &p : paths) std::filesystem::remove(p, ec);
-    }
-  } cleanup{{tmp_data_path}};
+  VacuumCopyCleanup cleanup{{tmp_data_path}};
 
   VacuumScanResult scan;
   {
@@ -607,6 +616,14 @@ void DB::vacuum_remove_file(std::uint32_t file_id, std::uint64_t decision_seq) {
   }
 
   if (covered_by_other) {
+    if (new_floor > 0) {
+      // Ensure the covering sealed file (and any prior unlink of its own
+      // compaction source) is durable BEFORE dropping and unlinking file_id:
+      // on a filesystem that persists unlink(file_id) without persisting an
+      // earlier unlink(source), recovery would undo the covering copy and
+      // regress vacuum_floor() back to 0.
+      sync_directory(dir_, "io_dir_sync_vacuum_covered_drop");
+    }
     {
       WriteBarrier barrier{*this};
       vacuum_make_durable(*snap);
@@ -636,15 +653,7 @@ void DB::vacuum_remove_file(std::uint32_t file_id, std::uint64_t decision_seq) {
   const auto tmp_data_path = dir_ / (stem + ".data.tmp");
   const auto final_data_path = dir_ / (stem + ".data");
 
-  struct CopyCleanup {
-    std::vector<std::filesystem::path> paths;
-    bool armed{true};
-    ~CopyCleanup() {
-      if (!armed) return;
-      std::error_code ec;
-      for (const auto &p : paths) std::filesystem::remove(p, ec);
-    }
-  } cleanup{{tmp_data_path}};
+  VacuumCopyCleanup cleanup{{tmp_data_path}};
 
   {
 #ifdef BYTECASK_TESTING
@@ -747,6 +756,9 @@ void DB::vacuum_sweep_redundant_floor_files() {
       t.apply_remove_file(fid);
     }
     store_state(current, std::move(t).persistent());
+    // store_state degrades instead of publishing a state that breaks an
+    // invariant; the published one then still reads the superseded floor files.
+    if (load_state()->files.contains(redundant.front())) return;
   }
   for (const auto &f : to_unlink) {
     vacuum_unlink_old_file(*f);

@@ -4,7 +4,7 @@ on a second compaction and lost on truncate_after.
 Guarded-by: "vacuum with committed_snap relocates then compacts a file with both committed-live and reclaimable entries"
 
 diff --git a/bytecaskdb/db_vacuum.cpp b/bytecaskdb/db_vacuum.cpp
-index 8d97cc4a..4aab0b33 100644
+index 04ee0aea..6ac2959b 100644
 --- a/bytecaskdb/db_vacuum.cpp
 +++ b/bytecaskdb/db_vacuum.cpp
 @@ -221,7 +221,8 @@ auto DB::vacuum_scan_and_copy(

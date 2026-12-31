@@ -266,6 +266,12 @@ TEST_CASE("V02 .data header: corrupt magic, version, or CRC is refused on open",
     CHECK_THROWS_WITH(
         DB::open(dir, opts_for(backend)),
         Catch::Matchers::ContainsSubstring("unsupported data file version"));
+    // Unsupported format version MUST still be refused in lenient mode.
+    auto lenient = opts_for(backend);
+    lenient.fail_recovery_on_crc_errors = false;
+    CHECK_THROWS_WITH(
+        DB::open(dir, lenient),
+        Catch::Matchers::ContainsSubstring("unsupported data file version"));
   } else {
     CHECK_THROWS_AS(DB::open(dir, opts_for(backend)), std::runtime_error);
   }
@@ -276,6 +282,48 @@ TEST_CASE("V02 .data header: corrupt magic, version, or CRC is refused on open",
     auto db = DB::open(dir, lenient);
     CHECK_FALSE(db.contains_key({}, to_bytes("k1")));
   }
+}
+
+TEST_CASE("V02 .data header: V01 database files (*_V01.data + .hint) are "
+          "refused even in lenient mode",
+          "[v02][recovery][corruption]") {
+  const auto suffix = GENERATE(std::string_view{"V01"}, std::string_view{"V03"});
+  TempDir td;
+  const auto dir = td.path / "db";
+  std::filesystem::create_directories(dir);
+
+  const auto stem =
+      std::format("data_20260407123456_a7f2b31e6c04d915_{}", suffix);
+  const auto data_path = dir / (stem + ".data");
+  const auto hint_path = dir / (stem + ".hint");
+
+  // Write raw V01-style entry bytes (no V02 header) and a valid companion hint
+  // (mimicking a cleanly closed V01 database).
+  const auto rec = bytecask::serialize_entry(1, bytecask::EntryType::Put,
+                                             to_bytes("k1"), to_bytes("v1"));
+  write_file_bytes(data_path, rec);
+  {
+    auto hf = bytecask::HintFile::OpenForWrite(hint_path);
+    hf.append(1, bytecask::EntryType::Put, 0, to_bytes("k1"), 2);
+    hf.close();
+  }
+
+  // Strict open, lenient open, offline markers(), and truncate_after() MUST
+  // all refuse the unsupported format rather than skipping it as empty.
+  CHECK_THROWS_WITH(
+      DB::open(dir),
+      Catch::Matchers::ContainsSubstring("unsupported data file format"));
+  Options lenient;
+  lenient.fail_recovery_on_crc_errors = false;
+  CHECK_THROWS_WITH(
+      DB::open(dir, lenient),
+      Catch::Matchers::ContainsSubstring("unsupported data file format"));
+  CHECK_THROWS_WITH(
+      (void)DB::markers(dir),
+      Catch::Matchers::ContainsSubstring("unsupported data file format"));
+  CHECK_THROWS_WITH(
+      (void)DB::truncate_after(dir, 0, kOriginMarker),
+      Catch::Matchers::ContainsSubstring("unsupported data file format"));
 }
 
 TEST_CASE("V02 .data header: lenient open skips one corrupt hinted file while "
@@ -1177,15 +1225,16 @@ TEST_CASE("truncate_after: exact ChangeMarker sequence vs before ChangeMarker",
   }
 }
 
-TEST_CASE("truncate_after: non-splitting sequence gap accepted, and "
-          "compacted file with min_sequence > sequence preserves vacuum_floor",
+TEST_CASE("truncate_after: sequence gaps refused, vacuum_floor gap accepted "
+          "idempotently, and compacted file above cut preserves vacuum_floor",
           "[truncate_after][vacuum_floor]") {
-  // 1. Non-splitting gap inside a spanning file: ingest entries at seq 2 and
-  // seq 5 on a follower so seq 3..4 do not appear in any file and do not split
-  // any batch. Truncating at seq 3 cuts cleanly after seq 2.
+  // 1a. Gap inside a spanning file (vacuum_floor == 0): entries at seq 2 and
+  // seq 5. Truncating at seq 3 MUST return false with zero files mutated so
+  // idempotency holds unconditionally; exact commit-unit seq 2 succeeds.
   TempDir td3;
   const auto dir3 = td3.path / "db";
   std::map<std::string, Bytes> kv_before_gap;
+  std::map<std::string, Bytes> kv_full_gap;
   {
     auto db = DB::open(dir3, {.max_file_bytes = 4096,
                               .initial_mode = Mode::Follower});
@@ -1202,11 +1251,78 @@ TEST_CASE("truncate_after: non-splitting sequence gap accepted, and "
     db.ingest({.marker = kOriginMarker, .from_sequence = 0}, entries);
     const auto v1 = to_bytes("v1");
     kv_before_gap["k1"] = Bytes{v1.begin(), v1.end()};
+    kv_full_gap = key_values(db);
     db.close();
   }
 
-  REQUIRE(DB::truncate_after(dir3, 3, kOriginMarker));
+  CHECK_FALSE(DB::truncate_after(dir3, 3, kOriginMarker));
+  check_serial_and_parallel_reopen(dir3, kv_full_gap, 5, 0);
+  REQUIRE(DB::truncate_after(dir3, 2, kOriginMarker));
+  REQUIRE(DB::truncate_after(dir3, 2, kOriginMarker));  // idempotent
   check_serial_and_parallel_reopen(dir3, kv_before_gap, 2, 0);
+
+  // 1b. Gap between two files (vacuum_floor == 0): F1 has seq 2, F2 has seq 5.
+  // Truncating at seq 3 MUST return false with zero files mutated.
+  TempDir td3b;
+  const auto dir3b = td3b.path / "db";
+  {
+    auto db = DB::open(dir3b, {.max_file_bytes = 4096,
+                               .initial_mode = Mode::Follower});
+    const std::array<bytecask::DataEntryView, 1> e1{{
+        {.sequence = 2,
+         .entry_type = bytecask::EntryType::Put,
+         .key = to_bytes("k1"),
+         .value = to_bytes("v1")},
+    }};
+    const std::array<bytecask::DataEntryView, 1> e2{{
+        {.sequence = 5,
+         .entry_type = bytecask::EntryType::Put,
+         .key = to_bytes("k2"),
+         .value = to_bytes("v2")},
+    }};
+    db.ingest({.marker = kOriginMarker, .from_sequence = 0}, e1);
+    (void)db.create_manifest();
+    db.ingest({.marker = kOriginMarker, .from_sequence = 2}, e2);
+    db.close();
+  }
+  const auto files_before_gap_refusal = list_ext(dir3b, ".data");
+  CHECK_FALSE(DB::truncate_after(dir3b, 3, kOriginMarker));
+  CHECK(list_ext(dir3b, ".data") == files_before_gap_refusal);
+  check_serial_and_parallel_reopen(dir3b, kv_full_gap, 5, 0);
+
+  // 1c. Vacuumed-tombstone gap at seq == max_vacuum_floor: entries at seq 1
+  // and seq 4 with vacuum_floor == 3. truncate_after(dir, 3, kOriginMarker)
+  // MUST succeed, be idempotent, and reopen with durable_sequence() == 3 so
+  // new writes never reuse seq 2 or 3.
+  TempDir td3c;
+  const auto dir3c = td3c.path / "db";
+  std::filesystem::create_directories(dir3c);
+  std::map<std::string, Bytes> kv_seq1;
+  {
+    const auto v1 = to_bytes("v1");
+    kv_seq1["k1"] = Bytes{v1.begin(), v1.end()};
+    auto wf = bytecask::createUnregisteredDataFileForWrite(
+        dir3c, "data_20990101000000_00000000000000e1_V02", ".data", 0,
+        IoBackend::Pread, /*vacuum_floor=*/3);
+    (void)wf->append_entry(1, bytecask::EntryType::Put, to_bytes("k1"),
+                           to_bytes("v1"));
+    (void)wf->append_entry(4, bytecask::EntryType::Put, to_bytes("k2"),
+                           to_bytes("v2"));
+    wf->sync();
+  }
+  REQUIRE(DB::truncate_after(dir3c, 3, kOriginMarker));
+  REQUIRE(DB::truncate_after(dir3c, 3, kOriginMarker));  // idempotent!
+  check_serial_and_parallel_reopen(dir3c, kv_seq1, 3, 3);
+  {
+    auto db = DB::open(dir3c, {.max_file_bytes = 4096});
+    CHECK(db.durable_sequence() == 3);
+    CHECK(db.vacuum_floor() == 3);
+    const auto next_put =
+        db.put({.sync = true}, to_bytes("k_new"), to_bytes("v_new"));
+    // Open marker is seq 4, next_put is seq 5 (neither reuses 2 or 3).
+    CHECK(next_put.sequence > 3);
+    db.close();
+  }
 
   // 2. Spanning compacted file with vacuum_floor == commit_seq preserves its
   // 20-byte header vacuum_floor when truncated at commit_seq.
@@ -1703,6 +1819,108 @@ TEST_CASE("whole-file drop floor file durability: syncs unsynced writes "
     CHECK(db.vacuum_floor() == 0);
     CHECK(list_ext(dir, ".data") == files_before);
   }
+
+  SECTION("whole-file drop that needs a floor file refuses when file IDs are "
+          "exhausted") {
+    using E = bytecask::KeyDirEntry;
+    TempDir td;
+    const auto dir = td.path / "db";
+    auto db = DB::open(dir, {.max_file_bytes = 4096});
+    db.put({.sync = true}, to_bytes("anchor"), to_bytes("a"));
+    (void)db.create_manifest();
+    db.put({.sync = true}, to_bytes("k"), to_bytes("v1"));
+    (void)db.create_manifest();
+    db.put({.sync = true}, to_bytes("k"), to_bytes("v2"));
+    db.test_set_next_file_id(E::kMaxFileId);
+    (void)db.create_manifest();  // seals F3 and allocates the last file id
+    const auto files_before = list_ext(dir, ".data");
+
+    CHECK_THROWS_WITH(
+        (void)db.vacuum({.fragmentation_threshold = 0.0}),
+        Catch::Matchers::ContainsSubstring("exhausted"));
+    CHECK_FALSE(db.is_degraded());
+    CHECK(db.vacuum_floor() == 0);
+    CHECK(list_ext(dir, ".data") == files_before);
+  }
+}
+
+TEST_CASE("whole-file drop covered by compacted copy syncs directory before "
+          "unlinking source",
+          "[vacuum][vacuum_floor][durability]") {
+  TempDir td;
+  const auto dir = td.path / "db";
+  std::uint64_t expected_floor = 0;
+  ChangeMarker marker{};
+  std::filesystem::path f2_path;
+  {
+    auto db = DB::open(dir, {.max_file_bytes = 4096});
+    // F1: small live key + large dead value (high fragmentation ~ 0.9).
+    db.put({.sync = true}, to_bytes("a_live"), to_bytes("x"));
+    db.put({.sync = true}, to_bytes("a_dead"), to_bytes(std::string(500, 'a')));
+    (void)db.create_manifest();
+
+    // F2: small Put + large-key Delete of that same key (low fragmentation
+    // because tombstones do not count as reclaimable bytes, so F1 sorts first;
+    // once reopened, the Delete is droppable so compacting F2 yields
+    // scan.total_bytes == 0 -> vacuum_remove_file with covered_by_other == true!).
+    const std::string big_key(300, 'k');
+    const auto r_f2 = db.put({.sync = true}, to_bytes(big_key), to_bytes("v"));
+    (void)db.del({.sync = true}, to_bytes(big_key));
+    (void)db.create_manifest();
+
+    // F3: overwrite a_dead so F1 is ~90% fragmented.
+    db.put({.sync = true}, to_bytes("a_dead"), to_bytes("a2"));
+    (void)db.create_manifest();
+    expected_floor = db.durable_sequence();
+    marker = db.snapshot().marker();
+    db.close();
+
+    for (const auto &p : list_ext(dir, ".data")) {
+      auto ro = bytecask::openUnregisteredDataFileForRead(p);
+      for (const auto &[e, off] : bytecask::scan_committed(*ro)) {
+        if (e.sequence == r_f2.sequence) f2_path = p;
+      }
+    }
+    REQUIRE_FALSE(f2_path.empty());
+  }
+
+  // Reopen so F2's Delete is below needed_tombstones_.horizon and droppable.
+  {
+    auto db = DB::open(dir, {.max_file_bytes = 4096});
+    // 1st vacuum compacts F1 -> A' with vacuum_floor == expected_floor.
+    REQUIRE(db.vacuum({.fragmentation_threshold = 0.0}));
+    REQUIRE(db.vacuum_floor() == expected_floor);
+    REQUIRE(count_header_only_floor_files(db) == 0);
+    REQUIRE(std::filesystem::exists(f2_path));
+
+    // 2nd vacuum scans F2 -> scan.total_bytes == 0 -> vacuum_remove_file with
+    // covered_by_other == true (covered by A') -> MUST call
+    // sync_directory(dir_, "io_dir_sync_vacuum_covered_drop") BEFORE unlinking F2!
+    {
+      bytecask::testing::ScopedFaultInjector fi{
+          "io_dir_sync_vacuum_covered_drop"};
+      CHECK_THROWS_AS((void)db.vacuum({.fragmentation_threshold = 0.0}),
+                      std::system_error);
+    }
+    CHECK_FALSE(db.is_degraded());
+    CHECK(std::filesystem::exists(f2_path));
+
+    // Retry without fault: F2 is unlinked directly, no header-only floor file
+    // is created, and vacuum_floor stays expected_floor.
+    REQUIRE(db.vacuum({.fragmentation_threshold = 0.0}));
+    CHECK_FALSE(std::filesystem::exists(f2_path));
+    CHECK(db.vacuum_floor() == expected_floor);
+    CHECK(count_header_only_floor_files(db) == 0);
+    db.close();
+  }
+
+  // Reopen preserves vacuum_floor and truncate_after below expected_floor fails.
+  {
+    auto db = open_to_check(dir, {.max_file_bytes = 4096});
+    CHECK(db.vacuum_floor() == expected_floor);
+    db.close();
+  }
+  CHECK_FALSE(DB::truncate_after(dir, expected_floor - 1, marker));
 }
 
 TEST_CASE("truncate_after: syncs directory after undoing interrupted vacuum "

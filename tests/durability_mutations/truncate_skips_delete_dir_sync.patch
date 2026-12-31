@@ -4,10 +4,10 @@ a hole in the sequence log.
 Guarded-by: "truncate_after: durability fault sites (io_dir_sync_truncate_delete and io_dir_sync_truncate_hint)"
 
 diff --git a/bytecaskdb/db_truncate.cpp b/bytecaskdb/db_truncate.cpp
-index f6d65d37..74f988fc 100644
+index f81740ed..e5a1f748 100644
 --- a/bytecaskdb/db_truncate.cpp
 +++ b/bytecaskdb/db_truncate.cpp
-@@ -248,7 +248,6 @@ auto DB::truncate_after(const std::filesystem::path &dir,
+@@ -246,7 +246,6 @@ auto DB::truncate_after(const std::filesystem::path &dir,
      FAULT_INJECTION(io_truncate_unlink_file);
  #endif
      std::filesystem::remove(f.data_path);

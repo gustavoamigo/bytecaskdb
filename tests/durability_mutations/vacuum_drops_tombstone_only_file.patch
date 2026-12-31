@@ -3,7 +3,7 @@ they shadow in an older file comes back. Reverts #171 (#166).
 Guarded-by: "vacuum keeps a tombstone-only file that shadows an older put"
 
 diff --git a/bytecaskdb/db_vacuum.cpp b/bytecaskdb/db_vacuum.cpp
-index 8d97cc4a..ccb3baac 100644
+index 04ee0aea..d346d89b 100644
 --- a/bytecaskdb/db_vacuum.cpp
 +++ b/bytecaskdb/db_vacuum.cpp
 @@ -156,7 +156,7 @@ auto DB::vacuum(VacuumOptions opts) -> bool {

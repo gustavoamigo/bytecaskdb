@@ -3,10 +3,10 @@ file before renaming it into place.
 Guarded-by: "whole-file drop floor file durability: syncs unsynced writes before creating floor file\, syncs floor file\, and syncs dir before dropping source"
 
 diff --git a/bytecaskdb/db_vacuum.cpp b/bytecaskdb/db_vacuum.cpp
-index a7fa49a2..b34c0f38 100644
+index 04ee0aea..1c05bc07 100644
 --- a/bytecaskdb/db_vacuum.cpp
 +++ b/bytecaskdb/db_vacuum.cpp
-@@ -652,7 +652,6 @@ void DB::vacuum_remove_file(std::uint32_t file_id, std::uint64_t decision_seq) {
+@@ -661,7 +661,6 @@ void DB::vacuum_remove_file(std::uint32_t file_id, std::uint64_t decision_seq) {
  #endif
      auto tmp_file = createUnregisteredDataFileForWrite(
          dir_, stem, ".data.tmp", 0, stagingBackend(io_backend_), new_floor);

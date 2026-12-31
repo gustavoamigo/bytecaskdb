@@ -56,6 +56,17 @@ export struct DataFileHeader {
   std::uint64_t vacuum_floor{0};
 };
 
+// Thrown when a data file's format version (filename suffix or valid-CRC
+// header version) is not supported by this engine. Never skipped by lenient
+// recovery (`fail_recovery_on_crc_errors = false`).
+export class UnsupportedFormatError : public std::runtime_error {
+public:
+  using std::runtime_error::runtime_error;
+  ~UnsupportedFormatError() noexcept override;
+};
+
+UnsupportedFormatError::~UnsupportedFormatError() noexcept = default;
+
 export struct DataEntry {
   std::uint64_t sequence;
   EntryType entry_type;
@@ -249,7 +260,7 @@ export [[nodiscard]] auto parse_data_file_header(
       kDataFileHeaderSize - kDataFileMagic.size() - kCrcSize)};
   const auto version = r.get<std::uint32_t>();
   if (version != kDataFileFormatVersion) {
-    throw std::runtime_error{std::format(
+    throw UnsupportedFormatError{std::format(
         "bytecask: unsupported data file version {}{} (expected {})", version,
         where, kDataFileFormatVersion)};
   }

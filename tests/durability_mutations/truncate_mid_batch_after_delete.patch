@@ -3,12 +3,12 @@ before mutating the log, deleting newer files and truncating the batch.
 Guarded-by: "truncate_after: batch boundaries — exact BulkEnd accepted\, mid-batch refused with zero files mutated"
 
 diff --git a/bytecaskdb/db_truncate.cpp b/bytecaskdb/db_truncate.cpp
-index f6d65d37..81dfbbd2 100644
+index f81740ed..3d2abc13 100644
 --- a/bytecaskdb/db_truncate.cpp
 +++ b/bytecaskdb/db_truncate.cpp
-@@ -203,8 +203,7 @@ auto DB::truncate_after(const std::filesystem::path &dir,
-         if (unit_max <= sequence) {
+@@ -197,8 +197,7 @@ auto DB::truncate_after(const std::filesystem::path &dir,
            cut_offset = entry_end;
+           if (unit_max == sequence) exact_unit_end = true;
          } else if (unit_min <= sequence) {
 -          // sequence falls strictly inside [BulkBegin, BulkEnd): refuse!
 -          return false;

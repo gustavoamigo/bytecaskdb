@@ -39,12 +39,7 @@ struct TruncateFileSummary {
 // intervals (ignoring 0-entry files whose min_sequence == 0).
 auto find_summary_overlap(const std::vector<TruncateFileSummary> &summaries)
     -> std::optional<std::pair<std::size_t, std::size_t>> {
-  struct Range {
-    std::uint64_t min;
-    std::uint64_t max;
-    std::size_t idx;
-  };
-  std::vector<Range> ranges;
+  std::vector<SequenceInterval> ranges;
   ranges.reserve(summaries.size());
   for (std::size_t i = 0; i < summaries.size(); ++i) {
     if (summaries[i].min_sequence > 0) {
@@ -52,15 +47,7 @@ auto find_summary_overlap(const std::vector<TruncateFileSummary> &summaries)
           {summaries[i].min_sequence, summaries[i].max_sequence, i});
     }
   }
-  std::ranges::sort(ranges, {}, &Range::min);
-  const Range *prev = nullptr;
-  for (const auto &r : ranges) {
-    if (prev != nullptr && r.min <= prev->max) {
-      return std::pair{prev->idx, r.idx};
-    }
-    prev = &r;
-  }
-  return std::nullopt;
+  return find_overlapping_intervals(std::move(ranges));
 }
 
 } // namespace
@@ -137,13 +124,14 @@ auto DB::truncate_after(const std::filesystem::path &dir,
 
   // Compute max_vacuum_floor, durable_seq, and sorted marker list.
   std::uint64_t max_vacuum_floor = 0;
-  std::uint64_t durable_seq = 0;
+  std::uint64_t max_entry_seq = 0;
   std::vector<ChangeMarker> all_markers;
   for (const auto &s : summaries) {
     max_vacuum_floor = std::max(max_vacuum_floor, s.vacuum_floor);
-    durable_seq = std::max(durable_seq, s.max_sequence);
+    max_entry_seq = std::max(max_entry_seq, s.max_sequence);
     all_markers.insert(all_markers.end(), s.markers.begin(), s.markers.end());
   }
+  const auto durable_seq = std::max(max_entry_seq, max_vacuum_floor);
   std::ranges::sort(all_markers, {}, &ChangeMarker::since_sequence);
 
   // Refusal checks — zero log mutations before all pass.
@@ -161,6 +149,7 @@ auto DB::truncate_after(const std::filesystem::path &dir,
   // max_vacuum_floor remains durable and strictly monotonic.
   std::vector<TruncateFileSummary> above_cut;
   std::optional<TruncateFileSummary> spanning;
+  bool exact_unit_end = false;
   for (const auto &s : summaries) {
     if (s.min_sequence > sequence) {
       above_cut.push_back(s);
@@ -176,12 +165,16 @@ auto DB::truncate_after(const std::filesystem::path &dir,
       assert(s.min_sequence <= sequence);
       assert(!spanning.has_value());
       spanning = s;
+    } else if (s.max_sequence == sequence) {
+      exact_unit_end = true;
     }
   }
 
-  // Validate commit-unit boundary in the spanning file BEFORE deleting or
-  // truncating anything. Refusing a mid-batch sequence leaves every newer
-  // file untouched.
+  // Validate commit-unit boundary BEFORE deleting or truncating anything.
+  // Refusing a mid-batch sequence or a sequence strictly inside a gap (other
+  // than sequence == 0 or sequence == max_vacuum_floor, both of which satisfy
+  // sequence == max_vacuum_floor since sequence >= max_vacuum_floor) leaves
+  // every file untouched and preserves unconditional idempotency.
   Offset cut_offset = kDataFileHeaderSize;
   if (spanning) {
     auto df = openUnregisteredDataFileForRead(spanning->data_path);
@@ -202,6 +195,7 @@ auto DB::truncate_after(const std::filesystem::path &dir,
         const auto unit_max = entry.sequence;
         if (unit_max <= sequence) {
           cut_offset = entry_end;
+          if (unit_max == sequence) exact_unit_end = true;
         } else if (unit_min <= sequence) {
           // sequence falls strictly inside [BulkBegin, BulkEnd): refuse!
           return false;
@@ -214,10 +208,14 @@ auto DB::truncate_after(const std::filesystem::path &dir,
       // Standalone commit unit [entry.sequence, entry.sequence].
       if (entry.sequence <= sequence) {
         cut_offset = entry_end;
+        if (entry.sequence == sequence) exact_unit_end = true;
       } else {
         break;
       }
     }
+  }
+  if (!exact_unit_end && sequence != max_vacuum_floor) {
+    return false;
   }
 
   // Mutate files above the cut in descending min_sequence order so a crash

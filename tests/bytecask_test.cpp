@@ -869,7 +869,7 @@ TEST_CASE("DB recovery: incomplete batch is discarded",
 
   {
     // Manually write a data file simulating a crash mid-batch.
-    auto df = bytecask::WritablePosixDataFile::create(db_path / "data_00000000000000_00000000_V01.data", 0);
+    auto df = bytecask::WritablePosixDataFile::create(db_path / "data_00000000000000_00000000_V02.data", 0);
     // Standalone entry — should survive.
     std::ignore = df->append_entry(1, bytecask::EntryType::Put, to_bytes("good"),
                             to_bytes("value1"));
@@ -4308,7 +4308,7 @@ TEST_CASE("recovery keeps the full file over a copy of its prefix",
   TempDir td;
   const auto db_path = td.path / "db";
   const auto prefix_name =
-      std::filesystem::path{"data_20000101000000_0000000000000000_V01.data"};
+      std::filesystem::path{"data_20000101000000_0000000000000000_V02.data"};
   std::map<std::string, std::string> oracle;
   {
     auto db = bytecask::DB::open(db_path);

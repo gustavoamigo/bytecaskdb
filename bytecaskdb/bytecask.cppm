@@ -2844,6 +2844,23 @@ auto recovery_key_cmp(std::span<const std::byte> a,
                                     const std::filesystem::path &source)
     -> bool;
 
+// Sequence interval [min, max] tagged with a file id or summary index.
+struct SequenceInterval {
+  std::uint64_t min;
+  std::uint64_t max;
+  std::size_t tag;
+};
+
+// Returns the tags of the first pair of intervals whose closed ranges overlap,
+// or nullopt when every interval is mutually disjoint.
+[[nodiscard]] auto find_overlapping_intervals(
+    std::vector<SequenceInterval> ranges)
+    -> std::optional<std::pair<std::size_t, std::size_t>>;
+
+// Throws UnsupportedFormatError if path's stem carries a `_V{dd}` version
+// suffix other than `_V02` (such as a V01 file `..._V01.data`).
+void check_data_file_version_suffix(const std::filesystem::path &path);
+
 // Generates a unique data file stem; used by rotation and vacuum.
 // Format: "data_{YYYYMMDDHHmmss}_{RRRRRRRRRRRRRRRR}_V02"
 //   - Timestamp: UTC second precision, human-readable creation time (debug hint

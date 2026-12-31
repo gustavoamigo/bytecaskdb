@@ -24,6 +24,7 @@ module;
 #include <span>
 #include <stdexcept>
 #include <string>
+#include <string_view>
 #include <system_error>
 #include <thread>
 #include <unordered_map>
@@ -49,31 +50,51 @@ auto sorted_markers(std::vector<ChangeMarker> markers)
 // vacuum leaves, so this is nullopt on every healthy open.
 auto find_sequence_overlap(const EngineState &s)
     -> std::optional<std::pair<std::uint32_t, std::uint32_t>> {
-  struct Range {
-    std::uint64_t min, max;
-    std::uint32_t file_id;
-  };
-  std::vector<Range> ranges;
+  std::vector<SequenceInterval> ranges;
   for (const auto [fid, fs] : s.file_stats.all()) {
     if (fs.min_sequence > 0) {
       ranges.push_back({fs.min_sequence, fs.max_sequence, fid});
     }
   }
+  const auto hit = find_overlapping_intervals(std::move(ranges));
+  if (!hit) return std::nullopt;
+  return std::pair{static_cast<std::uint32_t>(hit->first),
+                   static_cast<std::uint32_t>(hit->second)};
+}
+
+} // namespace
+
+auto find_overlapping_intervals(std::vector<SequenceInterval> ranges)
+    -> std::optional<std::pair<std::size_t, std::size_t>> {
   // Sorted by min, a range overlaps an earlier one only if it overlaps the
   // one just before it: until an overlap is found the ranges are disjoint,
   // so the previous range is also the one reaching furthest.
-  std::ranges::sort(ranges, {}, &Range::min);
-  const Range *prev = nullptr;
+  std::ranges::sort(ranges, {}, &SequenceInterval::min);
+  const SequenceInterval *prev = nullptr;
   for (const auto &r : ranges) {
     if (prev != nullptr && r.min <= prev->max) {
-      return std::pair{prev->file_id, r.file_id};
+      return std::pair{prev->tag, r.tag};
     }
     prev = &r;
   }
   return std::nullopt;
 }
 
-} // namespace
+void check_data_file_version_suffix(const std::filesystem::path &path) {
+  const auto stem = path.stem().string();
+  const auto pos = stem.rfind("_V");
+  if (pos == std::string::npos) return;
+  const auto ver = std::string_view{stem}.substr(pos + 2);
+  if (ver.size() != 2) return;
+  for (const char c : ver) {
+    if (static_cast<unsigned char>(c - '0') > 9) return;
+  }
+  if (ver != "02") {
+    throw UnsupportedFormatError{std::format(
+        "bytecask: unsupported data file format '{}' (expected V02)",
+        path.string())};
+  }
+}
 
 // True if every committed entry of `copy` appears in `source`, in order, with
 // the same sequence, type, key and value. Reads both files end to end; only
@@ -234,6 +255,8 @@ auto DB::recovery_prepare_files(EngineState &s, bool strict,
                                                io_backend_, pool_, id);
     } catch (const std::system_error &) {
       throw;
+    } catch (const UnsupportedFormatError &) {
+      throw;
     } catch (const std::runtime_error &e) {
       if (strict) throw;
       if (!had_hint) throw;
@@ -346,6 +369,7 @@ auto DB::recovery_prepare_single_file(
     const std::vector<std::filesystem::path> &data_paths, IoBackend backend,
     std::shared_ptr<BufferPool> pool, std::shared_ptr<const FileId> id)
     -> std::shared_ptr<DataFile> {
+  check_data_file_version_suffix(p);
   auto open_ro = [&]() -> std::shared_ptr<DataFile> {
     if (id) return openDataFileForRead(p, backend, pool, id);
     return openUnregisteredDataFileForRead(p);
@@ -959,8 +983,6 @@ auto DB::recovery_load_streams(EngineState s, std::vector<RecoveredFile> files,
   const auto skipped_files =
       skipped_in_prepare ||
       std::ranges::any_of(runs, [](const FileRun &run) { return !run.hint; });
-  needed_tombstones_ =
-      recovery_needed_tombstones(std::move(needed), {}, max_seq, skipped_files);
   auto fstats_t = PersistentU32Table<FileStats>{}.transient();
   std::uint64_t max_floor = 0;
   for (std::size_t f = 0; f < files.size(); ++f) {
@@ -970,9 +992,12 @@ auto DB::recovery_load_streams(EngineState s, std::vector<RecoveredFile> files,
     max_floor = std::max(max_floor, fs.vacuum_floor);
     fstats_t.set(files[f].file_id, fs);
   }
+  const auto durable_high = std::max(max_seq, max_floor);
+  needed_tombstones_ = recovery_needed_tombstones(std::move(needed), {},
+                                                  durable_high, skipped_files);
   s.key_dir = BlindBulkLoader<kBlindLeafBytes>::concat(std::move(leaf_runs));
   plog.mark("concat");
-  s.next_seq = max_seq + 1;
+  s.next_seq = durable_high + 1;
   s.max_vacuum_floor = max_floor;
   s.file_stats = FileStatsMap{std::move(fstats_t).persistent()};
   s.change_markers = sorted_markers(std::move(change_markers));
