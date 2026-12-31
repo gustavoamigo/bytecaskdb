@@ -4,10 +4,10 @@ losing max_vacuum_floor durability and monotonicity.
 Guarded-by: "truncate_after: non-splitting sequence gap accepted\, and compacted file with min_sequence > sequence preserves vacuum_floor"
 
 diff --git a/bytecaskdb/db_truncate.cpp b/bytecaskdb/db_truncate.cpp
-index 9707ed4e..85f2a5ec 100644
+index f6d65d37..0a3a5e78 100644
 --- a/bytecaskdb/db_truncate.cpp
 +++ b/bytecaskdb/db_truncate.cpp
-@@ -226,10 +226,6 @@ auto DB::truncate_after(const std::filesystem::path &dir,
+@@ -239,10 +239,6 @@ auto DB::truncate_after(const std::filesystem::path &dir,
      flush_hints_for(truncated_df, dir);
    };
    for (const auto &f : above_cut) {

@@ -8,9 +8,11 @@ module;
 #include <cassert>
 #include <cstdint>
 #include <filesystem>
+#include <format>
 #include <memory>
 #include <optional>
 #include <ranges>
+#include <stdexcept>
 #include <tuple>
 #include <utility>
 #include <vector>
