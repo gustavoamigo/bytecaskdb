@@ -237,6 +237,33 @@ struct EntryView {
   std::span<const std::byte> value;
 };
 
+enum class WriteOpKind : std::uint8_t { Put, Del, RangeDel };
+
+// Non-owning view of one write in a WritePlan (Put: key+value; Del: key,
+// value empty; RangeDel: key=from, value=to).
+// Spans borrow from the WritePlan; valid until it is mutated, moved, or destroyed.
+struct WriteOpView {
+  WriteOpKind kind;
+  BytesView key;
+  BytesView value;
+};
+
+enum class GuardKind : std::uint8_t { Present, Absent, Unchanged };
+
+// Non-owning view of one point guard in a WritePlan.
+// Spans borrow from the WritePlan; valid until it is mutated, moved, or destroyed.
+struct GuardView {
+  GuardKind kind;
+  BytesView key;
+};
+
+// Non-owning view of one range guard [from, to) in a WritePlan.
+// Spans borrow from the WritePlan; valid until it is mutated, moved, or destroyed.
+struct RangeGuardView {
+  BytesView from;
+  BytesView to;
+};
+
 // Thrown by write operations when the engine is degraded. Reads remain
 // available. Call DB::resume() for in-process recovery.
 //
@@ -535,8 +562,8 @@ struct FileManifest {
 // ---------------------------------------------------------------------------
 // WritePlan — conditional write + guard vocabulary for DB::apply_batch(). A
 // moved-from plan, such as one passed to apply_batch, throws
-// std::logic_error from every method but read_sequence() (nullopt),
-// destruction and assignment, and so does apply_batch given one.
+// std::logic_error from every method but read_sequence() and read_marker()
+// (nullopt), destruction and assignment, and so does apply_batch given one.
 // ---------------------------------------------------------------------------
 
 class WritePlan {
@@ -577,6 +604,15 @@ public:
 
   [[nodiscard]] auto read_sequence() const noexcept
       -> std::optional<std::uint64_t>;
+  [[nodiscard]] auto read_marker() const noexcept
+      -> std::optional<ChangeMarker>;
+  [[nodiscard]] auto empty() const -> bool;
+  // Spans borrow from the WritePlan; valid until it is mutated, moved, or destroyed.
+  [[nodiscard]] auto writes() const -> std::vector<WriteOpView>;
+  // Spans borrow from the WritePlan; valid until it is mutated, moved, or destroyed.
+  [[nodiscard]] auto guards() const -> std::vector<GuardView>;
+  // Spans borrow from the WritePlan; valid until it is mutated, moved, or destroyed.
+  [[nodiscard]] auto range_guards() const -> std::vector<RangeGuardView>;
 
 private:
   std::unique_ptr<Impl> impl_;
@@ -662,11 +698,35 @@ public:
                                    std::size_t max_bytes = kUnlimitedBytes)
       const -> ChangeBatch;
 
+  // Returns all change markers in this database's history, sorted ascending by
+  // since_sequence. Lock-free; works in both modes and when degraded. Throws
+  // DbClosed after close().
+  [[nodiscard]] auto markers() const -> std::vector<ChangeMarker>;
+
+  // Strictly read-only inspection of a closed database directory: returns all
+  // change markers sorted ascending by since_sequence without creating,
+  // modifying, truncating, or deleting any file. Throws std::system_error
+  // (EWOULDBLOCK) if a live DB holds the directory lock (not enforced on
+  // WASM/Emscripten, where flock is a no-op), and std::runtime_error on data
+  // corruption or conflicting/unrelated duplicate markers.
+  [[nodiscard]] static auto markers(const std::filesystem::path& dir)
+      -> std::vector<ChangeMarker>;
+
   // Applies one slice, as changes_since produced it. Before anything is
   // written: a slice starting past durable_sequence() is a gap
   // (std::invalid_argument); one from a history that diverged at a
   // promotion is a fork (DbChangeMarkerMismatch).
-  void ingest(const ChangeHeader& header, std::span<const DataEntryView> entries);
+  // When boundary_snaps is non-null, captures durable post-sync Snapshots at
+  // every commit-unit boundary u_seq >= min_snapshot_seq plus the end-of-slice
+  // boundary (with no duplicates). On an empty or all-duplicate slice, clears
+  // *boundary_snaps; on any throw, leaves *boundary_snaps untouched. If
+  // wrapping the returned Snapshot handles throws std::bad_alloc after ingest
+  // synced and published, *boundary_snaps stays untouched while the ingest
+  // itself is durable (durable_sequence()).
+  void ingest(const ChangeHeader& header,
+              std::span<const DataEntryView> entries,
+              std::uint64_t min_snapshot_seq = 0,
+              std::vector<Snapshot>* boundary_snaps = nullptr);
 
   [[nodiscard]] auto stats() const -> std::map<std::string, std::int64_t>;
 
@@ -706,6 +766,11 @@ using SizeLimits           = internal::SizeLimits;
 using FileInfo             = internal::FileInfo;
 using DataEntryView        = internal::DataEntryView;
 using EntryView            = internal::EntryView;
+using WriteOpKind          = internal::WriteOpKind;
+using WriteOpView          = internal::WriteOpView;
+using GuardKind            = internal::GuardKind;
+using GuardView            = internal::GuardView;
+using RangeGuardView       = internal::RangeGuardView;
 using ChangeMarker         = internal::ChangeMarker;
 using internal::kOriginMarker;
 using ChangeHeader         = internal::ChangeHeader;

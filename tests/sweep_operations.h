@@ -522,6 +522,87 @@ inline auto ingest_operation(IngestSlices slices = ingest_slices())
           .retry = [second](DB &db) { db.ingest(second->header, second->views()); }};
 }
 
+inline auto ingest_boundary_snaps_operation() -> Operation {
+  IngestSlices slices;
+  std::uint64_t u1_seq = 0;
+  std::uint64_t u2_seq = 0;
+  std::uint64_t u3_seq = 0;
+  const std::string over2(80, 'o');
+  {
+    TempDir td;
+    auto leader = DB::open(td.path / "leader");
+    seed(leader);
+    const auto upto = leader.durable_sequence();
+    {
+      const auto snap = leader.snapshot();
+      *slices.first = collect_changes(leader.changes_since(snap, 0));
+    }
+    // Two overwrites of k1 in the same chunk (PendingRecords across freeze)
+    // followed by a rotation-crossing batch with captured non-empty.
+    u1_seq = leader.put({.sync = true}, to_bytes("k1"), to_bytes("over1"))
+                 .sequence;
+    u2_seq = leader.put({.sync = true}, to_bytes("k1"), to_bytes(over2))
+                 .sequence;
+    const auto res = leader.apply_batch({.sync = true}, mixed_plan());
+    REQUIRE(res.has_value());
+    u3_seq = res->sequence;
+    const auto snap = leader.snapshot();
+    *slices.second = collect_changes(leader.changes_since(snap, upto));
+  }
+  const auto [first, second] = std::move(slices);
+  return {
+      .name = "ingest with boundary_snaps",
+      .opts = {.max_file_bytes = 200, .initial_mode = Mode::Follower},
+      .setup = [first](DB &db) { db.ingest(first->header, first->views()); },
+      .run =
+          [second, u1_seq, u2_seq, u3_seq](DB &db) {
+            auto views = [&] {
+              const SuspendSyscallFaults inputs;
+              return second->views();
+            }();
+            std::vector<bytecask::Snapshot> snaps;
+            {
+              const SuspendSyscallFaults inputs;
+              snaps.push_back(db.snapshot());
+            }
+            const auto pre_seq = snaps.front().sequence();
+            try {
+              db.ingest(second->header, views, 0, &snaps);
+            } catch (...) {
+              // On any throw, boundary_snaps must be left untouched.
+              REQUIRE(snaps.size() == 1);
+              REQUIRE(snaps.front().sequence() == pre_seq);
+              throw;
+            }
+            REQUIRE(snaps.size() == 3);
+            REQUIRE(snaps[0].sequence() == u1_seq);
+            REQUIRE(snaps[1].sequence() == u2_seq);
+            REQUIRE(snaps[2].sequence() == u3_seq);
+            return db.durable_sequence() == u3_seq;
+          },
+      .transition =
+          [second](KeyValues kv) {
+            for (const auto &e : second->entries) {
+              apply_replicated(kv, e.entry_type, e.key, e.value);
+            }
+            return kv;
+          },
+      .takes_writes = false,
+      .partial =
+          [over2](const KeyValues &baseline) {
+            auto after_u1 = baseline;
+            after_u1["k1"] = bytes("over1");
+            auto after_u2 = baseline;
+            after_u2["k1"] = bytes(over2);
+            return std::vector<KeyValues>{after_u1, after_u2};
+          },
+      .retry =
+          [second](DB &db) {
+            std::vector<bytecask::Snapshot> snaps;
+            db.ingest(second->header, second->views(), 0, &snaps);
+          }};
+}
+
 // An append that fails with its bytes in the file, as a failed writev does
 // once it has written: the engine must refuse writes, with or without the
 // memory to say why.

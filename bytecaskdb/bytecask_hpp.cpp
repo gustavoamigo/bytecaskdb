@@ -151,6 +151,20 @@ static_assert(static_cast<int>(bytecask::PlanRefusal::Conflict) ==
 static_assert(static_cast<int>(bytecask::PlanRefusal::TooOld) ==
               static_cast<int>(bytecask::internal::PlanRefusal::TooOld));
 
+static_assert(static_cast<int>(bytecask::WriteOpKind::Put) ==
+              static_cast<int>(bytecask::internal::WriteOpKind::Put));
+static_assert(static_cast<int>(bytecask::WriteOpKind::Del) ==
+              static_cast<int>(bytecask::internal::WriteOpKind::Del));
+static_assert(static_cast<int>(bytecask::WriteOpKind::RangeDel) ==
+              static_cast<int>(bytecask::internal::WriteOpKind::RangeDel));
+
+static_assert(static_cast<int>(bytecask::GuardKind::Present) ==
+              static_cast<int>(bytecask::internal::GuardKind::Present));
+static_assert(static_cast<int>(bytecask::GuardKind::Absent) ==
+              static_cast<int>(bytecask::internal::GuardKind::Absent));
+static_assert(static_cast<int>(bytecask::GuardKind::Unchanged) ==
+              static_cast<int>(bytecask::internal::GuardKind::Unchanged));
+
 auto from_module(std::expected<bytecask::CommitResult, bytecask::PlanRefusal> r) noexcept
     -> bytecask::internal::ApplyResult {
   if (!r) return static_cast<bytecask::internal::PlanRefusal>(r.error());
@@ -596,6 +610,48 @@ auto WritePlan::read_sequence() const noexcept -> std::optional<std::uint64_t> {
   return impl_->plan->read_sequence();
 }
 
+auto WritePlan::read_marker() const noexcept -> std::optional<ChangeMarker> {
+  // A moved-from plan has no Impl.
+  if (!impl_ || !impl_->plan) return std::nullopt;
+  const auto m = impl_->plan->read_marker();
+  if (!m) return std::nullopt;
+  return ChangeMarker{m->since_sequence, m->id};
+}
+
+auto WritePlan::empty() const -> bool {
+  return live(impl_, "WritePlan").plan->empty();
+}
+
+auto WritePlan::writes() const -> std::vector<WriteOpView> {
+  const auto raw = live(impl_, "WritePlan").plan->writes();
+  std::vector<WriteOpView> out;
+  out.reserve(raw.size());
+  for (const auto& w : raw) {
+    out.push_back({static_cast<WriteOpKind>(w.kind), w.key, w.value});
+  }
+  return out;
+}
+
+auto WritePlan::guards() const -> std::vector<GuardView> {
+  const auto raw = live(impl_, "WritePlan").plan->guards();
+  std::vector<GuardView> out;
+  out.reserve(raw.size());
+  for (const auto& g : raw) {
+    out.push_back({static_cast<GuardKind>(g.kind), g.key});
+  }
+  return out;
+}
+
+auto WritePlan::range_guards() const -> std::vector<RangeGuardView> {
+  const auto raw = live(impl_, "WritePlan").plan->range_guards();
+  std::vector<RangeGuardView> out;
+  out.reserve(raw.size());
+  for (const auto& rg : raw) {
+    out.push_back({rg.from, rg.to});
+  }
+  return out;
+}
+
 // ---------------------------------------------------------------------------
 // DB::Impl — uses guaranteed copy elision (C++17) to heap-allocate the
 // non-moveable bytecask::DB.
@@ -764,16 +820,51 @@ auto DB::changes_since(const Snapshot& snap, std::uint64_t from_sequence,
   };
 }
 
+auto DB::markers() const -> std::vector<ChangeMarker> {
+  const auto ms = translate_exceptions([&] { return impl_->db.markers(); });
+  std::vector<ChangeMarker> out;
+  out.reserve(ms.size());
+  for (const auto& m : ms) out.push_back({m.since_sequence, m.id});
+  return out;
+}
+
+auto DB::markers(const std::filesystem::path& dir)
+    -> std::vector<ChangeMarker> {
+  const auto ms =
+      translate_exceptions([&] { return bytecask::DB::markers(dir); });
+  std::vector<ChangeMarker> out;
+  out.reserve(ms.size());
+  for (const auto& m : ms) out.push_back({m.since_sequence, m.id});
+  return out;
+}
+
 void DB::ingest(const ChangeHeader& header,
-                std::span<const DataEntryView> entries) {
+                std::span<const DataEntryView> entries,
+                std::uint64_t min_snapshot_seq,
+                std::vector<Snapshot>* boundary_snaps) {
   std::vector<bytecask::DataEntryView> module_entries;
   module_entries.reserve(entries.size());
   for (const auto& e : entries) {
     module_entries.push_back(to_module(e));
   }
+  if (boundary_snaps == nullptr) {
+    translate_exceptions([&] {
+      impl_->db.ingest(to_module(header), module_entries, min_snapshot_seq,
+                       nullptr);
+    });
+    return;
+  }
+  std::vector<bytecask::Snapshot> raw_snaps;
   translate_exceptions([&] {
-    impl_->db.ingest(to_module(header), module_entries);
+    impl_->db.ingest(to_module(header), module_entries, min_snapshot_seq,
+                     &raw_snaps);
   });
+  std::vector<Snapshot> out;
+  out.reserve(raw_snaps.size());
+  for (auto& s : raw_snaps) {
+    out.push_back(Snapshot{std::make_unique<Snapshot::Impl>(std::move(s))});
+  }
+  *boundary_snaps = std::move(out);
 }
 
 auto DB::stats() const -> std::map<std::string, std::int64_t> {

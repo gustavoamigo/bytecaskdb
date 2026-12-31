@@ -238,3 +238,164 @@ TEST_CASE("plans on a snapshot and on its sequence match their models for point 
   CHECK(seq_conflicts > snap_conflicts);
   CHECK(removal_only > 0);
 }
+
+TEST_CASE("WritePlan const accessors reflect base, writes, guards and range "
+          "guards without copying",
+          "[apply_batch][read_sequence][snapshot]") {
+  auto as_str = [](bytecask::BytesView v) {
+    return std::string{reinterpret_cast<const char *>(v.data()), v.size()};
+  };
+
+  TempDir td;
+  auto db = bytecask::DB::open(td.path / "db");
+  db.put({}, to_bytes("a"), to_bytes("1"));
+  auto snap = db.snapshot();
+  const auto snap_seq = snap.sequence();
+  const auto snap_marker = snap.marker();
+
+  // NoBase
+  {
+    bytecask::WritePlan p;
+    CHECK(p.empty());
+    CHECK_FALSE(p.read_sequence().has_value());
+    CHECK_FALSE(p.read_marker().has_value());
+    CHECK(p.writes().empty());
+    CHECK(p.guards().empty());
+    CHECK(p.range_guards().empty());
+
+    p.ensure_present(to_bytes("x"));
+    CHECK_FALSE(p.empty());
+    CHECK(p.writes().empty());
+    REQUIRE(p.guards().size() == 1);
+    CHECK(p.guards()[0].kind == bytecask::GuardKind::Present);
+    CHECK(as_str(p.guards()[0].key) == "x");
+  }
+
+  // SequenceBase + moved-from
+  {
+    bytecask::WritePlan p{snap_seq, snap_marker};
+    CHECK(p.empty());
+    CHECK(p.read_sequence() == snap_seq);
+    CHECK(p.read_marker() == snap_marker);
+    p.ensure_range_unchanged(to_bytes("a"), to_bytes("b"));
+    CHECK_FALSE(p.empty());
+    REQUIRE(p.range_guards().size() == 1);
+    CHECK(as_str(p.range_guards()[0].from) == "a");
+    CHECK(as_str(p.range_guards()[0].to) == "b");
+
+    auto moved = std::move(p);
+    CHECK_FALSE(p.read_sequence().has_value());  // NOLINT(bugprone-use-after-move)
+    CHECK_FALSE(p.read_marker().has_value());
+    CHECK(p.empty());
+    CHECK(p.writes().empty());
+    CHECK(p.guards().empty());
+    CHECK(p.range_guards().empty());
+    CHECK_THROWS_AS(p.ensure_unchanged(to_bytes("k")), std::logic_error);
+    CHECK_THROWS_AS(p.ensure_range_unchanged(to_bytes("a"), to_bytes("b")),
+                    std::logic_error);
+    const auto moved_res = db.apply_batch({}, std::move(p));
+    REQUIRE(moved_res.has_value());
+    CHECK(moved_res->sequence == 0);
+    CHECK(moved_res->durable);
+    CHECK(moved.read_sequence() == snap_seq);
+    CHECK(moved.read_marker() == snap_marker);
+
+    bytecask::WritePlan assigned{0, bytecask::kOriginMarker};
+    assigned = std::move(moved);
+    CHECK_FALSE(moved.read_sequence().has_value());  // NOLINT(bugprone-use-after-move)
+    CHECK_FALSE(moved.read_marker().has_value());
+    CHECK(moved.empty());
+    CHECK_THROWS_AS(moved.ensure_unchanged(to_bytes("k")), std::logic_error);
+    CHECK(assigned.read_sequence() == snap_seq);
+    CHECK(assigned.read_marker() == snap_marker);
+  }
+
+  // SnapshotBase: writes in insertion order, guards in ascending key order,
+  // range_guards in insertion order, zero byte copies.
+  {
+    bytecask::WritePlan p{std::move(snap)};
+    CHECK(p.empty());
+    CHECK(p.read_sequence() == snap_seq);
+    CHECK(p.read_marker() == snap_marker);
+
+    p.put(to_bytes("k2"), to_bytes("v2"));
+    p.del(to_bytes("k1"));
+    p.del_range(to_bytes("r0"), to_bytes("r9"));
+    p.ensure_absent(to_bytes("z_key"));
+    p.ensure_present(to_bytes("a_key"));
+    p.ensure_unchanged(to_bytes("m_key"));
+    p.ensure_range_unchanged(to_bytes("x0"), to_bytes("x9"));
+    p.ensure_range_unchanged(to_bytes("b0"), to_bytes("b9"));
+
+    const auto w1 = p.writes();
+    const auto w2 = p.writes();
+    REQUIRE(w1.size() == 3);
+    CHECK(w1[0].kind == bytecask::WriteOpKind::Put);
+    CHECK(as_str(w1[0].key) == "k2");
+    CHECK(as_str(w1[0].value) == "v2");
+    CHECK(w1[0].key.data() == w2[0].key.data());
+    CHECK(w1[0].value.data() == w2[0].value.data());
+
+    CHECK(w1[1].kind == bytecask::WriteOpKind::Del);
+    CHECK(as_str(w1[1].key) == "k1");
+    CHECK(w1[1].value.empty());
+    CHECK(w1[1].key.data() == w2[1].key.data());
+
+    CHECK(w1[2].kind == bytecask::WriteOpKind::RangeDel);
+    CHECK(as_str(w1[2].key) == "r0");
+    CHECK(as_str(w1[2].value) == "r9");
+    CHECK(w1[2].key.data() == w2[2].key.data());
+    CHECK(w1[2].value.data() == w2[2].value.data());
+
+    const auto g1 = p.guards();
+    const auto g2 = p.guards();
+    REQUIRE(g1.size() == 3);
+    CHECK(g1[0].kind == bytecask::GuardKind::Present);
+    CHECK(as_str(g1[0].key) == "a_key");
+    CHECK(g1[1].kind == bytecask::GuardKind::Unchanged);
+    CHECK(as_str(g1[1].key) == "m_key");
+    CHECK(g1[2].kind == bytecask::GuardKind::Absent);
+    CHECK(as_str(g1[2].key) == "z_key");
+    for (std::size_t i = 0; i < g1.size(); ++i) {
+      CHECK(g1[i].key.data() == g2[i].key.data());
+    }
+
+    const auto rg1 = p.range_guards();
+    const auto rg2 = p.range_guards();
+    REQUIRE(rg1.size() == 2);
+    CHECK(as_str(rg1[0].from) == "x0");
+    CHECK(as_str(rg1[0].to) == "x9");
+    CHECK(as_str(rg1[1].from) == "b0");
+    CHECK(as_str(rg1[1].to) == "b9");
+    for (std::size_t i = 0; i < rg1.size(); ++i) {
+      CHECK(rg1[i].from.data() == rg2[i].from.data());
+      CHECK(rg1[i].to.data() == rg2[i].to.data());
+    }
+
+    auto moved = std::move(p);
+    CHECK_FALSE(p.read_sequence().has_value());  // NOLINT(bugprone-use-after-move)
+    CHECK_FALSE(p.read_marker().has_value());
+    CHECK(p.empty());
+    CHECK(p.writes().empty());
+    CHECK(p.guards().empty());
+    CHECK(p.range_guards().empty());
+    CHECK_THROWS_AS(p.ensure_unchanged(to_bytes("k")), std::logic_error);
+    CHECK_THROWS_AS(p.ensure_range_unchanged(to_bytes("a"), to_bytes("b")),
+                    std::logic_error);
+    const auto moved_res = db.apply_batch({}, std::move(p));
+    REQUIRE(moved_res.has_value());
+    CHECK(moved_res->sequence == 0);
+    CHECK(moved_res->durable);
+    CHECK(moved.read_sequence() == snap_seq);
+    CHECK(moved.read_marker() == snap_marker);
+
+    bytecask::WritePlan assigned{0, bytecask::kOriginMarker};
+    assigned = std::move(moved);
+    CHECK_FALSE(moved.read_sequence().has_value());  // NOLINT(bugprone-use-after-move)
+    CHECK_FALSE(moved.read_marker().has_value());
+    CHECK(moved.empty());
+    CHECK_THROWS_AS(moved.ensure_unchanged(to_bytes("k")), std::logic_error);
+    CHECK(assigned.read_sequence() == snap_seq);
+    CHECK(assigned.read_marker() == snap_marker);
+  }
+}

@@ -261,7 +261,7 @@ auto TransientEngineState::check_preconditions(
               rests_on, defer_puts);
         }
       },
-      plan.base_);
+      plan.base_.value);
 }
 
 namespace {
@@ -376,9 +376,59 @@ auto TransientEngineState::check_plan(const CheckedHead<KeyDir> &head,
   return Verdict::Holds;
 }
 
+auto WritePlan::writes() const -> std::vector<WriteOpView> {
+  std::vector<WriteOpView> out;
+  out.reserve(writes_.size());
+  for (const auto &w : writes_) {
+    std::visit(
+        [&out](const auto &op) {
+          using T = std::decay_t<decltype(op)>;
+          if constexpr (std::is_same_v<T, PointPut>) {
+            out.push_back({WriteOpKind::Put, op.key, op.value});
+          } else if constexpr (std::is_same_v<T, PointDel>) {
+            out.push_back({WriteOpKind::Del, op.key, {}});
+          } else {
+            out.push_back({WriteOpKind::RangeDel, op.from, op.to});
+          }
+        },
+        w);
+  }
+  return out;
+}
+
+auto WritePlan::guards() const -> std::vector<GuardView> {
+  std::vector<GuardView> out;
+  out.reserve(guards_.size());
+  for (const auto &[key, guard] : guards_) {
+    switch (guard.precondition) {
+    case Precondition::MustExist:
+      out.push_back({GuardKind::Present, key});
+      break;
+    case Precondition::MustBeAbsent:
+      out.push_back({GuardKind::Absent, key});
+      break;
+    case Precondition::MustBeUnchanged:
+      out.push_back({GuardKind::Unchanged, key});
+      break;
+    case Precondition::None:
+      break;
+    }
+  }
+  return out;
+}
+
+auto WritePlan::range_guards() const -> std::vector<RangeGuardView> {
+  std::vector<RangeGuardView> out;
+  out.reserve(range_guards_.size());
+  for (const auto &rg : range_guards_) {
+    out.push_back({rg.from, rg.to});
+  }
+  return out;
+}
+
 void WritePlan::resolve_entries(std::shared_ptr<const EngineState> published) {
   if (!has_base()) return;
-  const auto *snapshot = std::get_if<SnapshotBase>(&base_);
+  const auto *snapshot = std::get_if<SnapshotBase>(&base_.value);
   // A snapshot from before a reopen: its locations mean nothing here, so the
   // plan stays unresolved and is checked and applied by key.
   if (snapshot &&
@@ -391,7 +441,7 @@ void WritePlan::resolve_entries(std::shared_ptr<const EngineState> published) {
   // another history: the marker refuses the plan before any location is
   // asked.)
   const auto newest = snapshot ? KeyDirEntry::kMaxSequence
-                               : std::get<SequenceBase>(base_).read_seq;
+                               : std::get<SequenceBase>(base_.value).read_seq;
   resolved_.clear();
   resolved_.reserve(writes_.size());
   for (const auto &w : writes_) {
@@ -543,7 +593,7 @@ void WritePlan::prepare_paths(const EngineState &head,
 auto WritePlan::snapshot_entry(std::size_t i, BytesView key) const
     -> std::optional<KeyDirEntry> {
   if (i < resolved_.size()) return resolved_[i];
-  const auto &s = *std::get<SnapshotBase>(base_).snap.state_;
+  const auto &s = *std::get<SnapshotBase>(base_.value).snap.state_;
   return kd_get(s.key_dir, key, s.kd_ctx());
 }
 
@@ -705,7 +755,7 @@ void TransientEngineState::apply_writes(
 
 auto TransientEngineState::can_apply_puts_checked(const WritePlan &plan)
     -> bool {
-  if (!std::holds_alternative<WritePlan::SnapshotBase>(plan.base_) ||
+  if (!std::holds_alternative<WritePlan::SnapshotBase>(plan.base_.value) ||
       plan.writes_.empty() ||
       plan.resolved_.size() != plan.writes_.size())
     return false;

@@ -24,6 +24,11 @@
 #include <system_error>
 #include <tuple>
 #include <vector>
+#ifndef __EMSCRIPTEN__
+#include <fcntl.h>
+#include <sys/file.h>
+#include <unistd.h>
+#endif
 
 #include <catch2/catch_test_macros.hpp>
 #include <catch2/matchers/catch_matchers_string.hpp>
@@ -1031,4 +1036,657 @@ TEST_CASE("a hint entry for a change marker is refused unless it is keyless "
   // A well-formed header whose id was cut off.
   const std::vector<std::byte> cut(good.begin(), good.end() - 3);
   CHECK_THROWS_AS(parse(cut), std::runtime_error);
+}
+
+TEST_CASE("set_mode(Leader) writes promotion marker at durable_sequence() + 1 "
+          "across all follower entry states",
+          "[replication][change_marker]") {
+  const auto check_promote = [](bytecask::DB &db) {
+    REQUIRE(db.mode() == Mode::Follower);
+    REQUIRE_FALSE(db.is_degraded());
+    const auto durable_before = db.durable_sequence();
+    db.set_mode(Mode::Leader);
+    REQUIRE(db.mode() == Mode::Leader);
+    const auto ms = db.markers();
+    REQUIRE_FALSE(ms.empty());
+    CHECK(ms.back().since_sequence == durable_before + 1);
+    CHECK(db.durable_sequence() == durable_before + 1);
+  };
+
+  SECTION("1. fresh follower open") {
+    TempDir td;
+    auto db = bytecask::DB::open(td.path / "db", follower_opts());
+    REQUIRE(db.durable_sequence() == 0);
+    check_promote(db);
+  }
+
+  SECTION("2. reopened follower with existing data") {
+    TempDir td;
+    const auto dir = td.path / "db";
+    {
+      auto db = bytecask::DB::open(dir);
+      db.put({}, to_bytes("a"), to_bytes("1"));
+      db.put({}, to_bytes("b"), to_bytes("2"));
+    }
+    auto db = bytecask::DB::open(dir, follower_opts());
+    REQUIRE(db.durable_sequence() == 3);
+    check_promote(db);
+  }
+
+  SECTION("3. fresh leader with no writes -> step down -> promote") {
+    TempDir td;
+    auto db = bytecask::DB::open(td.path / "db");
+    db.set_mode(Mode::Follower);
+    REQUIRE(db.durable_sequence() == 0);
+    check_promote(db);
+  }
+
+  SECTION("4. leader with sync=true writes -> step down -> promote") {
+    TempDir td;
+    auto db = bytecask::DB::open(td.path / "db");
+    db.put({.sync = true}, to_bytes("a"), to_bytes("1"));
+    db.set_mode(Mode::Follower);
+    REQUIRE(db.durable_sequence() == 2);
+    check_promote(db);
+  }
+
+  SECTION("5. leader with sync=false writes -> step down -> promote") {
+    TempDir td;
+    auto db = bytecask::DB::open(td.path / "db");
+    db.put({.sync = false}, to_bytes("a"), to_bytes("1"));
+    db.put({.sync = false}, to_bytes("b"), to_bytes("2"));
+    db.set_mode(Mode::Follower);
+    REQUIRE(db.durable_sequence() == 3);
+    check_promote(db);
+  }
+
+  SECTION("6. degraded leader with sync=false writes -> step down -> resume -> "
+          "promote") {
+    TempDir td;
+    auto db = bytecask::DB::open(td.path / "db");
+    db.put({.sync = true}, to_bytes("a"), to_bytes("1"));
+    db.put({.sync = false}, to_bytes("b"), to_bytes("2"));
+    {
+      bytecask::testing::ScopedFaultInjector fi{"io_data_file_sync"};
+      CHECK_THROWS_AS(db.put({.sync = true}, to_bytes("c"), to_bytes("3")),
+                      std::system_error);
+    }
+    REQUIRE(db.is_degraded());
+    db.set_mode(Mode::Follower);
+    REQUIRE(db.mode() == Mode::Follower);
+    REQUIRE(db.is_degraded());
+    CHECK_THROWS_AS(db.set_mode(Mode::Leader), bytecask::DbDegraded);
+    REQUIRE_NOTHROW(db.resume());
+    check_promote(db);
+  }
+
+  SECTION("7. follower after ingest across rotation -> promote") {
+    TempDir td;
+    auto leader = bytecask::DB::open(td.path / "leader");
+    for (int i = 0; i < 6; ++i) {
+      leader.put({}, to_bytes(std::format("k{}", i)),
+                 to_bytes(std::string(40, 'v')));
+    }
+    auto follower =
+        bytecask::DB::open(td.path / "follower", follower_opts(128));
+    catch_up(leader, follower);
+    REQUIRE(follower.durable_sequence() == leader.durable_sequence());
+    check_promote(follower);
+  }
+
+  SECTION("8. follower after failed ingest -> resume -> promote") {
+    TempDir td;
+    auto leader = bytecask::DB::open(td.path / "leader");
+    leader.put({}, to_bytes("a"), to_bytes("1"));
+    leader.put({}, to_bytes("b"), to_bytes("2"));
+    auto follower = bytecask::DB::open(td.path / "follower", follower_opts());
+    {
+      bytecask::testing::ScopedFaultInjector fi{"io_data_file_sync"};
+      CHECK_THROWS_AS((void)replicate(leader, follower), std::system_error);
+    }
+    REQUIRE(follower.is_degraded());
+    REQUIRE_NOTHROW(follower.resume());
+    check_promote(follower);
+  }
+
+  SECTION("validate_state_consistency rejects healthy follower with "
+          "next_seq != durable_seq + 1 and allows leader or degraded follower") {
+    TempDir td;
+    auto db = bytecask::DB::open(td.path / "db", follower_opts());
+    const auto base = *db.engine_state();
+    // Healthy follower with next_seq == durable_seq + 1: valid.
+    CHECK_NOTHROW(db.test_validate_state_consistency(base));
+
+    // Healthy follower with next_seq != durable_seq + 1: refused.
+    auto bad = base;
+    bad.next_seq = bad.durable_seq + 2;
+    CHECK_THROWS_AS(db.test_validate_state_consistency(bad),
+                    std::runtime_error);
+
+    // Degraded follower may hold unsynced entries.
+    auto degraded_follower = bad;
+    degraded_follower.degraded = true;
+    CHECK_NOTHROW(db.test_validate_state_consistency(degraded_follower));
+
+    // Healthy leader may hold unsynced (sync=false) entries.
+    auto leader_unsynced = bad;
+    leader_unsynced.mode = Mode::Leader;
+    CHECK_NOTHROW(db.test_validate_state_consistency(leader_unsynced));
+  }
+}
+
+TEST_CASE("DB::markers() online and offline inspect markers without mutating "
+          "the directory",
+          "[replication][change_marker]") {
+  struct FileSnap {
+    std::uintmax_t size;
+    std::filesystem::file_time_type mtime;
+    auto operator==(const FileSnap &) const -> bool = default;
+  };
+  const auto snapshot_dir = [](const std::filesystem::path &dir) {
+    std::map<std::string, FileSnap> out;
+    for (const auto &e : std::filesystem::directory_iterator{dir}) {
+      out.emplace(e.path().filename().string(),
+                  FileSnap{e.file_size(), e.last_write_time()});
+    }
+    return out;
+  };
+
+  SECTION("empty directory without .lock returns empty and creates nothing") {
+    TempDir td;
+    const auto dir = td.path / "empty";
+    std::filesystem::create_directories(dir);
+    CHECK(bytecask::DB::markers(dir).empty());
+    CHECK(snapshot_dir(dir).empty());
+  }
+
+  SECTION("non-existent directory or regular file throws std::system_error") {
+    TempDir td;
+    CHECK_THROWS_AS((void)bytecask::DB::markers(td.path / "missing"),
+                    std::system_error);
+    const auto reg = td.path / "regular_file";
+    { std::ofstream{reg} << "not a dir"; }
+    try {
+      (void)bytecask::DB::markers(reg);
+      FAIL("expected std::system_error for regular file");
+    } catch (const std::system_error &e) {
+      CHECK(e.code() == std::errc::not_a_directory);
+    }
+  }
+
+  SECTION("online markers work across modes/degraded, throw after close; "
+          "offline rejects live DB with EWOULDBLOCK and matches after close") {
+    TempDir td;
+    const auto dir = td.path / "db";
+    auto db = bytecask::DB::open(dir, {.max_file_bytes = 128});
+    CHECK(db.markers().empty());
+    db.put({}, to_bytes("a"), to_bytes(std::string(80, 'a')));
+    db.set_mode(Mode::Follower);
+    const auto m1 = db.markers();
+    REQUIRE(m1.size() == 1);
+    db.set_mode(Mode::Leader);
+    db.put({}, to_bytes("b"), to_bytes(std::string(80, 'b')));
+    const auto m2 = db.markers();
+    REQUIRE(m2.size() == 2);
+    CHECK(m2 == markers(db));
+    CHECK(m2[0].since_sequence < m2[1].since_sequence);
+
+#ifndef __EMSCRIPTEN__  // Emscripten does not enforce flock()
+    // Offline call fails with EWOULDBLOCK while DB holds LOCK_EX.
+    try {
+      (void)bytecask::DB::markers(dir);
+      FAIL("expected std::system_error while DB is open");
+    } catch (const std::system_error &e) {
+      CHECK(e.code() == std::errc::resource_unavailable_try_again);
+    }
+#endif  // __EMSCRIPTEN__
+
+    // Online markers still works when degraded.
+    {
+      bytecask::testing::ScopedFaultInjector fi{"io_data_file_sync"};
+      CHECK_THROWS_AS(db.put({}, to_bytes("c"), to_bytes("3")),
+                      std::system_error);
+    }
+    REQUIRE(db.is_degraded());
+    CHECK(db.markers() == m2);
+
+    db.close();
+    CHECK_THROWS_AS((void)db.markers(), bytecask::DbClosed);
+
+    // Offline markers matches online markers and does not touch any file.
+    const auto before = snapshot_dir(dir);
+    CHECK(bytecask::DB::markers(dir) == m2);
+    CHECK(snapshot_dir(dir) == before);
+
+#ifndef __EMSCRIPTEN__  // Emscripten does not enforce flock()
+    // Concurrent LOCK_SH holders do not block offline DB::markers(dir).
+    const int sh_fd =
+        ::open((dir / ".lock").c_str(), O_RDONLY | O_CLOEXEC | O_NONBLOCK);
+    REQUIRE(sh_fd != -1);
+    REQUIRE(::flock(sh_fd, LOCK_SH | LOCK_NB) == 0);
+    CHECK(bytecask::DB::markers(dir) == m2);
+    ::close(sh_fd);
+#endif  // __EMSCRIPTEN__
+  }
+
+  SECTION("offline ignores .tmp files, falls back on corrupt hint, tolerates "
+          "missing hint and newest torn tail, and refuses older-file damage") {
+    TempDir td;
+    const auto dir = td.path / "db";
+    std::vector<ChangeMarker> expected;
+    std::filesystem::path oldest_data;
+    std::filesystem::path newest_data;
+    {
+      auto db = bytecask::DB::open(dir, {.max_file_bytes = 128});
+      db.put({}, to_bytes("a"), to_bytes(std::string(100, 'a')));
+      db.set_mode(Mode::Follower);
+      db.set_mode(Mode::Leader);
+      db.put({}, to_bytes("b"), to_bytes(std::string(100, 'b')));
+      const auto manifest = db.create_manifest();
+      std::vector<std::filesystem::path> non_empty;
+      for (const auto &fi : manifest.files) {
+        if (std::filesystem::file_size(fi.data_path) > 0) {
+          non_empty.push_back(fi.data_path);
+        }
+      }
+      REQUIRE(non_empty.size() >= 2);
+      oldest_data = non_empty.front();
+      newest_data = non_empty.back();
+      expected = db.markers();
+      db.close();
+    }
+    REQUIRE(expected.size() == 2);
+
+    // Add stale .data.tmp and .hint.tmp — offline must ignore and keep them.
+    {
+      std::ofstream{dir / "stale.data.tmp", std::ios::binary} << "garbage";
+      std::ofstream{dir / "stale.hint.tmp", std::ios::binary} << "garbage";
+    }
+
+    // Corrupt oldest hint file -> fallback to scanning its data file.
+    {
+      auto hint0 = oldest_data;
+      hint0.replace_extension(".hint");
+      REQUIRE(std::filesystem::exists(hint0));
+      std::ofstream f{hint0, std::ios::binary | std::ios::trunc};
+      f << "not a valid hint";
+    }
+    // Remove newest hint file and append torn tail to newest data file.
+    {
+      auto hint_last = newest_data;
+      hint_last.replace_extension(".hint");
+      std::filesystem::remove(hint_last);
+      std::ofstream f{newest_data, std::ios::binary | std::ios::app};
+      const std::array<char, 9> torn{1, 2, 3, 4, 5, 6, 7, 8, 9};
+      f.write(torn.data(), static_cast<std::streamsize>(torn.size()));
+    }
+
+    const auto before = snapshot_dir(dir);
+    CHECK(bytecask::DB::markers(dir) == expected);
+    CHECK(snapshot_dir(dir) == before);
+    CHECK(std::filesystem::exists(dir / "stale.data.tmp"));
+    CHECK(std::filesystem::exists(dir / "stale.hint.tmp"));
+
+    // Two hint-less files: older clean + newer torn tail succeeds read-only.
+    {
+      auto hint0 = oldest_data;
+      hint0.replace_extension(".hint");
+      std::filesystem::remove(hint0);
+    }
+    const auto before_two_hintless = snapshot_dir(dir);
+    CHECK(bytecask::DB::markers(dir) == expected);
+    CHECK(snapshot_dir(dir) == before_two_hintless);
+
+    // Append torn tail to older hint-less file -> refused!
+    {
+      std::ofstream f{oldest_data, std::ios::binary | std::ios::app};
+      const std::array<char, 9> torn{9, 8, 7, 6, 5, 4, 3, 2, 1};
+      f.write(torn.data(), static_cast<std::streamsize>(torn.size()));
+    }
+    const auto before_err = snapshot_dir(dir);
+    CHECK_THROWS_AS((void)bytecask::DB::markers(dir), std::runtime_error);
+    CHECK(snapshot_dir(dir) == before_err);
+
+    // Corrupt hint + corrupt data file -> fallback scan throws runtime_error.
+    {
+      auto hint0 = oldest_data;
+      hint0.replace_extension(".hint");
+      std::ofstream{hint0, std::ios::binary | std::ios::trunc} << "bad hint";
+      // Flip a byte inside a committed record of oldest_data so CRC fails.
+      std::fstream f{oldest_data,
+                     std::ios::binary | std::ios::in | std::ios::out};
+      char b = 0;
+      f.seekg(20);
+      f.read(&b, 1);
+      b ^= 0x5A;
+      f.seekp(20);
+      f.write(&b, 1);
+    }
+    CHECK_THROWS_AS((void)bytecask::DB::markers(dir), std::runtime_error);
+  }
+
+  SECTION("offline deduplicates interrupted vacuum copy and rejects "
+          "conflicting or non-compaction duplicate markers") {
+    TempDir td;
+    const auto dir = td.path / "db";
+    std::vector<ChangeMarker> expected;
+    {
+      auto db = bytecask::DB::open(dir);
+      db.put({}, to_bytes("a"), to_bytes("1"));
+      expected = db.markers();
+      db.close();
+    }
+    REQUIRE(expected.size() == 1);
+
+    std::filesystem::path orig_data;
+    for (const auto &e : std::filesystem::directory_iterator{dir}) {
+      if (e.path().extension() == ".data") orig_data = e.path();
+    }
+    REQUIRE_FALSE(orig_data.empty());
+
+    // Duplicate the data file (simulating interrupted vacuum copy with same marker).
+    const auto dup_data = dir / "data_99999999999999_0000000000000001_V01.data";
+    std::filesystem::copy_file(orig_data, dup_data);
+    const auto before = snapshot_dir(dir);
+    CHECK(bytecask::DB::markers(dir) == expected);
+    CHECK(snapshot_dir(dir) == before);
+
+    // Two unrelated non-compaction files sharing identical (since_sequence, id) -> refused!
+    {
+      const auto m_rec = bytecask::serialize_entry(
+          expected[0].since_sequence, EntryType::ChangeMarker, {},
+          bytecask::encode_marker_id(expected[0].id));
+      const auto other_put = bytecask::serialize_entry(
+          expected[0].since_sequence + 1, EntryType::Put, to_bytes("other_key"),
+          to_bytes("different_val"));
+      std::ofstream f{dup_data, std::ios::binary | std::ios::trunc};
+      f.write(reinterpret_cast<const char *>(m_rec.data()),
+              static_cast<std::streamsize>(m_rec.size()));
+      f.write(reinterpret_cast<const char *>(other_put.data()),
+              static_cast<std::streamsize>(other_put.size()));
+    }
+    CHECK_THROWS_AS((void)bytecask::DB::markers(dir), std::runtime_error);
+
+    // Replace dup_data with a conflicting ChangeMarker at the same sequence -> refused!
+    const auto conflict_rec = bytecask::serialize_entry(
+        expected[0].since_sequence, EntryType::ChangeMarker, {},
+        bytecask::encode_marker_id(expected[0].id ^ 0x12345678ULL));
+    {
+      std::ofstream f{dup_data, std::ios::binary | std::ios::trunc};
+      f.write(reinterpret_cast<const char *>(conflict_rec.data()),
+              static_cast<std::streamsize>(conflict_rec.size()));
+    }
+    CHECK_THROWS_AS((void)bytecask::DB::markers(dir), std::runtime_error);
+
+    // Duplicate identical (since_sequence, id) within the same file -> refused!
+    std::filesystem::remove(dup_data);
+    auto orig_hint = orig_data;
+    orig_hint.replace_extension(".hint");
+    std::filesystem::remove(orig_hint);
+    {
+      const auto m_rec = bytecask::serialize_entry(
+          expected[0].since_sequence, EntryType::ChangeMarker, {},
+          bytecask::encode_marker_id(expected[0].id));
+      std::ofstream f{orig_data, std::ios::binary | std::ios::app};
+      f.write(reinterpret_cast<const char *>(m_rec.data()),
+              static_cast<std::streamsize>(m_rec.size()));
+    }
+    CHECK_THROWS_AS((void)bytecask::DB::markers(dir), std::runtime_error);
+  }
+}
+
+TEST_CASE("ingest boundary_snaps captures durable commit-unit snapshots across "
+          "batches, overwrites, rotations and backends",
+          "[replication][change_marker][ingest]") {
+  const auto snap_kv = [](const bytecask::Snapshot &snap) {
+    std::map<std::string, std::string> out;
+    for (auto &[k, v] : snap.iter_from({})) {
+      out[to_string(k)] = to_string(v);
+    }
+    return out;
+  };
+
+  const std::vector<bytecask::IoBackend> backends{
+      bytecask::IoBackend::Pread,
+#ifndef __EMSCRIPTEN__  // no mmap-backed data file in the WASM build
+      bytecask::IoBackend::Mmap,
+#endif  // __EMSCRIPTEN__
+      bytecask::IoBackend::BufferPool,
+  };
+  for (const auto backend : backends) {
+    TempDir td;
+    auto leader = bytecask::DB::open(td.path / "leader");
+    // Unit 1: leader open marker (seq 1); Unit 2: standalone put (seq 2).
+    const auto s1 = leader.put({}, to_bytes("k1"), to_bytes("v1")).sequence;
+    const auto kv_after_1 = kv(leader);
+    // Unit 3: overwrite k1 in same chunk (exercises PendingRecords).
+    const auto s2 = leader.put({}, to_bytes("k1"), to_bytes("v2_over")).sequence;
+    const auto kv_after_2 = kv(leader);
+    // Unit 4: mid-slice promotion marker (proves boundary_snaps marker() transitions).
+    leader.set_mode(Mode::Follower);
+    leader.set_mode(Mode::Leader);
+    const auto promo_seq = leader.durable_sequence();
+    const auto kv_after_promo = kv(leader);
+    // Unit 5: put r1, r2 and del k1 in a multi-op batch.
+    bytecask::WritePlan batch_plan;
+    batch_plan.put(to_bytes("r1"), to_bytes(std::string(60, 'a')));
+    batch_plan.put(to_bytes("r2"), to_bytes(std::string(60, 'b')));
+    batch_plan.del(to_bytes("k1"));
+    const auto batch_res = leader.apply_batch({}, std::move(batch_plan));
+    REQUIRE(batch_res.has_value());
+    const auto s3 = batch_res->sequence;
+    const auto kv_after_3 = kv(leader);
+    // Unit 6: range delete covering r1..r2 (exercises PendingRecords range scan).
+    const auto s4 =
+        leader.del_range({}, to_bytes("r0"), to_bytes("r9")).sequence;
+    const auto kv_after_4 = kv(leader);
+    // Unit 7: standalone put after range delete.
+    const auto s5 =
+        leader.put({}, to_bytes("final"), to_bytes(std::string(60, 'z')))
+            .sequence;
+    const auto kv_after_5 = kv(leader);
+
+    const auto full_slice = slice(leader, 0);
+    const auto leader_markers = leader.markers();
+    REQUIRE(leader_markers.size() == 2);
+    const auto m_seq = leader_markers[0].since_sequence;
+    CHECK(leader_markers[1].since_sequence == promo_seq);
+
+    bytecask::Options fopts = follower_opts(160);
+    fopts.io_backend = backend;
+    if (backend == bytecask::IoBackend::BufferPool) {
+      fopts.buffer_pool = {.capacity_bytes = 64 * 1024, .direct_io = false};
+    }
+
+    // 1. Capture all units (min_snapshot_seq = 0) across rotations.
+    {
+      auto follower = bytecask::DB::open(td.path / "f_all", fopts);
+      std::vector<bytecask::Snapshot> snaps;
+      follower.ingest(full_slice.header, full_slice.views(), 0, &snaps);
+
+      // Units: OpenMarker, Put, Put, PromoMarker, Batch(BulkEnd), RangeDel, Put.
+      REQUIRE(snaps.size() == 7);
+      CHECK(snaps[0].sequence() == m_seq);
+      CHECK(snaps[0].marker() == leader_markers[0]);
+      CHECK(snap_kv(snaps[0]).empty());
+
+      CHECK(snaps[1].sequence() == s1);
+      CHECK(snaps[1].marker() == leader_markers[0]);
+      CHECK(snap_kv(snaps[1]) == kv_after_1);
+
+      CHECK(snaps[2].sequence() == s2);
+      CHECK(snaps[2].marker() == leader_markers[0]);
+      CHECK(snap_kv(snaps[2]) == kv_after_2);
+
+      CHECK(snaps[3].sequence() == promo_seq);
+      CHECK(snaps[3].marker() == leader_markers[1]);
+      CHECK(snap_kv(snaps[3]) == kv_after_promo);
+
+      CHECK(snaps[4].sequence() == s3);
+      CHECK(snaps[4].marker() == leader_markers[1]);
+      CHECK(snap_kv(snaps[4]) == kv_after_3);
+
+      CHECK(snaps[5].sequence() == s4);
+      CHECK(snaps[5].marker() == leader_markers[1]);
+      CHECK(snap_kv(snaps[5]) == kv_after_4);
+
+      CHECK(snaps[6].sequence() == s5);
+      CHECK(snaps[6].marker() == leader_markers[1]);
+      CHECK(snap_kv(snaps[6]) == kv_after_5);
+
+      // changes_since(boundary_snap, 0) yields the exact durable prefix of
+      // full_slice up to each boundary snapshot's sequence and matching header.
+      for (const auto &bs : snaps) {
+        const auto ch = collect_changes(follower.changes_since(bs, 0));
+        CHECK(ch.header.from_sequence == 0);
+        CHECK(ch.header.marker == kOriginMarker);
+        OwnedEntries expected_prefix;
+        expected_prefix.header = ch.header;
+        for (const auto &e : full_slice.entries) {
+          if (e.sequence > bs.sequence()) break;
+          expected_prefix.entries.push_back(e);
+        }
+        CHECK(same_history(ch, expected_prefix));
+        if (bs.sequence() >= promo_seq) {
+          const auto post = follower.changes_since(bs, promo_seq);
+          CHECK(post.header.marker == leader_markers[1]);
+        }
+      }
+
+      // Snapshots survive subsequent vacuum and DB close/destruction.
+      while (follower.vacuum({.fragmentation_threshold = 0.0})) {
+      }
+      follower.close();
+      CHECK(snap_kv(snaps[1]) == kv_after_1);
+      CHECK(snap_kv(snaps[2]) == kv_after_2);
+      CHECK(snap_kv(snaps[3]) == kv_after_promo);
+      CHECK(snap_kv(snaps[4]) == kv_after_3);
+      CHECK(snap_kv(snaps[5]) == kv_after_4);
+      CHECK(snap_kv(snaps[6]) == kv_after_5);
+    }
+
+    // 2. min_snapshot_seq pointing inside the batch captures BulkEnd onward.
+    {
+      auto follower = bytecask::DB::open(td.path / "f_mid", fopts);
+      std::vector<bytecask::Snapshot> snaps;
+      follower.ingest(full_slice.header, full_slice.views(), promo_seq + 1,
+                      &snaps);
+      REQUIRE(snaps.size() == 3);
+      CHECK(snaps[0].sequence() == s3);
+      CHECK(snaps[0].marker() == leader_markers[1]);
+      CHECK(snaps[1].sequence() == s4);
+      CHECK(snaps[1].marker() == leader_markers[1]);
+      CHECK(snaps[2].sequence() == s5);
+      CHECK(snaps[2].marker() == leader_markers[1]);
+      CHECK(snap_kv(snaps[0]) == kv_after_3);
+      CHECK(snap_kv(snaps[1]) == kv_after_4);
+      CHECK(snap_kv(snaps[2]) == kv_after_5);
+    }
+
+    // 3. min_snapshot_seq == slice_last_seq and > slice_last_seq: single snap
+    // at slice_last_seq (no duplicate, zero intermediate freezes).
+    for (const auto min_seq : {s5, s5 + 100}) {
+      auto follower = bytecask::DB::open(
+          td.path / std::format("f_high_{}", min_seq), fopts);
+      std::vector<bytecask::Snapshot> snaps;
+      follower.ingest(full_slice.header, full_slice.views(), min_seq, &snaps);
+      REQUIRE(snaps.size() == 1);
+      CHECK(snaps[0].sequence() == s5);
+      CHECK(snaps[0].marker() == leader_markers[1]);
+      CHECK(snap_kv(snaps[0]) == kv_after_5);
+
+      // All-duplicate re-delivery clears boundary_snaps.
+      follower.ingest(full_slice.header, full_slice.views(), 0, &snaps);
+      CHECK(snaps.empty());
+
+      // Empty slice clears boundary_snaps.
+      snaps.push_back(follower.snapshot());
+      const bytecask::ChangeHeader empty_hdr{leader_markers[1], s5};
+      follower.ingest(empty_hdr, {}, 0, &snaps);
+      CHECK(snaps.empty());
+    }
+  }
+}
+
+TEST_CASE("ingest boundary_snaps is untouched on every failure path and "
+          "VersionChain retracts cleanly",
+          "[replication][change_marker][ingest][degraded][resume]") {
+  TempDir td;
+  auto leader = bytecask::DB::open(td.path / "leader");
+  leader.put({}, to_bytes("a"), to_bytes(std::string(60, '1')));
+  leader.put({}, to_bytes("a"), to_bytes(std::string(60, '2')));
+  leader.put({}, to_bytes("b"), to_bytes(std::string(60, '3')));
+  const auto full = slice(leader, 0);
+
+  SECTION("append failure leaves boundary_snaps untouched and resumes cleanly") {
+    auto follower = bytecask::DB::open(td.path / "f1", follower_opts(128));
+    std::vector<bytecask::Snapshot> snaps;
+    snaps.push_back(follower.snapshot());
+    {
+      bytecask::testing::ScopedFaultInjector fi{"io_data_file_append"};
+      CHECK_THROWS_AS(follower.ingest(full.header, full.views(), 0, &snaps),
+                      std::system_error);
+    }
+    REQUIRE(snaps.size() == 1);
+    CHECK(snaps[0].sequence() == 0);
+    REQUIRE(follower.is_degraded());
+    REQUIRE_NOTHROW(follower.resume());
+    follower.ingest(full.header, full.views(), 0, &snaps);
+    CHECK(snaps.back().sequence() == full.entries.back().sequence);
+  }
+
+  SECTION("final sync failure leaves boundary_snaps untouched and resumes cleanly") {
+    auto follower = bytecask::DB::open(td.path / "f2", follower_opts());
+    std::vector<bytecask::Snapshot> snaps;
+    snaps.push_back(follower.snapshot());
+    {
+      bytecask::testing::ScopedFaultInjector fi{"io_data_file_sync"};
+      CHECK_THROWS_AS(follower.ingest(full.header, full.views(), 0, &snaps),
+                      std::system_error);
+    }
+    REQUIRE(snaps.size() == 1);
+    CHECK(snaps[0].sequence() == 0);
+    REQUIRE(follower.is_degraded());
+    REQUIRE_NOTHROW(follower.resume());
+    CHECK(follower.durable_sequence() == full.entries.back().sequence);
+  }
+
+  SECTION("mid-slice rotation fdatasync failure leaves boundary_snaps untouched "
+          "and resumes cleanly") {
+    auto follower = bytecask::DB::open(td.path / "f_rot_sync", follower_opts(128));
+    std::vector<bytecask::Snapshot> snaps;
+    snaps.push_back(follower.snapshot());
+    {
+      bytecask::testing::ScopedFaultInjector fi{"io_data_file_sync"};
+      CHECK_THROWS_AS(follower.ingest(full.header, full.views(), 0, &snaps),
+                      std::system_error);
+    }
+    REQUIRE(snaps.size() == 1);
+    CHECK(snaps[0].sequence() == 0);
+    REQUIRE(follower.is_degraded());
+    REQUIRE_NOTHROW(follower.resume());
+    follower.ingest(full.header, full.views(), 0, &snaps);
+    CHECK(follower.durable_sequence() == full.entries.back().sequence);
+    CHECK(kv(follower) == kv(leader));
+  }
+
+  SECTION("in-memory rotation failure leaves boundary_snaps untouched and "
+          "retracts VersionChain") {
+    auto follower = bytecask::DB::open(td.path / "f3", follower_opts(128));
+    std::vector<bytecask::Snapshot> snaps;
+    snaps.push_back(follower.snapshot());
+    follower.test_in_finish_rotation_ = [] [[noreturn]] {
+      throw std::bad_alloc{};
+    };
+    CHECK_THROWS_AS(follower.ingest(full.header, full.views(), 0, &snaps),
+                    std::bad_alloc);
+    follower.test_in_finish_rotation_ = {};
+    REQUIRE(snaps.size() == 1);
+    CHECK(snaps[0].sequence() == 0);
+    REQUIRE(follower.is_degraded());
+    REQUIRE_NOTHROW(follower.resume());
+    follower.ingest(full.header, full.views(), 0, &snaps);
+    CHECK(follower.durable_sequence() == full.entries.back().sequence);
+    CHECK(kv(follower) == kv(leader));
+  }
 }

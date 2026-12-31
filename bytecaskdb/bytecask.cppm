@@ -1436,6 +1436,20 @@ public:
                                    std::size_t max_bytes = kUnlimitedBytes)
       const -> ChangeBatch;
 
+  // Returns all change markers in this database's history, sorted ascending by
+  // since_sequence. Lock-free (reads published state); works in both modes and
+  // when degraded. Throws DbClosed after close().
+  [[nodiscard]] auto markers() const -> std::vector<ChangeMarker>;
+
+  // Strictly read-only inspection of a closed database directory: returns all
+  // change markers sorted ascending by since_sequence without creating,
+  // modifying, truncating, or deleting any file. Throws std::system_error
+  // (EWOULDBLOCK) if a live DB holds the directory lock (not enforced on
+  // WASM/Emscripten, where flock is a no-op), and std::runtime_error on data
+  // corruption or conflicting/unrelated duplicate markers.
+  [[nodiscard]] static auto markers(const std::filesystem::path &dir)
+      -> std::vector<ChangeMarker>;
+
   // Applies one slice of a source's history, as changes_since produced it.
   // Follower mode only (std::logic_error otherwise). Checks, before anything
   // is written, with P = durable_sequence() and X = min(P, L), L the slice's
@@ -1449,8 +1463,14 @@ public:
   //     std::invalid_argument (#188).
   // Entries at or below P are skipped (idempotency); the rest is appended,
   // synced and published in one step, a batch never split across files.
+  // When boundary_snaps is non-null, captures durable post-sync Snapshots at
+  // every commit-unit boundary u_seq >= min_snapshot_seq plus the end-of-slice
+  // boundary (with no duplicates). On an empty or all-duplicate slice, clears
+  // *boundary_snaps; on any throw, leaves *boundary_snaps untouched.
   void ingest(const ChangeHeader &header,
-              std::span<const DataEntryView> entries);
+              std::span<const DataEntryView> entries,
+              std::uint64_t min_snapshot_seq = 0,
+              std::vector<Snapshot> *boundary_snaps = nullptr);
 
   // Returns all operational counters and gauges as a flat map.
   // Copies atomic counters (relaxed load) and reads current gauges from
@@ -2352,6 +2372,27 @@ public:
   };
   using Base = std::variant<NoBase, SnapshotBase, SequenceBase>;
 
+  // Wraps Base so moving a WritePlan always resets the source's base to
+  // NoBase (covering both SnapshotBase and SequenceBase while keeping
+  // WritePlan's defaulted move operations).
+  struct PlanBase {
+    Base value;
+    PlanBase() = default;
+    explicit PlanBase(Base b) noexcept : value{std::move(b)} {}
+    PlanBase(const PlanBase &) = delete;
+    auto operator=(const PlanBase &) -> PlanBase & = delete;
+    PlanBase(PlanBase &&other) noexcept : value{std::move(other.value)} {
+      other.value.emplace<NoBase>();
+    }
+    auto operator=(PlanBase &&other) noexcept -> PlanBase & {
+      if (this != &other) {
+        value = std::move(other.value);
+        other.value.emplace<NoBase>();
+      }
+      return *this;
+    }
+  };
+
   WritePlan() = default;
   explicit WritePlan(SizeLimits limits) : limits_{limits} {}
   // A read point: Snapshot::sequence() and Snapshot::marker() of the
@@ -2440,24 +2481,52 @@ public:
 
   // The sequence of the state the plan's reads came from: its snapshot's,
   // or the one it was given. nullopt without a base, and on a moved-from
-  // plan, whose snapshot names no state.
+  // plan.
   [[nodiscard]] auto read_sequence() const noexcept
       -> std::optional<std::uint64_t> {
-    if (const auto *b = std::get_if<SnapshotBase>(&base_)) {
-      if (!b->snap.state_) return std::nullopt;
+    if (const auto *b = std::get_if<SnapshotBase>(&base_.value)) {
       return b->snap.sequence();
     }
-    if (const auto *b = std::get_if<SequenceBase>(&base_)) return b->read_seq;
+    if (const auto *b = std::get_if<SequenceBase>(&base_.value)) {
+      return b->read_seq;
+    }
     return std::nullopt;
   }
 
-private:
-  [[nodiscard]] auto has_base() const noexcept -> bool {
-    return !std::holds_alternative<NoBase>(base_);
+  // The database's change marker at read_sequence(): its snapshot's marker,
+  // or the marker it was given. nullopt without a base, and on a moved-from
+  // plan.
+  [[nodiscard]] auto read_marker() const noexcept
+      -> std::optional<ChangeMarker> {
+    if (const auto *b = std::get_if<SnapshotBase>(&base_.value)) {
+      return b->snap.state_->marker_at(b->snap.state_->next_seq - 1);
+    }
+    if (const auto *b = std::get_if<SequenceBase>(&base_.value)) {
+      return b->marker;
+    }
+    return std::nullopt;
   }
 
+  // True when the plan holds no writes, point guards, or range guards.
   [[nodiscard]] auto empty() const noexcept -> bool {
     return writes_.empty() && guards_.empty() && range_guards_.empty();
+  }
+
+  // Non-owning views of all writes in insertion order.
+  // Spans borrow from the WritePlan; valid until it is mutated, moved, or destroyed.
+  [[nodiscard]] auto writes() const -> std::vector<WriteOpView>;
+
+  // Non-owning views of all point guards in ascending key order.
+  // Spans borrow from the WritePlan; valid until it is mutated, moved, or destroyed.
+  [[nodiscard]] auto guards() const -> std::vector<GuardView>;
+
+  // Non-owning views of all range guards in insertion order.
+  // Spans borrow from the WritePlan; valid until it is mutated, moved, or destroyed.
+  [[nodiscard]] auto range_guards() const -> std::vector<RangeGuardView>;
+
+private:
+  [[nodiscard]] auto has_base() const noexcept -> bool {
+    return !std::holds_alternative<NoBase>(base_.value);
   }
 
   [[nodiscard]] auto write_count() const noexcept -> std::size_t {
@@ -2577,7 +2646,7 @@ private:
   }
 
   SizeLimits limits_;
-  Base base_;
+  PlanBase base_;
   std::vector<WriteOp> writes_;
   std::map<Bytes, KeyGuard> guards_;
   std::vector<RangeGuard> range_guards_;
@@ -2655,6 +2724,17 @@ auto recovery_key_cmp(std::span<const std::byte> a,
 
 // A ChangeMarker's id. Two histories anywhere must not share one.
 [[nodiscard]] auto random_marker_id() -> std::uint64_t;
+
+// True when the error says a file's bytes are bad or cannot be delivered — a
+// CRC or parse failure, EIO, a short read — rather than an error of the
+// process or environment (EMFILE, ENOMEM, EACCES).
+[[nodiscard]] auto is_file_damage(const std::exception &e) noexcept -> bool;
+
+// True if every committed entry of `copy` appears in `source`, in order, with
+// the same sequence, type, key and value.
+[[nodiscard]] auto is_compaction_of(const std::filesystem::path &copy,
+                                    const std::filesystem::path &source)
+    -> bool;
 
 // Generates a unique data file stem; used by rotation and vacuum.
 // Format: "data_{YYYYMMDDHHmmss}_{RRRRRRRRRRRRRRRR}_V01"

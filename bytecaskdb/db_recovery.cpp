@@ -43,32 +43,6 @@ auto sorted_markers(std::vector<ChangeMarker> markers)
   return std::make_shared<const std::vector<ChangeMarker>>(std::move(markers));
 }
 
-// True if every committed entry of `copy` appears in `source`, in order, with
-// the same sequence, type, key and value. Reads both files end to end; only
-// called for two files whose sequences overlap, which a healthy directory
-// never has.
-auto is_compaction_of(const std::filesystem::path &copy,
-                      const std::filesystem::path &source) -> bool {
-  const auto copy_file = openUnregisteredDataFileForRead(copy);
-  const auto source_file = openUnregisteredDataFileForRead(source);
-  auto src = scan_committed(*source_file);
-  auto it = src.begin();
-  for (const auto &[entry, entry_off] : scan_committed(*copy_file)) {
-    for (;; ++it) {
-      if (it == std::default_sentinel) return false;
-      const auto &cand = (*it).first;
-      if (cand.sequence > entry.sequence) return false;
-      if (cand.sequence == entry.sequence &&
-          cand.entry_type == entry.entry_type && cand.key == entry.key &&
-          cand.value == entry.value) {
-        ++it;
-        break;
-      }
-    }
-  }
-  return true;
-}
-
 // The first two files whose sequence ranges overlap, by id. Every file is
 // sequence-disjoint from every other (D18) except for what an interrupted
 // vacuum leaves, so this is nullopt on every healthy open.
@@ -99,6 +73,32 @@ auto find_sequence_overlap(const EngineState &s)
 }
 
 } // namespace
+
+// True if every committed entry of `copy` appears in `source`, in order, with
+// the same sequence, type, key and value. Reads both files end to end; only
+// called for two files whose sequences overlap, which a healthy directory
+// never has.
+auto is_compaction_of(const std::filesystem::path &copy,
+                      const std::filesystem::path &source) -> bool {
+  const auto copy_file = openUnregisteredDataFileForRead(copy);
+  const auto source_file = openUnregisteredDataFileForRead(source);
+  auto src = scan_committed(*source_file);
+  auto it = src.begin();
+  for (const auto &[entry, entry_off] : scan_committed(*copy_file)) {
+    for (;; ++it) {
+      if (it == std::default_sentinel) return false;
+      const auto &cand = (*it).first;
+      if (cand.sequence > entry.sequence) return false;
+      if (cand.sequence == entry.sequence &&
+          cand.entry_type == entry.entry_type && cand.key == entry.key &&
+          cand.value == entry.value) {
+        ++it;
+        break;
+      }
+    }
+  }
+  return true;
+}
 
 // Recovery, with one repair: the compacted file of an interrupted vacuum is
 // deleted and recovery runs again. Vacuum renames its compacted file into
@@ -575,6 +575,10 @@ auto DB::recovery_load_streams(EngineState s, std::vector<RecoveredFile> files,
       case EntryType::BulkEnd:
         continue;
       case EntryType::ChangeMarker:
+        // Change markers only ever sit in the head of a sorted file.
+        if (in_data)
+          throw std::runtime_error{
+              "bytecask: change marker inside a sorted hint run"};
         run.markers.push_back({he->sequence, he->marker_id});
         continue;
       case EntryType::RangeDel:

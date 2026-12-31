@@ -192,6 +192,16 @@ void DB::validate_state_consistency(const EngineState &s) const {
         s.sync_requested_seq, s.durable_seq)};
   }
 
+  // 3. A healthy follower never holds unsynced entries: every ingest syncs
+  // before publishing, and a healthy leader stepping down syncs first.
+  if (s.mode == Mode::Follower && !s.degraded &&
+      s.next_seq != s.durable_seq + 1) {
+    throw std::runtime_error{std::format(
+        "state consistency: healthy follower has next_seq {} != durable_seq + "
+        "1 ({})",
+        s.next_seq, s.durable_seq + 1)};
+  }
+
   // 4. file_stats covers all files.
   for (const auto [file_id, _] : s.files) {
     if (!s.file_stats.contains(file_id)) {
