@@ -6,9 +6,9 @@ Only the line of the Proof that breaks is kept.
 
 --- a/PSrc/System.p
 +++ b/PSrc/System.p
-@@ -508,7 +508,7 @@
-     // up, does not matter here either. Nor does it whether the leader has read the record
-     // just before: a swap on an old version does nothing.
+@@ -527,7 +527,7 @@
+     // matter here either. Nor does it whether the leader has read the record just before: a
+     // swap on an old version does nothing.
      on eChangeNow do (m: (at: int, majority: int, wanted: int)) {
 -      if (role == LEADING && near(members, m.wanted)
 +      if (role == LEADING
@@ -17,7 +17,8 @@ Only the line of the Proof that breaks is kept.
            && ofList(m.majority) == members && held(m.majority, this, reported, m.at)) {
 --- a/PSrc/Proof.p
 +++ b/PSrc/Proof.p
-@@ -796,49 +796,4 @@
+@@ -799,50 +799,5 @@
+ }
  
  Proof {
 -  prove place, senders, typed, config, unique, quorums, histories, name_fits, name_joined,

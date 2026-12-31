@@ -1,0 +1,152 @@
+# SPDX-License-Identifier: MIT
+# Nightly full cluster model checking: every row of outcomes, sql, and sharded
+# failover (PEx/PChecker), plus full PVerifier inductive proofs and mutant sets
+# (proof-outcomes, proof-failover) with cached UCLID5 0.9.5 and Z3 4.12.2.
+
+name: Cluster models (nightly)
+
+on:
+  schedule:
+    - cron: "0 6 * * *"
+  workflow_dispatch:
+    inputs:
+      target:
+        description: "Optional single matrix name to run (empty = all)"
+        default: ""
+
+permissions:
+  contents: read
+
+env:
+  P_VERSION: "3.1.0"
+  UCLID_VERSION: "0.9.5"
+  Z3_VERSION: "4.12.2"
+
+jobs:
+  models:
+    runs-on: ubuntu-latest
+    timeout-minutes: 240
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: outcomes
+            args: outcomes
+            needs_uclid: false
+          - name: sql
+            args: sql
+            needs_uclid: false
+          - name: failover-shard-1
+            args: failover --shard 1/4
+            needs_uclid: false
+          - name: failover-shard-2
+            args: failover --shard 2/4
+            needs_uclid: false
+          - name: failover-shard-3
+            args: failover --shard 3/4
+            needs_uclid: false
+          - name: failover-shard-4
+            args: failover --shard 4/4
+            needs_uclid: false
+          - name: proof-outcomes
+            args: proof-outcomes
+            needs_uclid: true
+          - name: proof-failover
+            args: proof-failover
+            needs_uclid: true
+    name: cluster-model (${{ matrix.name }})
+    if: ${{ github.event_name != 'workflow_dispatch' || github.event.inputs.target == '' || github.event.inputs.target == matrix.name }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Set up .NET 8
+        uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: "8.0.x"
+
+      - name: Set up JDK 17 and Maven cache
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "17"
+          cache: maven
+
+      - name: Cache P ${{ env.P_VERSION }} tool
+        id: p-cache
+        uses: actions/cache@v4
+        with:
+          path: ~/.dotnet/tools
+          key: p-tool-${{ env.P_VERSION }}-${{ runner.os }}
+
+      - name: Install P ${{ env.P_VERSION }}
+        if: steps.p-cache.outputs.cache-hit != 'true'
+        run: dotnet tool install --global P --version "${{ env.P_VERSION }}"
+
+      - name: Add P to PATH
+        run: echo "$HOME/.dotnet/tools" >> "$GITHUB_PATH"
+
+      - name: Cache Z3 ${{ env.Z3_VERSION }} and UCLID5 ${{ env.UCLID_VERSION }}
+        if: matrix.needs_uclid
+        id: uclid-cache
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.local/z3-${{ env.Z3_VERSION }}
+            ~/.local/uclid-${{ env.UCLID_VERSION }}
+          key: uclid-${{ env.UCLID_VERSION }}-z3-${{ env.Z3_VERSION }}-${{ runner.os }}
+
+      - name: Install Z3 ${{ env.Z3_VERSION }} and UCLID5 ${{ env.UCLID_VERSION }}
+        if: matrix.needs_uclid && steps.uclid-cache.outputs.cache-hit != 'true'
+        run: |
+          set -euo pipefail
+          mkdir -p "$HOME/.local"
+
+          # Z3 4.12.2 (with Java bindings in bin/com.microsoft.z3.jar and libz3java.so)
+          Z3_ZIP="z3-${Z3_VERSION}-x64-glibc-2.31.zip"
+          curl -fsSLo "$RUNNER_TEMP/$Z3_ZIP" \
+            "https://github.com/Z3Prover/z3/releases/download/z3-${Z3_VERSION}/${Z3_ZIP}"
+          unzip -q "$RUNNER_TEMP/$Z3_ZIP" -d "$RUNNER_TEMP"
+          rm -rf "$HOME/.local/z3-${Z3_VERSION}"
+          mv "$RUNNER_TEMP/z3-${Z3_VERSION}-x64-glibc-2.31" "$HOME/.local/z3-${Z3_VERSION}"
+
+          # UCLID5 0.9.5 (built from source with sbt and cached)
+          if ! command -v sbt >/dev/null 2>&1; then
+            echo "deb https://repo.scala-sbt.org/scalasbt/debian all main" | sudo tee /etc/apt/sources.list.d/sbt.list
+            curl -fsSL "https://keyserver.ubuntu.com/pks/lookup?op=get&search=0x2EE0EA64E40A89B84B2DF73499E82A75642AC823" \
+              | sudo gpg --dearmor -o /etc/apt/trusted.gpg.d/sbt.gpg
+            sudo apt-get update -qq
+            sudo apt-get install -y -qq sbt
+          fi
+
+          git clone --depth 1 --branch "v${UCLID_VERSION}" https://github.com/uclid-org/uclid.git "$RUNNER_TEMP/uclid" \
+            || (git clone https://github.com/uclid-org/uclid.git "$RUNNER_TEMP/uclid" \
+                && cd "$RUNNER_TEMP/uclid" \
+                && git checkout "${UCLID_VERSION}")
+          cd "$RUNNER_TEMP/uclid"
+          mkdir -p lib
+          cp "$HOME/.local/z3-${Z3_VERSION}/bin/com.microsoft.z3.jar" lib/
+          LD_LIBRARY_PATH="$HOME/.local/z3-${Z3_VERSION}/bin:${LD_LIBRARY_PATH:-}" \
+            sbt universal:packageBin
+          unzip -q target/universal/uclid-*.zip -d "$RUNNER_TEMP/uclid-dist"
+          rm -rf "$HOME/.local/uclid-${UCLID_VERSION}"
+          mv "$RUNNER_TEMP/uclid-dist"/uclid-* "$HOME/.local/uclid-${UCLID_VERSION}"
+
+      - name: Configure UCLID5 and Z3 environment
+        if: matrix.needs_uclid
+        run: |
+          echo "$HOME/.local/uclid-${UCLID_VERSION}/bin" >> "$GITHUB_PATH"
+          echo "$HOME/.local/z3-${Z3_VERSION}/bin" >> "$GITHUB_PATH"
+          echo "LD_LIBRARY_PATH=$HOME/.local/z3-${Z3_VERSION}/bin:${LD_LIBRARY_PATH:-}" >> "$GITHUB_ENV"
+
+      - name: Run ${{ matrix.name }}
+        run: python3 bytecaskdb-cluster/model-check/run.py ${{ matrix.args }}
+
+      - name: Upload failure traces
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: cluster-nightly-traces-${{ matrix.name }}
+          path: |
+            build/cluster-model-check/**/PCheckerOutput/**/*.txt
+            build/cluster-model-check/**/PCheckerOutput/**/*.log
+          if-no-files-found: ignore

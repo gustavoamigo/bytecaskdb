@@ -6,8 +6,8 @@ Only the line of the Proof that breaks is kept.
 
 --- a/PSrc/System.p
 +++ b/PSrc/System.p
-@@ -509,7 +509,7 @@
-     // just before: a swap on an old version does nothing.
+@@ -528,7 +528,7 @@
+     // swap on an old version does nothing.
      on eChangeNow do (m: (at: int, majority: int, wanted: int)) {
        if (role == LEADING && near(members, m.wanted)
 -          && 0 <= m.at && m.at <= len && log[m.at] == log[len]
@@ -17,7 +17,8 @@ Only the line of the Proof that breaks is kept.
          send store(), eChange, (term=term, leader=this, marker=log[len], ver=ver, wanted=m.wanted,
 --- a/PSrc/Proof.p
 +++ b/PSrc/Proof.p
-@@ -796,49 +796,5 @@
+@@ -799,50 +799,6 @@
+ }
  
  Proof {
 -  prove place, senders, typed, config, unique, quorums, histories, name_fits, name_joined,

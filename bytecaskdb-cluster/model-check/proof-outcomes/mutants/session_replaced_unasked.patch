@@ -6,9 +6,9 @@ Only the group of goals that breaks is kept.
 
 --- a/PSrc/System.p
 +++ b/PSrc/System.p
-@@ -118,7 +118,9 @@
-     // it". After a timeout as well: "an OPEN that got no answer is not sent again: the
-     // next one has a new id".
+@@ -116,7 +116,9 @@
+     // > [cluster] "All threads of a node share one session, replacing it only when the leader refuses it."
+     // > [cluster] "An OPEN that gets no answer is not sent again: the next one uses a new id."
      on eStartOpen do {
 -      if (!hasSession) {
 +      if (true) {
@@ -19,11 +19,12 @@ Only the group of goals that breaks is kept.
          send leader(), eOpen, (s=(node=this, session=attempt), names=names);
 --- a/PSrc/Proof.p
 +++ b/PSrc/Proof.p
-@@ -329,7 +329,5 @@
+@@ -296,7 +296,5 @@
  // `No longer proven` says that the solver could not close a goal, not that a promise can
  // be broken: a run that breaks one is what the outcomes model shows.
  Proof {
 -  prove config, sessions;
    prove in_use, requests, answers, numbers, the_list, safety using config, sessions;
 -  prove default using config, sessions, in_use, requests, answers, numbers, the_list, safety;
- }
+-}
++}

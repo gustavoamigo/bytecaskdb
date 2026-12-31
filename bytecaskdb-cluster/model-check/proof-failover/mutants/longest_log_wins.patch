@@ -6,9 +6,9 @@ Only the line of the Proof that breaks is kept.
 
 --- a/PSrc/System.p
 +++ b/PSrc/System.p
-@@ -78,7 +78,7 @@
- // Which of two ranks is higher: "Its term comes first, and then the sequence up to which the
- // log counts."
+@@ -79,7 +79,7 @@
+ 
+ // > [cluster] *Which log is the best*: "Its term comes first, and then the sequence up to which the log counts."
  pure higher(term: int, at: int, thanTerm: int, thanAt: int): bool =
 -  term > thanTerm || (term == thanTerm && at > thanAt);
 +  at > thanAt;
@@ -17,7 +17,8 @@ Only the line of the Proof that breaks is kept.
  pure client(): World;
 --- a/PSrc/Proof.p
 +++ b/PSrc/Proof.p
-@@ -796,49 +796,6 @@
+@@ -799,50 +799,7 @@
+ }
  
  Proof {
 -  prove place, senders, typed, config, unique, quorums, histories, name_fits, name_joined,

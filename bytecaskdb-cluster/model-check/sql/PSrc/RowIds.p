@@ -1,7 +1,6 @@
 // SPDX-License-Identifier: MIT
-// Hidden row ids of one table without a primary key
-// (bytecaskdb-sql-layer/docs/cluster_design.md, *Hidden row ids that nodes cannot
-// share*).
+// Hidden row ids of one table without a primary key:
+// > [sql] *Hidden row ids that nodes cannot share*
 //
 // Transactions of several nodes insert, rows are deleted, a node is killed and started
 // again, the leader is restarted, and another node replaces it. An id is its range times
@@ -139,7 +138,7 @@ machine RowIds {
           if (n.target < 0) may(IdCatchUpBegins, i);
           else if (n.applied >= n.target || cfg.rule == IdCatchUpDoesNotWait) may(IdCatchUpSucceeds, i);
         }
-        // "It comes before the snapshot of every transaction that can write."
+        // > [sql] "It comes before the snapshot of every transaction that can write, so none of those is older than it."
         if (begun < cfg.inserts && mayInsert(i) &&
             (n.caughtUp || cfg.rule == IdSnapshotFirst || cfg.rule == IdSeedAtOpen)) {
           may(IdClientBegins, i);
@@ -249,9 +248,10 @@ machine RowIds {
 
   // ---- What the design says ------------------------------------------------------------
 
-  // "The seed is the same one-step reverse scan, over the node's own range. An insert
-  // whose snapshot is older than the seed scans that snapshot too, and moves the
-  // counter past what it finds." Under one lock.
+  // > [sql] "The seed is the same one-step reverse scan, over the node's own range. An insert
+  // > whose snapshot is older than the seed scans that snapshot too, and moves the
+  // > counter past what it finds."
+  // Executed under one lock.
   fun insertRow(t: tIdTxn) {
     var n: tIdNode;
     var id: int;
@@ -268,7 +268,7 @@ machine RowIds {
       reach("R4 a snapshot held a greater id than the counter");
       n.next = greatest(range(t.node), t.base) + 1;
     }
-    // "The count stops at the end of the range ... An insert there is refused."
+    // > [sql] "The count stops at the end of the range, not at the largest 64-bit integer: past it is the next node's range. An insert there is refused."
     if (n.next > cfg.last && cfg.rule != IdCountsPastRange) {
       reach("R5 an insert was refused at the end of its range");
       nodes[t.node] = n;
@@ -286,9 +286,9 @@ machine RowIds {
     network += (sizeof(network), (node = t.node, session = nodes[t.node].session, base = t.base, id = id));
   }
 
-  // "Opening a session refuses the same node's earlier ones from that moment, and
-  // is answered once their running requests have ended." The threads of a process
-  // share one, and replace it once the leader refuses it.
+  // > [cluster] "Opening a session ends the same node's earlier sessions immediately and is
+  // > answered only once their running requests have ended."
+  // The threads of a process share one, and replace it once the leader refuses it.
   fun openSession(node: int) {
     if (nodes[node].session != 0 && open[node] == nodes[node].session) return;
     sessions = sessions + 1;

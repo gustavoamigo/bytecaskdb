@@ -6,22 +6,23 @@ Only the group of goals that breaks is kept.
 
 --- a/PSrc/System.p
 +++ b/PSrc/System.p
-@@ -308,7 +308,7 @@
+@@ -298,7 +298,7 @@
        }
      }
      on ePlan do (m: (q: tReq)) {
 -      if (!(m.q.node in latest && latest[m.q.node] == m.q.session)) {
 +      if (false) {
-         // "A session the leader does not know, or has ended, gets no new work."
+         // > [cluster] "A plan in an unknown or ended session returns NotApplied (plans are sent once)."
          send m.q.node, eReply, (q=m.q, outcome=NOT_APPLIED, at=tip, refused=true);
-       } else if (m.q in closed || m.q in running || m.q.num < lowest[m.q.node]) {
+       } else if (m.q in closed || m.q in running || m.q.num < minAccepted[m.q.node]) {
 --- a/PSrc/Proof.p
 +++ b/PSrc/Proof.p
-@@ -329,7 +329,5 @@
+@@ -296,7 +296,5 @@
  // `No longer proven` says that the solver could not close a goal, not that a promise can
  // be broken: a run that breaks one is what the outcomes model shows.
  Proof {
 -  prove config, sessions;
    prove in_use, requests, answers, numbers, the_list, safety using config, sessions;
 -  prove default using config, sessions, in_use, requests, answers, numbers, the_list, safety;
- }
+-}
++}

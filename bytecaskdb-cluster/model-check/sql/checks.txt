@@ -90,7 +90,7 @@ tcConnLimitWaitedFor | bug:R24 | pex | 90 | reached: the same for one that retur
 tcConnLimitLeader | bug:R13 | pex | 90 | reached: the same for a commit made on the leader that is replaced
 tcConnLimitUntold | bug:R10 | pex | 90 | reached: a client of a server is not told of a lost commit, here = false either
 tcConnLimitHeldBack | bug:R27 | pex | 90 | reached: with nothing wrong but one refusal, a new connection is refused a read because the refused statement is run again
-tcConnLimitReconnects | bug:R31 | pex | 90 | reached: with nothing wrong, on a node further behind than the limit: a client that opens a connection for each call is refused each time, for a later orphaned commit of another
+tcConnLimitReconnects | bug:R31 | pex | 300 | reached: with nothing wrong, on a node further behind than the limit: a client that opens a connection for each call is refused each time, for a later orphaned commit of another
 
 # After an Unknown and after a start: one rule removed (PSrc/Connection.p)
 tcConnNodeForgets | bug:S2 the table | pex | 90 | the node stops with an INSERT on its way, starts and reads at once: no row; the INSERT arrives; so does the second

@@ -6,9 +6,9 @@ Only the line of the Proof that breaks is kept.
 
 --- a/PSrc/System.p
 +++ b/PSrc/System.p
-@@ -494,9 +494,9 @@
-     // are counted on the leader's list only." "A committed position never
-     // goes back. If a majority of a new list has reached less, it waits where it is."
+@@ -514,9 +514,9 @@
+     // > [cluster] "Commits and confirmations are counted on the leader's list only."
+     // > [cluster] "A committed position never goes back. If a majority of a new list has reached less, it waits where it is."
      on eCommit do (m: (at: int, majority: int)) {
 -      if (role == LEADING && 0 <= m.at && m.at <= len && log[m.at] == log[len]
 +      if (role == LEADING && 0 <= m.at && m.at <= len
@@ -20,7 +20,8 @@ Only the line of the Proof that breaks is kept.
      }
 --- a/PSrc/Proof.p
 +++ b/PSrc/Proof.p
-@@ -796,49 +796,5 @@
+@@ -799,50 +799,6 @@
+ }
  
  Proof {
 -  prove place, senders, typed, config, unique, quorums, histories, name_fits, name_joined,

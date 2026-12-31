@@ -334,20 +334,20 @@ machine Connection {
 
   // ---- What the design says ------------------------------------------------------------
 
-  // "No transaction or statement takes a new snapshot on it, on any connection, before a
-  // catch_up() begun since has succeeded."
+  // > [sql] "No transaction or statement takes a new snapshot on it, on any connection, before
+  // > a catch_up() begun since has succeeded."
   fun mustCatchUp(c: int): bool {
     return unsettled && (!ruleIs(ConnOnlyItsOwn) || doubtOf == 0 || doubtOf == c);
   }
 
-  // "If it ends early, by its time or by a cancel request, after the leader has answered,
-  // the node keeps the position, and the next one waits for that." It waits as the
-  // catch_up() did, so only `asking` changes.
+  // > [sql] "If it ends early, by its time or by a cancel request, after the leader has answered,
+  // > the node keeps the position, and the next one waits for that."
+  // It waits as the catch_up() did, so only `asking` changes.
   // `answered` is false when that call ended before the leader's answer had come.
   fun catchUpEnds(answered: bool) {
     asking = false;
     askedByOther = false;
-    // "It does not count for an Unknown returned after that catch_up() began."
+    // > [sql] "It does not count for an Unknown returned after that catch_up() began: then the node asks again."
     if (!answered || stale || ruleIs(ConnAsksAgain)) asked = default(tPos);
     stale = false;
   }
@@ -355,23 +355,22 @@ machine Connection {
   // Whether this node has a position to reach, and need not ask the leader.
   fun hasAsked(): bool { return asking || asked.at > 0; }
 
-  // "A reply with here = false, Committed or a refusal, leaves its position."
+  // > [sql] "A reply with here = false, Committed or a refusal, leaves its position"
   fun leavesPosition(c: int, position: int, by: tLeft) {
     conns[c].must = (at = position, epoch = epoch);
     conns[c].left = by;
   }
 
-  // "The node keeps the highest such position until it has reached it, also when the
-  // connection that left it is gone."
+  // > [sql] "the highest unreached (Position, Ack) watermarks left by any Committed write with here = false whose connection has since disconnected"
   fun nodeKeeps(position: int) {
     if (ruleIs(ConnKeepsNothing)) return;
     if (position < kept.at && !ruleIs(ConnKeepsTheLast)) return;
     kept = (at = position, epoch = epoch);
   }
 
-  // "A new connection waits only on orphaned commits, not on healthy running
-  // statements of other live connections." Settled once, as its first call begins,
-  // and stays if that call is refused.
+  // > [sql] "A new connection waits only on orphaned commits, not on healthy running
+  // > statements of other live connections."
+  // Settled once, as its first call begins, and stays if that call is refused.
   fun settleWhatItWaitsFor(c: int) {
     if (!conns[c].isNew || conns[c].settled) return;
     conns[c].settled = true;
@@ -383,8 +382,7 @@ machine Connection {
     if (!conns[c].waitsGone && !conns[c].waitsOther) statementsHaveEnded(c);
   }
 
-  // "Then it waits for the position of every commit that wrote something, has returned with
-  // here = false and that the node has not reached."
+  // > [sql] "the highest unreached (Position, Ack) watermarks left by any Committed write with here = false whose connection has since disconnected"
   fun statementsHaveEnded(c: int) {
     if (!ruleIs(ConnNewPositionFirst)) conns[c].waitsKept = kept;
     conns[c].owed = returned;
@@ -404,15 +402,14 @@ machine Connection {
     return conns[c].waitsKept;
   }
 
-  // "How long these waits may take is a DatabaseOptions value too, on by default ... An
-  // earlier deadline ends them, and so do a cancel request, close(), and a stop of the
-  // server, which calls close() only after its statements have returned."
+  // > [sql] "How long these waits may take is a DatabaseOptions value too, on by default, since a statement often has no deadline and DDL ignores it. An earlier deadline ends them, and so do a cancel request, close(), and a stop of the server, which calls close() only after its statements have returned."
   fun waitsMayEnd(): bool {
     if (closing && !ruleIs(ConnCloseDoesNotEndWaits) && (cfg.embedded || !ruleIs(ConnOnlyCloseEndsWaits))) return true;
     return !cfg.noLimit;
   }
 
-  // "Two cases are not covered." This is the least of each that S2c needs: the read is on a
+  // > [sql] "Three cases remain outside this guarantee"
+  // This is the least of each that S2c needs: the read is on a
   // connection that did not wait for the statement, and the statement still runs, or has
   // committed and the node has not reached it.
   fun proofless(c: int): bool {
@@ -507,7 +504,7 @@ machine Connection {
 
   fun nodeMay() {
     if (leaderUp && applied < sizeof(log)) may(NodeIngests, 0);
-    // "The first one that needs a snapshot calls it, and the others wait for that call."
+    // > [sql] "The first one that needs a snapshot calls it, and the others wait for that call."
     // One more is begun by a call that this client does not see.
     if (!hasAsked() && leaderUp && (!degraded || ruleIs(ConnAsksDegraded)) &&
         (somebodyNeedsIt() || (extraAsks < 1 && started()))) {
@@ -535,7 +532,7 @@ machine Connection {
 
   fun somebodyNeedsIt(): bool { return unsettled && (pc == ConnParse || pc == ConnExecute || gone); }
 
-  // "These are met before anything is bound ... and before a snapshot is pinned."
+  // > [sql] "These waits run before anything is bound outside an open transaction's snapshot, and before a snapshot is pinned."
   fun callMay() {
     if (ruleIs(ConnParseDoesNotWait) && pc == ConnParse) {
       may(CallIsBound, 0);
@@ -605,13 +602,13 @@ machine Connection {
       catchUpBegins();
     } else if (s == CatchUpSucceeds) {
       if (!asking) reach("R28 a call was served once the node had reached the position it had kept");
-      // "A catch_up() that was already running when commit() returned does not count."
+      // > [cluster] "A catch_up() that was already running when commit() returned does not count."
       if (!stale || ruleIs(ConnJoinsCatchUp)) unsettled = false;
       if (!unsettled) doubtOf = 0;
       if (!unsettled) refusedFor = default(tPos);
       catchUpEnds(false);
     } else if (s == CatchUpOfOtherHistory) {
-      // "If the catch-up left it, the node asks again."
+      // > [sql] "For a kept catch_up() position: ask the leader again."
       reach("R30 the leader was replaced, and the node asks again");
       refusedFor = default(tPos);
       catchUpEnds(false);
@@ -670,8 +667,8 @@ machine Connection {
     }
   }
 
-  // "settle first every request whose commit() has returned Unknown, and no other", then
-  // ask the leader where it is.
+  // > [cluster] "Settle every request of this node whose commit() returned Unknown (and not commits still running on other threads)."
+  // Then ask the leader where it is.
   fun catchUpBegins() {
     var i: int;
     if (!unsettled) extraAsks = extraAsks + 1;
@@ -684,8 +681,8 @@ machine Connection {
     }
   }
 
-  // "If a wait runs out, the call is refused with an error of class 57." A deadline, a cancel
-  // request, close() and a stop end it in the same way.
+  // > [sql] "If a wait runs out, the call is refused with an error of class 57"
+  // A deadline, a cancel request, close() and a stop end it in the same way.
   fun waitRunsOut(answered: bool) {
     if (failures < cfg.waits) failures = failures + 1;
     if (mustCatchUp(via)) {
@@ -729,14 +726,13 @@ machine Connection {
     pc = ConnIdle;
   }
 
-  // "If the wait for a position answers OtherHistory, the leader was replaced, and the
-  // position is dropped."
+  // > [sql] "If wait() answers OtherHistory:"
   fun positionIsLost() {
     var c: tConn;
     c = conns[via];
     assert c.must.at > 0, "S11 a new connection is refused for a commit that is lost";
     if (c.left == LeftByRefusal && !ruleIs(ConnRefusalSaidLost)) {
-      // "If a refusal left it, the call goes on."
+      // > [sql] "For a refusal position: drop the position and continue."
       reach("R15 the position of a refusal was dropped after a replacement");
       dropPosition(via);
       return;
@@ -745,9 +741,7 @@ machine Connection {
       dropPosition(via);
       return;
     }
-    // "Defensively, if OtherHistory ever occurs for a committed position (e.g. after
-    // destructive operator disk-loss recovery), drop the position and refuse that one
-    // call with a class 57 operational error."
+    // > [sql] "the layer drops the connection's stale position and refuses that one call with a class 57 operational error"
     pc = ConnIdle;
     assert c.told != c.must, "S11 refused again for the same lost commit";
     conns[via].told = c.must;
@@ -788,7 +782,7 @@ machine Connection {
     var inTheLog: bool;
     inTheLog = call != CallLock;
     if (!inTheLog && applied < at) {
-      // "A commit that wrote nothing leaves nothing."
+      // > [sql] "A commit that wrote nothing leaves nothing"
       reach("R16 a commit that wrote nothing returned with here = false");
       if (ruleIs(ConnLockLeaves)) leavesPosition(via, at, LeftByLock);
       if (ruleIs(ConnKeepsLock)) nodeKeeps(at);
@@ -819,7 +813,7 @@ machine Connection {
     nodeKeeps(position);
   }
 
-  // Conflict or TooOld is "a conflict: retried in autocommit, else 40001."
+  // > [sql] "a conflict: retried in autocommit, else 40001"
   fun refused() {
     conns[via].refusedAt = at;
     if (applied < at) {
@@ -1130,7 +1124,7 @@ machine Connection {
     if (!ruleIs(ConnAskedOutlives)) asked = default(tPos);
     refusedFor = default(tPos);
     returned = default(tPos);
-    // "It ends with the node's process: the catch-up after a start covers it."
+    // > [sql] "The watermarks are kept by the node until reached and end with the node's process, where startup catch_up() covers them."
     if (!ruleIs(ConnKeptOutlives)) kept = default(tPos);
     unsettled = !ruleIs(ConnNodeForgets);
     doubtOf = 0;
@@ -1154,8 +1148,8 @@ machine Connection {
     }
   }
 
-  // The leader's memory is gone, with its sessions. "A session the leader does not know, or
-  // has ended, gets no new work."
+  // The leader's memory is gone, with its sessions.
+  // > [cluster] "A plan in an unknown or ended session returns NotApplied (plans are sent once)."
   fun endSessions() {
     var i: int;
     remembered = false;

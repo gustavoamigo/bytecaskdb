@@ -6,8 +6,7 @@ Only the line of the Proof that breaks is kept.
 
 --- a/PSrc/System.p
 +++ b/PSrc/System.p
-@@ -295,8 +295,7 @@
-       if (!m.named) {
+@@ -300,7 +300,6 @@
          term = m.term;
          registry = m.registry;
          pruned = m.pruned;
@@ -17,7 +16,8 @@ Only the line of the Proof that breaks is kept.
        }
 --- a/PSrc/Proof.p
 +++ b/PSrc/Proof.p
-@@ -796,49 +796,4 @@
+@@ -799,50 +799,5 @@
+ }
  
  Proof {
 -  prove place, senders, typed, config, unique, quorums, histories, name_fits, name_joined,

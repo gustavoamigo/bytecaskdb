@@ -1,7 +1,8 @@
 // SPDX-License-Identifier: MIT
 // One node's directories while a copy is fetched, swapped in or given up, with a
-// crash between any two steps: point 3 of *A node on an abandoned history*. World.p
-// takes these as single steps.
+// crash between any two steps:
+// > [cluster] *A node on an abandoned history*
+// World.p takes these as single steps.
 //
 // Name 0 is the live database (<dir>). Name 1 is <dir>.copy-staging (while fetched,
 // or a copy given up before the swap). Name 2 is <dir>.copy-ready (complete and
@@ -18,7 +19,7 @@
 event eDirStep;
 
 enum tDirRule {
-  DirText,             // the text: "each rename is synced in the parent before the node does anything else"
+  DirText,             // the text: each rename is synced in the parent before the next step
   SyncedAtRemoval,     // a rename is synced only before something is removed
   GivenUpSynced,       // ... or when it is the rename of a copy that is given up
   SwapSynced,          // ... or when it is one of the renames of a swap
@@ -112,7 +113,8 @@ machine Dirs {
     return s;
   }
 
-  // "Before the next rename, before it reports, leads or ingests."
+  // > [cluster] "rename <dir>.copy-staging to <dir>.copy-ready and fsync the parent directory."
+  // > [cluster] "rename .copy-ready back to .copy-staging and fsync the parent before leading, ingesting, or resuming."
   fun SyncsNow(): bool {
     if (c.rule == SyncedAtRemoval) { return false; }
     if (c.rule == GivenUpSynced) { return at == GivenUp; }
@@ -122,8 +124,8 @@ machine Dirs {
 
   fun Copy(): int { if (c.rule == FetchedSecond) { return par[2]; } return par[1]; }
 
-  // A directory under the second name that is not to be swapped in: "only a
-  // complete copy that may still be swapped in ever has the second name".
+  // A directory under the second name that is not to be swapped in:
+  // > [cluster] "Only a complete copy that may still be swapped in ever has the .copy-ready name."
   fun Garbage(): bool {
     return 2 in par && !fetching && ((0 in par && holds[par[2]] < holds[par[0]]) || !whole[par[2]]);
   }
@@ -171,7 +173,7 @@ machine Dirs {
 
   fun Reports() { told = holds[par[0]]; noData = false; }
 
-  // "The node fetches the leader's files into a second directory beside its own."
+  // > [cluster] "The follower streams each file with COPY_CHUNK(copy_session_id, file_id, offset, max_bytes) (renewing the lease on each chunk) into <dir>.copy-staging, syncs each file, fsyncs the staging directory, and sends COPY_END(copy_session_id)."
   fun Fetch() {
     var d: int;
     copies = copies + 1; clock = clock + 1;
@@ -195,15 +197,14 @@ machine Dirs {
     at = Moved;
   }
 
-  // "A copy that is given up is renamed back to the first before the node leads or
-  // ingests."
+  // > [cluster] "If a copy is given up before the swap begins, rename .copy-ready back to .copy-staging and fsync the parent before leading, ingesting, or resuming."
   fun GiveUp() {
     if (c.rule == GivenUpInPlace) { whole[par[2]] = false; at = GivenUp; return; }
     Rename(2, 1);
     at = GivenUp;
   }
 
-  // Each rename is synced "before anything is removed".
+  // > [cluster] "Remove any pre-existing <dir>.copy-old (e.g. from a prior failed cleanup without a restart) and fsync the parent directory."
   fun Remove(n: int) {
     if (!(due && c.rule == RemovedUnsynced) && !(at == Down && c.rule == OpenRemovesUnsynced)) { Sync(); }
     if (whole[par[n]]) { whole[par[n]] = false; } else { Rename(n, -1); }
@@ -219,9 +220,8 @@ machine Dirs {
     at = Down; fetching = false;
   }
 
-  // "A member that cannot starts again from an empty directory. Remove what is beside the
-  // directory under the two names of a copy too." By now the leader is ahead of every
-  // directory there was here.
+  // > [cluster] "Empty the directory of any other node that was not a member (vacuum may not have waited for it)"
+  // By now the leader is ahead of every directory there was here.
   fun Emptied() {
     empties = empties + 1; clock = clock + 1;
     if (c.rule == EmptiedAlone) { par -= (0); } else { par = default(map[int, int]); }
@@ -230,11 +230,12 @@ machine Dirs {
     told = clock;
   }
 
-  // "On startup (Node::open), before opening <dir>: if <dir>.copy-ready exists,
-  // remove any leftover <dir>.copy-old (syncing parent) if <dir> still exists, then
-  // finish the swap (rename <dir> to <dir>.copy-old and fsync parent if <dir> exists;
-  // rename <dir>.copy-ready to <dir> and fsync parent). Then delete any .copy-staging
-  // or .copy-old directory and fsync the parent." One step at a time.
+  // > [cluster] "On startup (Node::open), before opening <dir>: if <dir>.copy-ready exists,
+  // > remove any leftover <dir>.copy-old (syncing parent) if <dir> still exists, then
+  // > finish the swap (rename <dir> to <dir>.copy-old and fsync parent if <dir> exists;
+  // > rename <dir>.copy-ready to <dir> and fsync parent). Then delete any .copy-staging
+  // > or .copy-old directory and fsync the parent."
+  // One step at a time.
   fun OpenNode(withoutStore: bool) {
     if (withoutStore && c.rule == WithoutStoreIgnores) { OpenDatabase(); return; }
     if (1 in par && !(withoutStore && c.rule == WithoutStoreSwaps && 0 in par && !(2 in par))) {

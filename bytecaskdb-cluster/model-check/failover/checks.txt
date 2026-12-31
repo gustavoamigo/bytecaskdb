@@ -75,9 +75,9 @@
 #   Without failover: nothing here.
 # - Time. Every timeout may fire at any moment, so nothing safe rests on one. That
 #   a chooser asks the others before it raises a term, that a term without a leader is not raised,
-#   and that a leader without a majority refuses plans, only save time (controller liveness). One
-#   answer matters more: a node without data cannot tell whether the leader is there. Without that
-#   the last node with data is made to step down, and nobody can be elected (tcEmptyTells).
+#   and that a leader without a majority refuses plans, only save time (controller liveness). A
+#   node without data cannot tell whether the leader is there (reached in tcReachCannotTell);
+#   externalized liveness drives election from the controller.
 # - An answer from the record that comes late, but for the list that a leader reads
 #   (tcMembersSlow, tcMembersSlowOfThree). Any other call is one step with its answer, or its
 #   answer is lost. That "the answer of a call that it gave up is not used": the same as no

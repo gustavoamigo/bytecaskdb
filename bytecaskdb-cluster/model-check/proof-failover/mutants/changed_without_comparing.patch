@@ -6,8 +6,8 @@ Only the line of the Proof that breaks is kept.
 
 --- a/PSrc/System.p
 +++ b/PSrc/System.p
-@@ -234,8 +234,7 @@
-     // eNodeReads. What the change had to wait for was looked at by the leader (eChangeNow).
+@@ -245,8 +245,7 @@
+     // for was looked at by the leader (eChangeNow).
      on eChange do (m: (term: int, leader: Node, marker: tMarker, ver: int, wanted: int, at: int, majority: int)) {
        if ($) { send this, eChange, m; }
 -      if (m.term == term && term in leaders && leaders[term] == m.leader && term in markers
@@ -18,7 +18,8 @@ Only the line of the Proof that breaks is kept.
          baseTerm[ver] = m.term;
 --- a/PSrc/Proof.p
 +++ b/PSrc/Proof.p
-@@ -796,49 +796,4 @@
+@@ -799,50 +799,5 @@
+ }
  
  Proof {
 -  prove place, senders, typed, config, unique, quorums, histories, name_fits, name_joined,

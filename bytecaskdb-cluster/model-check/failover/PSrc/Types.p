@@ -15,7 +15,7 @@
 // ---------------------------------------------------------------------------
 
 enum tDo {
-  // The chooser: "any node may do this, or a separate process, or several at once".
+  // > [cluster] "Even if two controllers overlap briefly, Node and TermStore CAS preserve 100% of safety"
   kRaise, kPromise, kName,
   // The leader.
   kPromote, kPromoteCrash, kPromoteCrashSent, kRegister, kWrite, kHearPull,
@@ -360,7 +360,8 @@ type tCfg = (
   quits: bool,     // a leader that hands over may answer NotLeading before a node is named
 
   // From where, and to what end.
-  fresh: int,      // start as in *Starting a cluster*: 1 all equal, 2 node 2 empty
+  // > [cluster] *Starting a cluster*
+  fresh: int,      // 1 all equal, 2 node 2 empty
   script: seq[tStep], // steps to take first
   goesOn: bool,    // from any state: do failures ending lead to a commit?
   idle: bool,      // ... and to a catch_up() that returns, without another write? Pulls wait as the text says
@@ -379,7 +380,7 @@ type tCfg = (
 // What a node, a message and a client hold.
 // ---------------------------------------------------------------------------
 
-// "Its role: following, promoting or leading."
+// > [cluster] "Its role: following, promoting, or leading."
 enum tRole { Following, Promoting, Leading }
 
 // A pull is named by its term and the node that sends it, a promise by its rank and
@@ -459,8 +460,9 @@ fun OnHistory(l: seq[int], leader: seq[int]): bool {
       && MarkerAt(l, sizeof(l)) == MarkerAt(leader, sizeof(l));
 }
 
-// "Two logs are the same up to the end of the shorter one, or up to the first
-// marker that only one of them has, without it." Lengths and markers only.
+// > [cluster] "Two logs agree up to the end of the shorter one, or up to the first marker
+// > that only one of them has, without it."
+// Lengths and markers only.
 // `past` is 0; 1 counts that marker too.
 fun Agree(a: seq[int], b: seq[int], past: int): int {
   var i: int; var end: int;

@@ -125,17 +125,26 @@ verified in engine and cluster integration/crash tests when those components
 are implemented.
 
 ```
-bytecaskdb-cluster/model-check/run.py                    # everything
-bytecaskdb-cluster/model-check/run.py failover           # one model
-bytecaskdb-cluster/model-check/run.py failover tcCommits # one check, with its output
+bytecaskdb-cluster/model-check/run.py                         # everything
+bytecaskdb-cluster/model-check/run.py --validate-only         # fast static validation (no P/Java)
+bytecaskdb-cluster/model-check/run.py failover                # one model (all 389 rows)
+bytecaskdb-cluster/model-check/run.py failover --tier pr      # curated PR subset (~10-12 min)
+bytecaskdb-cluster/model-check/run.py failover --shard 1/4    # 1-indexed shard for parallel runs
+bytecaskdb-cluster/model-check/run.py failover tcCommits      # one check, with its output
+bytecaskdb-cluster/model-check/run.py sql --sch-pex bfs       # override PEx scheduler strategy
 ```
 
 It exits with 1 if any row is not as expected. It builds in
 `build/cluster-model-check/` and leaves nothing here. `failover` alone takes about two
-and a half hours. One exhaustive check may use 4 GB, and one runs for every four cores, so
-limit the memory of the whole run on a machine that does other work.
+and a half hours (sharded 1/4..4/4 in `.github/workflows/cluster-models-nightly.yml`).
+One exhaustive check may use 4 GB, and one runs for every four cores, so limit the memory
+of the whole run on a machine that does other work.
 
-CI does not run it. It needs:
+CI runs `.github/workflows/cluster-contract.yml` on PRs touching cluster docs, contract,
+or models (`scripts/check_cluster_contract.py`, `scripts/check_cluster_quotes.py`,
+`run.py --validate-only`, plus `outcomes`, `sql`, and `failover --tier pr`), and
+`.github/workflows/cluster-models-nightly.yml` runs the full sharded `failover` suite and
+both PVerifier proofs nightly. Running PEx/PVerifier locally needs:
 
 - P 3.1.0: `dotnet tool install --global P --version 3.1.0` (.NET SDK 8);
 - a JDK 17 and Maven, for PEx;
@@ -154,8 +163,16 @@ lines are the steps in order, and `<ErrorLog>` names the property.
 
 ## Changing a model
 
-- Quote the sentence of the text next to the step that follows it.
+- Quote the exact sentence of the design document next to the step that follows it using
+  `// > [cluster] "..."` (for `bytecaskdb-cluster/docs/cluster_design.md`) or
+  `// > [sql] "..."` (for `bytecaskdb-sql-layer/docs/cluster_design.md`), with optional
+  `*Section Heading*` references. `scripts/check_cluster_quotes.py` enforces verbatim
+  matches in CI.
+- Update `bytecaskdb-cluster/CONTRACT.md` when adding or changing a guarantee or check,
+  and verify with `scripts/check_cluster_contract.py`.
 - A new rule gets a row that fails without it, or a line that says that nothing does.
 - Name a sampled test so that no other test's name starts with it: `p check -tc` takes a
   prefix.
 - Give a proof's `using` only what is proven above it. `run.py` refuses anything else.
+- After editing comments in `proof-*/PSrc/`, run `run.py --validate-only` to confirm every
+  mutant patch still applies with `--fuzz=0`.

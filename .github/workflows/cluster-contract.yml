@@ -1,0 +1,156 @@
+# SPDX-License-Identifier: MIT
+# Cluster contract, design-doc quote alignment, static model validation, and
+# PR-tier PEx model checks. Full sharded failover + PVerifier proofs run in
+# cluster-models-nightly.yml.
+
+name: Cluster contract and PR models
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - "bytecaskdb-cluster/**"
+      - "bytecaskdb-sql-layer/docs/cluster_design.md"
+      - "scripts/check_cluster_contract.py"
+      - "scripts/check_cluster_quotes.py"
+      - "scripts/test_check_cluster_validators.py"
+      - ".github/workflows/cluster-contract.yml"
+      - ".github/workflows/cluster-models-nightly.yml"
+  pull_request:
+    paths:
+      - "bytecaskdb-cluster/**"
+      - "bytecaskdb-sql-layer/docs/cluster_design.md"
+      - "scripts/check_cluster_contract.py"
+      - "scripts/check_cluster_quotes.py"
+      - "scripts/test_check_cluster_validators.py"
+      - ".github/workflows/cluster-contract.yml"
+      - ".github/workflows/cluster-models-nightly.yml"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  contract-and-quotes:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Check bytecaskdb-cluster/CONTRACT.md tokens and checks.txt rows
+        run: python3 scripts/check_cluster_contract.py
+
+      - name: Check verbatim design-doc quotes across all P models
+        run: python3 scripts/check_cluster_quotes.py
+
+      - name: Run validator unit tests
+        run: python3 scripts/test_check_cluster_validators.py -v
+
+      - name: Static validation of models, Proof.p soundness, and mutant patches
+        run: python3 bytecaskdb-cluster/model-check/run.py --validate-only
+
+  pr-models:
+    needs: contract-and-quotes
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Determine affected models
+        id: affected
+        run: |
+          run_outcomes=false
+          run_sql=false
+          run_failover=false
+
+          if [ "${{ github.event_name }}" != "pull_request" ]; then
+            run_outcomes=true
+            run_sql=true
+            run_failover=true
+          else
+            BASE="${{ github.event.pull_request.base.sha }}"
+            CHANGED=$(git diff --name-only "$BASE" HEAD)
+            echo "Changed files:"
+            echo "$CHANGED"
+            if echo "$CHANGED" | grep -qE '^(bytecaskdb-cluster/model-check/run\.py|bytecaskdb-cluster/docs/cluster_design\.md|\.github/workflows/cluster-contract\.yml)$'; then
+              run_outcomes=true
+              run_sql=true
+              run_failover=true
+            else
+              if echo "$CHANGED" | grep -qE '^bytecaskdb-cluster/model-check/outcomes/'; then
+                run_outcomes=true
+              fi
+              if echo "$CHANGED" | grep -qE '^(bytecaskdb-cluster/model-check/sql/|bytecaskdb-sql-layer/docs/cluster_design\.md)$'; then
+                run_sql=true
+              fi
+              if echo "$CHANGED" | grep -qE '^bytecaskdb-cluster/model-check/failover/'; then
+                run_failover=true
+              fi
+            fi
+          fi
+
+          echo "outcomes=$run_outcomes" >> "$GITHUB_OUTPUT"
+          echo "sql=$run_sql" >> "$GITHUB_OUTPUT"
+          echo "failover=$run_failover" >> "$GITHUB_OUTPUT"
+          if [ "$run_outcomes" = "true" ] || [ "$run_sql" = "true" ] || [ "$run_failover" = "true" ]; then
+            echo "any=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "any=false" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Set up .NET 8
+        if: steps.affected.outputs.any == 'true'
+        uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: "8.0.x"
+
+      - name: Set up JDK 17 and Maven cache
+        if: steps.affected.outputs.any == 'true'
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "17"
+          cache: maven
+
+      - name: Cache P 3.1.0 tool
+        if: steps.affected.outputs.any == 'true'
+        id: p-cache
+        uses: actions/cache@v4
+        with:
+          path: ~/.dotnet/tools
+          key: p-tool-3.1.0-${{ runner.os }}
+
+      - name: Install P 3.1.0
+        if: steps.affected.outputs.any == 'true' && steps.p-cache.outputs.cache-hit != 'true'
+        run: dotnet tool install --global P --version 3.1.0
+
+      - name: Add P to PATH
+        if: steps.affected.outputs.any == 'true'
+        run: echo "$HOME/.dotnet/tools" >> "$GITHUB_PATH"
+
+      - name: Run outcomes model
+        if: steps.affected.outputs.outcomes == 'true'
+        run: python3 bytecaskdb-cluster/model-check/run.py outcomes
+
+      - name: Run sql model
+        if: steps.affected.outputs.sql == 'true'
+        run: python3 bytecaskdb-cluster/model-check/run.py sql
+
+      - name: Run failover model (PR tier)
+        if: steps.affected.outputs.failover == 'true'
+        run: python3 bytecaskdb-cluster/model-check/run.py failover --tier pr
+
+      - name: Upload PChecker failure traces
+        if: failure() && steps.affected.outputs.any == 'true'
+        uses: actions/upload-artifact@v4
+        with:
+          name: cluster-pr-model-traces
+          path: |
+            build/cluster-model-check/**/PCheckerOutput/**/*.txt
+            build/cluster-model-check/**/PCheckerOutput/**/*.log
+          if-no-files-found: ignore
