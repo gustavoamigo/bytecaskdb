@@ -1,0 +1,20 @@
+DB::truncate_after unlinks a file above the cut even when it carries
+vacuum_floor > 0, instead of truncating it to its 20-byte V02 header,
+losing max_vacuum_floor durability and monotonicity.
+Guarded-by: "truncate_after: non-splitting sequence gap accepted\, and compacted file with min_sequence > sequence preserves vacuum_floor"
+
+diff --git a/bytecaskdb/db_truncate.cpp b/bytecaskdb/db_truncate.cpp
+index 9707ed4e..85f2a5ec 100644
+--- a/bytecaskdb/db_truncate.cpp
++++ b/bytecaskdb/db_truncate.cpp
+@@ -226,10 +226,6 @@ auto DB::truncate_after(const std::filesystem::path &dir,
+     flush_hints_for(truncated_df, dir);
+   };
+   for (const auto &f : above_cut) {
+-    if (f.vacuum_floor > 0) {
+-      truncate_file_and_rehint(f, kDataFileHeaderSize);
+-      continue;
+-    }
+     std::filesystem::remove(f.hint_path);
+ #ifdef BYTECASK_TESTING
+     FAULT_INJECTION(io_truncate_unlink_file);

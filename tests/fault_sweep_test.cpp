@@ -643,11 +643,27 @@ TEST_CASE("fault sweep: truncate_after", "[fault_sweep][truncate_after]") {
   const Options opts{.max_file_bytes = 120};
   TempDir td_shape;
   const auto shape = td_shape.path / "shape";
+  std::uint64_t expected_floor = 0;
   std::uint64_t target_seq = 0;
   bytecask::ChangeMarker target_marker{};
   KeyValues expected;
   {
     auto db = DB::open(shape, opts);
+    // Seal the opening ChangeMarker into F1, then drop F2 whole so shape
+    // carries a 20-byte header-only floor file with vacuum_floor > 0 below
+    // target_seq.
+    db.put({.sync = true}, to_bytes("k_anchor"), to_bytes("anchor_payload"));
+    (void)db.create_manifest();
+    db.put({.sync = true}, to_bytes("k_drop"),
+           to_bytes("drop_payload_for_floor_file"));
+    (void)db.create_manifest();
+    db.put({.sync = true}, to_bytes("k_drop"),
+           to_bytes("drop_replacement_payload"));
+    (void)db.create_manifest();
+    REQUIRE(db.vacuum({.fragmentation_threshold = 0.0}));
+    expected_floor = db.vacuum_floor();
+    REQUIRE(expected_floor > 0);
+
     for (int i = 0; i < 10; ++i) {
       const auto r =
           db.put({.sync = true}, to_bytes(std::format("k{:02d}", i)),
@@ -658,6 +674,7 @@ TEST_CASE("fault sweep: truncate_after", "[fault_sweep][truncate_after]") {
         expected = key_values(db);
       }
     }
+    REQUIRE(target_seq > expected_floor);
     db.close();
   }
 
@@ -692,11 +709,13 @@ TEST_CASE("fault sweep: truncate_after", "[fault_sweep][truncate_after]") {
       cache.model.copy_device(dir, cut);  // power cut
 
       // Whatever the power cut left must open cleanly with durable_sequence >=
-      // target_seq, and if truncate_after returned true it must ALREADY equal
-      // expected; otherwise retrying truncate_after on the cut must converge.
+      // target_seq and vacuum_floor preserved, and if truncate_after returned
+      // true it must ALREADY equal expected; otherwise retrying truncate_after
+      // on the cut must converge.
       {
         auto recovered = bytecask::testing::open_to_check(cut, opts);
         CHECK(recovered.durable_sequence() >= target_seq);
+        CHECK(recovered.vacuum_floor() == expected_floor);
         assert_consistent(recovered);
         if (!threw && ok) {
           check_key_values(key_values(recovered), expected,
@@ -706,10 +725,14 @@ TEST_CASE("fault sweep: truncate_after", "[fault_sweep][truncate_after]") {
       }
       REQUIRE(DB::truncate_after(cut, target_seq, target_marker));
       assert_reopens(cut, expected, target_seq + 1, opts);
+      CHECK(bytecask::testing::open_to_check(cut, opts).vacuum_floor() ==
+            expected_floor);
 
       // Retrying on dir itself always converges, serial and parallel.
       REQUIRE(DB::truncate_after(dir, target_seq, target_marker));
       assert_reopens(dir, expected, target_seq + 1, opts);
+      CHECK(bytecask::testing::open_to_check(dir, opts).vacuum_floor() ==
+            expected_floor);
 
       if (!rep.fired) break;
     }

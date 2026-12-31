@@ -1302,8 +1302,6 @@ public:
                       path.string())};
     }
     const auto file_size = sealed_file_size(fd.fd, path);
-    // sealed_file_size already closed fd on fstat error, so release only on
-    // success below.
     const auto hdr = read_and_verify_data_file_header(fd.fd, file_size, path);
     return std::shared_ptr<ReadOnlyPosixDataFile>(new ReadOnlyPosixDataFile{
         std::move(path), fd.release(), file_size, hdr.vacuum_floor});
@@ -2071,8 +2069,8 @@ public:
                             Offset start = kDataFileHeaderSize,
                             OnDamage on_damage = OnDamage::Throw,
                             std::size_t chunk_bytes = kChunkBytes)
-      : file_{&file}, next_offset_{start}, on_damage_{on_damage},
-        chunk_bytes_{chunk_bytes} {
+      : file_{&file}, start_offset_{start}, next_offset_{start},
+        on_damage_{on_damage}, chunk_bytes_{chunk_bytes} {
     advance();
   }
 
@@ -2087,6 +2085,10 @@ public:
 
   auto operator==(std::default_sentinel_t) const noexcept -> bool {
     return done_;
+  }
+
+  [[nodiscard]] auto start_offset() const noexcept -> Offset {
+    return start_offset_;
   }
 
   [[nodiscard]] auto next_offset() const noexcept -> Offset {
@@ -2163,6 +2165,7 @@ private:
   }
 
   const DataFile* file_{};
+  Offset start_offset_{};
   Offset next_offset_{};
   OnDamage on_damage_{OnDamage::Throw};
   std::size_t chunk_bytes_{kChunkBytes};

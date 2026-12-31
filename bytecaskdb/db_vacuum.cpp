@@ -94,6 +94,7 @@ auto DB::vacuum(VacuumOptions opts) -> bool {
     }
     assert(cseq < head->next_seq &&
            head->marker_at(cseq) == cs.marker_at(cseq));
+    if (cseq == 0) return false;
     committed_seq = cseq;
   }
 
@@ -110,7 +111,6 @@ auto DB::vacuum(VacuumOptions opts) -> bool {
   // previous vacuum or crash before selecting the next compaction candidate.
   vacuum_sweep_redundant_floor_files();
 
-  if (committed_seq && *committed_seq == 0) return false;
   const auto effective_retain_after =
       committed_seq ? std::min(opts.retain_after, *committed_seq)
                     : opts.retain_after;
@@ -554,6 +554,13 @@ auto DB::vacuum_compact_file(std::uint32_t file_id, const VacuumOptions &opts)
   // the barrier: the write path checks for a free id and then takes one, and
   // nothing may take it in between. If the vacuum stops before keys move,
   // the copy's DataFile goes and the id comes back.
+  //
+  // Placing final_data_path above before vacuum_make_durable is crash-safe:
+  // source stays on disk until vacuum_run_remap finishes, so a power cut
+  // before source is unlinked leaves both files overlapping on the copied
+  // sequences and recovery_undo_interrupted_vacuum deletes final_data_path
+  // (after is_compaction_of verifies it) rather than adopting its header
+  // vacuum_floor.
   std::shared_ptr<const FileId> dest_id;
   {
     WriteBarrier barrier{*this};

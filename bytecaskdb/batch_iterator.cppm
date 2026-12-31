@@ -44,7 +44,7 @@ public:
   CommittedEntryIterator() = default;
 
   explicit CommittedEntryIterator(DataFileIterator cur)
-      : cur_{std::move(cur)}, committed_offset_{cur_.next_offset()} {
+      : cur_{std::move(cur)}, committed_offset_{cur_.start_offset()} {
     advance();
   }
 

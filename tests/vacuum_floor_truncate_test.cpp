@@ -29,6 +29,7 @@
 #include "fault_injector.h"
 
 import bytecask;
+import bytecask.batch_iterator;
 import bytecask.data_entry;
 import bytecask.data_file;
 import bytecask.types;
@@ -338,6 +339,84 @@ TEST_CASE("V02 .data header: truncated <20B newest hintless file recovers as "
   }
 }
 
+TEST_CASE("V02 .data header: incomplete BulkBegin at offset 20 truncates back "
+          "to kDataFileHeaderSize and is detected as a torn tail",
+          "[v02][recovery][corruption]") {
+  const auto trailing_zeros = GENERATE(false, true);
+  TempDir td;
+  const auto dir = td.path / "db";
+  std::uint64_t next_seq = 0;
+  {
+    auto db = DB::open(dir, {.max_file_bytes = 64});
+    db.put({.sync = true}, to_bytes("k1"), to_bytes("v1"));
+    next_seq = db.durable_sequence() + 1;
+    db.close();
+  }
+
+  // Create a newest hintless V02 file whose very first entry at offset 20 is
+  // an incomplete BulkBegin (with no matching BulkEnd).
+  const std::string stem = "data_20990101000000_0000000000000009_V02";
+  const auto torn_path = dir / (stem + ".data");
+  {
+    auto wf = bytecask::createUnregisteredDataFileForWrite(
+        dir, stem, ".data", 0, IoBackend::Pread, 0);
+    (void)wf->append_entry(next_seq, bytecask::EntryType::BulkBegin, {}, {});
+    wf->sync();
+  }
+  if (trailing_zeros) {
+    auto raw = read_file_bytes(torn_path);
+    raw.resize(raw.size() + 64, std::byte{0});
+    write_file_bytes(torn_path, raw);
+  }
+
+  // Directly check CommittedEntryIterator::committed_offset() == 20.
+  {
+    auto ro = bytecask::openUnregisteredDataFileForRead(torn_path);
+    auto range = bytecask::scan_committed(*ro, kDataFileHeaderSize,
+                                          bytecask::OnDamage::Stop);
+    auto it = range.begin();
+    CHECK(it == range.end());
+    CHECK(it.committed_offset() == kDataFileHeaderSize);
+  }
+
+  // DB::open must truncate the orphaned BulkBegin back to kDataFileHeaderSize
+  // (total_bytes == 0), never sealing the orphaned BulkBegin into the hint.
+  {
+    auto db = DB::open(dir, {.max_file_bytes = 64});
+    CHECK(get_str(db, "k1") == "v1");
+    CHECK(std::filesystem::file_size(torn_path) == kDataFileHeaderSize);
+    assert_consistent(db);
+    bool found_empty = false;
+    for (const auto [fid, fs] : db.engine_state()->file_stats.all()) {
+      const auto &df = **db.engine_state()->files.get(fid);
+      if (df.path() == torn_path) {
+        found_empty = true;
+        CHECK(fs.total_bytes == 0);
+      }
+    }
+    CHECK(found_empty);
+    db.close();
+  }
+
+  // When TWO hintless files both begin with an incomplete BulkBegin at offset
+  // 20, inspect_other_file_tail must see committed_offset == 20 < file_size
+  // on both and refuse to truncate either.
+  if (!trailing_zeros) {
+    TempDir td2;
+    const auto dir2 = td2.path / "db";
+    std::filesystem::create_directories(dir2);
+    for (const std::string &s :
+         std::array<std::string, 2>{"data_20990101000000_000000000000000a_V02",
+                                    "data_20990101000000_000000000000000b_V02"}) {
+      auto wf = bytecask::createUnregisteredDataFileForWrite(
+          dir2, s, ".data", 0, IoBackend::Pread, 0);
+      (void)wf->append_entry(1, bytecask::EntryType::BulkBegin, {}, {});
+      wf->sync();
+    }
+    CHECK_THROWS_AS(DB::open(dir2, {.max_file_bytes = 64}), std::runtime_error);
+  }
+}
+
 // ===========================================================================
 // 2. DB::vacuum(committed_snap) and DB::vacuum_floor()
 // ===========================================================================
@@ -471,50 +550,9 @@ TEST_CASE("vacuum with committed_snap relocates then compacts a file with "
   // relocated file (scan.total_bytes < old_total), directly exercising the
   // committed_state liveness check inside vacuum_scan_and_copy on a relocated
   // file whose file_id differs from committed_snap's file_id.
-  TempDir td;
-  const auto dir = td.path / "db";
   std::uint64_t commit_seq = 0;
   ChangeMarker commit_marker{};
   std::map<std::string, Bytes> commit_kv;
-
-  {
-    auto db = DB::open(dir, {.max_file_bytes = 1024});
-    // Put 3 keys in F1: k_reloc (stays live at csnap), k_dead_1 (overwritten
-    // before csnap1), k_dead_2 (overwritten between vac1 and csnap2).
-    db.put({.sync = true}, to_bytes("k_reloc"), to_bytes("val_reloc"));
-    db.put({.sync = true}, to_bytes("k_dead_1"), to_bytes("d1_v1"));
-    db.put({.sync = true}, to_bytes("k_dead_2"), to_bytes("d2_v1"));
-    (void)db.create_manifest();  // seals F1
-
-    // Overwrite k_dead_1 so F1 has dead bytes.
-    db.put({.sync = true}, to_bytes("k_dead_1"), to_bytes("d1_v2"));
-    (void)db.create_manifest();
-
-    // First vacuum (standalone) relocates k_reloc and k_dead_2 from F1 -> F3.
-    // Wait: we want csnap taken BEFORE vac1 so csnap holds F1's file_id, AND
-    // we want F3 to still have a reclaimable entry for vac2!
-    // How? Take csnap0 BEFORE vac1 while k_dead_2 is still live in csnap0,
-    // overwrite k_dead_2 BEFORE vac1? No, if k_dead_2 is live in csnap0 then
-    // vac1 keeps k_dead_2 in F3; then vac2 with csnap0 STILL keeps k_dead_2.
-    // Instead:
-    //   1. F1 has k_reloc, k_mid, k_dead1.
-    //   2. Overwrite k_dead1.
-    //   3. Take csnap0 (has k_reloc->F1, k_mid->F1, k_dead1->F2).
-    //   4. Overwrite k_mid in head (above csnap0!).
-    //   5. vac1(committed_snap = &csnap0): compacts F1 -> F3!
-    //      F3 now has k_reloc (live in head & csnap0) AND k_mid (dead in head,
-    //      live in csnap0 — kept only because of csnap0!).
-    //      Wait: now advance committed_snap? No, if we advance committed_snap
-    //      to csnap1 (taken after k_mid overwrite), csnap1 has k_reloc -> F3.
-    //      Wait: if instead k_extra was in F1 and overwritten AFTER vac1, no:
-    //      k_extra must be dead in BOTH head AND csnap0 at vac2, while alive
-    //      at vac1! That's impossible if csnap0 is fixed, UNLESS k_extra was
-    //      ABOVE retain_after during vac1 and BELOW retain_after during vac2!
-    //      YES!! Pass retain_after = seq(k_reloc) during vac1 (so k_dead_2
-    //      which is > seq(k_reloc) is retained by retain_after in F3), and
-    //      then pass retain_after = kNoRetention during vac2!
-    db.close();
-  }
 
   TempDir td2;
   const auto dir2 = td2.path / "db";
@@ -616,15 +654,37 @@ TEST_CASE("vacuum with committed_snap clamps effective_retain_after to "
   const auto other_dir = td.path / "other";
 
   SECTION("commit_seq == 0 returns false and changes nothing") {
-    auto db = DB::open(dir, {.max_file_bytes = 64});
+    auto db = DB::open(dir, {.max_file_bytes = 4096});
     auto empty_snap = db.snapshot();
     REQUIRE(empty_snap.sequence() == 0);
-    db.put({.sync = true}, to_bytes("k"), to_bytes("v1"));
-    db.put({.sync = true}, to_bytes("k"), to_bytes("v2"));
+    db.put({.sync = true}, to_bytes("k_keep"), to_bytes("v_keep"));
+    db.put({.sync = true}, to_bytes("k_dead"), to_bytes("v_dead_1"));
     (void)db.create_manifest();
+    db.put({.sync = true}, to_bytes("k_dead"), to_bytes("v_dead_2"));
+    (void)db.create_manifest();
+
+    // Even with no pending remap, commit_seq == 0 returns false immediately.
+    const auto files_before = list_ext(dir, ".data");
     CHECK_FALSE(db.vacuum({.fragmentation_threshold = 0.0,
                            .committed_snap = &empty_snap}));
     CHECK(db.vacuum_floor() == 0);
+    CHECK(list_ext(dir, ".data") == files_before);
+
+    // Leave a pending vacuum_remap_ on the DB and verify commit_seq == 0
+    // STILL returns false without finishing the remap or changing files.
+    struct RemapStop {};
+    db.test_after_vacuum_step_ = [][[noreturn]] { throw RemapStop{}; };
+    CHECK_THROWS_AS((void)db.vacuum({.fragmentation_threshold = 0.0}),
+                    RemapStop);
+    db.test_after_vacuum_step_ = nullptr;
+    const auto files_mid_remap = list_ext(dir, ".data");
+    CHECK_FALSE(db.vacuum({.fragmentation_threshold = 0.0,
+                           .committed_snap = &empty_snap}));
+    CHECK(list_ext(dir, ".data") == files_mid_remap);
+
+    // A normal vacuum() then finishes the pending remap cleanly.
+    CHECK(db.vacuum({.fragmentation_threshold = 0.0}));
+    CHECK(list_ext(dir, ".data").size() < files_mid_remap.size());
   }
 
   SECTION("moved-from and foreign committed_snap are refused") {
@@ -1054,94 +1114,9 @@ TEST_CASE("truncate_after: exact ChangeMarker sequence vs before ChangeMarker",
 TEST_CASE("truncate_after: non-splitting sequence gap accepted, and "
           "compacted file with min_sequence > sequence preserves vacuum_floor",
           "[truncate_after][vacuum_floor]") {
-  TempDir td;
-  const auto dir = td.path / "db";
-  std::uint64_t commit_seq = 0;
-  ChangeMarker commit_marker{};
-  std::map<std::string, Bytes> commit_kv;
-
-  {
-    // Put dead entries + retained entries above commit_seq into one file so
-    // vacuum with committed_snap produces a compacted file whose
-    // vacuum_floor == commit_seq AND min_sequence > commit_seq!
-    auto db = DB::open(dir, {.max_file_bytes = 4096});
-    db.put({.sync = true}, to_bytes("anchor"), to_bytes("a"));
-    (void)db.create_manifest();  // seals anchor + open marker in F1
-
-    // F2 holds d1 (will be overwritten), then later tail1 (> commit_seq).
-    // Overwrite d1 in F3? No: to have d1 in F2 AND tail1 in F2, put d1,
-    // overwrite d1 in F2, take csnap at overwrite, then put tail1 in F2!
-    db.put({.sync = true}, to_bytes("d1"), to_bytes("d1_v1"));
-    db.put({.sync = true}, to_bytes("d1"), to_bytes("d1_v2"));
-    // Actually we want F2 to have ONLY entries > commit_seq surviving after
-    // compaction! Easy: overwrite d1 again in F3 after csnap? Wait: then
-    // d1_v2 is live in csnap so it stays in F2.
-    // Instead: delete d1 BEFORE csnap! Then d1_v1 and del(d1) are both dead
-    // at csnap (wait: tombstone needs prior open to drop). So reopen once!
-    db.close();
-  }
-
-  {
-    auto db = DB::open(dir, {.max_file_bytes = 4096});
-    // Put k_drop in F2, overwrite k_drop in F2, take csnap, then delete k_drop
-    // or wait: overwrite k_drop in F3 before csnap!
-    // No: if k_drop_v1 is in F2, and tail_k (> commit_seq) is in F2, then
-    // commit_seq must be AFTER k_drop_v1 and BEFORE tail_k, so k_drop_v2
-    // would also be in F2 unless k_drop_v1 was overwritten... wait: in F2 we
-    // can put k_drop=v1, then in the SAME file overwrite k_drop=v2, then
-    // BEFORE commit_seq put nothing else, take csnap at k_drop=v2... then
-    // k_drop=v2 is still in F2 with seq == commit_seq.
-    // What if k_drop is DELETED in F2 at seq_del, we close & reopen (so
-    // NeededTombstones marks seq_del droppable), no: reopening seals F2.
-    // Ah! Even simpler: what if F2 has:
-    //   seq 5: Put(x, v1)
-    //   seq 6: Put(x, v2)   <- in F2
-    //   seq 7: Put(y, y1)   <- in F2
-    //   csnap at seq 6 -> F2 has min=5, max=7. Compaction drops seq 5, keeps
-    //   seq 6 and seq 7 -> min=6, max=7, vacuum_floor=6.
-    //   Then truncate_after(6) hits `spanning` (min=6 <= 6 < max=7), truncates
-    //   after seq 6, preserving header vacuum_floor=6!
-    // AND what if we also test a non-splitting gap (e.g. seq 5 dropped, seq 4
-    // in F1, seq 6 in F2 -> truncate_after(5) cuts between F1 and F2)?
-    // Wait: CAN a file have min_sequence > vacuum_floor?
-    // YES: if seq 5 (Put x) and seq 7 (Put y) are in F2, and seq 6 (Put x) is
-    // in F3 (impossible in chronological write order, EXCEPT via ingest or if
-    // F2 had seq 5 (Put x), seq 6 (Put y) where csnap is at seq 5 (wait: then
-    // seq 5 is live in csnap unless seq 5 was a Delete/RangeDel that was
-    // droppable at open!).
-    // Let's test BOTH:
-    //  (a) a non-splitting gap (dropped seq 5) accepted by truncate_after, AND
-    //  (b) a compacted file with vacuum_floor = commit_seq and min_sequence >
-    //      commit_seq (achieved when a droppable Delete at commit_seq is
-    //      dropped while an entry > commit_seq in the same file is retained!).
-    db.close();
-  }
-
-  // Test (a) + (b) cleanly:
-  TempDir td2;
-  const auto dir2 = td2.path / "db";
-  {
-    auto db = DB::open(dir2, {.max_file_bytes = 4096});
-    db.put({.sync = true}, to_bytes("k_keep"), to_bytes("v_keep"));
-    db.put({.sync = true}, to_bytes("k_gap"), to_bytes("v_gap_old"));
-    db.put({.sync = true}, to_bytes("k_gap"), to_bytes("v_gap_new"));
-    const auto r_after =
-        db.put({.sync = true}, to_bytes("k_after"), to_bytes("v_after"));
-    (void)db.create_manifest();
-
-    // Compact with retain_after = r_after.sequence - 2 so k_gap_old is
-    // dropped (creating a sequence gap!) while k_after is kept.
-    auto csnap = db.snapshot();
-    commit_seq = r_after.sequence - 1;
-    // Actually use standalone vacuum with retain_after = 0? No, use
-    // committed_snap at k_gap_new!
-    (void)csnap;
-    db.close();
-  }
-
-  // Cleanest setup for non-splitting gap inside a spanning file: ingest
-  // strictly increasing entries with a gap [seq 2, seq 5] on a follower so
-  // seq 3 and seq 4 do not appear in any file and do not split any batch.
+  // 1. Non-splitting gap inside a spanning file: ingest entries at seq 2 and
+  // seq 5 on a follower so seq 3..4 do not appear in any file and do not split
+  // any batch. Truncating at seq 3 cuts cleanly after seq 2.
   TempDir td3;
   const auto dir3 = td3.path / "db";
   std::map<std::string, Bytes> kv_before_gap;
@@ -1164,30 +1139,21 @@ TEST_CASE("truncate_after: non-splitting sequence gap accepted, and "
     db.close();
   }
 
-  // Truncate at seq 3 (inside the gap [2..5] of the spanning file): accepted!
-  // Cuts cleanly after seq 2.
   REQUIRE(DB::truncate_after(dir3, 3, kOriginMarker));
   check_serial_and_parallel_reopen(dir3, kv_before_gap, 2, 0);
 
-  // Now verify truncating a file whose vacuum_floor == commit_seq AND
-  // min_sequence > commit_seq preserves vacuum_floor (truncates to 20-byte
-  // header instead of unlinking!).
+  // 2. Spanning compacted file with vacuum_floor == commit_seq preserves its
+  // 20-byte header vacuum_floor when truncated at commit_seq.
   TempDir td4;
   const auto dir4 = td4.path / "db";
+  std::uint64_t commit_seq = 0;
+  ChangeMarker commit_marker{};
+  std::map<std::string, Bytes> commit_kv;
   {
     auto db = DB::open(dir4, {.max_file_bytes = 4096});
     db.put({.sync = true}, to_bytes("keep"), to_bytes("v1"));
-    (void)db.create_manifest();  // F1: marker + keep=v1
+    (void)db.create_manifest();
 
-    // F2: Put(x,1) then Del(x), then reopen so Del(x) is droppable... wait:
-    // after reopen F2 is sealed, so how does F2 ALSO have an entry > commit_seq?
-    // Put(x,1), Del(x), Put(y,1) all in F2; close & reopen; take csnap? No,
-    // after reopen csnap is >= Put(y,1).
-    // Even simpler: in F2 put x=1, x=2, y=1; take csnap AFTER x=2 (before y=1)
-    // -> F2 has x=1 (dead), x=2 (live at csnap, seq == commit_seq), y=1
-    // (retained > commit_seq). Then vacuum(csnap) sets F2's vacuum_floor =
-    // commit_seq. Then truncate_after(commit_seq) truncates F2 after x=2 and
-    // preserves F2's 20-byte header with vacuum_floor = commit_seq!
     db.put({.sync = true}, to_bytes("x"), to_bytes("v1"));
     const auto rx2 = db.put({.sync = true}, to_bytes("x"), to_bytes("v2"));
     auto csnap = db.snapshot();
@@ -1205,8 +1171,53 @@ TEST_CASE("truncate_after: non-splitting sequence gap accepted, and "
 
   REQUIRE(DB::truncate_after(dir4, commit_seq, commit_marker));
   check_serial_and_parallel_reopen(dir4, commit_kv, commit_seq, commit_seq);
-  // Attempting a second truncate below commit_seq MUST still be refused!
   CHECK_FALSE(DB::truncate_after(dir4, commit_seq - 1, commit_marker));
+
+  // 3. A file strictly above the cut (min_sequence > sequence) that carries
+  // vacuum_floor > 0 enters above_cut and MUST be truncated to its 20-byte V02
+  // header rather than unlinked so max_vacuum_floor stays monotonic.
+  TempDir td5;
+  const auto dir5 = td5.path / "db";
+  std::uint64_t floor_seq = 0;
+  ChangeMarker floor_marker{};
+  std::map<std::string, Bytes> floor_kv;
+  {
+    auto db = DB::open(dir5, {.max_file_bytes = 4096});
+    const auto r = db.put({.sync = true}, to_bytes("k_base"), to_bytes("v_base"));
+    floor_seq = r.sequence;
+    floor_marker = db.snapshot().marker();
+    floor_kv = key_values(db);
+    db.close();
+  }
+  const std::string above_stem = "data_20990101000000_00000000000000f0_V02";
+  const auto above_path = dir5 / (above_stem + ".data");
+  {
+    auto wf = bytecask::createUnregisteredDataFileForWrite(
+        dir5, above_stem, ".data", 0, IoBackend::Pread, floor_seq);
+    (void)wf->append_entry(floor_seq + 1, bytecask::EntryType::Put,
+                           to_bytes("k_above"), to_bytes("v_above"));
+    wf->sync();
+  }
+  // Open and close once so above_path is sealed with a .hint and confirmed valid.
+  {
+    auto db = DB::open(dir5, {.max_file_bytes = 4096});
+    REQUIRE(db.vacuum_floor() == floor_seq);
+    REQUIRE(get_str(db, "k_above") == "v_above");
+    db.close();
+  }
+
+  REQUIRE(DB::truncate_after(dir5, floor_seq, floor_marker));
+  // above_path MUST still exist at exactly kDataFileHeaderSize (20 bytes) with
+  // its vacuum_floor intact — NOT unlinked.
+  REQUIRE(std::filesystem::exists(above_path));
+  CHECK(std::filesystem::file_size(above_path) == kDataFileHeaderSize);
+  {
+    auto ro = bytecask::openUnregisteredDataFileForRead(above_path);
+    CHECK(ro->vacuum_floor() == floor_seq);
+  }
+  check_serial_and_parallel_reopen(dir5, floor_kv, floor_seq, floor_seq);
+  // Truncating below floor_seq MUST still be refused.
+  CHECK_FALSE(DB::truncate_after(dir5, floor_seq - 1, floor_marker));
 }
 
 TEST_CASE("truncate_after: pre-pass resolves .tmp files, torn hintless tail, "

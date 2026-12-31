@@ -3024,6 +3024,7 @@ A site whose break nothing has to catch says why instead.
 | `vacuum_scan_and_copy`: batch markers are copied | `vacuum preserves BulkBegin/BulkEnd markers` | `vacuum_drops_batch_markers` | BC-197 |
 | `vacuum_scan_and_copy`: `committed_snap` liveness matches by sequence, not `(file_id, offset)`, across repeated compactions | `vacuum with committed_snap relocates then compacts a file with both committed-live and reclaimable entries` | `vacuum_committed_snap_matches_offset` | #981 |
 | `vacuum`: fast-path whole-file drop is skipped when `committed_snap` is older than `head` | `vacuum with committed_snap skips fast-path whole-file drop when committed_snap < head` | `vacuum_committed_snap_fast_path_drops` | #981 |
+| `vacuum_remove_file`: `vacuum_make_durable` before creating the 20-byte header-only floor file, `tmp_file->sync()` before rename, and `sync_directory` after rename before dropping `source` | `whole-file drop creates 20-byte header-only floor file, cleans up superseded floor files, does not leak file IDs, and survives create_manifest()`, `fault sweep: vacuum whole-file drop and floor sweep` | — | #981 |
 | `vacuum_sweep_redundant_floor_files`: directory sync after source unlink before unlinking a superseded header-only floor file | `vacuum superseded floor file cleanup syncs directory before unlinking old floor file` | `vacuum_floor_sweep_skips_dir_sync` | #981 |
 
 ### Offline log rewind (`truncate_after`)
@@ -3032,6 +3033,7 @@ A site whose break nothing has to catch says why instead.
 |---|---|---|---|
 | `truncate_after`: commit-unit boundary check in spanning file runs before deleting or truncating any file | `truncate_after: batch boundaries — exact BulkEnd accepted\, mid-batch refused with zero files mutated` | `truncate_mid_batch_after_delete` | #981 |
 | `truncate_after`: directory sync after unlinking each file above the cut in descending sequence order | `truncate_after: durability fault sites (io_dir_sync_truncate_delete and io_dir_sync_truncate_hint)` | `truncate_skips_delete_dir_sync` | #981 |
+| `truncate_after`: a file above the cut with `vacuum_floor > 0` is truncated to its 20-byte V02 header (with hint unlink and directory sync) rather than unlinked | `truncate_after: non-splitting sequence gap accepted, and compacted file with min_sequence > sequence preserves vacuum_floor` | `truncate_unlinks_floor_file_above_cut` | #981 |
 | `truncate_after`: directory sync after removing a spanning file's stale `.hint`, before `truncate_durably` | `truncate_after: durability fault sites (io_dir_sync_truncate_delete and io_dir_sync_truncate_hint)` | `truncate_skips_hint_dir_sync` | #981 |
 
 ### `resume()`
@@ -3053,6 +3055,7 @@ A site whose break nothing has to catch says why instead.
 | `DB::DB`: the database directory's entry is synced in its parent when the directory already exists | `directory sync: open syncs the entry of a directory that exists` | `no_dir_sync_existing_dir` | #740 |
 | `recovery_prepare_files`: a hint-less file is rewritten and synced before it is read | `open makes a hint-less file durable before it indexes it: a process killed before its sync` | `open_trusts_page_cache` (chaos) | #240 (#231) |
 | `recovery_check_tail`: a tail is cut only in the newest file | `DB recovery: a hint-less file's tail is truncated only in the newest file` | `tail_cut_in_any_file` | #206 (#138) |
+| `reset_empty_data_file_durably`: `ftruncate(0)` before rewriting the 20-byte V02 header and `fdatasync` before returning | `V02 .data header: truncated <20B newest hintless file recovers as empty; non-zero corrupt >=20B file is refused`, `fault sweep: a chained run of faults` | — | #981 |
 | `recovery_check_tail`: a first header with an unknown type and only zeros after its sequence field has no sequence, so a first write that landed only part of its sequence is cut, while an unknown type before intact records is still refused | `DB recovery: a hint-less file's tail is truncated only in the newest file` | `torn_first_sequence_trusted` (chaos) | #471 |
 | `recovery_check_tail`: a tail is cut in one file per open | `DB recovery: a hint-less file's tail is truncated only in the newest file` | `two_torn_files_both_cut` | #303 |
 | `truncate_durably`: the cut's new length is synced | `DB recovery: open fails when the cut of a torn tail cannot be made or synced, …` | `open_truncate_not_synced` | — |
