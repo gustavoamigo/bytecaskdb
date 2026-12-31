@@ -109,13 +109,21 @@ jobs:
         with:
           dotnet-version: "8.0.x"
 
-      - name: Set up JDK 17 and Maven cache
+      - name: Set up JDK 17
         if: steps.affected.outputs.any == 'true'
         uses: actions/setup-java@v4
         with:
           distribution: temurin
           java-version: "17"
-          cache: maven
+
+      - name: Cache Maven repository
+        if: steps.affected.outputs.any == 'true'
+        uses: actions/cache@v4
+        with:
+          path: ~/.m2/repository
+          key: ${{ runner.os }}-m2-p-3.1.0
+          restore-keys: |
+            ${{ runner.os }}-m2-
 
       - name: Cache P 3.1.0 tool
         if: steps.affected.outputs.any == 'true'
