@@ -90,6 +90,7 @@ machine World {
   // last entry. Empty before, and once a failover was allowed to lose it.
   var called: seq[int];
   var hasCalled: bool;
+  var calledBy: int;                // the node it returned on; not with c.fold
 
   // Of a leader that hands over: the node it has chosen.
   var handing: map[int, int];
@@ -1863,6 +1864,7 @@ machine World {
   fun CallerReturns(n: int) {
     var t: int;
     hasCalled = true;
+    if (!c.fold) { calledBy = n; }
     foreach (t in keys(named)) {
       if (t > term[n] && !IsPrefix(log[n], log[named[t]])) {
         Reach(RcCallerLate);
@@ -1876,10 +1878,15 @@ machine World {
   // > [cluster] "If the controller had the promise of a node that held the write when it promised, before it named the new leader, and the highest-ranked node can lead."
   // C1, when node n is named. What a node got since it promised ranks higher than its promise.
   fun LookAtCalled(n: int) {
-    var p: int; var holders: int;
-    foreach (p in keys(promises)) { if (IsPrefix(called, log[NodeOf(p)]) && RankOf(p) >= Rank(called)) { holders = holders + 1; } }
+    var p: int; var holders: int; var caller: bool;
+    foreach (p in keys(promises)) {
+      if (IsPrefix(called, log[NodeOf(p)]) && RankOf(p) >= Rank(called)) {
+        holders = holders + 1;
+        caller = caller || NodeOf(p) == calledBy;
+      }
+    }
     if (!IsPrefix(called, log[n])) { LoseCalled(called, holders > 0); }
-    else if (holders == 1) { Reach(RcCallerKept); }
+    else if (holders == 1 && caller) { Reach(RcCallerKept); }
   }
 
   fun LoseCalled(l: seq[int], promised: bool) {

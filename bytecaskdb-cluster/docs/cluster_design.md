@@ -788,11 +788,11 @@ and anything else is `Unknown`, even if the engine is healthy again later.
 
 | Commit | Survives a failover |
 |---|---|
-| From a follower, `here = true`, three or four members | Yes, whichever node may be named. The leader and the caller either reported it with their promise or have not promised, and the others are no majority. |
-| From a follower, `here = true`, five or more members | If the controller had the promise of a node that held the write when it promised, before it named the new leader, and the highest-ranked node can lead. |
-| On the leader, or `here = false` | Only if the controller had such a promise in time, as above. If nobody has pulled it, that is the old leader alone. |
+| From a follower that is a member, `here = true`, three or four members | Yes, whichever node may be named. The leader and the caller either reported it with their promise or have not promised, and the others are no majority. |
+| From a follower that is a member, `here = true`, five or more members | If the controller had the promise of a node that held the write when it promised, before it named the new leader, and the highest-ranked node can lead. |
+| On the leader, on a node that is still being added, or `here = false` | Only if the controller had such a promise in time, as above. A node that is being added is not asked for one. If no member has pulled the write, that leaves the old leader alone. |
 
-So with five members a follower's commit survives a crash of the leader alone,
+So with five members such a follower's commit survives a crash of the leader alone,
 as long as the caller's answer reaches the controller within `promise_wait`. It
 can be lost if:
 
