@@ -618,7 +618,8 @@ directly, watches `TermRecord`, and runs three loops:
      sufficient margin remains within `drain_ttl` measured from `t_send`
      (otherwise retrying `DRAIN_FOR_HANDOVER` rather than racing a resumed
      leader) and runs `Raise -> PROMISE` (waiting for `target`'s promise)
-     `-> Name(target)`.
+     `-> Name(target)`. If a promise it received ranks higher than `target`'s,
+     it chooses as in an election instead.
      Because the old leader's full log is committed and on `target`, nothing is
      lost, no write becomes `Unknown`, and the old leader rejoins as a follower
      without needing a full DB copy.
@@ -792,8 +793,8 @@ and anything else is `Unknown`, even if the engine is healthy again later.
 
 | Commit | Survives a failover |
 |---|---|
-| From a follower that is a member, `here = true`, three or four members | Yes, whichever node may be named. The leader and the caller either reported it with their promise or have not promised, and the others are no majority. |
-| From a follower that is a member, `here = true`, five or more members | If the controller had the promise of a node that held the write when it promised, before it named the new leader, and the highest-ranked node can lead. |
+| From a follower that is a member, `here = true`, three or four members | Yes, whichever node may be named, while the member list stays and no disk is lost. The leader and the caller either reported it with their promise or have not promised, and the others are no majority. |
+| From a follower that is a member, `here = true`, five or more members | If no leader without the write has been named, and the controller had the promise of a node that held the write when it promised, before it named the new leader, and the highest-ranked node can lead. |
 | On the leader, on a node that is still being added, or `here = false` | Only if the controller had such a promise in time, as above. A node that is being added is not asked for one. If no member has pulled the write, that leaves the old leader alone. |
 
 So with five members such a follower's commit survives a crash of the leader alone,

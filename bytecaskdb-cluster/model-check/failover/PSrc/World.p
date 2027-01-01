@@ -1922,7 +1922,7 @@ machine World {
     called = log[n];
   }
 
-  // > [cluster] "If the controller had the promise of a node that held the write when it promised, before it named the new leader, and the highest-ranked node can lead."
+  // > [cluster] "and the controller had the promise of a node that held the write when it promised, before it named the new leader, and the highest-ranked node can lead."
   // C1, when node n is named. What a node got since it promised ranks higher than its promise.
   fun LookAtCalled(n: int) {
     var p: int; var holders: int; var caller: bool;

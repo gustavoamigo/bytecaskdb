@@ -372,3 +372,83 @@ machine TestIdNoLeaderCheck { start state S { entry { new RowIds((rule = IdNoLea
 test tcIdNoLeaderCheck [main=TestIdNoLeaderCheck]: { TestIdNoLeaderCheck, RowIds };
 machine TestIdNumberMovedLater { start state S { entry { new RowIds((rule = IdAsWritten, deny = "", nodes = 2, before = 0, last = 9, inserts = 2, deletes = 1, kills = 1, leaderRestarts = 1, replacements = 0, numbers = IdNumberMovedLater)); } } }
 test tcIdNumberMovedLater [main=TestIdNumberMovedLater]: { TestIdNumberMovedLater, RowIds };
+
+// A session that changes synchronous_commit (PSrc/Levels.p)
+machine TestLevelReference { start state S { entry { var c: tLevelConfig; c.rule = LevelAsWritten; c.deny = ""; c.calls = 4; c.commits = 2; c.failovers = 1; c.waits = 1; new Levels(c); } } }
+test tcLevelReference [main=TestLevelReference]: { TestLevelReference, Levels };
+machine TestLevelThree { start state S { entry { var c: tLevelConfig; c.rule = LevelAsWritten; c.deny = ""; c.calls = 4; c.commits = 3; new Levels(c); } } }
+test tcLevelThree [main=TestLevelThree]: { TestLevelThree, Levels };
+machine TestLevelRefused { start state S { entry { var c: tLevelConfig; c.rule = LevelAsWritten; c.deny = ""; c.calls = 4; c.commits = 2; c.failovers = 1; c.refusals = 1; new Levels(c); } } }
+test tcLevelRefused [main=TestLevelRefused]: { TestLevelRefused, Levels };
+machine TestLevelLeads { start state S { entry { var c: tLevelConfig; c.rule = LevelAsWritten; c.deny = ""; c.calls = 4; c.commits = 2; c.leads = true; c.failovers = 1; c.refusals = 1; c.waits = 1; new Levels(c); } } }
+test tcLevelLeads [main=TestLevelLeads]: { TestLevelLeads, Levels };
+machine TestLevelBack { start state S { entry { var c: tLevelConfig; c.rule = LevelAsWritten; c.deny = ""; c.calls = 4; c.commits = 2; c.failovers = 1; c.breaks = 1; c.waits = 1; new Levels(c); } } }
+test tcLevelBack [main=TestLevelBack]: { TestLevelBack, Levels };
+machine TestLevelBackTwice { start state S { entry { var c: tLevelConfig; c.rule = LevelAsWritten; c.deny = ""; c.calls = 4; c.commits = 2; c.failovers = 1; c.breaks = 2; new Levels(c); } } }
+test tcLevelBackTwice [main=TestLevelBackTwice]: { TestLevelBackTwice, Levels };
+machine TestLevelBackLeads { start state S { entry { var c: tLevelConfig; c.rule = LevelAsWritten; c.deny = ""; c.calls = 4; c.commits = 2; c.leads = true; c.failovers = 1; c.breaks = 1; new Levels(c); } } }
+test tcLevelBackLeads [main=TestLevelBackLeads]: { TestLevelBackLeads, Levels };
+machine TestLevelOther { start state S { entry { var c: tLevelConfig; c.rule = LevelAsWritten; c.deny = ""; c.calls = 2; c.commits = 1; c.failovers = 1; c.breaks = 1; c.others = 3; new Levels(c); } } }
+test tcLevelOther [main=TestLevelOther]: { TestLevelOther, Levels };
+machine TestLevelLarger { start state S { entry { var c: tLevelConfig; c.rule = LevelAsWritten; c.deny = ""; c.calls = 8; c.commits = 5; c.failovers = 1; c.refusals = 2; c.breaks = 2; c.others = 2; c.waits = 2; new Levels(c); } } }
+test tcLevelLarger [main=TestLevelLarger]: { TestLevelLarger, Levels };
+
+// Situations that the rows above reach (PSrc/Levels.p)
+machine TestLevelReach1 { start state S { entry { var c: tLevelConfig; c.rule = LevelAsWritten; c.deny = "R1 a committed snapshot was refused because a 'local' commit that this node holds is on no majority"; c.calls = 2; c.commits = 1; c.waits = 1; new Levels(c); } } }
+test tcLevelReach1 [main=TestLevelReach1]: { TestLevelReach1, Levels };
+machine TestLevelReach2 { start state S { entry { var c: tLevelConfig; c.rule = LevelAsWritten; c.deny = "R2 a client was told that its 'local' commit is lost"; c.calls = 2; c.commits = 1; c.failovers = 1; new Levels(c); } } }
+test tcLevelReach2 [main=TestLevelReach2]: { TestLevelReach2, Levels };
+machine TestLevelReach3 { start state S { entry { var c: tLevelConfig; c.rule = LevelAsWritten; c.deny = "R3 a committed snapshot of a new connection was refused for a commit whose connection is gone"; c.calls = 2; c.commits = 1; c.breaks = 1; c.waits = 1; new Levels(c); } } }
+test tcLevelReach3 [main=TestLevelReach3]: { TestLevelReach3, Levels };
+machine TestLevelReach4 { start state S { entry { var c: tLevelConfig; c.rule = LevelAsWritten; c.deny = "R4 a refusal left its position beside that of a commit"; c.calls = 2; c.commits = 2; c.failovers = 1; new Levels(c); } } }
+test tcLevelReach4 [main=TestLevelReach4]: { TestLevelReach4, Levels };
+machine TestLevelReach5 { start state S { entry { var c: tLevelConfig; c.rule = LevelAsWritten; c.deny = "R5 a 'local' snapshot holds a commit of its own that is on no majority"; c.calls = 2; c.commits = 1; new Levels(c); } } }
+test tcLevelReach5 [main=TestLevelReach5]: { TestLevelReach5, Levels };
+machine TestLevelReach6 { start state S { entry { var c: tLevelConfig; c.rule = LevelAsWritten; c.deny = "R6 a node rewound between the wait and the snapshot, which lacks the commit"; c.calls = 2; c.commits = 1; c.failovers = 1; new Levels(c); } } }
+test tcLevelReach6 [main=TestLevelReach6]: { TestLevelReach6, Levels };
+
+// The text before finding 5 of #981, then one rule removed (PSrc/Levels.p)
+machine TestLevelAsBefore { start state S { entry { var c: tLevelConfig; c.rule = LevelAsBefore; c.deny = ""; c.calls = 2; c.commits = 1; new Levels(c); } } }
+test tcLevelAsBefore [main=TestLevelAsBefore]: { TestLevelAsBefore, Levels };
+machine TestLevelAsBeforeNew { start state S { entry { var c: tLevelConfig; c.rule = LevelAsBefore; c.deny = ""; c.calls = 1; c.others = 1; new Levels(c); } } }
+test tcLevelAsBeforeNew [main=TestLevelAsBeforeNew]: { TestLevelAsBeforeNew, Levels };
+machine TestLevelHereLeavesNothing { start state S { entry { var c: tLevelConfig; c.rule = LevelHereLeavesNothing; c.deny = ""; c.calls = 2; c.commits = 1; new Levels(c); } } }
+test tcLevelHereLeavesNothing [main=TestLevelHereLeavesNothing]: { TestLevelHereLeavesNothing, Levels };
+machine TestLevelWaitsAsCommitted { start state S { entry { var c: tLevelConfig; c.rule = LevelWaitsAsCommitted; c.deny = ""; c.calls = 2; c.commits = 1; new Levels(c); } } }
+test tcLevelWaitsAsCommitted [main=TestLevelWaitsAsCommitted]: { TestLevelWaitsAsCommitted, Levels };
+machine TestLevelLocalReadDrops { start state S { entry { var c: tLevelConfig; c.rule = LevelLocalReadDrops; c.deny = ""; c.calls = 3; c.commits = 1; new Levels(c); } } }
+test tcLevelLocalReadDrops [main=TestLevelLocalReadDrops]: { TestLevelLocalReadDrops, Levels };
+machine TestLevelCreateAsDoesNotWait { start state S { entry { var c: tLevelConfig; c.rule = LevelCreateAsDoesNotWait; c.deny = ""; c.calls = 2; c.commits = 2; new Levels(c); } } }
+test tcLevelCreateAsDoesNotWait [main=TestLevelCreateAsDoesNotWait]: { TestLevelCreateAsDoesNotWait, Levels };
+machine TestLevelAlwaysMajority { start state S { entry { var c: tLevelConfig; c.rule = LevelAlwaysMajority; c.deny = ""; c.calls = 2; c.commits = 1; c.waits = 1; new Levels(c); } } }
+test tcLevelAlwaysMajority [main=TestLevelAlwaysMajority]: { TestLevelAlwaysMajority, Levels };
+machine TestLevelRefusalReplaces { start state S { entry { var c: tLevelConfig; c.rule = LevelRefusalReplaces; c.deny = ""; c.calls = 3; c.commits = 2; c.failovers = 1; new Levels(c); } } }
+test tcLevelRefusalReplaces [main=TestLevelRefusalReplaces]: { TestLevelRefusalReplaces, Levels };
+machine TestLevelLostIsReached { start state S { entry { var c: tLevelConfig; c.rule = LevelLostIsReached; c.deny = ""; c.calls = 2; c.commits = 1; c.failovers = 1; new Levels(c); } } }
+test tcLevelLostIsReached [main=TestLevelLostIsReached]: { TestLevelLostIsReached, Levels };
+machine TestLevelLostStays { start state S { entry { var c: tLevelConfig; c.rule = LevelLostStays; c.deny = ""; c.calls = 3; c.commits = 1; c.failovers = 1; new Levels(c); } } }
+test tcLevelLostStays [main=TestLevelLostStays]: { TestLevelLostStays, Levels };
+machine TestLevelGoneLeavesNothing { start state S { entry { var c: tLevelConfig; c.rule = LevelGoneLeavesNothing; c.deny = ""; c.calls = 2; c.commits = 1; c.breaks = 1; new Levels(c); } } }
+test tcLevelGoneLeavesNothing [main=TestLevelGoneLeavesNothing]: { TestLevelGoneLeavesNothing, Levels };
+machine TestLevelNewWaitsAsCommitted { start state S { entry { var c: tLevelConfig; c.rule = LevelNewWaitsAsCommitted; c.deny = ""; c.calls = 2; c.commits = 1; c.breaks = 1; new Levels(c); } } }
+test tcLevelNewWaitsAsCommitted [main=TestLevelNewWaitsAsCommitted]: { TestLevelNewWaitsAsCommitted, Levels };
+machine TestLevelKeepsHighest { start state S { entry { var c: tLevelConfig; c.rule = LevelKeepsHighest; c.deny = ""; c.calls = 2; c.commits = 1; c.failovers = 1; c.breaks = 1; c.others = 3; new Levels(c); } } }
+test tcLevelKeepsHighest [main=TestLevelKeepsHighest]: { TestLevelKeepsHighest, Levels };
+machine TestLevelNewIsTold { start state S { entry { var c: tLevelConfig; c.rule = LevelNewIsTold; c.deny = ""; c.calls = 2; c.commits = 1; c.failovers = 1; c.breaks = 1; new Levels(c); } } }
+test tcLevelNewIsTold [main=TestLevelNewIsTold]: { TestLevelNewIsTold, Levels };
+machine TestLevelIgnoresAck { start state S { entry { var c: tLevelConfig; c.rule = LevelIgnoresAck; c.deny = ""; c.calls = 2; c.commits = 1; new Levels(c); } } }
+test tcLevelIgnoresAck [main=TestLevelIgnoresAck]: { TestLevelIgnoresAck, Levels };
+machine TestLevelKeepsOneAck { start state S { entry { var c: tLevelConfig; c.rule = LevelKeepsOneAck; c.deny = ""; c.calls = 2; c.commits = 1; c.breaks = 1; c.others = 1; new Levels(c); } } }
+test tcLevelKeepsOneAck [main=TestLevelKeepsOneAck]: { TestLevelKeepsOneAck, Levels };
+machine TestLevelNewFirstOnly { start state S { entry { var c: tLevelConfig; c.rule = LevelNewFirstOnly; c.deny = ""; c.calls = 2; c.others = 1; new Levels(c); } } }
+test tcLevelNewFirstOnly [main=TestLevelNewFirstOnly]: { TestLevelNewFirstOnly, Levels };
+machine TestLevelNoOtherHistory { start state S { entry { var c: tLevelConfig; c.rule = LevelNoOtherHistory; c.deny = ""; c.calls = 2; c.commits = 1; c.failovers = 1; new Levels(c); } } }
+test tcLevelNoOtherHistory [main=TestLevelNoOtherHistory]: { TestLevelNoOtherHistory, Levels };
+machine TestLevelBaseNotChecked { start state S { entry { var c: tLevelConfig; c.rule = LevelBaseNotChecked; c.deny = ""; c.calls = 2; c.commits = 2; c.failovers = 1; new Levels(c); } } }
+test tcLevelBaseNotChecked [main=TestLevelBaseNotChecked]: { TestLevelBaseNotChecked, Levels };
+machine TestLevelPinNotChecked { start state S { entry { var c: tLevelConfig; c.rule = LevelPinNotChecked; c.deny = ""; c.calls = 2; c.commits = 1; c.failovers = 1; new Levels(c); } } }
+test tcLevelPinNotChecked [main=TestLevelPinNotChecked]: { TestLevelPinNotChecked, Levels };
+machine TestLevelNewTakesAtOnce { start state S { entry { var c: tLevelConfig; c.rule = LevelNewTakesAtOnce; c.deny = ""; c.calls = 3; c.commits = 1; c.breaks = 1; new Levels(c); } } }
+test tcLevelNewTakesAtOnce [main=TestLevelNewTakesAtOnce]: { TestLevelNewTakesAtOnce, Levels };
+machine TestLevelInsideAtCaller { start state S { entry { var c: tLevelConfig; c.rule = LevelInsideAtCaller; c.deny = ""; c.calls = 2; c.commits = 2; new Levels(c); } } }
+test tcLevelInsideAtCaller [main=TestLevelInsideAtCaller]: { TestLevelInsideAtCaller, Levels };
