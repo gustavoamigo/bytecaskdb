@@ -987,9 +987,10 @@ the `Position` in `CaughtUp::at` and finishes with
 ## A node on an abandoned history
 
 A leader that dies under load (or a follower that took `Ack::Caller` writes
-before a double-fault partition) may hold uncommitted tail entries that the new
-leader does not have. When it reconnects, the leader of its current term tells
-it that it has forked.
+that were not elected into the new term — e.g. on 5+ nodes when a majority of
+other nodes promises without it, or after a leader+caller double fault on 3
+nodes) may hold uncommitted tail entries that the new leader does not have.
+When it reconnects, the leader of its current term tells it that it has forked.
 
 ### Fast path: offline tail rewind (`DB::truncate_after`)
 

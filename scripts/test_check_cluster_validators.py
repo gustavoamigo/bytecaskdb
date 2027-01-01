@@ -293,6 +293,39 @@ class ClusterContractValidatorTest(unittest.TestCase):
                 stats["errors"],
             )
 
+    def test_catches_missing_leading_pipe_on_last_row(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = pathlib.Path(tmp)
+            _make_mini_repo(root)
+            c = root / "bytecaskdb-cluster" / "CONTRACT.md"
+            c.write_text(
+                c.read_text().replace("| **G2** | not verified |", "**G2** | not verified |"),
+                encoding="utf-8",
+            )
+            stats = cc.check_contract(root, c)
+            self.assertTrue(
+                any("malformed table row" in e for e in stats["errors"]),
+                stats["errors"],
+            )
+
+    def test_catches_unclosed_code_fence(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = pathlib.Path(tmp)
+            _make_mini_repo(root)
+            c = root / "bytecaskdb-cluster" / "CONTRACT.md"
+            c.write_text(
+                c.read_text().replace(
+                    "## Package guarantees",
+                    "```text\nforgets to close fence\n\n## Package guarantees",
+                ),
+                encoding="utf-8",
+            )
+            stats = cc.check_contract(root, c)
+            self.assertTrue(
+                any("unclosed fenced code block" in e for e in stats["errors"]),
+                stats["errors"],
+            )
+
 
 class RunPyValidationTest(unittest.TestCase):
     @classmethod
@@ -327,36 +360,84 @@ class RunPyValidationTest(unittest.TestCase):
         self.assertFalse(results[0].ok)
         self.assertIn("patch binary not found", results[0].detail)
 
-    def test_prove_fails_on_uclid_parse_error_or_nonzero_exit(self):
+    def test_uclid_shim_and_prove_detect_failures_without_p_forwarding(self):
+        import os
+        import subprocess
         import unittest.mock
-        d = pathlib.Path("/tmp/fake-proof")
-        # Case 1: p compile exits non-zero even if stdout says Compilation succeeded
-        fake_nonzero = ("Compilation succeeded\nVerified 125 invariants\ndefault P proof obligations\n", True, 1)
-        with unittest.mock.patch.object(self.mod, "run", return_value=fake_nonzero):
-            ok, count, _ = self.mod.prove(d)
-            self.assertFalse(ok)
-            self.assertEqual(count, 0)
-        # Case 2: uclid emits a parse error / UCLID_SHIM_ERROR while p compile exits 0
-        fake_parse_err = (
-            "Parser error at line 12: unexpected token 'datatype'\n"
-            "UCLID_SHIM_ERROR: uclid exited with status 1\n"
-            "Verified 125 invariants\ndefault P proof obligations\nCompilation succeeded\n",
-            True,
-            0,
+
+        p_misleading_ok = (
+            "Verified 125 invariants\n"
+            "default P proof obligations\n"
+            "Compilation succeeded\n"
         )
-        with unittest.mock.patch.object(self.mod, "run", return_value=fake_parse_err):
-            ok, _, _ = self.mod.prove(d)
-            self.assertFalse(ok)
-        # Case 3: clean verification passes
-        fake_ok = (
-            "Verified 125 invariants\ndefault P proof obligations\nCompilation succeeded\n",
-            True,
-            0,
+
+        def run_case(stub_script: str):
+            with tempfile.TemporaryDirectory() as tmp:
+                tmp_path = pathlib.Path(tmp)
+                proof_dir = tmp_path / "proof"
+                proof_dir.mkdir()
+                ucl_file = proof_dir / "model.ucl"
+                ucl_file.write_text('set_option(":Timeout", 600)\n', encoding="utf-8")
+
+                stub_uclid = tmp_path / "real_uclid.sh"
+                stub_uclid.write_text("#!/bin/bash\n" + stub_script, encoding="utf-8")
+                stub_uclid.chmod(0o755)
+
+                shim = tmp_path / "bin" / "uclid"
+                self.mod.write_uclid_shim(stub_uclid, shim)
+
+                def fake_p_run(args, cwd, timeout, extra_env=None):
+                    # Simulate P 3.1 invoking the uclid shim and discarding its
+                    # stdout/stderr while still reporting a misleading 0 exit.
+                    env = {**os.environ, **(extra_env or {})}
+                    subprocess.run([str(shim), str(ucl_file)], cwd=cwd, env=env,
+                                   stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+                    return p_misleading_ok, True, 0
+
+                with unittest.mock.patch.object(self.mod, "run", side_effect=fake_p_run):
+                    ok, count, out = self.mod.prove(proof_dir)
+                err_file = proof_dir / ".uclid_shim_err"
+                err_text = err_file.read_text(encoding="utf-8") if err_file.exists() else ""
+                ucl_after = ucl_file.read_text(encoding="utf-8")
+                return ok, count, out, err_text, ucl_after
+
+        # (a) stub uclid exits 1 with a syntax error -> marker written & prove() fails
+        ok, count, out, err_text, ucl_after = run_case(
+            'echo "Syntax error at line 3" >&2\nexit 1\n'
         )
-        with unittest.mock.patch.object(self.mod, "run", return_value=fake_ok):
-            ok, count, _ = self.mod.prove(d)
-            self.assertTrue(ok)
-            self.assertEqual(count, 125)
+        self.assertFalse(ok)
+        self.assertEqual(count, 0)
+        self.assertIn("UCLID_SHIM_ERROR", err_text)
+        self.assertIn("Syntax error at line 3", err_text)
+        self.assertIn("UCLID_SHIM_ERROR", out)
+        self.assertIn('":Timeout", 30000)', ucl_after)
+
+        # (b) stub uclid prints Parser error and exits 0 (no Finished execution line) -> fails
+        ok, count, out, err_text, _ = run_case(
+            'echo "Parser error at line 12: unexpected token datatype"\nexit 0\n'
+        )
+        self.assertFalse(ok)
+        self.assertEqual(count, 0)
+        self.assertIn("UCLID_SHIM_ERROR", err_text)
+        self.assertIn("Parser error at line 12", err_text)
+        self.assertIn("UCLID_SHIM_ERROR", out)
+
+        # (c) stub uclid prints PASSED + Finished execution for module main and exits 0 -> passes
+        ok, count, out, err_text, _ = run_case(
+            'echo "  PASSED -> inv1"\necho "Finished execution for module main"\nexit 0\n'
+        )
+        self.assertTrue(ok)
+        self.assertEqual(count, 125)
+        self.assertEqual(err_text, "")
+
+        # (d) p compile itself exits non-zero -> prove() fails
+        with tempfile.TemporaryDirectory() as tmp:
+            proof_dir = pathlib.Path(tmp)
+            fake_nonzero = (p_misleading_ok, True, 1)
+            with unittest.mock.patch.object(self.mod, "run", return_value=fake_nonzero):
+                ok, count, _ = self.mod.prove(proof_dir)
+                self.assertFalse(ok)
+                self.assertEqual(count, 0)
 
 
 if __name__ == "__main__":

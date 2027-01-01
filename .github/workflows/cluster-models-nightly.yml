@@ -179,7 +179,7 @@ jobs:
           PATH="${UCLID_BIN}:${Z3_BIN}:$PATH" LD_LIBRARY_PATH="${Z3_BIN}:${LD_LIBRARY_PATH:-}" z3 --version
           cat > "$RUNNER_TEMP/uclid_smoke.ucl" <<'UCL'
           module main {
-            datatype t = a(x: integer) | b;
+            datatype t = a(x: integer) | b();
             var v : t;
             init { v = a(1); }
             next { v' = v; }
@@ -191,9 +191,9 @@ jobs:
             }
           }
           UCL
-          SMOKE_OUT="$(PATH="${UCLID_BIN}:${Z3_BIN}:$PATH" LD_LIBRARY_PATH="${Z3_BIN}:${LD_LIBRARY_PATH:-}" uclid "$RUNNER_TEMP/uclid_smoke.ucl" 2>&1)"
+          SMOKE_OUT="$(PATH="${UCLID_BIN}:${Z3_BIN}:$PATH" LD_LIBRARY_PATH="${Z3_BIN}:${LD_LIBRARY_PATH:-}" uclid "$RUNNER_TEMP/uclid_smoke.ucl" 2>&1)" || { echo "$SMOKE_OUT"; exit 1; }
           echo "$SMOKE_OUT"
-          echo "$SMOKE_OUT" | grep -q "1 assertions passed"
+          echo "$SMOKE_OUT" | grep -q "^2 assertions passed"
 
       - name: Run ${{ matrix.name }}
         run: python3 bytecaskdb-cluster/model-check/run.py ${{ matrix.args }}

@@ -380,8 +380,9 @@ Each is named in the pull request that builds it:
   minority failover and never rolls back. Narrowed under the default
   `bytecask.synchronous_commit = 'local'` (`Ack::Caller`): DML is synced on the
   leader and calling node for immediate local visibility, and an un-replicated
-  leader-originated write (or leader+caller double fault on 5 nodes) can be
-  lost on failover.
+  leader-originated write — or a follower-originated write on 5+ nodes if a
+  majority of the other nodes promises without the caller — can be lost on
+  failover.
 - **Unchanged:** a table without a primary key keeps every row and its inserts
   never conflict with each other.
 

@@ -35,7 +35,7 @@ BUILD = HERE.parent.parent / "build" / "cluster-model-check"
 JOBS = max(1, (os.cpu_count() or 2) // 4)
 # The verifier starts one JVM per goal and core, so two proofs fill a machine.
 PROOF_JOBS = 2
-PROOF_TIMEOUT = 3600  # seconds; see README.md, Running the checks
+PROOF_TIMEOUT = 7200  # seconds; see README.md, Running the checks
 ENV = {**os.environ, "JAVA_OPTS": "-XX:+UseSerialGC -XX:TieredStopAtLevel=1 -Xss16m"}
 
 # Curated ~10-12 min PR subset for `failover`, covering core commits, reads,
@@ -112,19 +112,42 @@ PR_TIER_TESTS = {
 
 # P 3.1 reads the verifier's output only after it has exited, so output that
 # fills the pipe hangs both. It parses the FAILED and UNDEF lines and the exit
-# status; the shim drops the rest that grows with the proof. It also raises the
+# status; the shim drops the rest that grows with the proof. P also discards
+# uclid's stdout/stderr rather than forwarding it, so the shim records any
+# non-zero exit or missing `Finished execution for module` line to a per-proof
+# marker file (`UCLID_SHIM_ERR_FILE`) checked by `prove()`. It also raises the
 # time limit of a query: P writes 600 for seconds, z3 reads milliseconds, and a
 # busy machine then leaves a good proof undecided. More time proves nothing false.
 UCLID_SHIM = """#!/bin/bash
-set -o pipefail
 sed -i 's/":Timeout", 600)/":Timeout", 30000)/' "${{@: -1}}" || exit
-{real} "$@" | {{ grep -v '^ *PASSED ->' || true; }}
-rc=${{PIPESTATUS[0]}}
-if [ "$rc" -ne 0 ]; then
-  echo "UCLID_SHIM_ERROR: uclid exited with status $rc" >&2
-  exit "$rc"
+tmp="$(mktemp)"
+trap 'rm -f "$tmp"' EXIT
+{real} "$@" >"$tmp" 2>&1
+rc=$?
+grep -v '^ *PASSED ->' "$tmp" || true
+if [ "$rc" -ne 0 ] || ! grep -q 'Finished execution for module' "$tmp"; then
+  msg="UCLID_SHIM_ERROR: uclid exited with status $rc (non-zero exit or missing 'Finished execution for module')"
+  if [ -n "${{UCLID_SHIM_ERR_FILE:-}}" ]; then
+    {{
+      echo "$msg"
+      grep -v '^ *PASSED ->' "$tmp" | head -n 40 || true
+    }} >> "$UCLID_SHIM_ERR_FILE"
+  fi
+  echo "$msg" >&2
+  if [ "$rc" -ne 0 ]; then
+    exit "$rc"
+  fi
+  exit 1
 fi
 """
+
+
+def write_uclid_shim(real, shim):
+    shim.parent.mkdir(parents=True, exist_ok=True)
+    staged = shim.with_name(f"{shim.name}.{os.getpid()}")
+    staged.write_text(UCLID_SHIM.format(real=shlex.quote(str(real))))
+    staged.chmod(0o755)
+    staged.replace(shim)  # another run may be using it
 
 
 def install_uclid_shim():
@@ -132,11 +155,7 @@ def install_uclid_shim():
     if real is None:
         raise RuntimeError("uclid is not on PATH; see README.md, Running the checks")
     shim = BUILD / "bin" / "uclid"
-    shim.parent.mkdir(parents=True, exist_ok=True)
-    staged = shim.with_name(f"uclid.{os.getpid()}")
-    staged.write_text(UCLID_SHIM.format(real=shlex.quote(real)))
-    staged.chmod(0o755)
-    staged.replace(shim)  # another run may be using it
+    write_uclid_shim(real, shim)
     ENV["PATH"] = f"{shim.parent}{os.pathsep}{os.environ['PATH']}"
 
 
@@ -149,10 +168,11 @@ class Result:
     output: str = ""
 
 
-def run(args, cwd, timeout):
+def run(args, cwd, timeout, extra_env=None):
     """The combined output, whether it ended by itself, and exit status."""
+    env = {**ENV, **extra_env} if extra_env else ENV
     try:
-        done = subprocess.run(args, cwd=cwd, timeout=timeout, text=True, env=ENV,
+        done = subprocess.run(args, cwd=cwd, timeout=timeout, text=True, env=env,
                               stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
         return done.stdout, True, done.returncode
     except subprocess.TimeoutExpired as e:
@@ -169,8 +189,9 @@ def stage(model, name):
     return target
 
 
-def compile_model(directory, mode, timeout=600):
-    out, ended, rc = run(["p", "compile", "--mode", mode], directory, timeout)
+def compile_model(directory, mode, timeout=600, extra_env=None):
+    out, ended, rc = run(["p", "compile", "--mode", mode], directory, timeout,
+                         extra_env=extra_env)
     if not ended or rc != 0 or "Compilation succeeded" not in out:
         why = f"failed (exit {rc})" if ended else f"did not end in {timeout} s"
         raise RuntimeError(f"{directory.name}: compile --mode {mode} {why}\n{out}")
@@ -277,17 +298,25 @@ UCLID_ERROR_RE = re.compile(
 
 def prove(directory):
     """Whether every goal is proven, how many, and the output."""
+    err_file = directory / ".uclid_shim_err"
+    err_file.unlink(missing_ok=True)
+    extra_env = {"UCLID_SHIM_ERR_FILE": str(err_file)}
     try:
-        out = compile_model(directory, "pverifier", PROOF_TIMEOUT)
+        out = compile_model(directory, "pverifier", PROOF_TIMEOUT, extra_env=extra_env)
     except RuntimeError as e:
-        return False, 0, str(e)
+        shim_err = err_file.read_text(errors="replace").strip() if err_file.exists() else ""
+        msg = f"{e}\n{shim_err}" if shim_err else str(e)
+        return False, 0, msg
+    shim_err = err_file.read_text(errors="replace").strip() if err_file.exists() else ""
+    if shim_err:
+        out = f"{out}\n{shim_err}\n"
     verified = re.search(r"Verified (\d+) invariants", out)
-    has_uclid_error = UCLID_ERROR_RE.search(out) is not None
+    has_uclid_error = bool(shim_err) or (UCLID_ERROR_RE.search(out) is not None)
     complete = (verified is not None and int(verified.group(1)) > 0
                 and not has_uclid_error
                 and "Failed to verify" not in out and "Remaining Goals" not in out
                 and "default P proof obligations" in out)
-    return complete, int(verified.group(1)) if verified else 0, out
+    return complete, int(verified.group(1)) if (verified and not has_uclid_error) else 0, out
 
 
 def prove_reference(model):

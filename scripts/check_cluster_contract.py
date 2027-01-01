@@ -236,17 +236,21 @@ def iter_contract_cells(text: str):
     Special `col_kind` error sentinels yielded so callers report explicit errors
     instead of silently dropping rows:
       - "__missing_col__": table header lacks `Proved by` or `Backed by`
-      - "__malformed_row__": table row is missing its trailing `|` or has wrong column count
+      - "__malformed_row__": table row is missing its leading/trailing `|` or has wrong column count
       - "__orphan_pipe__": non-empty `|` line outside any valid Markdown table
+      - "__unclosed_fence__": fenced code block is still open at EOF
     """
     lines = text.splitlines()
     section = ""
     in_fence = False
+    fence_start = 0
     i = 0
     while i < len(lines):
         raw = lines[i]
         stripped = raw.strip()
         if stripped.startswith("```"):
+            if not in_fence:
+                fence_start = i + 1
             in_fence = not in_fence
             i += 1
             continue
@@ -277,8 +281,14 @@ def iter_contract_cells(text: str):
                 yield i + 1, section, "__missing_col__", raw
             col_kind = header[col] if col is not None else ""
             j = i + 2
-            while j < len(lines) and lines[j].strip().startswith("|"):
+            while j < len(lines) and lines[j].strip():
                 row_stripped = lines[j].strip()
+                if not row_stripped.startswith("|"):
+                    if "|" in row_stripped:
+                        yield j + 1, section, "__malformed_row__", lines[j]
+                        j += 1
+                        continue
+                    break
                 if not row_stripped.endswith("|"):
                     yield j + 1, section, "__malformed_row__", lines[j]
                 elif col is not None:
@@ -294,6 +304,8 @@ def iter_contract_cells(text: str):
             i += 1
         else:
             i += 1
+    if in_fence:
+        yield fence_start, section, "__unclosed_fence__", lines[fence_start - 1]
 
 
 def check_contract(root: pathlib.Path, contract_path: pathlib.Path):
@@ -331,12 +343,17 @@ def check_contract(root: pathlib.Path, contract_path: pathlib.Path):
             continue
         if col_kind == "__malformed_row__":
             errors.append(
-                f"{rel_contract}:{lineno}: malformed table row (missing trailing `|` or column count mismatch): {cell}"
+                f"{rel_contract}:{lineno}: malformed table row (missing leading/trailing `|` or column count mismatch): {cell}"
             )
             continue
         if col_kind == "__orphan_pipe__":
             errors.append(
                 f"{rel_contract}:{lineno}: orphaned or malformed table line outside a valid Markdown table: {cell}"
+            )
+            continue
+        if col_kind == "__unclosed_fence__":
+            errors.append(
+                f"{rel_contract}:{lineno}: unclosed fenced code block hides remainder of file"
             )
             continue
         is_assumption = col_kind.startswith("backed by")
