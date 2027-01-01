@@ -584,6 +584,10 @@ directly, watches `TermRecord`, and runs three loops:
      Once a majority has promised, wait up to `promise_wait` for the other
      members to promise too. Committed writes do not need this wait;
      `Ack::Caller` commits do (*What an `Ack::Caller` commit survives*).
+     `promise_wait` is a setting of the controller, 500 ms by default. The wait
+     ends early once every member has promised. A dead leader never does, so an
+     unplanned failover normally takes this much longer, also for a cluster that
+     uses only `Ack::Majority`. Such a cluster may set it to 0.
    - **Name one node that ranks at least as high as a majority** (*Which log is
      the best*): those that promised and do not rank higher than it (itself
      counted) must form a majority of `members`. Of those, name the one that
@@ -785,12 +789,12 @@ and anything else is `Unknown`, even if the engine is healthy again later.
 | Commit | Survives a failover |
 |---|---|
 | From a follower, `here = true`, three or four members | Yes, whichever node may be named. The leader and the caller either reported it with their promise or have not promised, and the others are no majority. |
-| From a follower, `here = true`, five or more members | If a node that held it when it promised did so before the new leader was named, and the highest-ranked node can lead. |
-| On the leader, or `here = false` | Only if a node that held it when it promised did so in time, as above. If nobody has pulled it, that is the old leader alone. |
+| From a follower, `here = true`, five or more members | If the controller had the promise of a node that held the write when it promised, before it named the new leader, and the highest-ranked node can lead. |
+| On the leader, or `here = false` | Only if the controller had such a promise in time, as above. If nobody has pulled it, that is the old leader alone. |
 
 So with five members a follower's commit survives a crash of the leader alone,
-as long as the caller answers the controller within `promise_wait`. It is lost
-if:
+as long as the caller's answer reaches the controller within `promise_wait`. It
+can be lost if:
 
 - the caller is down, cut off or slower than that;
 - the highest-ranked node cannot lead, and the next one lacks the write;
