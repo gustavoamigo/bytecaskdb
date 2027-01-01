@@ -948,12 +948,16 @@ Each node other than the leader runs one pull loop over `Transport`:
   swap, until a committed position reaches the new one. The engine would refuse
   such a snapshot, and vacuum without one could break a later rewind.
   `DB::close()` waits for a running vacuum, so a rewind or a swap first cancels
-  it, and lets no new one start until it is done. The node heeds its own cancel
-  flag and the caller's. A vacuum that either one stops returns `false`.
+  it, and lets no new one start until it is done. A vacuum counts as running
+  from when it takes the `DB`. The engine polls one flag, so it gets the node's,
+  and the node sets that one when the caller's flag is set, which it polls while
+  the vacuum runs. A vacuum that either one stops returns `false`.
 - **If a step fails under the exclusive lock** once the old `DB` is closed, the
   node releases the lock without an open `DB` and reports `Degraded`. Until a
-  restart, which finishes the swap or the rewind, it is a node without data: it
-  promises nothing and confirms nothing.
+  restart, which finishes the swap or the rewind, it promises nothing, confirms
+  nothing, starts no copy and does not retry `resume()`. A refusal by
+  `DB::truncate_after` is no failure: under the same lock the node opens its old
+  `DB` again, and then copies.
 - **The term lock.** The term has a lock of its own, held only to change it or
   to compare it, and always taken after the state lock. A pull reads its
   position first and then, still under the state lock, compares the term. If it
