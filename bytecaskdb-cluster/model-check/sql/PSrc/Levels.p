@@ -272,7 +272,7 @@ machine Levels {
 
   // ---- The cluster ---------------------------------------------------------------------
 
-  // What this node holds and the leader does not.
+  // How many entries from the start of its log this node has in common with the leader.
   fun common(): int {
     var i: int;
     while (i < sizeof(mine) && i < sizeof(log) && mine[i] == log[i]) i = i + 1;
@@ -330,7 +330,7 @@ machine Levels {
     if (breaks < cfg.breaks && (pc == LevelCommits || (pc == LevelIdle && sizeof(acked) > 0))) may(LevelClientBreaks, 0);
     if (pc == LevelWaits) {
       if (own.at > 0 && otherHistory(own)) may(LevelSaidLost, 0);
-      else if (ruleIs(LevelNewIsTold) && lostAmongTaken()) may(LevelSaidLost, 1);
+      else if (ruleIs(LevelNewIsTold) && lostAmongTaken()) may(LevelSaidLost, 0);
       else if (mayRead() && readsCommitted()) may(LevelSnapshot, 0);
       else if (mayRead()) may(LevelWaitEnds, 0);
       else if (waits < cfg.waits) may(LevelWaitRunsOut, 0);
@@ -402,7 +402,7 @@ machine Levels {
       goneReturns(other, reached(other, false));
       other = default(tLevelPos);
     } else if (s == LevelSaidLost) {
-      saidLost(i == 1);
+      saidLost();
     } else if (s == LevelWaitRunsOut) {
       waitRunsOut();
     } else if (s == LevelWaitEnds) {
@@ -479,7 +479,7 @@ machine Levels {
   }
 
   // > [sql] "the layer drops the connection's stale position and refuses that one call with a class 57 operational error"
-  fun saidLost(another: bool) {
+  fun saidLost() {
     var i: int;
     var some: bool;
     if (ruleIs(LevelLostIsReached)) {
