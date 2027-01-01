@@ -222,3 +222,38 @@ tcCatCommitNeverPublishes | ok | pex | 240 | a commit does not publish its catal
 tcCatNoBaseCheck | ok | pex | 240 | a DDL's base is not compared with the published catalog: its plan's guard decides
 tcIdNoLeaderCheck | ok | pex | 240 | the leader does not check the key of an INSERT: with a number for each node the ids differ
 tcIdNumberMovedLater | ok | pex | 240 | a number is given on once the leader has restarted, which ends the stopped node's session
+
+# A session that changes synchronous_commit (PSrc/Levels.p)
+# The text as it is.
+tcLevelReference | ok | pex | 300 | four calls at either level or CREATE TABLE AS, two of them write, and the leader fails over
+tcLevelThree | ok | pex | 300 | four calls, three of them write
+tcLevelRefused | ok | pex | 300 | the same as the first, and a plan is refused
+tcLevelLeads | ok | pex | 300 | this node leads at first
+tcLevelBack | ok | pex | 300 | the connection breaks, idle or with its commit running, and a new one reads at either level
+tcLevelBackTwice | ok | pex | 300 | the connection breaks twice
+tcLevelBackLeads | ok | pex | 300 | the same on a node that leads at first
+tcLevelOther | ok | pex | 300 | another client of the node commits at 'local' and leaves, before or after the failover
+tcLevelLarger | ok | check | 5000 | eight calls, five of them write, everything goes wrong: sampled
+
+# Situations that the rows above reach (PSrc/Levels.p)
+tcLevelReach1 | bug:R1 | pex | 90 | reached: a read at 'on' after an INSERT at 'local' with here = true waits for the majority, and the wait runs out
+tcLevelReach2 | bug:R2 | pex | 90 | reached: a failover loses a 'local' commit, and the session is told once
+tcLevelReach3 | bug:R3 | pex | 90 | reached: a new connection at 'on' waits for a 'local' commit of one that is gone
+tcLevelReach4 | bug:R4 | pex | 90 | reached: a failover loses a 'local' commit, and the next commit is refused
+tcLevelReach5 | bug:R5 | pex | 90 | reached: a read at 'local' shows the INSERT of its session before a majority holds it
+
+# The text before finding 5 of #981, then one rule removed (PSrc/Levels.p)
+tcLevelAsBefore | bug:L1 | pex | 90 | the old text: an INSERT at 'local' returns with here = true, SET 'on', and the next read does not show it
+tcLevelAsBeforeNew | bug:L4 | pex | 90 | the old text: another connection inserts at 'local' and closes, and a new one at 'on' does not show the row
+tcLevelHereLeavesNothing | bug:L1 | pex | 90 | only here = false leaves a position: an INSERT at 'local' with here = true is missing in the next read at 'on'
+tcLevelWaitsAsCommitted | bug:L1 | pex | 90 | a read at 'on' waits at Ack::Caller, for what the node holds and does not show
+tcLevelLocalReadDrops | bug:L1 | pex | 90 | a read at 'local' drops the position, and the read at 'on' after it misses the INSERT
+tcLevelCreateAsDoesNotWait | bug:L1 | pex | 90 | CREATE TABLE AS in a 'local' session copies the table without the row just inserted
+tcLevelAlwaysMajority | bug:L3 | pex | 90 | every read after an INSERT at 'local' waits for the followers
+tcLevelRefusalReplaces | bug:L1 | pex | 90 | a failover loses an INSERT, the next commit is refused and its position takes the place of the first: nobody tells the session
+tcLevelLostIsReached | bug:L1 | pex | 90 | OtherHistory lets the read go on, without the row and without an error
+tcLevelLostStays | bug:L2 | pex | 90 | every later call is refused for the same lost commit
+tcLevelGoneLeavesNothing | bug:L4 | pex | 90 | a connection breaks after an INSERT at 'local' with here = true, and a new one at 'on' shows no row
+tcLevelNewWaitsAsCommitted | bug:L4 | pex | 90 | the new connection waits at Ack::Caller, and reads at 'on'
+tcLevelKeepsHighest | bug:L4 | pex | 300 | a connection leaves with the position of a lost commit. It is higher than that of a commit made after the failover, and takes its place
+tcLevelNewIsTold | bug:L2 | pex | 90 | a new connection is refused because a failover lost a commit of another
