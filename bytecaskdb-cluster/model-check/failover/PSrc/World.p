@@ -886,7 +886,7 @@ machine World {
   // > [cluster] "adds one member" "or removes one that is not the leader"
   // A leader that is behind has not read the record, and its swap would fail.
   fun MayChange(x: int, n: int): bool {
-    // > [cluster] "Add and remove members when it is done."
+    // > [cluster] "Add and remove members when it is done, and the node that step 4 holds back has been emptied."
     if (gated || changes >= c.changes || !Holds(x, n) || !Wants(n)) { return false; }
     if (Waits(x)) { return false; }
     if (Is(OldListForEver)) { return n != x && (In(members, n) || Ready(x, n)); }
@@ -2327,8 +2327,36 @@ machine World {
     if (sizeof(best) == 0) { over = true; return true; }
     n = best[Pick(sizeof(best))];
     Chosen(n);
+    if (c.unfit && redone && OneOf(2) == 1) {
+      n = NextBest(n);
+      if (n < 0) { over = true; return true; }
+      Chosen(n);
+    }
     StartWith(n, behind);
     return true;
+  }
+
+  // > [cluster] "If it opens but cannot lead, take the best of the others if a majority has data without it."
+  // Of three nodes that is both others. -1 if he may lose commits.
+  fun NextBest(x: int): int {
+    var y: int; var z: int; var n: int; var most: int; var r: seq[int];
+    y = Next(x); z = Next(y);
+    if (!has[y] || !has[z]) { return -1; }
+    // > [cluster] "If none of those has a marker that the record holds, they all rank the same: choose in the second way."
+    if (Max(Rank(log[y]), Rank(log[z])) < 100 && !Is(LostNextByRank)) {
+      foreach (n in BestMajorities(3)) {
+        // > [cluster] "Its own log still counts to find the majority, also with a new marker at its end."
+        most = 0;
+        if (n != x) { most = sizeof(log[n]); }
+        if (Next(n) != x) { most = Max(most, sizeof(log[Next(n)])); }
+        if (n != x && sizeof(log[n]) == most) { r += (sizeof(r), n); }
+        if (Next(n) != x && sizeof(log[Next(n)]) == most) { r += (sizeof(r), Next(n)); }
+      }
+      return r[Pick(sizeof(r))];
+    }
+    if (Rank(log[y]) > Rank(log[z])) { return y; }
+    if (Rank(log[z]) > Rank(log[y]) || OneOf(2) == 1) { return z; }
+    return y;
   }
 
   // The node whose log the operator does not know: it has no data, or he could not stop it. As
@@ -2339,7 +2367,7 @@ machine World {
     return 4;
   }
 
-  // > [cluster] "Create a fresh record with Node::make_record(store, leader, members, {first_term, first_node_number}) naming the chosen node as leader and the member list used in step 2."
+  // > [cluster] "Create a fresh record with Node::make_record(store, leader, members, {.first_term = t, .first_node_number = n}) naming the chosen node as leader and the member list used in step 2."
   // With c.olds that is done in ListOfRecord(). Else he starts with the last list, or with c.other
   // with any list, and a node that it adds begins with an empty directory. The text has no such
   // step, and leaves another list for later.
@@ -2405,7 +2433,7 @@ machine World {
     Reach(RcRemovedChosen);
   }
 
-  // > [cluster] "If the chosen node cannot be started as leader, take the longest log among the other nodes of that same majority."
+  // > [cluster] "If the chosen node opens but cannot lead, and no member's log is missing, take the longest log among the other nodes of that same majority."
   // The model does not ask why the promoted node is given up. Of three nodes there is one,
   // n or the next. The chosen node m has a marker more if it was promoted or crashed after
   // writing its marker.

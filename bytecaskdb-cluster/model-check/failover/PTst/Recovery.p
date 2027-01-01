@@ -188,3 +188,9 @@ machine TestLostOneListEmptied { start state S { entry { var c: tCfg; c = Recove
 test tcLostOneListEmptied [main=TestLostOneListEmptied]: { TestLostOneListEmptied, World };
 machine TestReachHeldBack { start state S { entry { var c: tCfg; c = RecoverList(Reference, 3, 1); c.fold = false; c.deny = RcHeldBack; c.vacuums = 1; c.script = RemovedAndVacuumed(); new World(c); } } }
 test tcReachHeldBack [main=TestReachHeldBack]: { TestReachHeldBack, World };
+
+// The operator begins again since the chosen leader, which may have registered, cannot lead.
+machine TestRecoverNext { start state S { entry { var c: tCfg; c = Recover(Reference, 2, 2); c.unfit = true; c.script = AcknowledgedAndTail(); new World(c); } } }
+test tcRecoverNext [main=TestRecoverNext]: { TestRecoverNext, World };
+machine TestLostNextByRank { start state S { entry { var c: tCfg; c = Recover(LostNextByRank, 2, 2); c.unfit = true; c.script = AcknowledgedAndTail(); new World(c); } } }
+test tcLostNextByRank [main=TestLostNextByRank]: { TestLostNextByRank, World };

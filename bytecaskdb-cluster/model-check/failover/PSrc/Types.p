@@ -218,6 +218,7 @@ enum tVariant {
   LostRedoAsGone,         // the operator begins again as if the record that he made were gone, and takes the longest log
   LostOneListStarts,      // a node that was just removed is in the new list, and starts with its directory
   LostOneListEmptied,     // such a node is emptied before the chosen leader's marker is committed
+  LostNextByRank,         // the chosen leader cannot lead, no other log has a marker that the record holds, and any is taken
   LostMarkersDropped,     // he makes a new record where there is one, without its markers
 
   // Adding and removing members.

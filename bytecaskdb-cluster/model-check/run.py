@@ -94,6 +94,8 @@ PR_TIER_TESTS = {
         "tcLostRedoAsGone",
         "tcLostMarkersDropped",
         "tcRecoverAdded",
+        "tcRecoverNext",
+        "tcLostNextByRank",
         "tcLostOneListStarts",
         "tcLostOneListEmptied",
         "tcRestOfFive",

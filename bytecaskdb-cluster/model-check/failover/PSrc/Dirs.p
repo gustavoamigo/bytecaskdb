@@ -220,7 +220,7 @@ machine Dirs {
     at = Down; fetching = false;
   }
 
-  // > [cluster] "Inspect each node's directory offline"
+  // > [cluster] "empty that directory and start the node: it copies"
   // By now the leader is ahead of every directory there was here.
   fun Emptied() {
     empties = empties + 1; clock = clock + 1;

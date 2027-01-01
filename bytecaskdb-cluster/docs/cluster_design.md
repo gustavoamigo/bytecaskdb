@@ -1472,20 +1472,21 @@ majority of the members still has its data. Recovery requires the operator:
 3. **Name the chosen node in the record**, while every node and controller is
    stopped. **The members stay as they are**: a commit made before and one made
    after it are then counted on the same list, so recovery can begin again at
-   any point. Add and remove members when it is done.
+   any point. Add and remove members when it is done, and the node that step 4
+   holds back has been emptied.
    - **If there is a record**, change it with
      `Node::recover_record(store, leader)`, which raises the term by one and
      names the leader. Its markers stay: if recovery has to begin again, they
      still tell the logs apart.
    - **If the record is gone:** Create a fresh record with
-     `Node::make_record(store, leader, members, {first_term,
-     first_node_number})` naming the chosen node as leader and the member list
-     used in step 2. **`first_term` must be above every term that the cluster
-     has reached.** If terms were used again, an old leader that was not stopped
-     could count the pulls of the new followers, and acknowledge commits that
-     the new history lacks. Any node in a higher term would take the record for
-     a store that is away, and answer nobody. `first_node_number` must be at or
-     above the old `next_node_number`. Data files store neither, so log each
+     `Node::make_record(store, leader, members, {.first_term = t,
+     .first_node_number = n})` naming the chosen node as leader and the member
+     list used in step 2. **`first_term` must be above every term that the
+     cluster has reached.** If terms were used again, an old leader that was not
+     stopped could count the pulls of the new followers, and acknowledge commits
+     that the new history lacks. Any node in a higher term would take the record
+     for a store that is away, and answer nobody. `first_node_number` must be at
+     or above the old `next_node_number`. Data files store neither, so log each
      before the swap that raises it: the controller the term, the leader the
      node number. In doubt, take values well above: a term has 64 bits, and an
      election uses one. Node numbers end at 32,767, and each member of the new
@@ -1519,10 +1520,12 @@ majority of the members still has its data. Recovery requires the operator:
 best log of its members by *Which log is the best*. This holds too when the
 record is one that step 3 wrote: the chosen leader's new marker ranks highest,
 wherever it has reached. If the best one cannot be opened, its log is missing:
-choose again without it. The best log has every commit acknowledged before the
-term of its newest registered marker, unless an earlier recovery accepted a
-loss. Commits may be lost if no majority has data, or if the log taken is not
-the best.
+choose again without it. If it opens but cannot lead, take the best of the
+others if a majority has data without it. If none of those has a marker that the
+record holds, they all rank the same: choose in the second way. The best log has
+every commit acknowledged before the term of its newest registered marker,
+unless an earlier recovery accepted a loss. Commits may be lost if no majority
+has data, or if the log taken is not the best.
 
 **If the record is gone, or holds no marker of any log that is left**, nothing
 says how the logs rank. What a majority has in common decides instead:
@@ -1549,8 +1552,11 @@ says how the logs rank. What a majority has in common decides instead:
 - **A log is missing** if the disk is lost, if the directory holds no complete
   database (that of a new machine, say), or if it cannot be opened. It does not
   count as an empty log.
-- If the chosen node cannot be started as leader, take the longest log among
-  the other nodes of that same majority.
+- **If the chosen node opens but cannot lead**, and no member's log is missing,
+  take the longest log among the other nodes of that same majority. Its own log
+  still counts to find the majority, also with a new marker at its end. If a
+  log is missing too, nothing tells: the two may have been the only ones with a
+  commit.
 
 ### The `recover` command: recovery steps that are checked
 
@@ -1569,9 +1575,8 @@ alone:
   - if no majority has data, or the rules above do not decide, unless
     `--accept-loss <id>` names the log to take, of a node on the list that is
     written;
-  - if the record is gone, or has no `previous`, so that a recovery may have been
-    begun before, unless `--held-back <id>` or `--held-back none` says which node
-    that one held back and did not empty yet;
+  - unless `--held-back <id>` or `--held-back none` says which node an earlier
+    recovery held back and did not empty yet;
   - if the record is gone and a list, `first_term` or `first_node_number` is not
     given. It cannot tell whether the values are high enough.
 
@@ -1585,7 +1590,8 @@ alone:
   controllers may be started, and the node that was held back, emptied. If it is
   interrupted, or the leader fails, it is run again from `inspect`. A leader that
   cannot be opened is then given as `--lost <id>`, and one that cannot be started
-  as leader as `--cannot-lead <id>`: its log counts, and is not chosen.
+  as leader as `--cannot-lead <id>`: it is not chosen, and its log counts only
+  where the rules above say so.
 
 It cannot see a process on a machine that it does not reach, nor a controller
 that still runs. Before it writes the record it asks the operator to confirm
