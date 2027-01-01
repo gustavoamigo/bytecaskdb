@@ -86,6 +86,12 @@ PR_TIER_TESTS = {
         "tcMembersTwoWrites",
         "tcMembersGone",
         "tcMembersLostRecord",
+        # Recovery with the old directories in place, and bounded pruning (PTst/Recovery.p)
+        "tcRecoverTail",
+        "tcLostControllerAtOnce",
+        "tcLostFirstTermOne",
+        "tcRestOfFive",
+        "tcPruneAllOlder",
         # Repeated messages (PTst/Repeated.p)
         "tcTwiceTwoWrites",
         "tcTwiceIdle",

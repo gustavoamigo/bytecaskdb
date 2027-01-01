@@ -42,7 +42,7 @@ enum tDo {
   // A message is delivered a second time: which one, and when.
   kKeepPull, kKeepSlice, kKeepCopy, kPullAgain, kSliceAgain, kCopyAgain,
   // The operator.
-  kRecordLost, kStartAgain, kDisksLost,
+  kRecordLost, kStartAgain, kDisksLost, kRankRest,
   // Assert a follower shows a committed position it already holds (5-node snapshot gap check).
   kCheckShows,
   // ... who changes the members and goes by what his calls answer.
@@ -72,6 +72,7 @@ enum tVariant {
   RecogniseAny,           // a leader takes any marker registered for its term for its own
   RegisterAfterAck,       // the leader registers its marker after it acknowledges
   MarkersPruned,          // the record keeps the last marker only
+  PruneAllOlder,          // pruning leaves no marker of an earlier term
   RecordRestored,         // the record of term 1 comes back from a backup
   OldAnswerUsed,          // a leader has two calls to the record at a time, and uses an old answer late
 
@@ -212,6 +213,8 @@ enum tVariant {
   LostCopyLeft,           // a node opened without the store leaves its copy where it is
   LostEmptiedAtOnce,      // all nodes that have forked from the chosen one are emptied at once
   LostBehind,             // a node that has not reached the chosen one starts with its own log
+  LostControllerAtOnce,   // the controllers start before the chosen leader's marker is committed
+  LostFirstTermOne,       // the new record begins at term 1 again
 
   // Adding and removing members.
   ChangeBeforeMarker,     // the leader changes the list before its own marker is on a majority
@@ -316,6 +319,9 @@ enum tReach {
   RcHandedAway,        // a leader would raise the term for a node that is not a member any more
   RcPullAgain,         // a pull that is delivered again raises a report
   RcSliceAgain,        // a slice that is delivered again brings entries
+  RcRecoverLed,        // failover is started again, and a leader that the controllers chose acknowledges
+  RcRedone,            // the operator begins again, since the chosen leader failed before its marker was committed
+  RcRankedRest,        // a majority of five disks is lost, and the logs that are left are ranked
   RcCopyAgain          // a request for a copy that is delivered again makes the leader forget a report
 }
 
@@ -371,6 +377,10 @@ type tCfg = (
   again: bool,     // the same once, and he goes on to start failover again with a new record
   unfit: bool,     // ... and the node he chose may not be fit to be promoted, or to be started as leader
   other: bool,     // ... and he may want any other list from then on
+  olds: bool,      // ... and the other nodes start with the directories they have, as the text says
+  missed: bool,    // ... and he may have missed one that still runs
+  recent: int,     // markers of earlier terms that a leader leaves in the record
+  rest: bool,      // when a majority of the disks is lost, the logs that are left are ranked
   disks: bool,     // when fewer than two nodes have data, the operator goes on. The record is there
 
   fold: bool       // merge states that differ only in the nodes' names; no trace

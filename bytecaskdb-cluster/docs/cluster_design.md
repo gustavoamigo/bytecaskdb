@@ -232,7 +232,8 @@ struct CommitReply {
 struct TermRecord {
   std::uint64_t term{0};
   std::string leader;                             // empty: none named yet
-  std::map<std::uint64_t, ChangeMarker> markers;  // term -> registered marker
+  std::map<std::uint64_t, ChangeMarker> markers;  // term -> registered marker,
+                                                  // the newest 32 after a Prune
   std::vector<std::string> members;
   std::vector<std::string> previous;              // members before last change
   // Monotonic opaque member slot allocator (1..32,767), usable by higher layers
@@ -322,16 +323,20 @@ public:
   // Creates the database of a cluster's first leader and returns. Throws if the
   // directory holds a data file. open() never creates one for a leader.
   static void initialize(std::filesystem::path dir, const NodeOptions&);
-  // Creates the initial term record: term 1, this leader, these members, no
-  // marker, and sequential slot numbers starting at `first_node_number`
-  // (pass a value strictly above any prior `next_node_number` during
-  // lost-record recovery so new slots never collide with existing row ids).
+  // Creates the initial term record: term `first_term`, this leader, these
+  // members, no marker, and sequential slot numbers starting at
+  // `first_node_number`. After a lost record both must be above every earlier
+  // one (*If the record or a majority of the disks is lost*): `first_term`
+  // above every term reached, so a node that was not stopped cannot act in a
+  // term of the new record, and `first_node_number` at or above the prior
+  // `next_node_number`, so new slots never collide with existing row ids.
   // Validates 1 <= members.size() <= 32767, no duplicates, leader in members,
-  // and first_node_number >= 1 without exceeding 32,767 (throws
+  // first_term >= 1, and first_node_number >= 1 without exceeding 32,767 (throws
   // std::invalid_argument). Idempotent if the existing record already matches;
   // throws if another exists.
   static void make_record(TermStore&, std::string leader,
                           std::vector<std::string> members,
+                          std::uint64_t first_term = 1,
                           std::uint16_t first_node_number = 1);
 
   // Opens what the directory holds and returns immediately without waiting for
@@ -489,21 +494,27 @@ compare-and-swap on the version just read:
 | **Name** | controller | `term` has no `leader` | sets `leader` |
 | **Register** | named `Node` | caller is `leader`, `term` has no marker | inserts `markers[term]` |
 | **Change** | leading `Node` | caller is `leader`, `markers[term]` is registered | adds one member (assigning `next_node_number++` in `node_numbers` if new, up to `32,767`, or keeping its existing slot if previously removed), or removes one that is not the leader (**retaining** the retired id's entry in `node_numbers` forever); old `members` becomes `previous` |
-| **Prune** | leading `Node` | caller is `leader`, `markers[term]` is committed on a majority of `members` | removes entries with `t < term` from `markers` |
+| **Prune** | leading `Node` | caller is `leader`, `markers[term]` is committed on a majority of `members` | removes all but the newest 32 entries from `markers` |
 
 **Why pruning `markers` is safe.** Once the leader of term `T` knows that its
 own registered marker `M_T` is held by a majority of `members`, every future
 quorum of `members` (and of any subsequent member list reached one change at a
 time) intersects that majority at a node whose log holds `M_T`, so that node's
 rank is at least `(T, M_T.since_sequence)`. Any log whose newest registered
-marker had term `< T` ranks strictly below `(T, M_T.since_sequence)` whether
-that old marker is listed or not — dropping markers `< T` drops its rank to
-`(0, 0)`, which is still strictly below `M_T`. Pruning keeps
-`TermRecord::markers` `O(1)` so `TermRecord` never hits etcd's or Kubernetes's
-1.5 MiB object limit regardless of how many failovers occur. The leader runs
-`Prune` once after `markers[term]` becomes committed on a majority (and on
-`Swapped::No`, re-reads `TermRecord` and retries if still leading with older
-markers present; `Change` and `Prune` serialize naturally via CAS on `version`).
+marker had term `< T` ranks strictly below that, whether its marker is still
+listed or not. So any number of the markers below `T` may go, and `T`'s own may
+not.
+
+**Why 32 are kept.** Elections need only the newest. When a majority of the
+disks is lost there is no quorum that holds it, and the logs that are left may
+have older markers only. Without those in the record an abandoned tail of an
+early term ranks the same as a log with later commits. 32 terms of history are
+a few kilobytes, far below the 1.5 MiB object limit of etcd and Kubernetes.
+
+The leader runs `Prune` once after `markers[term]` becomes committed on a
+majority, if the record holds more than 32 (and on `Swapped::No`, re-reads
+`TermRecord` and retries if still leading and there are still more; `Change`
+and `Prune` serialize naturally via CAS on `version`).
 
 **After `Swapped::Unknown` the caller sends the same swap again until the
 answer is `Yes` or `No`** (interrupted if `Node::close()` is called). One of
@@ -1448,19 +1459,35 @@ majority of the members still has its data. Recovery requires the operator:
 2. **Choose a log**, in one of the two ways below.
 3. **Delete the record** (if one exists) while every node and controller is
    stopped. Create a fresh record with
-   `Node::make_record(store, leader, members, first_node_number)`
-   naming the chosen node as leader and the desired members, passing
-   `first_node_number` strictly above any previously allocated slot number (the
-   controller / operator records `TermRecord::next_node_number` in its external
-   cluster status/metadata, or picks a value strictly above any prior cluster
-   size, since data files store no `TermRecord` state). Empty the directory of
-   any other node that was not a member (vacuum may not have waited for it),
-   and start the chosen leader first, copying other nodes one after another so
-   the chosen disk is never the only copy left uncopied.
+   `Node::make_record(store, leader, members, first_term, first_node_number)`
+   naming the chosen node as leader and the desired members.
+   - **`first_term` must be above every term that the cluster has reached.** If
+     terms were used again, a node that was not stopped could act in a term of
+     the new record: an old leader would count the pulls of the new followers
+     and acknowledge commits that the new history lacks. It would also take a
+     record with a lower term for a store that is away, and answer nobody.
+   - `first_node_number` must be at or above the old `next_node_number`.
+   - Data files store neither. The controller logs both on every change; the
+     old record has them if it is intact. If the term is not known, take one
+     far above: it has 64 bits, and an election uses one.
+4. **Start the chosen leader, then the other nodes.** Empty the directory of
+   any other node that was not a member (vacuum may not have waited for it).
+   Every other member keeps its directory until the node has rewound it, or
+   replaced it with a copy from the chosen leader (*A node on an abandoned
+   history*). Do not empty a member's directory by hand: it may hold the only
+   other copy of a commit.
+5. **Start the controllers only once the chosen leader's marker is committed.**
+   The leader's `Node::status()` shows a committed position at or past its
+   marker then. Until a majority holds that marker, the other logs all rank the
+   same, and a controller could name one that lacks commits. If the chosen
+   leader fails before that, begin again at step 1, and take the record as gone.
 
 **If the record is intact**, take the best log by *Which log is the best*, or
 the next best if that one cannot be opened. Commits may be lost if the chosen
-log is not the best or lacks the newest registered marker.
+log is not the best or lacks the newest registered marker. The best log has
+every commit acknowledged before the term of its newest registered marker. If
+the record holds no marker of any log that is left, as after more than 32
+terms, nothing tells them apart.
 
 **If the record is gone**, nothing says which markers were registered. What a
 majority has in common decides instead:
@@ -1479,6 +1506,26 @@ majority has in common decides instead:
   requested only after `Done`.
 - If the chosen node cannot be started as leader, take the longest log among
   the other nodes of that same majority.
+
+### The `recover` command: recovery steps that are checked
+
+Steps 1 to 5 are a command of the package, so that no step rests on memory
+alone:
+
+- **`recover inspect <dir>`** runs on each node. It takes the directory's lock,
+  so it refuses one that a process has open. It completes a pending
+  `.copy-ready` swap and prints the node's position and markers.
+- **`recover start`** takes those reports, chooses the log, and makes the
+  record. It refuses if a member has neither a report nor `--lost <id>`; if the
+  rules above do not decide between the logs, unless `--accept-loss <id>` names
+  the one to take; and if `first_term` or `first_node_number` is not above what
+  the old record shows, or is not given and that record is gone. It then waits until the chosen
+  leader's marker is committed, and only then says that the controllers may be
+  started.
+
+It cannot see a process on a machine that it does not reach, nor a controller
+that still runs. Before it deletes the record it asks the operator to confirm
+that both are stopped.
 
 ## What applications in this repository need
 
@@ -1511,7 +1558,8 @@ covers, which rule each check is about, and how to run them:
     it conclusively.
   - `proof-failover`: every later leader has every acknowledged commit, across
     arbitrary concurrent controllers raising terms, membership changes, and
-    pruning of old markers `< T` once `M_T` is committed on a majority.
+    pruning of any number of old markers `< T` once `M_T` is committed on a
+    majority.
 - **Checked in every order, for a small cluster** (`outcomes`, `failover`,
   `sql`): majority commits, committed-only snapshots (including 5-node
   slice-boundary snapshots), vacuum retention, directory copies and two-step
@@ -1544,8 +1592,12 @@ asymmetric links, lost replies, and `Swapped::Unknown`.
   bounded.
 - **Async `handle()` under saturation.** Filling transport threads with
   blocking commits/settles never stalls `PULL`, `PROMISE`, or `CONFIRM`.
-- **Marker pruning.** Repeated failovers keep `TermRecord::markers` `O(1)`
-  while preserving election safety.
+- **Marker pruning.** Repeated failovers leave at most 32 entries in
+  `TermRecord::markers` while preserving election safety.
+- **Recovery.** `recover` refuses an open directory, a member without a report,
+  logs it cannot decide between, and a first term or node number that is not
+  above the old ones. A controller started when it says so never names a log
+  that lacks an acknowledged commit.
 - **Asymmetric links.** Dropping large slice replies while allowing small
   `PULL` requests is detected via un-echoed `reply_token`s.
 - **Two-step directory swaps.** Crash injection at every rename step during
