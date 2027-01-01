@@ -377,7 +377,7 @@ machine World {
     mayStart = false;
     recTerm = above + 1;
     named = default(map[int, int]); named[recTerm] = leader;
-    // > [cluster] "Keep its markers and node numbers"
+    // > [cluster] "Its markers stay"
     if (!c.olds || !(startedAgain && (redone || c.rest)) || Is(LostMarkersDropped)) { registered = default(map[int, int]); }
     everRegistered = default(set[int]); known = registered; inFlight = default(map[int, int]);
     promises = default(map[int, bool]);
@@ -2312,7 +2312,7 @@ machine World {
     StartWith(m, behind);
   }
 
-  // > [cluster] "If there is a record and some log left has a marker that it holds, take the best log by Which log is the best."
+  // > [cluster] "If there is a record and some log left has a marker that it holds, take the best log of its members by Which log is the best."
   // It may be the record that the operator made. False if no log has such a marker.
   fun BeginByRank(behind: int): bool {
     var n: int; var most: int; var best: seq[int];
@@ -2337,7 +2337,9 @@ machine World {
     return 4;
   }
 
-  // > [cluster] "Create a fresh record with Node::make_record(store, leader, members, first_term, first_node_number) naming the chosen node as leader and the desired members"
+  // > [cluster] "Create a fresh record with Node::make_record(store, leader, members, first_term, first_node_number) naming the chosen node as leader and the member list used in step 2."
+  // With c.other he takes any list, which the text leaves for later, and so he has to empty the
+  // directories of nodes that were not in it.
   fun StartWithList(late: int) {
     var m: int; var n: int; var g: seq[int]; var best: seq[int]; var last: seq[bool]; var left: int;
     foreach (g in BestGroups()) {
@@ -2354,7 +2356,7 @@ machine World {
       if (n != m && c.other) { members[n] = OneOf(2) == 1; }
       if (n != m && members[n]) {
         left = left + 1;
-        // > [cluster] "Empty the directory of any other node that was not a member (vacuum may not have waited for it)"
+        // > [cluster] "A node outside the list is not started: add_member copies it later, whatever its directory holds (vacuum may not have waited for it)."
         if (!last[n]) { Empty(n); }
       }
       n = n + 1;
@@ -2550,7 +2552,7 @@ machine World {
   }
 
   // A majority of more than three disks is lost, and several logs are left. The run ends there.
-  // > [cluster] "If there is a record and some log left has a marker that it holds, take the best log by Which log is the best."
+  // > [cluster] "If there is a record and some log left has a marker that it holds, take the best log of its members by Which log is the best."
   fun RankWhatIsLeft() {
     var n: int; var most: int; var held: bool;
     over = true;
@@ -2594,7 +2596,7 @@ machine World {
       while (n < 3) { Open(n, false); n = n + 1; }
       return;
     }
-    // > [cluster] "take the best log by Which log is the best."
+    // > [cluster] "take the best log of its members by Which log is the best."
     // Of three nodes only one is left.
     assert !held || IsPrefix(acked, log[m]),
       format("A1 acknowledged {0} is on a disk, the operator took a node with {1}", acked, log[m]);

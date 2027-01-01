@@ -114,7 +114,7 @@
 #   after another in one step, the operator makes no mistake but those of the rows,
 #   and nothing is vacuumed.
 # - In PTst/Recovery.p: a list that changes, more than one node that was not stopped, and the
-#   operator beginning again more than once.
+#   operator beginning again more than once. The list stays, as the text says.
 # - With the record lost and a list that has changed: a chosen node that cannot be promoted or
 #   started, and an operator who goes by what his calls answered and starts failover again. The
 #   first is modelled without a change, and the second up to his choice.

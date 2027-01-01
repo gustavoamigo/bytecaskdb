@@ -326,11 +326,12 @@ public:
   // Creates the initial term record: term `first_term`, this leader, these
   // members, no marker, and sequential slot numbers starting at
   // `first_node_number`. After a lost record (*If the record or a majority of
-  // the disks is lost*), `first_term` must be above every term reached, so a node that was not stopped cannot act in a
-  // term of the new record, and `first_node_number` at or above the prior
-  // `next_node_number`, so new slots never collide with existing row ids.
-  // Validates 1 <= members.size() <= 32767, no duplicates, leader in members,
-  // first_term >= 1, and first_node_number >= 1 without exceeding 32,767 (throws
+  // the disks is lost*), `first_term` must be above every term reached, so a
+  // node that was not stopped cannot act in a term of the new record, and
+  // `first_node_number` at or above the prior `next_node_number`, so new slots
+  // never collide with existing row ids. Validates 1 <= members.size() <=
+  // 32767, no duplicates, leader in members, first_term >= 1, and
+  // first_node_number >= 1 without exceeding 32,767 (throws
   // std::invalid_argument). Idempotent if the existing record already matches;
   // throws if another exists.
   static void make_record(TermStore&, std::string leader,
@@ -338,12 +339,9 @@ public:
                           std::uint64_t first_term = 1,
                           std::uint16_t first_node_number = 1);
   // Recovery with a record that is there, every node and controller stopped:
-  // one swap to the next term with this leader and these members, and no
-  // `previous`. Keeps `markers` and `node_numbers`, and numbers new members from
-  // `next_node_number`. Validates as make_record does; throws if there is no
-  // record.
-  static void recover_record(TermStore&, std::string leader,
-                             std::vector<std::string> members);
+  // Raise and Name in one swap. Nothing else in the record changes. Throws if
+  // there is no record, or if `leader` is not one of its members.
+  static void recover_record(TermStore&, std::string leader);
 
   // Opens what the directory holds and returns immediately without waiting for
   // peers. `dir` must be a subdirectory inside its mount point (not a mount
@@ -492,8 +490,8 @@ A **term** is a number that only grows. Each has at most one leader, and that
 leader has at most one registered change marker.
 
 Once the record is made, only five changes are made to it while the cluster
-runs, each by compare-and-swap on the version just read. (A sixth,
-`recover_record`, is the operator's, with everything stopped.)
+runs, each by compare-and-swap on the version just read. (With everything
+stopped, the operator's `recover_record` makes Raise and Name in one swap.)
 
 | Change | Caller | Allowed when | Effect |
 |---|---|---|---|
@@ -1464,15 +1462,17 @@ majority of the members still has its data. Recovery requires the operator:
    has data after completing pending swaps, simply start the nodes and
    controller again. Do not if a recovery was begun and not finished (step 5).
 2. **Choose a log**, in one of the two ways below.
-3. **Name the chosen node in the record**, with the desired members, while every
-   node and controller is stopped.
+3. **Name the chosen node in the record**, while every node and controller is
+   stopped. **The members stay as they are**: a commit made before and one made
+   after it are then counted on the same list, so recovery can begin again at
+   any point. Add and remove members when it is done.
    - **If there is a record**, change it with
-     `Node::recover_record(store, leader, members)`, which raises the term by
-     one. Keep its markers and node numbers: if recovery has to begin again,
-     they still tell the logs apart.
+     `Node::recover_record(store, leader)`, which raises the term by one and
+     names the leader. Its markers stay: if recovery has to begin again, they
+     still tell the logs apart.
    - **If the record is gone:** Create a fresh record with
      `Node::make_record(store, leader, members, first_term, first_node_number)`
-     naming the chosen node as leader and the desired members.
+     naming the chosen node as leader and the member list used in step 2.
      **`first_term` must be above every term that the cluster has reached.** If
      terms were used again, an old leader that was not stopped could count the
      pulls of the new followers, and acknowledge commits that the new history
@@ -1481,12 +1481,14 @@ majority of the members still has its data. Recovery requires the operator:
      `next_node_number`. Data files store neither, so the controller logs both
      on every change. If the term is not known, take one far above: it has 64
      bits, and an election uses one.
-4. **Start the chosen leader, then the other nodes.** Empty the directory of
-   any other node that was not a member (vacuum may not have waited for it).
-   Every other member keeps its directory until the node has rewound it, or
-   replaced it with a copy from the chosen leader (*A node on an abandoned
-   history*). Do not empty a member's directory by hand: it may hold the only
-   other copy of a commit.
+4. **Start the chosen leader, then the other members.** A node outside the list
+   is not started: `add_member` copies it later, whatever its directory holds
+   (vacuum may not have waited for it). A majority of the list has to run, so a
+   machine that is gone is replaced by a new one under the same id, with an
+   empty directory. Every other member keeps its directory until the node has
+   rewound it, or replaced it with a copy from the chosen leader (*A node on an
+   abandoned history*). Do not empty a member's directory by hand: it may hold
+   the only other copy of a commit.
 5. **Start the controllers only once the chosen leader's marker is committed.**
    The leader's `Node::status()` shows a committed position at or past its
    marker then. Until a majority holds that marker, the other logs rank below
@@ -1496,11 +1498,11 @@ majority of the members still has its data. Recovery requires the operator:
    term, so this can be needed though no disk is lost.
 
 **If there is a record and some log left has a marker that it holds**, take the
-best log by *Which log is the best*. This holds too when the record is one that
+best log of its members by *Which log is the best*. This holds too when the record is one that
 step 3 wrote: the chosen leader's new marker ranks highest, wherever it has
 reached. If the best one cannot be opened, take the next best. The best log has
-every commit acknowledged before the term of its newest registered marker.
-Commits may be lost if no majority has data, or if the log taken is not the
+every commit acknowledged before the term of its newest registered marker,
+unless an earlier recovery accepted a loss. Commits may be lost if no majority has data, or if the log taken is not the
 best.
 
 **If the record is gone, or holds no marker of any log that is left**, nothing
@@ -1521,8 +1523,8 @@ says how the logs rank. What a majority has in common decides instead:
   one with an odd number of nodes**. A majority of the even list contains a
   majority of the odd one, so every commit is on a majority of the odd list.
   Both lists must be logged by the operator/controller, and a next change is
-  requested only after `Done`. If recovery begins again, the lists are those
-  from before it, not the one that step 3 wrote.
+  requested only after `Done`. If there was never a change, take the one list,
+  odd or even. A record that is there has the lists: `members` and `previous`.
 - If the chosen node cannot be started as leader, take the longest log among
   the other nodes of that same majority.
 
@@ -1534,11 +1536,12 @@ alone:
 - **`recover inspect <dir>`** runs on each node. It takes the directory's lock,
   so it refuses one that a process has open. It completes a pending
   `.copy-ready` swap and prints the node's position and markers.
-- **`recover start`** takes those reports and the desired members, chooses the
-  log, and writes the record. If the record is gone it also takes the two member
-  lists above, `first_term` and `first_node_number`. It changes nothing if the
-  record is intact and a majority of its members reports the marker of its term:
-  then the nodes and controllers can simply be started. It refuses
+- **`recover start`** takes those reports, chooses the log, and writes the
+  record. If the record is gone it also takes the two member lists above,
+  `first_term` and `first_node_number`, and logs the list that it used. It
+  changes nothing if the record is intact and a majority of its members reports
+  the marker of its term: then the nodes and controllers can simply be started.
+  It refuses
   - if a member has neither a report nor `--lost <id>`;
   - if no majority has data, or the rules above do not decide, unless
     `--accept-loss <id>` names the log to take;
