@@ -377,7 +377,8 @@ public:
   // committed_marker_at(min(seq, S_c)) != m. If m.since_sequence > S_c, this
   // node cannot tell, and wait() asks the leader as catch_up() does, so an
   // abandoned position is answered on an idle cluster too. Reached is checked
-  // first and ends the wait at any time. Without a node.snapshot(), S_c is 0.
+  // first and ends the wait at any time. Without a node.snapshot() no marker is
+  // compared, and S_c counts as 0 for the question to the leader.
   // A stop ends it as the timeout does.
   enum class Wait { Reached, TimedOut, OtherHistory };
   [[nodiscard]] auto wait(const Position& p, std::chrono::milliseconds timeout,
@@ -476,8 +477,10 @@ outcomes, parked handle count, and copies served).
 engine skips a data file it cannot read and opens without its keys. The node
 would report a position without all the entries below it, or, if the file was the
 newest, a position below what it has acknowledged. It could then be counted for
-commits or named leader without them. With the option on, `Node::open()` throws on such a
-directory. The operator empties it, and the node copies as after a lost disk.
+commits or named leader without them. With the option on, `Node::open()` throws
+on such a directory. The operator empties it, and the node copies as after a
+lost disk. With either setting the engine cuts a damaged tail of the newest
+file: that a synced entry stays on its disk is an assumption.
 
 ## The term record
 
@@ -797,11 +800,11 @@ and anything else is `Unknown`, even if the engine is healthy again later.
 
 | Commit | Survives a failover |
 |---|---|
-| From a follower, `here = true`, three or four members | Yes, whichever node may be named. The leader and the caller either reported it with their promise or have not promised, and the others are no majority. |
-| From a follower, `here = true`, five or more members | If the controller had the promise of a node that held the write when it promised, before it named the new leader, and the highest-ranked node can lead. |
-| On the leader, or `here = false` | Only if the controller had such a promise in time, as above. If nobody has pulled it, that is the old leader alone. |
+| From a follower that is a member, `here = true`, three or four members | Yes, whichever node may be named. The leader and the caller either reported it with their promise or have not promised, and the others are no majority. |
+| From a follower that is a member, `here = true`, five or more members | If the controller had the promise of a node that held the write when it promised, before it named the new leader, and the highest-ranked node can lead. |
+| On the leader, on a node that is still being added, or `here = false` | Only if the controller had such a promise in time, as above. A node that is being added is not asked for one. If no member has pulled the write, that leaves the old leader alone. |
 
-So with five members a follower's commit survives a crash of the leader alone,
+So with five members such a follower's commit survives a crash of the leader alone,
 as long as the caller's answer reaches the controller within `promise_wait`. It
 can be lost if:
 
@@ -924,10 +927,22 @@ Each node other than the leader runs one pull loop over `Transport`:
   has.
 - **The state lock.** A rewind and the swap of a copy hold it exclusively.
   Reports, adopting a term, `ingest()`, `resume()`, and promotion hold it
-  shared, so they do not wait for one another. The last three give up a copy
-  under that hold, one at a time, before they do anything else. A request that
-  needs the state lock during a rewind or a swap is parked: `handle()` never
-  blocks the transport thread.
+  shared. The lock makes none of these wait for another; a promotion still waits
+  for plans and `ingest()` to end (*Becoming the leader*). A rewind or a swap
+  does not queue for the lock: if it is taken, it tries again later, so a slow
+  `fdatasync` in `ingest()` cannot hold up a `PROMISE` behind a waiting swap. A
+  request that needs the lock during a rewind or a swap is parked: `handle()`
+  never blocks the transport thread.
+- **Giving up a copy and marking it ready exclude each other.** `ingest()`,
+  `resume()`, and promotion give up a copy before they do anything else. The
+  check that a copy is not given up, its rename to `.copy-ready`, and the
+  `fsync` after it are one step for them. Otherwise a copy that was given up
+  could get the name afterwards, and a crash would swap it in.
+- **Vacuum uses one directory too.** `Node::vacuum()` takes the open `DB`, the
+  vacuum bound and the committed snapshot together under the shared lock, and
+  releases it before it works. `DB::close()` waits for a running vacuum, so a
+  rewind or a swap first stops it with `VacuumOptions::cancel`, and lets no new
+  one start until it is done.
 - **The term lock.** The term has a lock of its own, held only to change it or
   to compare it, and always taken after the state lock. A pull reads its
   position first and then, still under the state lock, compares the term. If it
@@ -1025,9 +1040,8 @@ Each node other than the leader runs one pull loop over `Transport`:
   position existed before the question, so a leader confirmed after it either
   has `p` in its log or never will. The answer of a `catch_up()` that was
   already running is not used. With no leader, `wait()` ends by its timeout.
-- The position in a `PULL`,
-  `PROMISE`, or report is the node's `durable_sequence()` and its marker there,
-  whether shown or not.
+- The position in a `PULL`, `PROMISE`, or report is the node's
+  `durable_sequence()` and its marker there, whether shown or not.
 
 ### What `snapshot()` and `db()` guarantee
 

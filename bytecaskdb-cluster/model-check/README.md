@@ -134,7 +134,7 @@ are implemented.
 ```
 bytecaskdb-cluster/model-check/run.py                         # everything
 bytecaskdb-cluster/model-check/run.py --validate-only         # fast static validation (no P/Java)
-bytecaskdb-cluster/model-check/run.py failover                # one model (all 418 rows)
+bytecaskdb-cluster/model-check/run.py failover                # one model (all 421 rows)
 bytecaskdb-cluster/model-check/run.py failover --tier pr      # curated PR subset (~5-20 min per CI shard)
 bytecaskdb-cluster/model-check/run.py failover --shard 1/4    # 1-indexed shard for parallel runs
 bytecaskdb-cluster/model-check/run.py failover tcCommits      # one check, with its output

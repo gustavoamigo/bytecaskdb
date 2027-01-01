@@ -77,8 +77,8 @@
 #   the copies are counted. Of three nodes one log is left then. With five there are two,
 #   and "another one may have an acknowledged commit" that the chosen one lacks. That the
 #   operator opens the nodes without the store, which matters for the same choice.
-# - wait() that asks the leader, together with a restart, a lost disk or a change of the list. The
-#   wait() of PTst/Applications.p, which does not ask, has all three.
+# - wait() that asks the leader, together with a restart, a lost disk or a change of the list. A
+#   wait() that does not ask has all three.
 # - The Node interface: what open(), db(), snapshot(), state(), `here` and commit()
 #   return or throw. Keys and values: a refusal may happen to any plan. So a plan whose base
 #   passes the leader's check is applied or not, and which writes the engine finds is open.
@@ -614,7 +614,7 @@ tcReachRewound | bug:happened | pex | 300 | a forked follower rewinds via DB::tr
 
 # What Ack::Caller promises when the leader is replaced: PTst/Callers.p.
 tcCallerThree | ok | pex | 300 | three nodes: a follower's commit survives, whoever may be named is, and a slice may land after a promise
-tcCallerRestart | ok | pex | 300 | the same, and a node restarts
+tcCallerRestart | ok | pex | 300 | the same without late slices, and a node restarts
 tcCallerFour | ok | pex | 600 | four nodes: the same
 tcCallerOfFive | ok | pex | 600 | five nodes: a commit survives a failover if a node that held it promised, and the best log is named
 tcCallerOfFiveAgain | ok | pex | 600 | the same in the next term, after the marker of the first one was pruned
@@ -626,6 +626,7 @@ tcCallerNotHeard | bug:C1 | pex | 300 | the best log of the first majority is na
 tcReachCallerLost | bug:happened | pex | 300 | a commit on the leader is lost with it
 tcReachCallerLate | bug:happened | pex | 300 | five nodes: commit() returns on a node that was cut off while the others named a leader
 tcReachCallerKept | bug:happened | pex | 300 | only the caller has the commit of those that promised, and it is kept
+tcReachCallerJoins | bug:happened | pex | 300 | commit() returned on a node that is being added, and the commit is lost with the leader
 
 # What wait() answers for a position that a failover may have abandoned: PTst/Waits.p.
 tcWait | ok | pex | 600 | Reached is never undone, and a position that OtherHistory was said of never comes back
@@ -634,6 +635,8 @@ tcWaitThreeTerms | ok | pex | 600 | the same when the marker of the position is 
 tcWaitIdle | ok | pex | 300 | wait() ends on every node that is up, though nobody writes any more
 tcWaitIdleThreeTerms | ok | pex | 300 | the same when the marker of the position is above all that the others show
 tcWaitIdleRestart | ok | pex | 600 | the same, and a node restarts
+tcWaitLoss | ok | pex | 600 | Reached and OtherHistory mean the same when a disk is lost
+tcWaitMembers | ok | pex | 600 | ... and when the list of members changes
 tcWaitOnlyAtEnd | bug:B4 | pex | 300 | markers are compared only once the node shows as much as the position has: with fewer entries in the new history, wait() never ends
 tcWaitNeverAsks | bug:B4 | pex | 300 | the marker of the position is above all that the node shows, and no write comes: wait() never ends
 tcWaitOnRunningAsk | bug:B3 | pex | 300 | wait() takes the answer of a catch_up() that began before the position existed

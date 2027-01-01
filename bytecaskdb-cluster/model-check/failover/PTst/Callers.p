@@ -38,6 +38,16 @@ fun LedByThree(): seq[tStep] {
   return s;
 }
 
+// commit() returned on node 3, which is being added and is not asked for a promise.
+fun CalledByJoiner(): seq[tStep] {
+  var s: seq[tStep];
+  s = Then(s, kWrite, 0, 0);
+  s = Then(s, kAdd, 3, 0); s = Then(s, kCopy, 3, 0); s = Then(s, kSwap, 3, 0);
+  s = Then(s, kHearPull, 3, 1);
+  s = Then(s, kCallerReturns, 3, 0);
+  return s;
+}
+
 // commit() has returned on node 1. Node 3 has the slice too, and is still in ingest().
 fun PulledByTwo(): seq[tStep] {
   var s: seq[tStep];
@@ -75,5 +85,7 @@ machine TestReachCallerLost { start state S { entry { new World(CallerDeny(RcCal
 test tcReachCallerLost [main=TestReachCallerLost]: { TestReachCallerLost, World };
 machine TestReachCallerLate { start state S { entry { new World(CallerDeny(RcCallerLate, 5)); } } }
 test tcReachCallerLate [main=TestReachCallerLate]: { TestReachCallerLate, World };
-machine TestReachCallerKept { start state S { entry { new World(CallerDeny(RcCallerKept, 5)); } } }
+machine TestReachCallerKept { start state S { entry { var c: tCfg; c = CallerDeny(RcCallerKept, 5); c.here = true; new World(c); } } }
 test tcReachCallerKept [main=TestReachCallerKept]: { TestReachCallerKept, World };
+machine TestReachCallerJoins { start state S { entry { var c: tCfg; c = CallerDeny(RcCallerLost, 4); c.members = 3; c.changes = 1; c.script = CalledByJoiner(); new World(c); } } }
+test tcReachCallerJoins [main=TestReachCallerJoins]: { TestReachCallerJoins, World };
