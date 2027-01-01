@@ -188,9 +188,10 @@ got. That can be two positions, a commit's and a refusal's.
 - **DDL in a transaction uses the transaction's snapshot**, as on one node, and
   does not wait once the transaction has one. As the first statement it waits
   like any other for the snapshot of the session's level. That may be one from
-  `node.db()`, which shows the session's own writes. The transaction then commits at `Ack::Majority` with all it holds. The
-  leader refuses a plan whose base is on another history, so once the commit
-  returns success, everything the transaction read is on a majority too.
+  `node.db()`, which shows the session's own writes. The transaction then
+  commits at `Ack::Majority` with all it holds. The leader refuses a plan whose
+  base is on another history, so once the commit returns success, everything
+  the transaction read is on a majority too.
 - **The position of a refusal is kept beside that of a commit**, not in its
   place. After a failover that lost the commit, the next plan is refused because
   its base is on another history. With the commit's position gone, nothing would
@@ -213,7 +214,8 @@ got. That can be two positions, a commit's and a refusal's.
      node-wide majority or caller watermark according to its tagged `Ack` on
      disconnect, never for a refusal or a write-nothing lock commit). The
      watermarks are kept by the node until reached, or until `wait()` answers
-     `OtherHistory`, and end with the node's process, where startup `catch_up()` covers them.
+     `OtherHistory`, and end with the node's process, where startup
+     `catch_up()` covers them.
 
      A `'local'` commit leaves its watermark with `here = true` too, until
      `node.snapshot()` shows it. The new connection takes over the watermarks
@@ -241,10 +243,12 @@ snapshot, and before a snapshot is pinned. So `Parse`, `Bind`, `Describe` and
 `Database::prepare` wait too: a driver's `Parse` of an `INSERT` into the table
 its connection has just created would otherwise be 42P01. `BEGIN` and `SET`
 bind nothing and never wait. Once a transaction has its snapshot, its
-statements and a `FETCH` do not wait. `Parse`, `Bind` and `Describe` outside a
-transaction pin no snapshot of the data: a `'local'` commit holds them at
-`Ack::Caller` at most, at either level, since it changes no catalog. The second
-check of a snapshot from `node.db()` is the one wait that comes after a pin.
+statements and a `FETCH` do not wait. `Parse`, `Bind`, `Describe` and
+`Database::prepare` outside a transaction pin no snapshot of the data: a
+`'local'` commit holds them at `Ack::Caller` at most, at either level, since it
+changes no catalog. Two waits come after a pin, both for a snapshot from
+`node.db()`: the second check above, and the one for a newer catalog (*Seeing
+another node's schema changes*). Each drops the snapshot and pins a new one.
 
 How long these waits may take is a `DatabaseOptions` value too, on by default,
 since a statement often has no deadline and DDL ignores it. An earlier deadline
@@ -314,7 +318,8 @@ Two rules keep the published catalog right without the wait:
   `ensure_unchanged(table_record_key)` to pass against an uncommitted
   `CREATE INDEX` and corrupt the secondary index). Instead, it waits via
   `wait(pos_of(db_snap), timeout, Ack::Majority)` for `node.snapshot()` to
-  catch up to `db_snap` (or refuses with class 57 on timeout) and then re-pins
+  catch up to `db_snap` (or refuses with class 57 on timeout; on `OtherHistory`,
+  a failover dropped that DDL, and it goes on) and then re-pins
   from the committed catalog, and checks the new snapshot for the connection's
   positions again. In steady state without concurrent DDL,
   `catalog_version(db_snap) == catalog_version(node.snapshot())` and no wait
