@@ -626,11 +626,12 @@ directly, watches `TermRecord`, and runs three loops:
      sufficient margin remains within `drain_ttl` measured from `t_send`
      (otherwise retrying `DRAIN_FOR_HANDOVER` rather than racing a resumed
      leader) and runs `Raise -> PROMISE` (waiting for `target`'s promise)
-     `-> Name(target)`. If a promise it received ranks higher than `target`'s,
-     it chooses as in an election instead.
+     `-> Name(target)`.
      Because the old leader's full log is committed and on `target`, nothing is
      lost, no write becomes `Unknown`, and the old leader rejoins as a follower
      without needing a full DB copy.
+     If a promise ranks higher than `target`'s, the leader has gone on after its
+     drain ran out: the controller then chooses as in an election.
 3. **Membership changes and rolling upgrades.** The controller invokes
    `add_member` / `remove_member` on the leader and orchestrates sequential
    restarts (*Running on Kubernetes*).
@@ -1630,8 +1631,9 @@ covers, which rule each check is about, and how to run them:
   `sql`): majority commits, committed-only snapshots (including 5-node
   slice-boundary snapshots), vacuum retention, directory copies and two-step
   POSIX swaps, handover draining, `wait()` for an abandoned position, what an
-  `Ack::Caller` commit survives (three to five nodes), member additions/removals, lost-record recovery, SQL
-  connection waits on orphaned commits, catalog publication, and row-id seeding.
+  `Ack::Caller` commit survives (three to five nodes), member
+  additions/removals, lost-record recovery, SQL connection waits on orphaned
+  commits, catalog publication, and row-id seeding.
 - **Mutation-tested:** rules are removed one at a time in each model and proof
   (`mutants/`) to verify that the corresponding check or invariant fails.
 
