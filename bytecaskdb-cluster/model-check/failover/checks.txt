@@ -609,7 +609,7 @@ tcRecover | ok | pex | 900 | the record is lost at any point. The chosen node le
 tcRecoverTail | ok | pex | 300 | the same with a commit, and an old leader's write that nobody else has
 tcRecoverForked | ok | pex | 900 | the same from three histories with a commit on all of them
 tcRecoverRestart | ok | pex | 900 | the same with a restart, before or after. If the chosen leader restarts after it registered and before its marker is committed, the operator begins again
-tcRecoverLoss | ok | pex | 900 | the same with a lost disk
+tcRecoverLoss | ok | pex | 900 | as tcRecoverTail, with a lost disk before or after. A chosen leader that loses its disk before its marker is committed is replaced: the operator begins again
 tcRecoverReads | ok | pex | 900 | what was shown before is in the new record's history, and no node goes back
 tcRecoverRewind | ok | pex | 300 | as tcRecoverTail, and a node that has forked rewinds
 tcRecoverMissed | ok | pex | 900 | the operator has no log of one node, which still runs in its old term, leading or not. It does no harm

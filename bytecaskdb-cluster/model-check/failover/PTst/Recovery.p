@@ -30,7 +30,7 @@ machine TestRecoverForked { start state S { entry { var c: tCfg; c = Recover(Ref
 test tcRecoverForked [main=TestRecoverForked]: { TestRecoverForked, World };
 machine TestRecoverRestart { start state S { entry { var c: tCfg; c = Recover(Reference, 2, 1); c.restarts = 1; c.script = NamedInTermTwo(1); new World(c); } } }
 test tcRecoverRestart [main=TestRecoverRestart]: { TestRecoverRestart, World };
-machine TestRecoverLoss { start state S { entry { var c: tCfg; c = Recover(Reference, 2, 1); c.losses = 1; new World(c); } } }
+machine TestRecoverLoss { start state S { entry { var c: tCfg; c = Recover(Reference, 2, 2); c.losses = 1; c.script = AcknowledgedAndTail(); new World(c); } } }
 test tcRecoverLoss [main=TestRecoverLoss]: { TestRecoverLoss, World };
 machine TestRecoverReads { start state S { entry { var c: tCfg; c = Recover(Reference, 2, 1); c.reads = true; c.script = NamedInTermTwo(1); new World(c); } } }
 test tcRecoverReads [main=TestRecoverReads]: { TestRecoverReads, World };
