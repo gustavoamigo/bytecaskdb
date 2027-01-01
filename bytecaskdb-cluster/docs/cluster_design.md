@@ -1498,12 +1498,12 @@ majority of the members still has its data. Recovery requires the operator:
    term, so this can be needed though no disk is lost.
 
 **If there is a record and some log left has a marker that it holds**, take the
-best log of its members by *Which log is the best*. This holds too when the record is one that
-step 3 wrote: the chosen leader's new marker ranks highest, wherever it has
-reached. If the best one cannot be opened, take the next best. The best log has
-every commit acknowledged before the term of its newest registered marker,
-unless an earlier recovery accepted a loss. Commits may be lost if no majority has data, or if the log taken is not the
-best.
+best log of its members by *Which log is the best*. This holds too when the
+record is one that step 3 wrote: the chosen leader's new marker ranks highest,
+wherever it has reached. If the best one cannot be opened, take the next best.
+The best log has every commit acknowledged before the term of its newest
+registered marker, unless an earlier recovery accepted a loss. Commits may be
+lost if no majority has data, or if the log taken is not the best.
 
 **If the record is gone, or holds no marker of any log that is left**, nothing
 says how the logs rank. What a majority has in common decides instead:
