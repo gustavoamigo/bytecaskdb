@@ -39,8 +39,12 @@
 # D1 a node opens a whole directory that holds all it has reported, whenever it crashed
 #
 # Not modelled:
-# - More than three nodes while the list stays, but for what follows one given run-up of
-#   five, and a handover. A change of the list together with a majority of the disks lost.
+# - For C1: a promise that is lost or late on its way to the chooser, which has it at once here; a
+#   best node that cannot lead; more than one write with Ack::Caller; lost disks and changes of the
+#   list; and with four nodes a restart or a third term. A commit() that returns after the next
+#   leader was named may be lost, and whether a node with the write had promised is not looked at.
+# - More than three nodes while the list stays, but for the rows of PTst/Callers.p, what
+#   follows one given run-up of five, and a handover. A change of the list together with a majority of the disks lost.
 #   With failover started again: only one change, and one lost disk or a new list.
 # - A handover, a snapshot from db() or a message delivered twice, together with failover
 #   started again or a majority of the disks lost. A message delivered twice together with a
@@ -74,7 +78,7 @@
 #   and "another one may have an acknowledged commit" that the chosen one lacks. That the
 #   operator opens the nodes without the store, which matters for the same choice.
 # - wait() that asks the leader, together with a restart, a lost disk or a change of the list. The
-#   wait() of PTst/Applications.p, which does not ask, has the first two.
+#   wait() of PTst/Applications.p, which does not ask, has all three.
 # - The Node interface: what open(), db(), snapshot(), state(), `here` and commit()
 #   return or throw. Keys and values: a refusal may happen to any plan. So a plan whose base
 #   passes the leader's check is applied or not, and which writes the engine finds is open.
