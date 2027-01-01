@@ -14,6 +14,7 @@ module;
 #include <iterator>
 #include <memory>
 #include <mutex>
+#include <optional>
 #include <stdexcept>
 #include <string>
 #include <string_view>
@@ -28,6 +29,86 @@ module;
 module bytecask;
 
 namespace bytecask {
+
+namespace {
+
+auto state_has_file_path(const EngineState &state,
+                         const std::filesystem::path &path) noexcept -> bool {
+  for (const auto [_, file] : state.files) {
+    if (file->path().native() == path.native()) return true;
+  }
+  return false;
+}
+
+}  // namespace
+
+void DB::prune_committed_files(const EngineState &state) noexcept {
+  if (uncommitted_files_.empty()) return;
+  std::erase_if(uncommitted_files_, [&](const UncommittedFile &entry) noexcept {
+    return state_has_file_path(state, entry.path);
+  });
+}
+
+void DB::prune_uncommitted_file(const std::filesystem::path &path) noexcept {
+  std::lock_guard<std::mutex> lk{*write_mu_};
+  if (uncommitted_files_.empty()) return;
+  std::erase_if(uncommitted_files_, [&](const UncommittedFile &entry) noexcept {
+    return entry.path.native() == path.native();
+  });
+}
+
+void DB::cleanup_uncommitted_files(const EngineState &state) {
+  // Walk from back to front (reverse creation order / descending sequence
+  // order) so a power cut at any point leaves a contiguous prefix with no
+  // sequence holes. Active files (entry.serial.has_value()) are mandatory: a
+  // failure throws and keeps the engine degraded. Leftover vacuum copies
+  // (!entry.serial) are redundant because their source is still published, so
+  // removal here is best-effort and never blocks resume().
+  std::size_t i = uncommitted_files_.size();
+  while (i > 0) {
+    --i;
+    const auto &entry = uncommitted_files_[i];
+    if (state_has_file_path(state, entry.path)) {
+      uncommitted_files_.erase(uncommitted_files_.begin() +
+                               static_cast<std::ptrdiff_t>(i));
+      continue;
+    }
+    const auto stem = entry.path.stem().string();
+    const auto hint_tmp = dir_ / (stem + ".hint.tmp");
+    const auto hint = dir_ / (stem + ".hint");
+    if (!entry.serial) {
+      std::error_code ec;
+      (void)std::filesystem::remove(hint_tmp, ec);
+      const bool tmp_failed = static_cast<bool>(ec);
+      ec.clear();
+      (void)std::filesystem::remove(hint, ec);
+      if (!ec) {
+        (void)std::filesystem::remove(entry.path, ec);
+      }
+      if (!ec) {
+        if (!tmp_failed) {
+          uncommitted_files_.erase(uncommitted_files_.begin() +
+                                   static_cast<std::ptrdiff_t>(i));
+        }
+      }
+      continue;
+    }
+    if (pool_) {
+      std::error_code sz_ec;
+      const auto sz = std::filesystem::file_size(entry.path, sz_ec);
+      if (!sz_ec) pool_->release_file(*entry.serial, sz);
+    }
+    (void)std::filesystem::remove(hint_tmp);
+    (void)std::filesystem::remove(hint);
+    (void)std::filesystem::remove(entry.path);
+    // Always sync the directory before removing the entry: an earlier attempt
+    // may have unlinked a file and then failed (remove [after]), leaving
+    // remove() returning false here.
+    sync_directory(dir_, "io_dir_sync_resume_cleanup");
+    uncommitted_files_.erase(uncommitted_files_.begin() +
+                             static_cast<std::ptrdiff_t>(i));
+  }
+}
 
 void DB::sync_active_file(TransientEngineState &t,
                           const std::shared_ptr<const EngineState> &current,
@@ -226,11 +307,15 @@ void DB::resume() {
 
   // resume() seals the active file like a rotation does.
   wait_for_hint_backlog();
+  // Drain the hint worker before removing uncommitted files so no background
+  // hint task is still reading or renaming hints for them.
+  if (!uncommitted_files_.empty()) worker_.drain();
 
   auto t = current->transient();
   // None when the first write since the open or the last resume() could not
   // create it.
   if (t.has_active_file()) seal_recovered_active_file(t);
+  cleanup_uncommitted_files(*current);
   t.apply_clear_degraded();
   auto resumed = std::move(t).persistent();
 #ifdef BYTECASK_TESTING

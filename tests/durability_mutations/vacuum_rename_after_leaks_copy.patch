@@ -1,0 +1,46 @@
+DB::rename_vacuum_copy does not remove final_data_path (or record it for retry)
+when renameDataFileExclusive throws after placing the copy, leaving an untracked
+.data file on disk when renameat2 fails post-placement or the link() fallback
+leaves both names behind.
+Guarded-by: "vacuum rename_vacuum_copy cleans up placed copy when renameat2 fails after landing and retries failed removal on next vacuum"
+
+diff --git a/bytecaskdb/db_vacuum.cpp b/bytecaskdb/db_vacuum.cpp
+index 9ee62392..09267331 100644
+--- a/bytecaskdb/db_vacuum.cpp
++++ b/bytecaskdb/db_vacuum.cpp
+@@ -614,34 +614,7 @@ void DB::rename_vacuum_copy(VacuumCopyCleanup &cleanup,
+     std::lock_guard<std::mutex> lk{*write_mu_};
+     uncommitted_files_.reserve(uncommitted_files_.size() + 1);
+   }
+-  try {
+-    renameDataFileExclusive(cleanup.tmp_path, cleanup.final_path);
+-  } catch (...) {
+-    // If renameDataFileExclusive failed after placing final_path (e.g.
+-    // post-rename EIO, or link() fallback whose rollback unlink also failed),
+-    // remove final_path regardless of tmp_path's state — EEXIST already
+-    // panicked, so any file at final_path was placed by this call.
+-    std::error_code ec;
+-    const bool removed = std::filesystem::remove(cleanup.final_path, ec);
+-    bool need_record = static_cast<bool>(ec);
+-    if (!need_record) {
+-      if (removed) {
+-        if (cleanup.source_file_id) {
+-          try {
+-            sync_directory(dir_, "io_dir_sync_vacuum_copy_cleanup");
+-          } catch (...) {
+-            need_record = true;
+-          }
+-        }
+-      }
+-    }
+-    if (need_record) {
+-      record_unremoved_vacuum_file(std::move(cleanup.pending_path),
+-                                   std::move(cleanup.uncommitted_path),
+-                                   cleanup.source_file_id);
+-    }
+-    throw;
+-  }
++  renameDataFileExclusive(cleanup.tmp_path, cleanup.final_path);
+ }
+ 
+ // Rewrites a sealed file into a new sealed file containing only live

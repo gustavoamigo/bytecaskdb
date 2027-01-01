@@ -10,6 +10,7 @@ module;
 #include <chrono>
 #include <cstddef>
 #include <cstdint>
+#include <exception>
 #include <filesystem>
 #include <format>
 #include <memory>
@@ -107,6 +108,20 @@ auto DB::vacuum(VacuumOptions opts) -> bool {
     return true;
   }
 
+  // An earlier whole-file drop, floor sweep, or failed copy cleanup left
+  // files to unlink: retry them all without letting one persistent error
+  // starve other vacuum work.
+  std::exception_ptr pending_unlink_error;
+  if (!vacuum_pending_unlinks_.empty()) {
+    if (vacuum_cancelled(opts)) return false;
+    const auto drained = vacuum_drain_pending_unlinks();
+    pending_unlink_error = drained.first_error;
+    if (drained.any_unlinked) {
+      vacuum_sweep_redundant_floor_files();
+      if (!pending_unlink_error) return true;
+    }
+  }
+
   // Remove any already-redundant 20-byte header-only floor files left by a
   // previous vacuum or crash before selecting the next compaction candidate.
   vacuum_sweep_redundant_floor_files();
@@ -129,12 +144,25 @@ auto DB::vacuum(VacuumOptions opts) -> bool {
   // Sealed files above the threshold, most fragmented first. Tombstones and
   // batch markers count as kept, not as fragmentation: a file is compacted
   // for its dead Puts, so a file holding nothing else has nothing to
-  // reclaim. Nor has a file whose every entry is above effective_retain_after.
+  // reclaim. Nor has a file whose every entry is above effective_retain_after,
+  // a source that still has an unremoved compaction copy on disk (creating a
+  // second copy beside it would make open() reject the overlap as corrupt),
+  // or a compacted copy whose source is still pending unlink (re-compacting
+  // the copy into C2 would break the pending-source floor guard and let floor
+  // sweep drop older floor files before S is gone).
+  auto has_pending_copy_for = [&](std::uint32_t fid) {
+    for (const auto &u : vacuum_pending_unlinks_) {
+      if (u.source_file_id == fid) return true;
+    }
+    return false;
+  };
   std::vector<std::pair<double, std::uint32_t>> candidates;
   for (const auto [fid, fs] : stats_snap.all()) {
     if (fid == active_id) continue;
     if (fs.total_bytes == 0) continue;
     if (fs.min_sequence > effective_retain_after) continue;
+    if (has_pending_copy_for(fid)) continue;
+    if (has_pending_source_for_copy(fid)) continue;
     const auto frag = static_cast<double>(fs.reclaimable_bytes()) /
                       static_cast<double>(fs.total_bytes);
     if (frag > 0.0 && frag > opts.fragmentation_threshold)
@@ -145,6 +173,7 @@ auto DB::vacuum(VacuumOptions opts) -> bool {
   const bool committed_older_than_head =
       committed_seq.has_value() && *committed_seq < head_seq;
 
+  bool did_work = false;
   for (const auto &[frag, fid] : candidates) {
     if (vacuum_cancelled(opts)) return false;
     const auto target = *stats_snap.get(fid);
@@ -161,14 +190,23 @@ auto DB::vacuum(VacuumOptions opts) -> bool {
         target.max_sequence <= effective_retain_after) {
       const auto decision_seq = committed_seq.value_or(head_seq);
       vacuum_remove_file(fid, decision_seq);
-      return true;
+      did_work = true;
+      break;
     }
     // Compaction returns false when it cannot make the file smaller: every
     // dead entry in it may be above effective_retain_after or still live in
     // committed_snap. The next candidate may still have something to reclaim.
-    if (vacuum_compact_file(fid, opts)) return true;
+    if (vacuum_compact_file(fid, opts)) {
+      did_work = true;
+      break;
+    }
+    if (vacuum_cancelled(opts)) return false;
   }
-  return false;
+  if (!did_work) {
+    if (vacuum_cancelled(opts)) return false;
+  }
+  if (pending_unlink_error) std::rethrow_exception(pending_unlink_error);
+  return did_work;
 }
 
 // Scans source_file and copies live entries into dest_file.
@@ -343,8 +381,9 @@ auto DB::vacuum_drop_source() -> bool {
 void DB::vacuum_run_remap() {
   const std::span<const VacuumMapping> keys{vacuum_remap_->scan.mappings};
   const auto source_id = vacuum_remap_->source->id();
-  // Only vacuum drops a file, so a source the state no longer has was dropped
-  // by a call that then failed to unlink it.
+  // Reserve a slot before publishing the drop so moving source to
+  // vacuum_pending_unlinks_ on an unlink failure cannot allocate.
+  vacuum_pending_unlinks_.reserve(vacuum_pending_unlinks_.size() + 1);
   for (bool from_published = false; load_state()->files.contains(source_id);
        from_published = true) {
     std::size_t moved = 0;
@@ -375,8 +414,7 @@ void DB::vacuum_run_remap() {
     }
   }
 
-  vacuum_unlink_old_file(*vacuum_remap_->source);
-  const auto done = std::move(*vacuum_remap_);
+  auto done = std::move(*vacuum_remap_);
   vacuum_remap_.reset();
   // Bytes reclaimed = the shrinkage, not source - live_bytes: the compacted
   // file also carries the tombstones and markers that had to be preserved.
@@ -387,14 +425,30 @@ void DB::vacuum_run_remap() {
       static_cast<std::int64_t>(done.scan.tombstones_dropped),
       std::memory_order_relaxed);
   counters_.files_opened.fetch_add(1, std::memory_order_relaxed);
+  // Hand source off to vacuum_unlink_dropped_file: if unlinking fails, source
+  // is tracked in vacuum_pending_unlinks_ with copy_id rather than blocking
+  // vacuum_remap_, so later vacuums retry it without starving other candidates
+  // while keeping copy_id's vacuum_floor from superseding older floor files.
+  const auto copy_id = done.copy->id();
+  vacuum_unlink_dropped_file(std::move(done.source), copy_id);
   // Now that source is unlinked, sync the directory before unlinking any
   // older 20-byte header-only floor files whose vacuum_floor is <= copy's.
   vacuum_sweep_redundant_floor_files();
 }
 
-// Unlinks the old data and hint files from the filesystem. Existing readers
+auto DB::has_pending_source_for_copy(std::uint32_t fid) const noexcept
+    -> bool {
+  for (const auto &u : vacuum_pending_unlinks_) {
+    if (u.copy_file_id == fid) return true;
+  }
+  return false;
+}
+
+// Unlinks the old hint and data files from the filesystem. Existing readers
 // continue via their open fds (POSIX: pread succeeds on unlinked files).
-void DB::vacuum_unlink_old_file(const DataFile &old_file) {
+// Removes .hint before .data (matching recovery, resume, and truncate_after)
+// so a failed hint unlink never leaves .hint behind after .data is gone.
+auto DB::vacuum_unlink_old_file(const DataFile &old_file) -> bool {
 #ifdef BYTECASK_TESTING
   // The state is committed and the compacted file is on disk; failing here
   // is the kill inside vacuum's publish window, with the source left behind.
@@ -402,8 +456,8 @@ void DB::vacuum_unlink_old_file(const DataFile &old_file) {
 #endif
   const auto old_hint_path =
       dir_ / (old_file.path().stem().string() + ".hint");
-  std::filesystem::remove(old_file.path());
-  std::filesystem::remove(old_hint_path);
+  (void)std::filesystem::remove(old_hint_path);
+  const bool removed_data = std::filesystem::remove(old_file.path());
   // Its frames would otherwise hold a frame each until the SIEVE hand came
   // round, which in a pool that rarely misses is a long time. Both caches key
   // by the file's serial: what a reader still on an older state adds after
@@ -413,25 +467,182 @@ void DB::vacuum_unlink_old_file(const DataFile &old_file) {
     pool_->release_file(serial, old_file.size());
   }
   change_index_->forget(serial);
-  counters_.vacuum_files_unlinked.fetch_add(1, std::memory_order_relaxed);
+  if (removed_data) {
+    counters_.vacuum_files_unlinked.fetch_add(1, std::memory_order_relaxed);
+  }
+  return removed_data;
 }
 
-namespace {
+auto DB::vacuum_drain_pending_unlinks() -> DrainPendingResult {
+  DrainPendingResult res;
+  std::size_t kept = 0;
+  for (std::size_t i = 0; i < vacuum_pending_unlinks_.size(); ++i) {
+    auto &item = vacuum_pending_unlinks_[i];
+    try {
+      if (item.file) {
+        if (vacuum_unlink_old_file(*item.file)) res.any_unlinked = true;
+      } else {
+        const auto stem = item.path.stem().string();
+        const auto hint_tmp = dir_ / (stem + ".hint.tmp");
+        const auto hint = dir_ / (stem + ".hint");
+        (void)std::filesystem::remove(hint_tmp);
+        (void)std::filesystem::remove(hint);
+        const bool removed = std::filesystem::remove(item.path);
+        // Make removing a leftover compaction copy durable BEFORE erasing its
+        // source_file_id guard: otherwise a subsequent compaction of the same
+        // source plus a power cut could resurrect the first copy beside the
+        // second copy, causing open() to reject the overlap as corrupt.
+        if (item.source_file_id) {
+          sync_directory(dir_, "io_dir_sync_vacuum_copy_cleanup");
+        }
+        if (removed) res.any_unlinked = true;
+        prune_uncommitted_file(item.path);
+      }
+    } catch (...) {
+      if (!res.first_error) res.first_error = std::current_exception();
+      if (kept != i) {
+        vacuum_pending_unlinks_[kept] = std::move(item);
+      }
+      ++kept;
+    }
+  }
+  vacuum_pending_unlinks_.erase(
+      vacuum_pending_unlinks_.begin() + static_cast<std::ptrdiff_t>(kept),
+      vacuum_pending_unlinks_.end());
+  return res;
+}
+
+void DB::vacuum_unlink_dropped_file(
+    std::shared_ptr<DataFile> old_file,
+    std::optional<std::uint32_t> copy_file_id) {
+  try {
+    (void)vacuum_unlink_old_file(*old_file);
+  } catch (...) {
+    // Capacity was reserved before publishing the drop, so push_back cannot
+    // allocate.
+    vacuum_pending_unlinks_.push_back(
+        {std::move(old_file), {}, std::nullopt, copy_file_id});
+    throw;
+  }
+}
 
 // Removes staged/placed vacuum files on any early exit or failure before the
-// copy becomes part of published state. A removal that fails under the same
-// fault, or that a power cut loses, is left to recovery.
-struct VacuumCopyCleanup {
-  std::vector<std::filesystem::path> paths;
+// copy becomes part of published state. Paths and vector capacity are
+// pre-allocated before renameDataFileExclusive so if removing a placed .data
+// file fails under the same fault (e.g. cascade), recording it in
+// vacuum_pending_unlinks_ performs zero heap allocations.
+struct DB::VacuumCopyCleanup {
+  DB *db;
+  std::filesystem::path tmp_path;
+  std::filesystem::path final_path;
+  std::filesystem::path hint_tmp_path;
+  std::filesystem::path hint_path;
+  std::filesystem::path pending_path;
+  std::filesystem::path uncommitted_path;
+  std::optional<std::uint32_t> source_file_id{};
+  bool placed{false};
   bool armed{true};
   ~VacuumCopyCleanup() {
     if (!armed) return;
+    if (!placed) {
+      std::error_code ec;
+      std::filesystem::remove(tmp_path, ec);
+      return;
+    }
+    // Remove .hint.tmp (staging; open() cleans it if removal fails), then
+    // .hint before .data. If removing .hint fails, leave .data on disk and
+    // record it so the next vacuum() retries removing both together instead of
+    // leaving an orphaned .hint behind.
     std::error_code ec;
-    for (const auto &p : paths) std::filesystem::remove(p, ec);
+    std::filesystem::remove(hint_tmp_path, ec);
+    ec.clear();
+    std::filesystem::remove(hint_path, ec);
+    if (!ec) {
+      std::filesystem::remove(final_path, ec);
+    }
+    bool need_record = static_cast<bool>(ec);
+    if (!need_record) {
+      if (source_file_id) {
+        // Make removing a placed compaction copy durable BEFORE allowing its
+        // source to be compacted again; if syncing fails, record the path so
+        // vacuum_drain_pending_unlinks() keeps source_file_id guarded until
+        // the directory sync succeeds.
+        try {
+          sync_directory(db->dir_, "io_dir_sync_vacuum_copy_cleanup");
+        } catch (...) {
+          need_record = true;
+        }
+      }
+    }
+    if (need_record) {
+      db->record_unremoved_vacuum_file(std::move(pending_path),
+                                       std::move(uncommitted_path),
+                                       source_file_id);
+    }
   }
 };
 
-} // namespace
+void DB::record_unremoved_vacuum_file(
+    std::filesystem::path pending_path,
+    std::filesystem::path uncommitted_path,
+    std::optional<std::uint32_t> source_file_id) noexcept {
+  // Capacity in vacuum_pending_unlinks_ was reserved before placing the copy
+  // while holding vacuum_mu_, so push_back cannot allocate or throw.
+  assert(vacuum_pending_unlinks_.size() < vacuum_pending_unlinks_.capacity());
+  vacuum_pending_unlinks_.push_back(
+      {nullptr, std::move(pending_path), source_file_id, std::nullopt});
+  try {
+    std::lock_guard<std::mutex> lk{*write_mu_};
+    uncommitted_files_.push_back({std::move(uncommitted_path), std::nullopt});
+  } catch (...) {
+    // Best-effort resume() hint only; vacuum_pending_unlinks_ already holds
+    // the mandatory source_file_id guard and retry entry.
+  }
+}
+
+void DB::rename_vacuum_copy(VacuumCopyCleanup &cleanup,
+                            const std::string &stem) {
+  // Pre-allocate every path and reserve vector capacity BEFORE placing the
+  // copy on disk so unwinding or a post-placement rename error can never drop
+  // the tracking record on OOM.
+  cleanup.hint_tmp_path = dir_ / (stem + ".hint.tmp");
+  cleanup.hint_path = dir_ / (stem + ".hint");
+  cleanup.pending_path = cleanup.final_path;
+  cleanup.uncommitted_path = cleanup.final_path;
+  vacuum_pending_unlinks_.reserve(vacuum_pending_unlinks_.size() + 1);
+  {
+    std::lock_guard<std::mutex> lk{*write_mu_};
+    uncommitted_files_.reserve(uncommitted_files_.size() + 1);
+  }
+  try {
+    renameDataFileExclusive(cleanup.tmp_path, cleanup.final_path);
+  } catch (...) {
+    // If renameDataFileExclusive failed after placing final_path (e.g.
+    // post-rename EIO, or link() fallback whose rollback unlink also failed),
+    // remove final_path regardless of tmp_path's state — EEXIST already
+    // panicked, so any file at final_path was placed by this call.
+    std::error_code ec;
+    const bool removed = std::filesystem::remove(cleanup.final_path, ec);
+    bool need_record = static_cast<bool>(ec);
+    if (!need_record) {
+      if (removed) {
+        if (cleanup.source_file_id) {
+          try {
+            sync_directory(dir_, "io_dir_sync_vacuum_copy_cleanup");
+          } catch (...) {
+            need_record = true;
+          }
+        }
+      }
+    }
+    if (need_record) {
+      record_unremoved_vacuum_file(std::move(cleanup.pending_path),
+                                   std::move(cleanup.uncommitted_path),
+                                   cleanup.source_file_id);
+    }
+    throw;
+  }
+}
 
 // Rewrites a sealed file into a new sealed file containing only live
 // entries, markers and the tombstones still needed. Called under vacuum_mu_,
@@ -475,7 +686,8 @@ auto DB::vacuum_compact_file(std::uint32_t file_id, const VacuumOptions &opts)
   // reads it. A removal that fails under the same fault, or that a power cut
   // loses, is left to recovery, which deletes a .data.tmp and a placed copy
   // beside its source at open; it must not replace the exception in flight.
-  VacuumCopyCleanup cleanup{{tmp_data_path}};
+  VacuumCopyCleanup cleanup{this, tmp_data_path, final_data_path, {}, {}, {}, {},
+                            file_id};
 
   VacuumScanResult scan;
   {
@@ -535,15 +747,14 @@ auto DB::vacuum_compact_file(std::uint32_t file_id, const VacuumOptions &opts)
   // holding only vacuum_mu_, so a concurrent rotation can mint this stem
   // between here and the staging create. renameDataFileExclusive refuses the
   // target instead of replacing it.
-  renameDataFileExclusive(tmp_data_path, final_data_path);
+  rename_vacuum_copy(cleanup, stem);
   // Placed: from here the copy is the final file and the hint flush_hints_for
   // writes for it, staged or renamed, hint first as recovery removes them.
   // Only once the rename succeeded: until then the final name may be a file
   // rotation minted. Frames the hint scan admits under the buffer pool are
   // left to eviction if the copy goes: they are keyed by the copy's serial,
   // which is never reused.
-  cleanup.paths = {dir_ / (stem + ".hint.tmp"), dir_ / (stem + ".hint"),
-                   final_data_path};
+  cleanup.placed = true;
   // The source is unlinked once this commits. Were that unlink durable and
   // the rename not, the next open would find only .data.tmp, delete it as
   // staging, and lose every live entry the source held.
@@ -608,6 +819,7 @@ void DB::vacuum_remove_file(std::uint32_t file_id, std::uint64_t decision_seq) {
       if (fid == file_id || fid == snap->active_file_id) {
         continue;
       }
+      if (has_pending_source_for_copy(fid)) continue;
       if (fs.vacuum_floor >= new_floor) {
         covered_by_other = true;
         break;
@@ -624,6 +836,8 @@ void DB::vacuum_remove_file(std::uint32_t file_id, std::uint64_t decision_seq) {
       // regress vacuum_floor() back to 0.
       sync_directory(dir_, "io_dir_sync_vacuum_covered_drop");
     }
+    auto old_file = *snap->files.get(file_id);
+    vacuum_pending_unlinks_.reserve(vacuum_pending_unlinks_.size() + 1);
     {
       WriteBarrier barrier{*this};
       vacuum_make_durable(*snap);
@@ -634,7 +848,7 @@ void DB::vacuum_remove_file(std::uint32_t file_id, std::uint64_t decision_seq) {
     }
     counters_.vacuum_bytes_reclaimed.fetch_add(
         static_cast<std::int64_t>(old_total), std::memory_order_relaxed);
-    vacuum_unlink_old_file(**snap->files.get(file_id));
+    vacuum_unlink_dropped_file(std::move(old_file));
     return;
   }
 
@@ -653,7 +867,8 @@ void DB::vacuum_remove_file(std::uint32_t file_id, std::uint64_t decision_seq) {
   const auto tmp_data_path = dir_ / (stem + ".data.tmp");
   const auto final_data_path = dir_ / (stem + ".data");
 
-  VacuumCopyCleanup cleanup{{tmp_data_path}};
+  VacuumCopyCleanup cleanup{this, tmp_data_path, final_data_path, {}, {}, {}, {},
+                            std::nullopt};
 
   {
 #ifdef BYTECASK_TESTING
@@ -667,9 +882,8 @@ void DB::vacuum_remove_file(std::uint32_t file_id, std::uint64_t decision_seq) {
 #ifdef BYTECASK_TESTING
   FAULT_INJECTION(io_vacuum_compact_rename);
 #endif
-  renameDataFileExclusive(tmp_data_path, final_data_path);
-  cleanup.paths = {dir_ / (stem + ".hint.tmp"), dir_ / (stem + ".hint"),
-                   final_data_path};
+  rename_vacuum_copy(cleanup, stem);
+  cleanup.placed = true;
   sync_directory(dir_, "io_dir_sync_vacuum");
 
   std::shared_ptr<const FileId> dest_id;
@@ -682,6 +896,8 @@ void DB::vacuum_remove_file(std::uint32_t file_id, std::uint64_t decision_seq) {
                                         std::move(dest_id));
   flush_hints_for(floor_file, dir_);
 
+  auto old_file = *snap->files.get(file_id);
+  vacuum_pending_unlinks_.reserve(vacuum_pending_unlinks_.size() + 1);
   {
     WriteBarrier barrier{*this};
     const auto current = load_state_for_write();
@@ -695,7 +911,7 @@ void DB::vacuum_remove_file(std::uint32_t file_id, std::uint64_t decision_seq) {
   counters_.vacuum_bytes_reclaimed.fetch_add(
       static_cast<std::int64_t>(old_total), std::memory_order_relaxed);
   counters_.files_opened.fetch_add(1, std::memory_order_relaxed);
-  vacuum_unlink_old_file(**snap->files.get(file_id));
+  vacuum_unlink_dropped_file(std::move(old_file));
 
   // Now that source is unlinked, sync the directory and drop any older
   // header-only floor files superseded by new_floor.
@@ -710,7 +926,9 @@ void DB::vacuum_sweep_redundant_floor_files() {
       assert(!s.is_vacuum_copy(fid));
       if (fid == s.active_file_id) continue;
       if (fs.total_bytes > 0) {
-        max_non_floor = std::max(max_non_floor, fs.vacuum_floor);
+        if (!has_pending_source_for_copy(fid)) {
+          max_non_floor = std::max(max_non_floor, fs.vacuum_floor);
+        }
       } else if (fs.vacuum_floor > 0) {
         floor_files.emplace_back(fid, fs.vacuum_floor);
       }
@@ -750,6 +968,9 @@ void DB::vacuum_sweep_redundant_floor_files() {
     if (refused(*current)) return;
     const auto redundant = find_redundant(*current);
     if (redundant.empty()) return;
+    to_unlink.reserve(redundant.size());
+    vacuum_pending_unlinks_.reserve(vacuum_pending_unlinks_.size() +
+                                    redundant.size());
     auto t = current->transient();
     for (const auto fid : redundant) {
       to_unlink.push_back(*current->files.get(fid));
@@ -760,9 +981,17 @@ void DB::vacuum_sweep_redundant_floor_files() {
     // invariant; the published one then still reads the superseded floor files.
     if (load_state()->files.contains(redundant.front())) return;
   }
-  for (const auto &f : to_unlink) {
-    vacuum_unlink_old_file(*f);
+  std::exception_ptr unlink_error;
+  for (auto &f : to_unlink) {
+    try {
+      (void)vacuum_unlink_old_file(*f);
+    } catch (...) {
+      if (!unlink_error) unlink_error = std::current_exception();
+      vacuum_pending_unlinks_.push_back(
+          {std::move(f), {}, std::nullopt, std::nullopt});
+    }
   }
+  if (unlink_error) std::rethrow_exception(unlink_error);
 }
 
 } // namespace bytecask

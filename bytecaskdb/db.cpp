@@ -204,10 +204,12 @@ void DB::close() {
       if (!error) error = std::current_exception();
     }
     store_state(current, std::move(t).persistent()->closed_copy());
+    uncommitted_files_.clear();
   }
   // A vacuum a failure stopped halfway leaves its source and its copy both on
   // disk, which the next open resolves as it does after a kill.
   vacuum_remap_.reset();
+  vacuum_pending_unlinks_.clear();
   // The closed state holds no files; the states threads cached do.
   ReadCacheRegistry::instance().release(this);
   dir_lock_.release();

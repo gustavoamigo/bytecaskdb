@@ -528,6 +528,7 @@ void DB::commit_appended(TransientEngineState &t,
                                      kMaxFileBytes - kDataFileHeaderSize));
   const auto final_durable_seq = t.durable_seq();
   store_state(published, std::move(t).persistent());
+  prune_committed_files(*load_state());
   for (auto *s : batch) {
     auto &slot = static_cast<EngineSlot &>(*s);
     if (slot.result) slot.result->durable = final_durable_seq >= slot.result->sequence;

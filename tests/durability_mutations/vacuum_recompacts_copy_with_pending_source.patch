@@ -1,0 +1,18 @@
+DB::vacuum does not skip a compacted copy candidate whose source is still in
+vacuum_pending_unlinks_, allowing the copy to be compacted into C2 and unlinked
+so floor sweep deletes older floor files before the source is gone, causing
+vacuum_floor() to regress on reopen.
+Guarded-by: "vacuum_floor does not regress on reopen when a compaction source unlink fails"
+
+diff --git a/bytecaskdb/db_vacuum.cpp b/bytecaskdb/db_vacuum.cpp
+index 9ee62392..f14aa268 100644
+--- a/bytecaskdb/db_vacuum.cpp
++++ b/bytecaskdb/db_vacuum.cpp
+@@ -162,7 +162,6 @@ auto DB::vacuum(VacuumOptions opts) -> bool {
+     if (fs.total_bytes == 0) continue;
+     if (fs.min_sequence > effective_retain_after) continue;
+     if (has_pending_copy_for(fid)) continue;
+-    if (has_pending_source_for_copy(fid)) continue;
+     const auto frag = static_cast<double>(fs.reclaimable_bytes()) /
+                       static_cast<double>(fs.total_bytes);
+     if (frag > 0.0 && frag > opts.fragmentation_threshold)

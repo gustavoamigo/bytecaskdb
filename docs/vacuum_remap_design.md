@@ -54,7 +54,7 @@ The mappings and both file ids live in a member guarded by `vacuum_mu_`, and one
 |---|---|
 | Crash | The source and the complete copy are both on disk. Open already resolves this: it checks the copy against the source and deletes the copy |
 | Engine degraded by a writer's I/O error, or `bad_alloc` in a step | `vacuum` throws. Both files stay registered, and the mappings are kept in memory. The next `vacuum` after `resume()` finishes the remap before it looks for other work, under the `retain_after` the copy was written with |
-| The unlink of the source fails | `vacuum` throws. The state no longer has the source, which is how the next `vacuum` knows that only the unlink is left |
+| The unlink of the source fails | `vacuum` throws. `vacuum_remap_` is already cleared and the source moves to `vacuum_pending_unlinks_` (excluding its copy's `vacuum_floor` until unlinked), so later `vacuum` calls retry the unlink without blocking other candidates |
 | `close` | Waits for `vacuum`. After a remap left unfinished by a failure, both files stay on disk and the next open resolves them |
 | `cancel` | Not checked during the remap: past its last check a vacuum runs to the end |
 

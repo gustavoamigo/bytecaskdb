@@ -1719,8 +1719,61 @@ private:
   void sync_active_file(TransientEngineState &t,
                         const std::shared_ptr<const EngineState> &current,
                         std::string_view caller);
-  // Unlinks the old data and hint files. Open fds survive (POSIX).
-  void vacuum_unlink_old_file(const DataFile &old_file);
+  // Unlinks the old hint and data files. Open fds survive (POSIX).
+  // Returns true if the .data file itself was removed on this call.
+  [[nodiscard]] auto vacuum_unlink_old_file(const DataFile &old_file) -> bool;
+  // Tracks a dropped file in vacuum_pending_unlinks_ if unlinking fails so the
+  // next vacuum() retries it. When copy_file_id is set (compaction source),
+  // that copy's vacuum_floor is excluded from covering drops or superseding
+  // older floor files until the source is unlinked. Caller holds vacuum_mu_
+  // and has reserved capacity in vacuum_pending_unlinks_.
+  void vacuum_unlink_dropped_file(
+      std::shared_ptr<DataFile> old_file,
+      std::optional<std::uint32_t> copy_file_id = std::nullopt);
+  // Returns true if fid is the compacted copy of a source still awaiting
+  // unlink in vacuum_pending_unlinks_. Caller holds vacuum_mu_.
+  [[nodiscard]] auto has_pending_source_for_copy(std::uint32_t fid) const
+      noexcept -> bool;
+  struct DrainPendingResult {
+    bool any_unlinked{false};
+    std::exception_ptr first_error;
+  };
+  // Retries every entry in vacuum_pending_unlinks_, keeping any whose unlink
+  // throws and returning the first error without stopping the rest. Caller
+  // holds vacuum_mu_.
+  [[nodiscard]] auto vacuum_drain_pending_unlinks() -> DrainPendingResult;
+  // RAII cleanup for staged/placed vacuum files; hands unremoved .data files
+  // to vacuum_pending_unlinks_ and uncommitted_files_ on failure. Defined in
+  // db_vacuum.cpp.
+  struct VacuumCopyCleanup;
+  // Hands a placed vacuum .data file whose immediate cleanup unlink failed to
+  // vacuum_pending_unlinks_ (retried by vacuum(), using pre-reserved capacity
+  // and pre-allocated path so it cannot fail on OOM) and uncommitted_files_
+  // (best-effort cleaned by resume() without blocking recovery). When
+  // source_file_id is set, candidate selection skips that source until the
+  // copy is removed and synced to the directory. Acquires write_mu_ (valid
+  // under vacuum_mu_: lock order is vacuum_mu_ -> write_mu_). Never throws.
+  void record_unremoved_vacuum_file(
+      std::filesystem::path pending_path,
+      std::filesystem::path uncommitted_path,
+      std::optional<std::uint32_t> source_file_id = std::nullopt) noexcept;
+  // Pre-allocates cleanup paths and vector capacity, then places a staged
+  // vacuum .data.tmp under its final .data name via renameDataFileExclusive.
+  // If the rename fails *after* placing the file (e.g. post-rename EIO, or
+  // link() fallback leaving both names), removes final_path (or records it for
+  // retry without allocating if removal also fails) before rethrowing.
+  void rename_vacuum_copy(VacuumCopyCleanup &cleanup, const std::string &stem);
+  // Removes any entry from uncommitted_files_ whose path is now present in
+  // state.files. Caller holds write_mu_.
+  void prune_committed_files(const EngineState &state) noexcept;
+  // Removes one path from uncommitted_files_ once vacuum has unlinked it.
+  // Acquires write_mu_ (valid under vacuum_mu_). Never throws.
+  void prune_uncommitted_file(const std::filesystem::path &path) noexcept;
+  // Unlinks all remaining uncommitted data files (and any companion hint
+  // files) in reverse creation order, releasing any buffer pool frames and
+  // syncing the directory before popping each entry. Called by resume() under
+  // WriteBarrier.
+  void cleanup_uncommitted_files(const EngineState &state);
   // Rewrites a sealed file into a new sealed file containing only live entries.
   [[nodiscard]] auto vacuum_compact_file(std::uint32_t file_id,
                                          const VacuumOptions &opts) -> bool;
@@ -2183,13 +2236,45 @@ private:
   std::atomic<bool> write_fault_{false};
   // Serialises writers (put, del, apply_batch). Readers never acquire this.
   std::unique_ptr<std::mutex> write_mu_{std::make_unique<std::mutex>()};
+  // Data files created on disk that have not yet been committed into a
+  // published EngineState (plus any vacuum .data file whose cleanup unlink
+  // failed). Guarded strictly by write_mu_ — never touch vacuum_mu_ from
+  // resume(). Recorded before createDataFileForWrite so an OOM cannot leak
+  // a file created on disk, pruned after store_state succeeds, and unlinked
+  // in reverse creation order by resume() with a directory sync before
+  // popping.
+  struct UncommittedFile {
+    std::filesystem::path path;
+    // Buffer pool file key (FileId::serial()) when created by
+    // create_active_file; empty for paths handed off by vacuum copy cleanup.
+    std::optional<std::uint64_t> serial;
+  };
+  std::vector<UncommittedFile> uncommitted_files_;
   // Serialises vacuum() calls. Separate from write_mu_ so vacuum I/O does
   // not block normal writes.
   std::unique_ptr<std::mutex> vacuum_mu_{std::make_unique<std::mutex>()};
-  // The compaction whose keys are moving. Set only while vacuum runs, and
-  // after one that failed before its source was unlinked. Guarded by
-  // vacuum_mu_.
+  // The compaction whose keys are moving. Set only while vacuum moves keys to
+  // the copy and until vacuum_drop_source() publishes the drop; once dropped,
+  // vacuum_remap_ is reset and any failed source unlink moves to
+  // vacuum_pending_unlinks_. Guarded by vacuum_mu_.
   std::optional<VacuumRemap> vacuum_remap_;
+  // Dropped sealed files (file != nullptr) or placed vacuum copies whose
+  // immediate cleanup unlink failed (file == nullptr, path set) awaiting
+  // unlink retry by the next vacuum(). Guarded by vacuum_mu_.
+  struct PendingVacuumUnlink {
+    std::shared_ptr<DataFile> file;
+    std::filesystem::path path;
+    // Source file id when `path` is an unremoved compaction copy. Candidate
+    // selection skips that source until `path` is removed and synced to the
+    // directory so a second copy cannot be placed alongside it.
+    std::optional<std::uint32_t> source_file_id;
+    // Copy file id when `file` is a dropped compaction source awaiting unlink.
+    // While `file` is still on disk, open() would undo `copy_file_id` as an
+    // interrupted vacuum, so `copy_file_id`'s vacuum_floor cannot cover a
+    // whole-file drop or supersede an older header-only floor file.
+    std::optional<std::uint32_t> copy_file_id;
+  };
+  std::vector<PendingVacuumUnlink> vacuum_pending_unlinks_;
   // Keys moved per hold of write_mu_: about 0.1 ms.
   static constexpr std::size_t kVacuumStepKeys = 256;
 #ifdef BYTECASK_TESTING
@@ -2242,6 +2327,29 @@ public:
   // vacuum_mu_ alone. A test throws from it to stop the move there.
   std::function<void()> test_after_vacuum_step_;
   void test_set_vacuum_step_keys(std::size_t n) { vacuum_step_keys_ = n; }
+  // Data file paths tracked by vacuum outside engine_state()->files:
+  // `active` must exist on disk (an in-progress compaction copy before its
+  // first remap step), while `pending_unlink` may or may not still exist on
+  // disk (a dropped source or floor file whose unlink failed before or after
+  // the syscall landed and awaits the next vacuum() retry).
+  struct TestVacuumPaths {
+    std::vector<std::filesystem::path> active;
+    std::vector<std::filesystem::path> pending_unlink;
+  };
+  [[nodiscard]] auto test_vacuum_paths() const -> TestVacuumPaths {
+    std::lock_guard<std::mutex> vg{*vacuum_mu_};
+    TestVacuumPaths out;
+    if (vacuum_remap_) {
+      if (vacuum_remap_->copy) out.active.push_back(vacuum_remap_->copy->path());
+      if (vacuum_remap_->source) {
+        out.pending_unlink.push_back(vacuum_remap_->source->path());
+      }
+    }
+    for (const auto &u : vacuum_pending_unlinks_) {
+      out.pending_unlink.push_back(u.file ? u.file->path() : u.path);
+    }
+    return out;
+  }
   // Called for each entry vacuum's scan reads, before it is copied.
   std::function<void()> test_vacuum_scan_entry_;
   // Called under durable_mu_ each time a thread blocked in wait_published or

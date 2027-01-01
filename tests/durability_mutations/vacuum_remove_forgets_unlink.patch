@@ -1,0 +1,28 @@
+A whole-file drop (vacuum_remove_file) unlinks its dropped file directly
+without tracking it in vacuum_pending_unlinks_, so when the unlink fails the
+dropped .data file stays orphaned on disk until the next open.
+Guarded-by: "a whole-file drop that fails to unlink is finished by the next vacuum"
+
+diff --git a/bytecaskdb/db_vacuum.cpp b/bytecaskdb/db_vacuum.cpp
+index c19f47f7..00747460 100644
+--- a/bytecaskdb/db_vacuum.cpp
++++ b/bytecaskdb/db_vacuum.cpp
+@@ -510,16 +510,8 @@ auto DB::vacuum_drain_pending_unlinks() -> DrainPendingResult {
+ 
+ void DB::vacuum_unlink_dropped_file(
+     std::shared_ptr<DataFile> old_file,
+-    std::optional<std::uint32_t> copy_file_id) {
+-  try {
+-    (void)vacuum_unlink_old_file(*old_file);
+-  } catch (...) {
+-    // Capacity was reserved before publishing the drop, so push_back cannot
+-    // allocate.
+-    vacuum_pending_unlinks_.push_back(
+-        {std::move(old_file), {}, std::nullopt, copy_file_id});
+-    throw;
+-  }
++    std::optional<std::uint32_t> /*copy_file_id*/) {
++  (void)vacuum_unlink_old_file(*old_file);
+ }
+ 
+ // Removes staged/placed vacuum files on any early exit or failure before the

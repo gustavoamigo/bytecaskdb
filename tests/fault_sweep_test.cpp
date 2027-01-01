@@ -13,6 +13,7 @@
 
 #include <algorithm>
 #include <array>
+#include <cerrno>
 #include <chrono>
 #include <cmath>
 #include <cstdio>
@@ -50,6 +51,7 @@ using bytecask::DB;
 using bytecask::Options;
 using bytecask::WritePlan;
 using bytecask::testing::assert_consistent;
+using bytecask::testing::assert_data_files_match;
 using bytecask::testing::assert_hints_durable;
 using bytecask::testing::assert_power_loss_outcome;
 using bytecask::testing::assert_resumable;
@@ -59,6 +61,7 @@ using bytecask::testing::EngineFingerprint;
 using bytecask::testing::fingerprint;
 using bytecask::testing::key_values;
 using bytecask::testing::ScopedSyscallFaults;
+using bytecask::testing::sorted_paths;
 using bytecask::testing::SyscallFault;
 using bytecask::testing::SyscallFaultReport;
 using bytecask::testing::to_bytes;
@@ -178,9 +181,92 @@ auto one_of(const KeyValues &got, const std::vector<KeyValues> &states)
   return std::ranges::find(states, got) != states.end();
 }
 
+auto on_disk_data_files(const std::filesystem::path &dir)
+    -> std::vector<std::filesystem::path> {
+  return sorted_paths(dir, ".data");
+}
+
+struct SweepReach {
+  int post_rotation_failures{0};
+  int post_rotation_sync_failures{0};
+  int diverged_runs{0};
+};
+
+// General Rule 2: after a follower op degrades, resume() must leave the
+// directory clean enough to diverge onto another history (promotion + write)
+// instead of re-delivering the same slice, and reopen cleanly (serial,
+// parallel, and after a power cut).
+void sweep_step_diverge(const Operation &op, const Pass &pass, int n,
+                        SweepReach *reach) {
+  TempDir td;
+  const auto dir = td.path / "db";
+  const auto cut_resumed = td.path / "cut_resumed";
+  bytecask::testing::ScopedPageCacheModel cache;
+
+  SyscallFaultReport rep;
+  KeyValues div_state;
+  std::uint64_t div_next_seq = 0;
+  bool did_diverge = false;
+  {
+    auto db = open_db(dir, op.opts);
+    op.setup(*db);
+    wait_hints_idle(*db);
+    const auto baseline = key_values(*db);
+    const auto after = op.transition(baseline);
+    const auto partial_states =
+        op.partial ? op.partial(baseline) : std::vector<KeyValues>{};
+
+    {
+      ScopedSyscallFaults faults{dir, pass.mode, n, pass.cascade};
+      try {
+        (void)op.run(*db);
+      } catch (const std::exception &) {
+      }
+      wait_hints_idle(*db);
+      rep = faults.report();
+    }
+    if (!db->is_degraded()) return;
+
+    INFO(op.name << " (divergent history), fault " << pass.name << ", N = "
+                 << n << ": " << (rep.fired ? rep.what : "not reached"));
+    assert_resumable(*db);
+    assert_data_files_match(dir, *db);
+    const auto resumed = key_values(*db);
+    if (resumed != baseline && !one_of(resumed, partial_states)) {
+      check_key_values(resumed, after,
+                       "resume() keeps or completes the transition");
+    }
+
+    db->set_mode(bytecask::Mode::Leader);
+    const auto r =
+        db->put({.sync = true}, to_bytes("~diverged"), to_bytes("d"));
+    CHECK(r.durable);
+    assert_consistent(*db);
+    assert_data_files_match(dir, *db);
+    div_state = key_values(*db);
+    div_next_seq = db->engine_state()->next_seq;
+    cache.model.copy_device(dir, cut_resumed);
+    did_diverge = true;
+    if (reach != nullptr) ++reach->diverged_runs;
+  }
+  if (!did_diverge) return;
+  INFO(op.name << " (divergent history), fault " << pass.name << ", N = " << n
+               << ": " << (rep.fired ? rep.what : "not reached"));
+  assert_hints_durable(cache.model);
+  assert_reopens(dir, div_state, div_next_seq, op.opts);
+  {
+    INFO("the cut taken after diverging");
+    auto recovered = bytecask::testing::open_to_check(cut_resumed, op.opts);
+    check_key_values(key_values(recovered), div_state,
+                     "the device after diverging");
+    assert_consistent(recovered);
+  }
+}
+
 // One run of `op` with its n-th call failing. Returns false once the
 // operation completes without reaching the fault.
-auto sweep_step(const Operation &op, const Pass &pass, int n) -> bool {
+auto sweep_step(const Operation &op, const Pass &pass, int n,
+                SweepReach *reach = nullptr) -> bool {
   TempDir td;
   const auto dir = td.path / "db";
   const auto cut = td.path / "cut";
@@ -194,6 +280,7 @@ auto sweep_step(const Operation &op, const Pass &pass, int n) -> bool {
   std::vector<KeyValues> partial_states;
   std::uint64_t final_next_seq = 0;
   bytecask::testing::PowerLossExpectation at_cut;
+  bool was_degraded = false;
   {
     auto db = open_db(dir, op.opts);
     op.setup(*db);
@@ -201,6 +288,7 @@ auto sweep_step(const Operation &op, const Pass &pass, int n) -> bool {
     baseline = key_values(*db);
     after = op.transition(baseline);
     if (op.partial) partial_states = op.partial(baseline);
+    const auto files_before = on_disk_data_files(dir).size();
 
     bool threw = false;
     bool did_work = false;
@@ -213,6 +301,13 @@ auto sweep_step(const Operation &op, const Pass &pass, int n) -> bool {
       }
       wait_hints_idle(*db);
       rep = faults.report();
+    }
+    if (reach != nullptr && threw &&
+        on_disk_data_files(dir).size() > files_before) {
+      ++reach->post_rotation_failures;
+      if (rep.what.starts_with("fdatasync(")) {
+        ++reach->post_rotation_sync_failures;
+      }
     }
     trace(op.name, pass, n, rep, threw);
     INFO(op.name << ", fault " << pass.name << ", N = " << n << ": "
@@ -246,8 +341,10 @@ auto sweep_step(const Operation &op, const Pass &pass, int n) -> bool {
     }
     cache.model.copy_device(dir, cut);  // power cut
 
-    if (db->is_degraded()) {
+    was_degraded = db->is_degraded();
+    if (was_degraded) {
       assert_resumable(*db);
+      assert_data_files_match(dir, *db);
       const auto resumed = key_values(*db);
       if (live == baseline &&
           (resumed == baseline || one_of(resumed, partial_states))) {
@@ -255,6 +352,8 @@ auto sweep_step(const Operation &op, const Pass &pass, int n) -> bool {
       } else {
         check_key_values(resumed, after, "resume() keeps or completes the transition");
       }
+    } else if (!op.is_vacuum) {
+      assert_data_files_match(dir, *db);
     }
 
     if (op.retry) {
@@ -295,21 +394,29 @@ auto sweep_step(const Operation &op, const Pass &pass, int n) -> bool {
     check_key_values(key_values(recovered), final_state, "the device at the end");
     assert_consistent(recovered);
   }
+  if (!op.takes_writes && was_degraded) {
+    sweep_step_diverge(op, pass, n, reach);
+  }
   return rep.fired;
 }
 
-void sweep(Operation op) {
+auto sweep_with_reach(Operation op) -> std::map<std::string, SweepReach> {
   const auto backend = GENERATE(from_range(kBackends));
   op.name = with_backend(op.name, backend);
   op.opts = on_backend(op.opts, backend);
+  std::map<std::string, SweepReach> reaches;
   for (const auto &pass : kPasses) {
+    auto &reach = reaches[pass.name];
     int n = 1;
-    while (sweep_step(op, pass, n)) {
+    while (sweep_step(op, pass, n, &reach)) {
       ++n;
       REQUIRE(n <= kMaxCalls);
     }
   }
+  return reaches;
 }
+
+void sweep(Operation op) { (void)sweep_with_reach(std::move(op)); }
 
 }  // namespace
 
@@ -453,6 +560,19 @@ TEST_CASE("fault sweep: create_manifest", "[fault_sweep]") {
 
 TEST_CASE("fault sweep: ingest", "[fault_sweep]") {
   sweep(ingest_operation());
+}
+
+TEST_CASE("fault sweep: ingest across a rotation", "[fault_sweep]") {
+  const auto reaches = sweep_with_reach(ingest_rotation_operation());
+  for (const auto &pass : kPasses) {
+    const auto &r = reaches.at(pass.name);
+    INFO("pass " << pass.name);
+    CHECK(r.post_rotation_failures > 0);
+    if (pass.mode != SyscallFault::short_io) {
+      CHECK(r.post_rotation_sync_failures > 0);
+    }
+    CHECK(r.diverged_runs > 0);
+  }
 }
 
 TEST_CASE("fault sweep: first write", "[fault_sweep]") {
@@ -1070,7 +1190,12 @@ void run_chain(const Backend &backend, std::uint64_t seed, int faults) {
 
       // A write after the fault lands, and the sequence a dropped transition
       // advanced is represented on disk.
-      if (!db->is_degraded()) probe_after_fault(*db, state, cache.model);
+      if (!db->is_degraded()) {
+        if (fault_in_resume || (step.op != nullptr && !step.op->is_vacuum)) {
+          assert_data_files_match(dir, *db);
+        }
+        probe_after_fault(*db, state, cache.model);
+      }
       next_seq = db->engine_state()->next_seq;
 
       if (sampled && !db->is_degraded()) {
@@ -1084,6 +1209,7 @@ void run_chain(const Backend &backend, std::uint64_t seed, int faults) {
     if (db->is_degraded()) {
       INFO("the chain ends degraded; resume() must recover it");
       assert_resumable(*db);
+      assert_data_files_match(dir, *db);
       const auto live = suspended_key_values(*db);
       REQUIRE((live == model ||
                (state.pending && live == state.pending_after)));
@@ -1136,5 +1262,572 @@ TEST_CASE("fault sweep: a chained run of faults",
   for (const auto &backend : kBackends) {
     INFO("backend " << backend.name);
     run_chain(backend, seed, faults);
+  }
+}
+
+TEST_CASE("directory sync: resume() still syncs directory on retry after "
+          "remove() fails post-unlink",
+          "[dir_sync][degraded][resume][fault_sweep]") {
+  TempDir td;
+  const auto leader_dir = td.path / "leader";
+  auto leader = DB::open(leader_dir);
+  leader.put({.sync = true}, to_bytes("base"), to_bytes("b0"));
+  const auto base_seq = leader.durable_sequence();
+  struct Owned {
+    std::uint64_t seq;
+    bytecask::EntryType type;
+    Bytes key;
+    Bytes value;
+  };
+  auto export_slice = [](const DB &src, std::uint64_t from) {
+    const auto snap = src.snapshot();
+    auto batch = src.changes_since(snap, from);
+    std::vector<Owned> owned;
+    for (const auto &e : batch.entries) {
+      owned.push_back({e.sequence, e.entry_type,
+                       Bytes{e.key.begin(), e.key.end()},
+                       Bytes{e.value.begin(), e.value.end()}});
+    }
+    return std::pair{batch.header, std::move(owned)};
+  };
+  const auto [hdr1, slice1] = export_slice(leader, 0);
+  // Two 80-byte entries force exactly one rotation past the published active
+  // file (max_file_bytes = 200), so failing the 2nd fdatasync leaves exactly
+  // one uncommitted .data file on disk.
+  for (int i = 0; i < 2; ++i) {
+    leader.put({.sync = true}, to_bytes(std::format("r{:02d}", i)),
+               to_bytes(std::string(80, static_cast<char>('a' + i))));
+  }
+  const auto [hdr2, slice2] = export_slice(leader, base_seq);
+  auto make_views =
+      [](const std::vector<Owned> &owned) -> std::vector<bytecask::DataEntryView> {
+    std::vector<bytecask::DataEntryView> views;
+    views.reserve(owned.size());
+    for (const auto &o : owned) {
+      views.push_back({o.seq, o.type, o.key, o.value});
+    }
+    return views;
+  };
+
+  const auto dir = td.path / "follower";
+  const Options opts{.max_file_bytes = 200,
+                     .initial_mode = bytecask::Mode::Follower};
+  auto db = DB::open(dir, opts);
+  db.ingest(hdr1, make_views(slice1));
+  {
+    bytecask::testing::ScopedFaultInjector fi{"io_data_file_sync"};
+    fi.inj.fail_on_nth_match = 2;
+    REQUIRE_THROWS_AS(db.ingest(hdr2, make_views(slice2)), std::system_error);
+    REQUIRE(fi.inj.fired);
+  }
+  REQUIRE(db.is_degraded());
+  REQUIRE(on_disk_data_files(dir).size() == db.file_stats().size() + 1);
+
+  // cleanup_uncommitted_files calls remove(.hint.tmp), remove(.hint), then
+  // remove(.data). Failing the 3rd unlink with SyscallFault::after removes the
+  // uncommitted .data file on disk and then throws EIO before sync_directory
+  // runs, leaving the engine degraded.
+  {
+    ScopedSyscallFaults faults{
+        dir,
+        {{.call = "unlink", .mode = SyscallFault::after, .nth = 3},
+         {.call = "unlinkat", .mode = SyscallFault::after, .nth = 3},
+         {.call = "remove", .mode = SyscallFault::after, .nth = 3}}};
+    REQUIRE_THROWS_AS(db.resume(), std::system_error);
+    const auto rep = faults.report();
+    REQUIRE(rep.fired);
+    REQUIRE(rep.what.find(".data") != std::string::npos);
+  }
+  CHECK(db.is_degraded());
+  // Confirm the uncommitted file is already gone on disk so retry's remove()
+  // calls all return false.
+  REQUIRE(on_disk_data_files(dir).size() == db.file_stats().size());
+
+  // Retrying resume() must STILL sync the directory before popping and
+  // clearing degraded.
+  {
+    bytecask::testing::ScopedFaultInjector fi{"io_dir_sync_resume_cleanup"};
+    REQUIRE_THROWS_AS(db.resume(), std::system_error);
+    REQUIRE(fi.inj.fired);
+  }
+  CHECK(db.is_degraded());
+
+  // Once the directory sync succeeds, resume() clears degraded cleanly.
+  REQUIRE_NOTHROW(db.resume());
+  CHECK_FALSE(db.is_degraded());
+  assert_data_files_match(dir, db);
+  db.set_mode(bytecask::Mode::Leader);
+  REQUIRE(db.put({.sync = true}, to_bytes("div"), to_bytes("ok")).durable);
+  const auto expected = key_values(db);
+  db.close();
+  auto reopened = DB::open(dir, opts);
+  CHECK(key_values(reopened) == expected);
+}
+
+TEST_CASE("vacuum rename_vacuum_copy cleans up placed copy when renameat2 "
+          "fails after landing and retries failed removal on next vacuum",
+          "[vacuum][fault_sweep]") {
+  TempDir td;
+  const auto dir = td.path / "db";
+  const Options opts{.max_file_bytes = 256};
+  auto db = DB::open(dir, opts);
+  db.put({.sync = true}, to_bytes("seed"), to_bytes(std::string(60, 's')));
+  (void)db.create_manifest();
+  // Sealed file with 1 live key + 1 overwritten key -> compaction candidate.
+  db.put({.sync = true}, to_bytes("keep"), to_bytes(std::string(40, 'k')));
+  db.put({.sync = true}, to_bytes("dead"), to_bytes(std::string(80, 'd')));
+  (void)db.create_manifest();
+  db.put({.sync = true}, to_bytes("dead"), to_bytes(std::string(80, 'e')));
+  (void)db.create_manifest();
+  const auto before = on_disk_data_files(dir);
+  const auto expected = key_values(db);
+
+  SECTION("renameat2 fails after placing copy: immediate cleanup removes it") {
+    {
+      ScopedSyscallFaults faults{
+          dir, {{.call = "renameat2", .mode = SyscallFault::after, .nth = 1}}};
+      REQUIRE_THROWS_AS(db.vacuum({.fragmentation_threshold = 0.0}),
+                        std::system_error);
+      const auto rep = faults.report();
+      REQUIRE(rep.fired);
+      CHECK(rep.what.starts_with("renameat2("));
+    }
+    CHECK_FALSE(db.is_degraded());
+    CHECK(on_disk_data_files(dir) == before);
+    assert_data_files_match(dir, db);
+    CHECK(db.vacuum({.fragmentation_threshold = 0.0}));
+    assert_data_files_match(dir, db);
+    CHECK(key_values(db) == expected);
+  }
+
+  SECTION("renameat2 fails after placing copy and immediate unlink also fails: "
+          "next vacuum removes it") {
+    {
+      ScopedSyscallFaults faults{
+          dir,
+          {{.call = "renameat2", .mode = SyscallFault::after, .nth = 1},
+           {.call = "unlink", .mode = SyscallFault::before, .nth = 1,
+            .cascade = true},
+           {.call = "unlinkat", .mode = SyscallFault::before, .nth = 1,
+            .cascade = true},
+           {.call = "remove", .mode = SyscallFault::before, .nth = 1,
+            .cascade = true}}};
+      REQUIRE_THROWS_AS(db.vacuum({.fragmentation_threshold = 0.0}),
+                        std::system_error);
+      const auto rep = faults.report();
+      REQUIRE(rep.fired);
+    }
+    CHECK_FALSE(db.is_degraded());
+    // Placed copy is still on disk and tracked in vacuum_pending_unlinks_.
+    REQUIRE(on_disk_data_files(dir).size() == before.size() + 1);
+    assert_data_files_match(dir, db);
+
+    // Next healthy vacuum cleans up the orphaned copy even at threshold 1.0.
+    CHECK(db.vacuum({.fragmentation_threshold = 1.0}));
+    CHECK(on_disk_data_files(dir) == before);
+    assert_data_files_match(dir, db);
+    CHECK(key_values(db) == expected);
+  }
+
+  SECTION("link fallback leaves both staged and final names: cleanup removes "
+          "both") {
+    {
+      ScopedSyscallFaults faults{
+          dir,
+          {{.call = "renameat2",
+            .mode = SyscallFault::before,
+            .nth = 1,
+            .cascade = true,
+            .err = EINVAL},
+           {.call = "unlink", .mode = SyscallFault::before, .nth = 1},
+           {.call = "unlink", .mode = SyscallFault::before, .nth = 2}}};
+      REQUIRE_THROWS_AS(db.vacuum({.fragmentation_threshold = 0.0}),
+                        std::system_error);
+      const auto rep = faults.report();
+      REQUIRE(rep.failed.size() >= 3);
+    }
+    CHECK_FALSE(db.is_degraded());
+    CHECK(on_disk_data_files(dir) == before);
+    assert_data_files_match(dir, db);
+    CHECK(key_values(db) == expected);
+  }
+
+  db.close();
+  auto reopened = DB::open(dir, opts);
+  CHECK(key_values(reopened) == expected);
+}
+
+TEST_CASE("resume() succeeds when an unremoved vacuum copy cannot be deleted",
+          "[degraded][resume][vacuum][fault_sweep]") {
+  TempDir td;
+  const auto dir = td.path / "db";
+  const Options opts{.max_file_bytes = 256};
+  auto db = DB::open(dir, opts);
+  db.put({.sync = true}, to_bytes("seed"), to_bytes(std::string(60, 's')));
+  (void)db.create_manifest();
+  // Sealed compaction candidate: one live key + one dead key.
+  db.put({.sync = true}, to_bytes("keep"), to_bytes(std::string(40, 'k')));
+  db.put({.sync = true}, to_bytes("dead"), to_bytes(std::string(100, 'd')));
+  (void)db.create_manifest();
+  // Unsynced overwrite in the active file so vacuum_make_durable() calls
+  // fdatasync on the active file AFTER rename_vacuum_copy places the copy.
+  db.put({.sync = false}, to_bytes("dead"), to_bytes(std::string(100, 'e')));
+  const auto files_before = on_disk_data_files(dir);
+
+  // Fail vacuum_make_durable's active-file sync (degrading the engine) AFTER
+  // rename_vacuum_copy places the copy, AND fail every unlink so
+  // ~VacuumCopyCleanup records the placed copy in both vacuum_pending_unlinks_
+  // and uncommitted_files_ (without a serial).
+  {
+    bytecask::testing::ScopedFaultInjector sync_fault{""};
+    db.test_before_vacuum_commit_ = [&] {
+      sync_fault.inj.fail_at_name = "io_data_file_sync";
+    };
+    ScopedSyscallFaults unlink_faults{
+        dir,
+        {{.call = "unlink", .mode = SyscallFault::before, .nth = 1,
+          .cascade = true},
+         {.call = "unlinkat", .mode = SyscallFault::before, .nth = 1,
+          .cascade = true},
+         {.call = "remove", .mode = SyscallFault::before, .nth = 1,
+          .cascade = true}}};
+    REQUIRE_THROWS_AS(db.vacuum({.fragmentation_threshold = 0.0}),
+                      std::system_error);
+    db.test_before_vacuum_commit_ = nullptr;
+    REQUIRE(sync_fault.inj.fired);
+    REQUIRE(unlink_faults.report().fired);
+  }
+  REQUIRE(db.is_degraded());
+  REQUIRE(on_disk_data_files(dir).size() == files_before.size() + 1);
+
+  // Even while unlinking the leftover vacuum copy keeps failing persistently,
+  // resume() must succeed and bring the engine back to healthy.
+  {
+    ScopedSyscallFaults persistent_unlink{
+        dir,
+        {{.call = "unlink", .mode = SyscallFault::before, .nth = 1,
+          .cascade = true},
+         {.call = "unlinkat", .mode = SyscallFault::before, .nth = 1,
+          .cascade = true},
+         {.call = "remove", .mode = SyscallFault::before, .nth = 1,
+          .cascade = true}}};
+    REQUIRE_NOTHROW(db.resume());
+    REQUIRE(persistent_unlink.report().fired);
+  }
+  CHECK_FALSE(db.is_degraded());
+  assert_data_files_match(dir, db);
+  REQUIRE(db.put({.sync = true}, to_bytes("after"), to_bytes("ok")).durable);
+  const auto expected = key_values(db);
+
+  // Once the unlink fault lifts, vacuum cleans up the leftover copy.
+  CHECK(db.vacuum({.fragmentation_threshold = 1.0}));
+  CHECK(on_disk_data_files(dir).size() == db.file_stats().size());
+  assert_data_files_match(dir, db);
+  db.close();
+  auto reopened = DB::open(dir, opts);
+  CHECK(key_values(reopened) == expected);
+}
+
+TEST_CASE("vacuum skips a source while its earlier unremoved copy is still on "
+          "disk so open() stays clean",
+          "[vacuum][recovery][fault_sweep]") {
+  TempDir td;
+  const auto dir = td.path / "db";
+  const Options opts{.max_file_bytes = 512};
+  auto db = DB::open(dir, opts);
+  // File 0: live anchor with ChangeMarker (0% frag).
+  db.put({.sync = true}, to_bytes("anchor"), to_bytes("keep"));
+  (void)db.create_manifest();
+
+  // Source file S: holds x at seq N, a live key, and a dead key.
+  db.put({.sync = true}, to_bytes("x"), to_bytes(std::string(40, 'x')));
+  const auto seq_n = db.durable_sequence();
+  db.put({.sync = true}, to_bytes("live"), to_bytes(std::string(40, 'l')));
+  db.put({.sync = true}, to_bytes("dead"), to_bytes(std::string(120, 'd')));
+  (void)db.create_manifest();
+
+  // Overwrite dead in a newer sealed file so S is compactable.
+  db.put({.sync = true}, to_bytes("dead"), to_bytes("d2"));
+  (void)db.create_manifest();
+  const auto before_c1 = on_disk_data_files(dir);
+
+  // Step 2: vacuum places copy C1 of S, renameat2 fails post-placement, and
+  // immediate removal also fails, leaving C1 on disk tracked with S's file_id.
+  {
+    ScopedSyscallFaults faults{
+        dir,
+        {{.call = "renameat2", .mode = SyscallFault::after, .nth = 1},
+         {.call = "unlink", .mode = SyscallFault::before, .nth = 1,
+          .cascade = true},
+         {.call = "unlinkat", .mode = SyscallFault::before, .nth = 1,
+          .cascade = true},
+         {.call = "remove", .mode = SyscallFault::before, .nth = 1,
+          .cascade = true}}};
+    REQUIRE_THROWS_AS(db.vacuum({.fragmentation_threshold = 0.0}),
+                      std::system_error);
+    REQUIRE(faults.report().fired);
+  }
+  CHECK_FALSE(db.is_degraded());
+  REQUIRE(on_disk_data_files(dir).size() == before_c1.size() + 1);
+  assert_data_files_match(dir, db);
+
+  // Step 3: overwrite x so S has a newly dead entry at seq N.
+  db.put({.sync = true}, to_bytes("x"), to_bytes("x2"));
+  (void)db.create_manifest();
+  const auto files_with_c1 = on_disk_data_files(dir);
+  const auto expected = key_values(db);
+
+  // Step 4: retry vacuum({retain_after = N}) while C1 still cannot be deleted.
+  // S MUST be skipped so no second copy C2 is created beside C1.
+  {
+    ScopedSyscallFaults unlink_blocked{
+        dir,
+        {{.call = "unlink", .mode = SyscallFault::before, .nth = 1,
+          .cascade = true},
+         {.call = "unlinkat", .mode = SyscallFault::before, .nth = 1,
+          .cascade = true},
+         {.call = "remove", .mode = SyscallFault::before, .nth = 1,
+          .cascade = true}}};
+    REQUIRE_THROWS_AS(
+        db.vacuum({.fragmentation_threshold = 0.0, .retain_after = seq_n}),
+        std::system_error);
+    REQUIRE(unlink_blocked.report().fired);
+  }
+  CHECK(on_disk_data_files(dir) == files_with_c1);
+  assert_data_files_match(dir, db);
+
+  // Step 5: close and reopen (serial and parallel) must succeed cleanly —
+  // never rejecting the directory as corrupt — and preserve all keys.
+  db.close();
+  for (const unsigned threads : {1U, 4U}) {
+    const auto copy = td.path / std::format("reopen_{}", threads);
+    std::filesystem::remove_all(copy);
+    std::filesystem::copy(dir, copy);
+    auto ro = opts;
+    ro.recovery_threads = threads;
+    auto reopened = DB::open(copy, ro);
+    CHECK(key_values(reopened) == expected);
+    CHECK(on_disk_data_files(copy).size() == reopened.file_stats().size());
+  }
+}
+
+TEST_CASE("vacuum() returns false when retrying an unlink that already took "
+          "effect on disk",
+          "[vacuum][fault_sweep]") {
+  TempDir td;
+  const auto dir = td.path / "db";
+  const Options opts{.max_file_bytes = 256};
+  auto db = DB::open(dir, opts);
+  db.put({.sync = true}, to_bytes("anchor"), to_bytes("keep"));
+  const auto with_f0 = on_disk_data_files(dir);
+  (void)db.create_manifest();
+  std::filesystem::path f_drop;
+  for (const auto &p : on_disk_data_files(dir)) {
+    if (!std::ranges::binary_search(with_f0, p)) f_drop = p;
+  }
+  REQUIRE_FALSE(f_drop.empty());
+
+  db.put({.sync = true}, to_bytes("drop_k"), to_bytes(std::string(80, 'a')));
+  (void)db.create_manifest();
+  db.put({.sync = true}, to_bytes("drop_k"), to_bytes(std::string(80, 'b')));
+  (void)db.create_manifest();
+  const auto expected = key_values(db);
+
+  // Fail unlink(f_drop.data) with SyscallFault::after: f_drop.data is removed
+  // on disk, yet vacuum_unlink_old_file throws and queues f_drop for retry.
+  // vacuum_unlink_old_file calls remove(.hint) (unlink #1) then remove(.data)
+  // (unlink #2).
+  {
+    ScopedSyscallFaults faults{
+        dir,
+        {{.call = "unlink", .mode = SyscallFault::after, .nth = 2},
+         {.call = "unlinkat", .mode = SyscallFault::after, .nth = 2},
+         {.call = "remove", .mode = SyscallFault::after, .nth = 2}}};
+    REQUIRE_THROWS_AS(db.vacuum({.fragmentation_threshold = 0.0}),
+                      std::system_error);
+    const auto rep = faults.report();
+    REQUIRE(rep.fired);
+    REQUIRE(rep.what.find(".data") != std::string::npos);
+  }
+  CHECK_FALSE(db.is_degraded());
+  REQUIRE_FALSE(std::filesystem::exists(f_drop));
+
+  // Retrying vacuum at threshold 1.0 drains the already-gone entry and must
+  // return false because no .data file was actually freed on this call.
+  CHECK_FALSE(db.vacuum({.fragmentation_threshold = 1.0}));
+  CHECK(on_disk_data_files(dir).size() == db.file_stats().size());
+  assert_data_files_match(dir, db);
+  CHECK(key_values(db) == expected);
+  db.close();
+  auto reopened = DB::open(dir, opts);
+  CHECK(key_values(reopened) == expected);
+}
+
+TEST_CASE("directory sync: vacuum syncs directory after removing leftover "
+          "compaction copy before recompacting its source",
+          "[dir_sync][vacuum][fault_sweep]") {
+  TempDir td;
+  const auto dir = td.path / "db";
+  const Options opts{.max_file_bytes = 512};
+  std::filesystem::path s_path;
+  std::map<std::string, Bytes> expected;
+  {
+    auto db = DB::open(dir, opts);
+    db.put({.sync = true}, to_bytes("anchor"), to_bytes("keep"));
+    const auto with_f0 = on_disk_data_files(dir);
+    (void)db.create_manifest();
+    for (const auto &p : on_disk_data_files(dir)) {
+      if (!std::ranges::binary_search(with_f0, p)) s_path = p;
+    }
+    REQUIRE_FALSE(s_path.empty());
+
+    // Source S: one live key + one dead key.
+    db.put({.sync = true}, to_bytes("live"), to_bytes(std::string(40, 'l')));
+    db.put({.sync = true}, to_bytes("dead"), to_bytes(std::string(120, 'd')));
+    (void)db.create_manifest();
+    db.put({.sync = true}, to_bytes("dead"), to_bytes("d2"));
+    (void)db.create_manifest();
+    expected = key_values(db);
+    db.close();
+  }
+  // Reopen so every sealed file already has its .hint on disk and no
+  // background hint write can race with fault injection below.
+  auto db = DB::open(dir, opts);
+  const auto before_c1 = on_disk_data_files(dir);
+
+  SECTION("deferred cleanup in vacuum_drain_pending_unlinks") {
+    // Place copy C1 of S and fail its immediate unlink so C1 sits in
+    // vacuum_pending_unlinks_ guarding S.
+    {
+      ScopedSyscallFaults faults{
+          dir,
+          {{.call = "renameat2", .mode = SyscallFault::after, .nth = 1},
+           {.call = "unlink", .mode = SyscallFault::before, .nth = 1,
+            .cascade = true},
+           {.call = "unlinkat", .mode = SyscallFault::before, .nth = 1,
+            .cascade = true},
+           {.call = "remove", .mode = SyscallFault::before, .nth = 1,
+            .cascade = true}}};
+      REQUIRE_THROWS_AS(db.vacuum({.fragmentation_threshold = 0.0}),
+                        std::system_error);
+      REQUIRE(faults.report().fired);
+    }
+    REQUIRE(on_disk_data_files(dir).size() == before_c1.size() + 1);
+    assert_data_files_match(dir, db);
+
+    // Fail io_dir_sync_vacuum_copy_cleanup: C1 is unlinked on disk, but the
+    // entry must stay in vacuum_pending_unlinks_ so S is NOT re-compacted yet.
+    {
+      bytecask::testing::ScopedFaultInjector fi{
+          "io_dir_sync_vacuum_copy_cleanup"};
+      REQUIRE_THROWS_AS(db.vacuum({.fragmentation_threshold = 0.0}),
+                        std::system_error);
+      REQUIRE(fi.inj.fired);
+    }
+    CHECK(on_disk_data_files(dir) == before_c1);
+    CHECK(std::filesystem::exists(s_path));
+    assert_data_files_match(dir, db);
+
+    // Even though C1 is already gone on disk, retrying vacuum() must STILL run
+    // io_dir_sync_vacuum_copy_cleanup before unlocking S for compaction.
+    {
+      bytecask::testing::ScopedFaultInjector fi{
+          "io_dir_sync_vacuum_copy_cleanup"};
+      REQUIRE_THROWS_AS(db.vacuum({.fragmentation_threshold = 0.0}),
+                        std::system_error);
+      REQUIRE(fi.inj.fired);
+    }
+    CHECK(on_disk_data_files(dir) == before_c1);
+    CHECK(std::filesystem::exists(s_path));
+
+    // Once the directory sync succeeds, the guard clears and S is compacted.
+    CHECK(db.vacuum({.fragmentation_threshold = 0.0}));
+    CHECK_FALSE(std::filesystem::exists(s_path));
+    assert_data_files_match(dir, db);
+    CHECK(key_values(db) == expected);
+    db.close();
+    auto reopened = DB::open(dir, opts);
+    CHECK(key_values(reopened) == expected);
+  }
+
+  SECTION("immediate cleanup in ~VacuumCopyCleanup guards source on sync failure") {
+    // Abort vacuum after C1 is placed so ~VacuumCopyCleanup removes C1
+    // immediately, while failing io_dir_sync_vacuum_copy_cleanup: S must stay
+    // guarded until a subsequent vacuum() succeeds in syncing the directory.
+    {
+      bytecask::testing::ScopedFaultInjector fi{
+          "io_dir_sync_vacuum_copy_cleanup"};
+      db.test_before_vacuum_commit_ = [] [[noreturn]] {
+        throw std::runtime_error("abort before vacuum commit");
+      };
+      REQUIRE_THROWS_AS(db.vacuum({.fragmentation_threshold = 0.0}),
+                        std::runtime_error);
+      db.test_before_vacuum_commit_ = nullptr;
+      REQUIRE(fi.inj.fired);
+    }
+    CHECK(on_disk_data_files(dir) == before_c1);
+    CHECK(std::filesystem::exists(s_path));
+    assert_data_files_match(dir, db);
+
+    // Next vacuum() must still run io_dir_sync_vacuum_copy_cleanup before
+    // allowing S to be compacted.
+    {
+      bytecask::testing::ScopedFaultInjector fi{
+          "io_dir_sync_vacuum_copy_cleanup"};
+      REQUIRE_THROWS_AS(db.vacuum({.fragmentation_threshold = 0.0}),
+                        std::system_error);
+      REQUIRE(fi.inj.fired);
+    }
+    CHECK(std::filesystem::exists(s_path));
+
+    CHECK(db.vacuum({.fragmentation_threshold = 0.0}));
+    CHECK_FALSE(std::filesystem::exists(s_path));
+    assert_data_files_match(dir, db);
+    CHECK(key_values(db) == expected);
+    db.close();
+    auto reopened = DB::open(dir, opts);
+    CHECK(key_values(reopened) == expected);
+  }
+
+  SECTION("failed .hint removal in ~VacuumCopyCleanup keeps .data queued with no orphan .hint") {
+    const auto list_hints = [&] {
+      std::vector<std::filesystem::path> out;
+      for (const auto &e : std::filesystem::directory_iterator{dir}) {
+        if (e.path().extension() == ".hint") out.push_back(e.path());
+      }
+      std::ranges::sort(out);
+      return out;
+    };
+    const auto hints_before = list_hints();
+
+    // Fail io_dir_sync_hint (after C1.hint is renamed into place) and fail the
+    // 2nd unlink in ~VacuumCopyCleanup (1st is .hint.tmp, 2nd is .hint): C1.data
+    // must stay on disk alongside C1.hint and be queued in vacuum_pending_unlinks_.
+    {
+      bytecask::testing::ScopedFaultInjector fi{"io_dir_sync_hint"};
+      ScopedSyscallFaults faults{
+          dir,
+          {{.call = "unlink", .mode = SyscallFault::before, .nth = 2},
+           {.call = "unlinkat", .mode = SyscallFault::before, .nth = 2},
+           {.call = "remove", .mode = SyscallFault::before, .nth = 2}}};
+      REQUIRE_THROWS_AS(db.vacuum({.fragmentation_threshold = 0.0}),
+                        std::system_error);
+      REQUIRE(fi.inj.fired);
+      REQUIRE(faults.report().fired);
+    }
+    // Both C1.data and C1.hint stay paired on disk (no orphaned .hint without .data).
+    CHECK(on_disk_data_files(dir).size() == before_c1.size() + 1);
+    CHECK(list_hints().size() == hints_before.size() + 1);
+    assert_data_files_match(dir, db);
+
+    // Next vacuum() cleans both C1.hint and C1.data cleanly and returns true.
+    CHECK(db.vacuum({.fragmentation_threshold = 0.0}));
+    CHECK(on_disk_data_files(dir) == before_c1);
+    CHECK(list_hints() == hints_before);
+    assert_data_files_match(dir, db);
+    CHECK(key_values(db) == expected);
+    db.close();
+    auto reopened = DB::open(dir, opts);
+    CHECK(key_values(reopened) == expected);
   }
 }

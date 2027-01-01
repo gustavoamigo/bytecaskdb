@@ -1,0 +1,21 @@
+DB::vacuum_sweep_redundant_floor_files treats a compacted copy whose source
+unlink is still pending in vacuum_pending_unlinks_ as covering older floor
+files, deleting them so recovery undoes the overlapping copy and vacuum_floor()
+regresses on reopen.
+Guarded-by: "vacuum_floor does not regress on reopen when a compaction source unlink fails"
+
+diff --git a/bytecaskdb/db_vacuum.cpp b/bytecaskdb/db_vacuum.cpp
+index 9ee62392..8e5ceab7 100644
+--- a/bytecaskdb/db_vacuum.cpp
++++ b/bytecaskdb/db_vacuum.cpp
+@@ -926,9 +926,7 @@ void DB::vacuum_sweep_redundant_floor_files() {
+       assert(!s.is_vacuum_copy(fid));
+       if (fid == s.active_file_id) continue;
+       if (fs.total_bytes > 0) {
+-        if (!has_pending_source_for_copy(fid)) {
+-          max_non_floor = std::max(max_non_floor, fs.vacuum_floor);
+-        }
++        max_non_floor = std::max(max_non_floor, fs.vacuum_floor);
+       } else if (fs.vacuum_floor > 0) {
+         floor_files.emplace_back(fid, fs.vacuum_floor);
+       }

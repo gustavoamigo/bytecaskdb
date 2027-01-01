@@ -1,0 +1,19 @@
+DB::resume() clears the degraded flag without unlinking uncommitted data files
+created past the last published state (such as files rotated by a failed
+multi-rotation ingest), so a follower that resumes and diverges onto a new
+history leaves conflicting sequence ranges on disk that make reopen fail.
+Guarded-by: "resume() cleans up uncommitted data files from failed multi-rotation ingest so promotion and divergent-leader ingest reopen cleanly"
+Guarded-by: "fault sweep: ingest across a rotation"
+
+diff --git a/bytecaskdb/db_degraded.cpp b/bytecaskdb/db_degraded.cpp
+index 366aad2c..4dcdf847 100644
+--- a/bytecaskdb/db_degraded.cpp
++++ b/bytecaskdb/db_degraded.cpp
+@@ -275,7 +275,6 @@ void DB::resume() {
+   // None when the first write since the open or the last resume() could not
+   // create it.
+   if (t.has_active_file()) seal_recovered_active_file(t);
+-  cleanup_uncommitted_files(*current);
+   t.apply_clear_degraded();
+   auto resumed = std::move(t).persistent();
+ #ifdef BYTECASK_TESTING

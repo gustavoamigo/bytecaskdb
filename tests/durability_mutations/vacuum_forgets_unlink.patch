@@ -3,17 +3,20 @@ fails the file stays on disk until the next open (#337).
 Guarded-by: "a vacuum that fails to unlink its source is finished by the next one\, or undone by an open"
 
 diff --git a/bytecaskdb/db_vacuum.cpp b/bytecaskdb/db_vacuum.cpp
-index 0ec273b3..85c28561 100644
+index c19f47f7..230abc9a 100644
 --- a/bytecaskdb/db_vacuum.cpp
 +++ b/bytecaskdb/db_vacuum.cpp
-@@ -326,9 +326,9 @@ void DB::vacuum_run_remap() {
-     }
-   }
- 
--  vacuum_unlink_old_file(*vacuum_remap_->source);
-   const auto done = std::move(*vacuum_remap_);
-   vacuum_remap_.reset();
-+  vacuum_unlink_old_file(*done.source);
-   // Bytes reclaimed = the shrinkage, not source - live_bytes: the compacted
-   // file also carries the tombstones and markers that had to be preserved.
-   counters_.vacuum_bytes_reclaimed.fetch_add(
+@@ -421,12 +421,7 @@ void DB::vacuum_run_remap() {
+       static_cast<std::int64_t>(done.scan.tombstones_dropped),
+       std::memory_order_relaxed);
+   counters_.files_opened.fetch_add(1, std::memory_order_relaxed);
+-  // Hand source off to vacuum_unlink_dropped_file: if unlinking fails, source
+-  // is tracked in vacuum_pending_unlinks_ with copy_id rather than blocking
+-  // vacuum_remap_, so later vacuums retry it without starving other candidates
+-  // while keeping copy_id's vacuum_floor from superseding older floor files.
+-  const auto copy_id = done.copy->id();
+-  vacuum_unlink_dropped_file(std::move(done.source), copy_id);
++  (void)vacuum_unlink_old_file(*done.source);
+   // Now that source is unlinked, sync the directory before unlinking any
+   // older 20-byte header-only floor files whose vacuum_floor is <= copy's.
+   vacuum_sweep_redundant_floor_files();

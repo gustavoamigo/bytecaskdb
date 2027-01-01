@@ -517,6 +517,62 @@ inline auto sorted_paths(const std::filesystem::path &dir,
   return out;
 }
 
+// Every .data file on disk matches the engine's known data files:
+//   - required: engine_state()->files plus any active vacuum copy
+//     (must exist on disk);
+//   - allowed: required plus any dropped vacuum source/floor file awaiting
+//     retry of its unlink (may already be gone if remove failed post-unlink,
+//     or still on disk if remove failed pre-unlink).
+// Empty when they match. Free of Catch2, so a forked child can run it.
+inline auto data_file_mismatch_errors(const std::filesystem::path &dir,
+                                      const DB &db)
+    -> std::vector<std::string> {
+  auto on_disk = sorted_paths(dir, ".data");
+  for (auto &p : on_disk) p = p.lexically_normal();
+  std::ranges::sort(on_disk);
+
+  std::vector<std::filesystem::path> required;
+  const auto state = db.engine_state();
+  for (const auto [_, f] : state->files) {
+    required.push_back(f->path().lexically_normal());
+  }
+  const auto vac = db.test_vacuum_paths();
+  for (const auto &p : vac.active) {
+    required.push_back(p.lexically_normal());
+  }
+  std::ranges::sort(required);
+  required.erase(std::ranges::unique(required).begin(), required.end());
+
+  std::vector<std::filesystem::path> allowed = required;
+  for (const auto &p : vac.pending_unlink) {
+    allowed.push_back(p.lexically_normal());
+  }
+  std::ranges::sort(allowed);
+  allowed.erase(std::ranges::unique(allowed).begin(), allowed.end());
+
+  std::vector<std::string> errors;
+  for (const auto &p : on_disk) {
+    if (!std::ranges::binary_search(allowed, p)) {
+      errors.push_back(std::format(
+          "on-disk data file '{}' is unknown to DB (engine tracks {} file(s))",
+          p.string(), allowed.size()));
+    }
+  }
+  for (const auto &p : required) {
+    if (!std::ranges::binary_search(on_disk, p)) {
+      errors.push_back(
+          std::format("DB tracks data file '{}' which is missing on disk",
+                      p.string()));
+    }
+  }
+  return errors;
+}
+
+inline void assert_data_files_match(const std::filesystem::path &dir,
+                                    const DB &db) {
+  for (const auto &e : data_file_mismatch_errors(dir, db)) FAIL_CHECK(e);
+}
+
 // The newest data file of a directory: the one that starts at the highest
 // sequence. Names lead with a timestamp that is one second coarse and trail
 // with a random salt, so within one second they order the files of one test

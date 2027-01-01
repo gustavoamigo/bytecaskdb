@@ -1,0 +1,21 @@
+DB::cleanup_uncommitted_files unlinks uncommitted data files without syncing
+the directory before popping them and clearing degraded, so a power cut after
+resume() and a divergent write can resurrect the unlinked file and conflict
+with the new history's sequences.
+Guarded-by: "directory sync: resume() syncs directory after unlinking uncommitted data files"
+
+diff --git a/bytecaskdb/db_degraded.cpp b/bytecaskdb/db_degraded.cpp
+index 9d632ce2..deeebc36 100644
+--- a/bytecaskdb/db_degraded.cpp
++++ b/bytecaskdb/db_degraded.cpp
+@@ -99,10 +99,6 @@ void DB::cleanup_uncommitted_files(const EngineState &state) {
+     (void)std::filesystem::remove(hint_tmp);
+     (void)std::filesystem::remove(hint);
+     (void)std::filesystem::remove(entry.path);
+-    // Always sync the directory before removing the entry: an earlier attempt
+-    // may have unlinked a file and then failed (remove [after]), leaving
+-    // remove() returning false here.
+-    sync_directory(dir_, "io_dir_sync_resume_cleanup");
+     uncommitted_files_.erase(uncommitted_files_.begin() +
+                              static_cast<std::ptrdiff_t>(i));
+   }

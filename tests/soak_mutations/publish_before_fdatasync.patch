@@ -4,12 +4,12 @@ Expected: caught.
 Guarded-by: "pipeline: sync write is invisible until its fdatasync returns; a writer appended behind it lands in the next flush"
 
 diff --git a/bytecaskdb/db_commit.cpp b/bytecaskdb/db_commit.cpp
-index 07f87ad..fc4006b 100644
+index 6859a279..2931d115 100644
 --- a/bytecaskdb/db_commit.cpp
 +++ b/bytecaskdb/db_commit.cpp
-@@ -365,6 +365,9 @@ void DB::flush_pending() {
-   // already, by flushes that did not sync them.
-   if (head->next_seq <= published->next_seq && !need_sync) return;
+@@ -560,6 +560,9 @@ void DB::flush_pending() {
+       head->vacuum_copy == published->vacuum_copy)
+     return;
  
 +  auto pub = std::make_shared<EngineState>(*head);
 +  pub->durable_seq = need_sync ? head->next_seq - 1 : published->durable_seq;
@@ -17,7 +17,7 @@ index 07f87ad..fc4006b 100644
    if (need_sync) {
  #ifdef BYTECASK_TESTING
      if (test_before_flush_sync_) test_before_flush_sync_();
-@@ -385,13 +388,6 @@ void DB::flush_pending() {
+@@ -580,13 +583,6 @@ void DB::flush_pending() {
  #ifdef BYTECASK_TESTING
    if (test_before_publish_) test_before_publish_();
  #endif

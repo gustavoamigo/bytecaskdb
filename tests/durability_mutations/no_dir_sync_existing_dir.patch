@@ -5,10 +5,10 @@ synced in it. Reverts the #740 fix.
 Guarded-by: "directory sync: open syncs the entry of a directory that exists"
 
 diff --git a/bytecaskdb/db.cpp b/bytecaskdb/db.cpp
-index 845f0af..614f96f 100644
+index 6b25143b..96b8a4b4 100644
 --- a/bytecaskdb/db.cpp
 +++ b/bytecaskdb/db.cpp
-@@ -97,10 +97,6 @@ DB::DB(std::filesystem::path dir, Options opts)
+@@ -99,10 +99,6 @@ DB::DB(std::filesystem::path dir, Options opts)
    std::filesystem::create_directories(dir_);
    for (const auto &p : created)
      sync_directory(p.parent_path(), "io_dir_sync_create_dir");
@@ -18,4 +18,4 @@ index 845f0af..614f96f 100644
 -  }
  
    // Acquire exclusive advisory lock on the database directory.
-   const auto lock_path = dir_ / ".lock";
+   dir_lock_ = DirLock::acquire(dir_);
