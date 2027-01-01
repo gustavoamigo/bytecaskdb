@@ -947,17 +947,20 @@ Each node other than the leader runs one pull loop over `Transport`:
   committed snapshot is not of the open `DB`: after a restart, a rewind or a
   swap, until a committed position reaches the new one. The engine would refuse
   such a snapshot, and vacuum without one could break a later rewind.
-  `DB::close()` waits for a running vacuum, so a rewind or a swap first cancels
-  it, and lets no new one start until it is done. A vacuum counts as running
-  from when it takes the `DB`. The engine polls one flag, so it gets the node's,
-  and the node sets that one when the caller's flag is set, which it polls while
-  the vacuum runs. A vacuum that either one stops returns `false`.
+  Before it takes the exclusive lock, a rewind or a swap cancels every running
+  vacuum, waits until it has returned, and lets no new one start until it is
+  done itself: `DB::close()` would wait for the vacuum too, but with the lock
+  held. A vacuum runs from when it takes the `DB` until it returns. The engine
+  polls one flag, so each vacuum gets a flag of its own. The node sets it for a
+  rewind or a swap, and when the caller's flag is set, which the node polls
+  while the vacuum runs. A vacuum that either one stops returns `false`.
 - **If a step fails under the exclusive lock** once the old `DB` is closed, the
   node releases the lock without an open `DB` and reports `Degraded`. Until a
   restart, which finishes the swap or the rewind, it promises nothing, confirms
   nothing, starts no copy and does not retry `resume()`. A refusal by
   `DB::truncate_after` is no failure: under the same lock the node opens its old
-  `DB` again, and then copies.
+  `DB` again, and then copies. After a failure an operator has to restart the
+  process: the node does not recover by itself.
 - **The term lock.** The term has a lock of its own, held only to change it or
   to compare it, and always taken after the state lock. A pull reads its
   position first and then, still under the state lock, compares the term. If it
@@ -1064,7 +1067,7 @@ Each node other than the leader runs one pull loop over `Transport`:
 | | Guarantee |
 |---|---|
 | `snapshot()` | Only committed writes: no failover loses what it shows, and it never goes back. Throws while the node has nothing to show (such as after a restart until committed catches up). |
-| `db()` | The node's latest state (`std::shared_ptr<const bytecask::DB>`), which may hold uncommitted writes (`Ack::Caller`) that a failover can lose. Replaced when the node is rewound or copied; the old `DB` then throws `DbClosed`. |
+| `db()` | The node's latest state (`std::shared_ptr<const bytecask::DB>`), which may hold uncommitted writes (`Ack::Caller`) that a failover can lose. Replaced when the node is rewound or copied, or a rewind is refused; the old `DB` then throws `DbClosed`. |
 
 - Use `snapshot()` for majority-committed reads that must never roll back; use
   `db()->snapshot()` for local-session reads that want immediate visibility of
