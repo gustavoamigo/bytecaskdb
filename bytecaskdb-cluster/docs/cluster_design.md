@@ -925,7 +925,8 @@ Each node other than the leader runs one pull loop over `Transport`:
   reads `durable_sequence()` and then `markers()` from the same open `DB`, and
   ignores any marker above that sequence. With a position from before a swap and
   a marker from after it, the leader would count entries that the node no longer
-  has.
+  has. Whether this node holds a position, for `here = true` and for
+  `wait(..., Ack::Caller)`, is read by the same function.
 - **The state lock.** A rewind and the swap of a copy hold it exclusively.
   Reports, adopting a term, `ingest()`, `resume()`, and promotion hold it
   shared. The lock makes none of these wait for another; a promotion still waits
@@ -941,16 +942,25 @@ Each node other than the leader runs one pull loop over `Transport`:
   could get the name afterwards, and a crash would swap it in.
 - **Vacuum uses one directory too.** `Node::vacuum()` takes the open `DB`, the
   vacuum bound and the committed snapshot together under the shared lock, and
-  releases it before it works. `DB::close()` waits for a running vacuum, so a
-  rewind or a swap first stops it with `VacuumOptions::cancel`, and lets no new
-  one start until it is done.
+  releases it before it works. It skips, and returns `false`, while the
+  committed snapshot is not of the open `DB`: after a restart, a rewind or a
+  swap, until a committed position reaches the new one. The engine would refuse
+  such a snapshot, and vacuum without one could break a later rewind.
+  `DB::close()` waits for a running vacuum, so a rewind or a swap first cancels
+  it, and lets no new one start until it is done. The node heeds its own cancel
+  flag and the caller's. A vacuum that either one stops returns `false`.
+- **If a step fails under the exclusive lock** once the old `DB` is closed, the
+  node releases the lock without an open `DB` and reports `Degraded`. Until a
+  restart, which finishes the swap or the rewind, it is a node without data: it
+  promises nothing and confirms nothing.
 - **The term lock.** The term has a lock of its own, held only to change it or
   to compare it, and always taken after the state lock. A pull reads its
   position first and then, still under the state lock, compares the term. If it
   is no longer the term the pull is for, the position is dropped. The other
   order would let an entry that lands after a promise be reported to the old
   leader, which would acknowledge it. The check for `here = true` goes the same
-  way: first that the node holds `at`, then that the term is still the same.
+  way, under one hold of the state lock: first that the node holds `at`, then
+  that the term is still the same.
   `PROMISE` adopts the term first and reads the position after.
 - The leader checks the sender's term, membership, configuration limits, and
   history first:
@@ -1253,7 +1263,8 @@ So vacuum runs through `Node::vacuum` on every node with two bounds:
     0 before the first reply and 0 again after a rewind or directory swap.
 - **`committed_snap` (for safe tail rewind):** `Node::vacuum` passes its
   current majority-committed `node.snapshot()` (and skips compaction until a
-  committed snapshot exists after restart). Inside `DB::vacuum`,
+  committed snapshot of the open `DB` exists, after a restart, a rewind or a
+  swap). Inside `DB::vacuum`,
   `effective_retain_after` is clamped to
   `min(opts.retain_after, committed_snap.sequence())` so compaction **never**
   drops entries above `committed_snap.sequence()` even when `opts.retain_after`
