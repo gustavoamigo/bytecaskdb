@@ -4,13 +4,13 @@ be placed alongside the first and causing open() to reject the overlap as corrup
 Guarded-by: "vacuum skips a source while its earlier unremoved copy is still on disk so open() stays clean"
 
 diff --git a/bytecaskdb/db_vacuum.cpp b/bytecaskdb/db_vacuum.cpp
-index 4b38e4c3..46e4acdf 100644
+index 9ee62392..663e70d8 100644
 --- a/bytecaskdb/db_vacuum.cpp
 +++ b/bytecaskdb/db_vacuum.cpp
-@@ -147,18 +147,11 @@ auto DB::vacuum(VacuumOptions opts) -> bool {
-   // reclaim. Nor has a file whose every entry is above effective_retain_after,
-   // or a source that still has an unremoved compaction copy on disk (creating
-   // a second copy beside it would make open() reject the overlap as corrupt).
+@@ -150,18 +150,11 @@ auto DB::vacuum(VacuumOptions opts) -> bool {
+   // or a compacted copy whose source is still pending unlink (re-compacting
+   // the copy into C2 would break the pending-source floor guard and let floor
+   // sweep drop older floor files before S is gone).
 -  auto has_pending_copy_for = [&](std::uint32_t fid) {
 -    for (const auto &u : vacuum_pending_unlinks_) {
 -      if (u.source_file_id == fid) return true;
@@ -23,6 +23,6 @@ index 4b38e4c3..46e4acdf 100644
      if (fs.total_bytes == 0) continue;
      if (fs.min_sequence > effective_retain_after) continue;
 -    if (has_pending_copy_for(fid)) continue;
+     if (has_pending_source_for_copy(fid)) continue;
      const auto frag = static_cast<double>(fs.reclaimable_bytes()) /
                        static_cast<double>(fs.total_bytes);
-     if (frag > 0.0 && frag > opts.fragmentation_threshold)

@@ -1669,75 +1669,165 @@ TEST_CASE("directory sync: vacuum syncs directory after removing leftover "
   TempDir td;
   const auto dir = td.path / "db";
   const Options opts{.max_file_bytes = 512};
-  auto db = DB::open(dir, opts);
-  db.put({.sync = true}, to_bytes("anchor"), to_bytes("keep"));
-  const auto with_f0 = on_disk_data_files(dir);
-  (void)db.create_manifest();
   std::filesystem::path s_path;
-  for (const auto &p : on_disk_data_files(dir)) {
-    if (!std::ranges::binary_search(with_f0, p)) s_path = p;
-  }
-  REQUIRE_FALSE(s_path.empty());
+  std::map<std::string, Bytes> expected;
+  {
+    auto db = DB::open(dir, opts);
+    db.put({.sync = true}, to_bytes("anchor"), to_bytes("keep"));
+    const auto with_f0 = on_disk_data_files(dir);
+    (void)db.create_manifest();
+    for (const auto &p : on_disk_data_files(dir)) {
+      if (!std::ranges::binary_search(with_f0, p)) s_path = p;
+    }
+    REQUIRE_FALSE(s_path.empty());
 
-  // Source S: one live key + one dead key.
-  db.put({.sync = true}, to_bytes("live"), to_bytes(std::string(40, 'l')));
-  db.put({.sync = true}, to_bytes("dead"), to_bytes(std::string(120, 'd')));
-  (void)db.create_manifest();
-  db.put({.sync = true}, to_bytes("dead"), to_bytes("d2"));
-  (void)db.create_manifest();
+    // Source S: one live key + one dead key.
+    db.put({.sync = true}, to_bytes("live"), to_bytes(std::string(40, 'l')));
+    db.put({.sync = true}, to_bytes("dead"), to_bytes(std::string(120, 'd')));
+    (void)db.create_manifest();
+    db.put({.sync = true}, to_bytes("dead"), to_bytes("d2"));
+    (void)db.create_manifest();
+    expected = key_values(db);
+    db.close();
+  }
+  // Reopen so every sealed file already has its .hint on disk and no
+  // background hint write can race with fault injection below.
+  auto db = DB::open(dir, opts);
   const auto before_c1 = on_disk_data_files(dir);
-  const auto expected = key_values(db);
 
-  // Place copy C1 of S and fail its immediate unlink so C1 sits in
-  // vacuum_pending_unlinks_ guarding S.
-  {
-    ScopedSyscallFaults faults{
-        dir,
-        {{.call = "renameat2", .mode = SyscallFault::after, .nth = 1},
-         {.call = "unlink", .mode = SyscallFault::before, .nth = 1,
-          .cascade = true},
-         {.call = "unlinkat", .mode = SyscallFault::before, .nth = 1,
-          .cascade = true},
-         {.call = "remove", .mode = SyscallFault::before, .nth = 1,
-          .cascade = true}}};
-    REQUIRE_THROWS_AS(db.vacuum({.fragmentation_threshold = 0.0}),
-                      std::system_error);
-    REQUIRE(faults.report().fired);
+  SECTION("deferred cleanup in vacuum_drain_pending_unlinks") {
+    // Place copy C1 of S and fail its immediate unlink so C1 sits in
+    // vacuum_pending_unlinks_ guarding S.
+    {
+      ScopedSyscallFaults faults{
+          dir,
+          {{.call = "renameat2", .mode = SyscallFault::after, .nth = 1},
+           {.call = "unlink", .mode = SyscallFault::before, .nth = 1,
+            .cascade = true},
+           {.call = "unlinkat", .mode = SyscallFault::before, .nth = 1,
+            .cascade = true},
+           {.call = "remove", .mode = SyscallFault::before, .nth = 1,
+            .cascade = true}}};
+      REQUIRE_THROWS_AS(db.vacuum({.fragmentation_threshold = 0.0}),
+                        std::system_error);
+      REQUIRE(faults.report().fired);
+    }
+    REQUIRE(on_disk_data_files(dir).size() == before_c1.size() + 1);
+    assert_data_files_match(dir, db);
+
+    // Fail io_dir_sync_vacuum_copy_cleanup: C1 is unlinked on disk, but the
+    // entry must stay in vacuum_pending_unlinks_ so S is NOT re-compacted yet.
+    {
+      bytecask::testing::ScopedFaultInjector fi{
+          "io_dir_sync_vacuum_copy_cleanup"};
+      REQUIRE_THROWS_AS(db.vacuum({.fragmentation_threshold = 0.0}),
+                        std::system_error);
+      REQUIRE(fi.inj.fired);
+    }
+    CHECK(on_disk_data_files(dir) == before_c1);
+    CHECK(std::filesystem::exists(s_path));
+    assert_data_files_match(dir, db);
+
+    // Even though C1 is already gone on disk, retrying vacuum() must STILL run
+    // io_dir_sync_vacuum_copy_cleanup before unlocking S for compaction.
+    {
+      bytecask::testing::ScopedFaultInjector fi{
+          "io_dir_sync_vacuum_copy_cleanup"};
+      REQUIRE_THROWS_AS(db.vacuum({.fragmentation_threshold = 0.0}),
+                        std::system_error);
+      REQUIRE(fi.inj.fired);
+    }
+    CHECK(on_disk_data_files(dir) == before_c1);
+    CHECK(std::filesystem::exists(s_path));
+
+    // Once the directory sync succeeds, the guard clears and S is compacted.
+    CHECK(db.vacuum({.fragmentation_threshold = 0.0}));
+    CHECK_FALSE(std::filesystem::exists(s_path));
+    assert_data_files_match(dir, db);
+    CHECK(key_values(db) == expected);
+    db.close();
+    auto reopened = DB::open(dir, opts);
+    CHECK(key_values(reopened) == expected);
   }
-  REQUIRE(on_disk_data_files(dir).size() == before_c1.size() + 1);
-  assert_data_files_match(dir, db);
 
-  // Fail io_dir_sync_vacuum_copy_cleanup: C1 is unlinked on disk, but the
-  // entry must stay in vacuum_pending_unlinks_ so S is NOT re-compacted yet.
-  {
-    bytecask::testing::ScopedFaultInjector fi{
-        "io_dir_sync_vacuum_copy_cleanup"};
-    REQUIRE_THROWS_AS(db.vacuum({.fragmentation_threshold = 0.0}),
-                      std::system_error);
-    REQUIRE(fi.inj.fired);
+  SECTION("immediate cleanup in ~VacuumCopyCleanup guards source on sync failure") {
+    // Abort vacuum after C1 is placed so ~VacuumCopyCleanup removes C1
+    // immediately, while failing io_dir_sync_vacuum_copy_cleanup: S must stay
+    // guarded until a subsequent vacuum() succeeds in syncing the directory.
+    {
+      bytecask::testing::ScopedFaultInjector fi{
+          "io_dir_sync_vacuum_copy_cleanup"};
+      db.test_before_vacuum_commit_ = [] [[noreturn]] {
+        throw std::runtime_error("abort before vacuum commit");
+      };
+      REQUIRE_THROWS_AS(db.vacuum({.fragmentation_threshold = 0.0}),
+                        std::runtime_error);
+      db.test_before_vacuum_commit_ = nullptr;
+      REQUIRE(fi.inj.fired);
+    }
+    CHECK(on_disk_data_files(dir) == before_c1);
+    CHECK(std::filesystem::exists(s_path));
+    assert_data_files_match(dir, db);
+
+    // Next vacuum() must still run io_dir_sync_vacuum_copy_cleanup before
+    // allowing S to be compacted.
+    {
+      bytecask::testing::ScopedFaultInjector fi{
+          "io_dir_sync_vacuum_copy_cleanup"};
+      REQUIRE_THROWS_AS(db.vacuum({.fragmentation_threshold = 0.0}),
+                        std::system_error);
+      REQUIRE(fi.inj.fired);
+    }
+    CHECK(std::filesystem::exists(s_path));
+
+    CHECK(db.vacuum({.fragmentation_threshold = 0.0}));
+    CHECK_FALSE(std::filesystem::exists(s_path));
+    assert_data_files_match(dir, db);
+    CHECK(key_values(db) == expected);
+    db.close();
+    auto reopened = DB::open(dir, opts);
+    CHECK(key_values(reopened) == expected);
   }
-  CHECK(on_disk_data_files(dir) == before_c1);
-  CHECK(std::filesystem::exists(s_path));
-  assert_data_files_match(dir, db);
 
-  // Even though C1 is already gone on disk, retrying vacuum() must STILL run
-  // io_dir_sync_vacuum_copy_cleanup before unlocking S for compaction.
-  {
-    bytecask::testing::ScopedFaultInjector fi{
-        "io_dir_sync_vacuum_copy_cleanup"};
-    REQUIRE_THROWS_AS(db.vacuum({.fragmentation_threshold = 0.0}),
-                      std::system_error);
-    REQUIRE(fi.inj.fired);
+  SECTION("failed .hint removal in ~VacuumCopyCleanup keeps .data queued with no orphan .hint") {
+    const auto list_hints = [&] {
+      std::vector<std::filesystem::path> out;
+      for (const auto &e : std::filesystem::directory_iterator{dir}) {
+        if (e.path().extension() == ".hint") out.push_back(e.path());
+      }
+      std::ranges::sort(out);
+      return out;
+    };
+    const auto hints_before = list_hints();
+
+    // Fail io_dir_sync_hint (after C1.hint is renamed into place) and fail the
+    // 2nd unlink in ~VacuumCopyCleanup (1st is .hint.tmp, 2nd is .hint): C1.data
+    // must stay on disk alongside C1.hint and be queued in vacuum_pending_unlinks_.
+    {
+      bytecask::testing::ScopedFaultInjector fi{"io_dir_sync_hint"};
+      ScopedSyscallFaults faults{
+          dir,
+          {{.call = "unlink", .mode = SyscallFault::before, .nth = 2},
+           {.call = "unlinkat", .mode = SyscallFault::before, .nth = 2},
+           {.call = "remove", .mode = SyscallFault::before, .nth = 2}}};
+      REQUIRE_THROWS_AS(db.vacuum({.fragmentation_threshold = 0.0}),
+                        std::system_error);
+      REQUIRE(fi.inj.fired);
+      REQUIRE(faults.report().fired);
+    }
+    // Both C1.data and C1.hint stay paired on disk (no orphaned .hint without .data).
+    CHECK(on_disk_data_files(dir).size() == before_c1.size() + 1);
+    CHECK(list_hints().size() == hints_before.size() + 1);
+    assert_data_files_match(dir, db);
+
+    // Next vacuum() cleans both C1.hint and C1.data cleanly and returns true.
+    CHECK(db.vacuum({.fragmentation_threshold = 0.0}));
+    CHECK(on_disk_data_files(dir) == before_c1);
+    CHECK(list_hints() == hints_before);
+    assert_data_files_match(dir, db);
+    CHECK(key_values(db) == expected);
+    db.close();
+    auto reopened = DB::open(dir, opts);
+    CHECK(key_values(reopened) == expected);
   }
-  CHECK(on_disk_data_files(dir) == before_c1);
-  CHECK(std::filesystem::exists(s_path));
-
-  // Once the directory sync succeeds, the guard clears and S is compacted.
-  CHECK(db.vacuum({.fragmentation_threshold = 0.0}));
-  CHECK_FALSE(std::filesystem::exists(s_path));
-  assert_data_files_match(dir, db);
-  CHECK(key_values(db) == expected);
-  db.close();
-  auto reopened = DB::open(dir, opts);
-  CHECK(key_values(reopened) == expected);
 }

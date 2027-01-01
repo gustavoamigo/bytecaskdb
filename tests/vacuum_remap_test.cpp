@@ -1260,6 +1260,94 @@ TEST_CASE("vacuum_floor does not regress on reopen when a compaction source "
       CHECK(key_values(reopened) == expected);
     }
   }
+
+  SECTION("vacuum skips compacting copy C into C2 while compaction source S "
+          "is still pending unlink") {
+    std::uint64_t target_seq = 0;
+    bytecask::ChangeMarker target_marker{};
+    std::uint64_t floor1 = 0;
+    std::map<std::string, Bytes> expected;
+    {
+      auto db = DB::open(dir, opts);
+      db.put({.sync = true}, to_bytes("anchor"), to_bytes("keep"));
+      (void)db.create_manifest();
+
+      // File 1 (F_drop): 5 keys that will all be overwritten -> whole-file
+      // drop creates a 20-byte header-only floor file F.
+      for (int i = 0; i < 5; ++i) {
+        db.put({.sync = true}, to_bytes(std::format("d{}", i)),
+               to_bytes(std::format("old_{}", i)));
+      }
+      {
+        const auto snap = db.snapshot();
+        target_seq = snap.sequence();
+        target_marker = snap.marker();
+      }
+      (void)db.create_manifest();
+
+      // File 2 (S): two live keys + one dead key, so copy C still holds both
+      // live keys and can itself become fragmented once live2 is overwritten.
+      db.put({.sync = true}, to_bytes("live1"), to_bytes(std::string(40, 'a')));
+      db.put({.sync = true}, to_bytes("live2"), to_bytes(std::string(120, 'b')));
+      db.put({.sync = true}, to_bytes("dead"), to_bytes(std::string(120, 'x')));
+      (void)db.create_manifest();
+
+      // Overwrite d0..d4 and dead in newer sealed file.
+      for (int i = 0; i < 5; ++i) {
+        db.put({.sync = true}, to_bytes(std::format("d{}", i)),
+               to_bytes(std::format("new_{}", i)));
+      }
+      db.put({.sync = true}, to_bytes("dead"), to_bytes("y"));
+      (void)db.create_manifest();
+
+      // Vacuum 1: whole-file drop of F_drop creates floor file F (floor1).
+      REQUIRE(vacuum(db));
+      floor1 = db.vacuum_floor();
+      REQUIRE(floor1 > target_seq);
+
+      // Write extra so C carries a newer vacuum_floor > floor1.
+      db.put({.sync = true}, to_bytes("extra"), to_bytes("v"));
+      (void)db.create_manifest();
+
+      // Vacuum 2: compacts S into C and fails to unlink S -> S stays in
+      // vacuum_pending_unlinks_ with copy_file_id == C.
+      {
+        const ScopedFaultInjector fault{"io_vacuum_compact_unlink"};
+        REQUIRE_THROWS_AS(vacuum(db), std::system_error);
+      }
+      CHECK_FALSE(db.is_degraded());
+
+      // Now overwrite live2 so C is >60% fragmented (a tempting candidate).
+      db.put({.sync = true}, to_bytes("live2"), to_bytes("new_live2"));
+      (void)db.create_manifest();
+      expected = key_values(db);
+
+      // Vacuum 3: S fails unlink (match 1). Candidate selection MUST skip C
+      // while S is pending; otherwise C would compact into C2, C would unlink
+      // (match 2), floor sweep would delete F, and reopen would undo C2
+      // against S leaving vacuum_floor() == 0!
+      {
+        ScopedFaultInjector fault{"io_vacuum_compact_unlink"};
+        fault.inj.fail_on_nth_match = 1;
+        REQUIRE_THROWS_AS(vacuum(db), std::system_error);
+        REQUIRE(fault.inj.fired);
+      }
+      bytecask::testing::assert_data_files_match(dir, db);
+      db.close();
+    }
+
+    CHECK_FALSE(DB::truncate_after(dir, target_seq, target_marker));
+    for (const unsigned threads : {1U, 4U}) {
+      const auto copy = td.path / std::format("reopen_chain_{}", threads);
+      std::filesystem::remove_all(copy);
+      std::filesystem::copy(dir, copy);
+      auto ro = opts;
+      ro.recovery_threads = threads;
+      auto reopened = DB::open(copy, ro);
+      CHECK(reopened.vacuum_floor() >= floor1);
+      CHECK(key_values(reopened) == expected);
+    }
+  }
 }
 
 // CONTRACT.md: a kill between the rename and the unlink is undone. Here at

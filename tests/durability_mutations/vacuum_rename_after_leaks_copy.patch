@@ -5,10 +5,10 @@ leaves both names behind.
 Guarded-by: "vacuum rename_vacuum_copy cleans up placed copy when renameat2 fails after landing and retries failed removal on next vacuum"
 
 diff --git a/bytecaskdb/db_vacuum.cpp b/bytecaskdb/db_vacuum.cpp
-index c19f47f7..2673d1b5 100644
+index 9ee62392..09267331 100644
 --- a/bytecaskdb/db_vacuum.cpp
 +++ b/bytecaskdb/db_vacuum.cpp
-@@ -589,22 +589,7 @@ void DB::rename_vacuum_copy(VacuumCopyCleanup &cleanup,
+@@ -614,34 +614,7 @@ void DB::rename_vacuum_copy(VacuumCopyCleanup &cleanup,
      std::lock_guard<std::mutex> lk{*write_mu_};
      uncommitted_files_.reserve(uncommitted_files_.size() + 1);
    }
@@ -20,8 +20,20 @@ index c19f47f7..2673d1b5 100644
 -    // remove final_path regardless of tmp_path's state — EEXIST already
 -    // panicked, so any file at final_path was placed by this call.
 -    std::error_code ec;
--    std::filesystem::remove(cleanup.final_path, ec);
--    if (ec) {
+-    const bool removed = std::filesystem::remove(cleanup.final_path, ec);
+-    bool need_record = static_cast<bool>(ec);
+-    if (!need_record) {
+-      if (removed) {
+-        if (cleanup.source_file_id) {
+-          try {
+-            sync_directory(dir_, "io_dir_sync_vacuum_copy_cleanup");
+-          } catch (...) {
+-            need_record = true;
+-          }
+-        }
+-      }
+-    }
+-    if (need_record) {
 -      record_unremoved_vacuum_file(std::move(cleanup.pending_path),
 -                                   std::move(cleanup.uncommitted_path),
 -                                   cleanup.source_file_id);

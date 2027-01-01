@@ -145,8 +145,11 @@ auto DB::vacuum(VacuumOptions opts) -> bool {
   // batch markers count as kept, not as fragmentation: a file is compacted
   // for its dead Puts, so a file holding nothing else has nothing to
   // reclaim. Nor has a file whose every entry is above effective_retain_after,
-  // or a source that still has an unremoved compaction copy on disk (creating
-  // a second copy beside it would make open() reject the overlap as corrupt).
+  // a source that still has an unremoved compaction copy on disk (creating a
+  // second copy beside it would make open() reject the overlap as corrupt),
+  // or a compacted copy whose source is still pending unlink (re-compacting
+  // the copy into C2 would break the pending-source floor guard and let floor
+  // sweep drop older floor files before S is gone).
   auto has_pending_copy_for = [&](std::uint32_t fid) {
     for (const auto &u : vacuum_pending_unlinks_) {
       if (u.source_file_id == fid) return true;
@@ -159,6 +162,7 @@ auto DB::vacuum(VacuumOptions opts) -> bool {
     if (fs.total_bytes == 0) continue;
     if (fs.min_sequence > effective_retain_after) continue;
     if (has_pending_copy_for(fid)) continue;
+    if (has_pending_source_for_copy(fid)) continue;
     const auto frag = static_cast<double>(fs.reclaimable_bytes()) /
                       static_cast<double>(fs.total_bytes);
     if (frag > 0.0 && frag > opts.fragmentation_threshold)
@@ -545,11 +549,32 @@ struct DB::VacuumCopyCleanup {
       std::filesystem::remove(tmp_path, ec);
       return;
     }
+    // Remove .hint.tmp (staging; open() cleans it if removal fails), then
+    // .hint before .data. If removing .hint fails, leave .data on disk and
+    // record it so the next vacuum() retries removing both together instead of
+    // leaving an orphaned .hint behind.
     std::error_code ec;
     std::filesystem::remove(hint_tmp_path, ec);
+    ec.clear();
     std::filesystem::remove(hint_path, ec);
-    std::filesystem::remove(final_path, ec);
-    if (ec) {
+    if (!ec) {
+      std::filesystem::remove(final_path, ec);
+    }
+    bool need_record = static_cast<bool>(ec);
+    if (!need_record) {
+      if (source_file_id) {
+        // Make removing a placed compaction copy durable BEFORE allowing its
+        // source to be compacted again; if syncing fails, record the path so
+        // vacuum_drain_pending_unlinks() keeps source_file_id guarded until
+        // the directory sync succeeds.
+        try {
+          sync_directory(db->dir_, "io_dir_sync_vacuum_copy_cleanup");
+        } catch (...) {
+          need_record = true;
+        }
+      }
+    }
+    if (need_record) {
       db->record_unremoved_vacuum_file(std::move(pending_path),
                                        std::move(uncommitted_path),
                                        source_file_id);
@@ -597,8 +622,20 @@ void DB::rename_vacuum_copy(VacuumCopyCleanup &cleanup,
     // remove final_path regardless of tmp_path's state — EEXIST already
     // panicked, so any file at final_path was placed by this call.
     std::error_code ec;
-    std::filesystem::remove(cleanup.final_path, ec);
-    if (ec) {
+    const bool removed = std::filesystem::remove(cleanup.final_path, ec);
+    bool need_record = static_cast<bool>(ec);
+    if (!need_record) {
+      if (removed) {
+        if (cleanup.source_file_id) {
+          try {
+            sync_directory(dir_, "io_dir_sync_vacuum_copy_cleanup");
+          } catch (...) {
+            need_record = true;
+          }
+        }
+      }
+    }
+    if (need_record) {
       record_unremoved_vacuum_file(std::move(cleanup.pending_path),
                                    std::move(cleanup.uncommitted_path),
                                    cleanup.source_file_id);

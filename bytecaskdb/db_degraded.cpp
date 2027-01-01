@@ -78,16 +78,18 @@ void DB::cleanup_uncommitted_files(const EngineState &state) {
     const auto hint = dir_ / (stem + ".hint");
     if (!entry.serial) {
       std::error_code ec;
-      bool failed = false;
       (void)std::filesystem::remove(hint_tmp, ec);
-      if (ec) failed = true;
+      const bool tmp_failed = static_cast<bool>(ec);
+      ec.clear();
       (void)std::filesystem::remove(hint, ec);
-      if (ec) failed = true;
-      (void)std::filesystem::remove(entry.path, ec);
-      if (ec) failed = true;
-      if (!failed) {
-        uncommitted_files_.erase(uncommitted_files_.begin() +
-                                 static_cast<std::ptrdiff_t>(i));
+      if (!ec) {
+        (void)std::filesystem::remove(entry.path, ec);
+      }
+      if (!ec) {
+        if (!tmp_failed) {
+          uncommitted_files_.erase(uncommitted_files_.begin() +
+                                   static_cast<std::ptrdiff_t>(i));
+        }
       }
       continue;
     }
