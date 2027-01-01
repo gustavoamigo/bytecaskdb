@@ -5,29 +5,30 @@ leaves both names behind.
 Guarded-by: "vacuum rename_vacuum_copy cleans up placed copy when renameat2 fails after landing and retries failed removal on next vacuum"
 
 diff --git a/bytecaskdb/db_vacuum.cpp b/bytecaskdb/db_vacuum.cpp
-index 4b38e4c3..45e9c0a5 100644
+index c19f47f7..2673d1b5 100644
 --- a/bytecaskdb/db_vacuum.cpp
 +++ b/bytecaskdb/db_vacuum.cpp
-@@ -543,20 +543,8 @@ void DB::record_unremoved_vacuum_file(
- 
- void DB::rename_vacuum_copy(const std::filesystem::path &tmp_data_path,
-                             const std::filesystem::path &final_data_path,
--                            std::optional<std::uint32_t> source_file_id) {
+@@ -589,22 +589,7 @@ void DB::rename_vacuum_copy(VacuumCopyCleanup &cleanup,
+     std::lock_guard<std::mutex> lk{*write_mu_};
+     uncommitted_files_.reserve(uncommitted_files_.size() + 1);
+   }
 -  try {
--    renameDataFileExclusive(tmp_data_path, final_data_path);
+-    renameDataFileExclusive(cleanup.tmp_path, cleanup.final_path);
 -  } catch (...) {
--    // If renameDataFileExclusive failed after placing final_data_path
--    // (e.g. post-rename EIO, or link() fallback whose rollback unlink also
--    // failed), remove final_data_path regardless of tmp_data_path's state —
--    // EEXIST already panicked, so any file at final_data_path was placed by
--    // this call.
+-    // If renameDataFileExclusive failed after placing final_path (e.g.
+-    // post-rename EIO, or link() fallback whose rollback unlink also failed),
+-    // remove final_path regardless of tmp_path's state — EEXIST already
+-    // panicked, so any file at final_path was placed by this call.
 -    std::error_code ec;
--    std::filesystem::remove(final_data_path, ec);
--    if (ec) record_unremoved_vacuum_file(final_data_path, source_file_id);
+-    std::filesystem::remove(cleanup.final_path, ec);
+-    if (ec) {
+-      record_unremoved_vacuum_file(std::move(cleanup.pending_path),
+-                                   std::move(cleanup.uncommitted_path),
+-                                   cleanup.source_file_id);
+-    }
 -    throw;
 -  }
-+                            std::optional<std::uint32_t> /*source_file_id*/) {
-+  renameDataFileExclusive(tmp_data_path, final_data_path);
++  renameDataFileExclusive(cleanup.tmp_path, cleanup.final_path);
  }
  
  // Rewrites a sealed file into a new sealed file containing only live

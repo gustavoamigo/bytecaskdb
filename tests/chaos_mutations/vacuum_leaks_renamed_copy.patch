@@ -10,15 +10,14 @@ Expected: caught (rare).
 Guarded-by: "vacuum that fails between its rename and its commit removes its copy"
 
 diff --git a/bytecaskdb/db_vacuum.cpp b/bytecaskdb/db_vacuum.cpp
-index f21ae69..ad32085 100644
+index c19f47f7..60ea989a 100644
 --- a/bytecaskdb/db_vacuum.cpp
 +++ b/bytecaskdb/db_vacuum.cpp
-@@ -338,8 +338,7 @@ auto DB::vacuum_compact_file(std::uint32_t file_id, const VacuumOptions &opts)
+@@ -717,7 +717,7 @@ auto DB::vacuum_compact_file(std::uint32_t file_id, const VacuumOptions &opts)
    // rotation minted. Frames the hint scan admits under the buffer pool are
    // left to eviction if the copy goes: they are keyed by the copy's serial,
    // which is never reused.
--  cleanup.paths = {dir_ / (stem + ".hint.tmp"), dir_ / (stem + ".hint"),
--                   final_data_path};
+-  cleanup.placed = true;
 +  cleanup.armed = false;
    // The source is unlinked once this commits. Were that unlink durable and
    // the rename not, the next open would find only .data.tmp, delete it as

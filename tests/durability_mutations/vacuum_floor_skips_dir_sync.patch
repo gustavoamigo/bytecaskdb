@@ -3,13 +3,13 @@ header-only floor file, before dropping the source file.
 Guarded-by: "whole-file drop floor file durability: syncs unsynced writes before creating floor file\, syncs floor file\, and syncs dir before dropping source"
 
 diff --git a/bytecaskdb/db_vacuum.cpp b/bytecaskdb/db_vacuum.cpp
-index 4b38e4c3..d162204e 100644
+index c19f47f7..ba13c498 100644
 --- a/bytecaskdb/db_vacuum.cpp
 +++ b/bytecaskdb/db_vacuum.cpp
-@@ -798,7 +798,6 @@ void DB::vacuum_remove_file(std::uint32_t file_id, std::uint64_t decision_seq) {
-   rename_vacuum_copy(tmp_data_path, final_data_path, std::nullopt);
-   cleanup.paths = {dir_ / (stem + ".hint.tmp"), dir_ / (stem + ".hint"),
-                    final_data_path};
+@@ -847,7 +847,6 @@ void DB::vacuum_remove_file(std::uint32_t file_id, std::uint64_t decision_seq) {
+ #endif
+   rename_vacuum_copy(cleanup, stem);
+   cleanup.placed = true;
 -  sync_directory(dir_, "io_dir_sync_vacuum");
  
    std::shared_ptr<const FileId> dest_id;

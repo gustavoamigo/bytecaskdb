@@ -1,0 +1,23 @@
+DB::vacuum_drain_pending_unlinks skips sync_directory after removing a leftover
+compaction copy before erasing its source_file_id guard, so a power cut after
+re-compacting the same source can resurrect the first copy beside the second.
+Guarded-by: "directory sync: vacuum syncs directory after removing leftover compaction copy before recompacting its source"
+
+diff --git a/bytecaskdb/db_vacuum.cpp b/bytecaskdb/db_vacuum.cpp
+index c19f47f7..74020d98 100644
+--- a/bytecaskdb/db_vacuum.cpp
++++ b/bytecaskdb/db_vacuum.cpp
+@@ -484,13 +484,6 @@ auto DB::vacuum_drain_pending_unlinks() -> DrainPendingResult {
+         (void)std::filesystem::remove(hint_tmp);
+         (void)std::filesystem::remove(hint);
+         const bool removed = std::filesystem::remove(item.path);
+-        // Make removing a leftover compaction copy durable BEFORE erasing its
+-        // source_file_id guard: otherwise a subsequent compaction of the same
+-        // source plus a power cut could resurrect the first copy beside the
+-        // second copy, causing open() to reject the overlap as corrupt.
+-        if (item.source_file_id) {
+-          sync_directory(dir_, "io_dir_sync_vacuum_copy_cleanup");
+-        }
+         if (removed) res.any_unlinked = true;
+         prune_uncommitted_file(item.path);
+       }

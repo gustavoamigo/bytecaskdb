@@ -3,15 +3,15 @@ full copy per retry under a persistent fault. Reverts #247 (#235).
 Guarded-by: "prove_vacuum_compact__*"
 
 diff --git a/bytecaskdb/db_vacuum.cpp b/bytecaskdb/db_vacuum.cpp
-index 4b38e4c3..95ce5b8a 100644
+index c19f47f7..155d7ce8 100644
 --- a/bytecaskdb/db_vacuum.cpp
 +++ b/bytecaskdb/db_vacuum.cpp
-@@ -510,7 +510,7 @@ struct DB::VacuumCopyCleanup {
-   DB *db;
-   std::vector<std::filesystem::path> paths;
+@@ -537,7 +537,7 @@ struct DB::VacuumCopyCleanup {
+   std::filesystem::path uncommitted_path;
    std::optional<std::uint32_t> source_file_id{};
+   bool placed{false};
 -  bool armed{true};
 +  bool armed{false};
    ~VacuumCopyCleanup() {
      if (!armed) return;
-     for (const auto &p : paths) {
+     if (!placed) {
