@@ -1599,8 +1599,8 @@ alone:
 
 It cannot see a process on a machine that it does not reach, nor a controller
 that still runs. Before it writes the record, or says that the nodes can simply
-be started, it asks the operator to confirm that both are stopped, and that a record that is there did not come from a
-backup.
+be started, it asks the operator to confirm that both are stopped, and that a
+record that is there did not come from a backup.
 
 ## What applications in this repository need
 
