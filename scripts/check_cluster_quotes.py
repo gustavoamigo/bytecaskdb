@@ -92,8 +92,15 @@ def extract_quote_blocks(path: pathlib.Path) -> tuple[list[tuple[int, str, str]]
             flush()
             continue
         comment = raw[idx + 2:].lstrip()
+        if not comment.startswith(">") or comment.startswith((">=", ">>")):
+            flush()
+            continue
         if not (comment == ">" or comment.startswith(("> ", ">\t"))):
             flush()
+            errors.append(
+                f"{path}:{lineno}: malformed doc-quote comment "
+                f"(expected `// > [cluster|sql] ...`): {raw.strip()}"
+            )
             continue
         after_gt = comment[1:].lstrip()
         m = TAG_RE.match(after_gt)

@@ -46,12 +46,13 @@ losing any minority without losing any majority-committed write.
     durable copies when called from a follower with `here = true`, 1 local sync
     when called on the leader or when `here = false`), immediately visible in
     the calling node's local `db()->snapshot()`. On a 3-node cluster, a
-    follower-originated commit with `here = true` is already on a full majority
-    (2 of 3); a leader-originated commit (1 copy) can be lost if the leader
-    crashes before any follower pulls it. On a 5-node cluster, a
-    follower-originated commit (`here = true`) survives any single-node crash
-    (including the leader) and can only be lost if both leader and caller fail
-    or partition together before a third node pulls it.
+    follower-originated commit with `here = true` is on 2 of 3 nodes and
+    survives a single-node crash when the controller names the highest-ranked
+    promising node; a leader-originated commit (1 copy) can be lost if the
+    leader crashes before any follower pulls it. On a 5+ node cluster, a
+    follower-originated commit (`here = true`) holds 2 durable copies and does
+    not guarantee surviving a leader crash if a majority of the other nodes
+    promises without the caller.
   - `Ack::Majority`: acknowledged only once a majority of voting members holds
     the write and the leader's own marker. Every later leader has every
     majority-committed write, and any later `Ack::Majority` write automatically
@@ -61,8 +62,9 @@ losing any minority without losing any majority-committed write.
   `Snapshot` is checked by its read point, which refuses more (*How a plan
   crosses to the leader*).
 - **Read your own writes.** When `commit()` returns `Committed` with
-  `here = true`, every later `db()->snapshot()` on that node (and `snapshot()`
-  for `Ack::Majority`) sees the write.
+  `here = true`, every later `snapshot()` (for `Ack::Majority`) sees the write,
+  and every later `db()->snapshot()` (for `Ack::Caller`) sees the write until a
+  failover undoes it.
 - **Committed reads never roll back.** `node.snapshot()` shows only
   majority-committed writes, never shows part of a plan, and never goes back.
   `node.db()->snapshot()` exposes the latest local durable state (including
@@ -756,7 +758,7 @@ consume the first write slot, waiting up to the deadline or returning
 
 | Outcome | When |
 |---|---|
-| `Committed` (`Ack::Caller`) | Synced on the leader and (when `here = true`) ingested and synced on the calling node (`db()->durable_sequence() >= at.sequence`), visible immediately in `db()->snapshot()`. From a follower with `here = true`, that is 2 durable copies (already a majority on 3 nodes; on 5 nodes, survives any single-node crash including the leader and can only be lost if both leader and caller fail or partition together before a third node pulls `at`). From the leader itself (or when `here = false`), only the leader holds it (1 copy, lost if the leader crashes before a follower pulls). Any later `Ack::Majority` commit promotes `at` to majority-committed. If the wait on the calling node times out or the node forked, `here = false` — call `wait(at, timeout, Ack::Caller)` (or `wait(at, timeout, Ack::Majority)` only if majority durability is desired). |
+| `Committed` (`Ack::Caller`) | Synced on the leader and (when `here = true`) ingested and synced on the calling node (`db()->durable_sequence() >= at.sequence`), visible immediately in `db()->snapshot()`. From a follower with `here = true`, that is 2 durable copies (on 3 nodes, survives a single-node crash when the controller names the highest-ranked promising node; on 5+ nodes, does not guarantee surviving a leader crash if a majority of other nodes promises without the caller). From the leader itself (or when `here = false`), only the leader holds it (1 copy, lost if the leader crashes before a follower pulls). Any later `Ack::Majority` commit promotes `at` to majority-committed. If the wait on the calling node times out or the node forked, `here = false` — call `wait(at, timeout, Ack::Caller)` (or `wait(at, timeout, Ack::Majority)` only if majority durability is desired). |
 | `Committed` (`Ack::Majority`) | A majority of voting members holds it and the leader's marker. No failover undoes it. `at` is the write's sequence and marker. `here = true` means `node.snapshot()` shows `at`. If the deadline passes before `node.snapshot()` shows `at`, or if this node detects it has forked (marker mismatch on its local `durable_sequence()`, before waiting on `shows`), `commit()` returns early with `Committed` and `here = false` — the commit is durable on a majority, and a subsequent `wait(at, timeout, Ack::Majority)` waits for local rewind/copy to catch up and show `at` (never returning `OtherHistory` under normal failover). A plan that wrote nothing is answered as `catch_up()` is (confirmed on a majority), and the call does not wait for `here`. |
 | `Conflict`, `TooOld` | Under both `Ack::Caller` and `Ack::Majority`, the leader refused the plan on a committed state and confirmed it still led (takes end of log after the check, confirms the term on a majority, waits until that position is committed), and the sending node waits until `node.snapshot()` shows `at`; `here = false` says the wait ran out. Confirming refusals on a majority keeps one refusal contract and prevents a partitioned stale leader from reporting bogus conflicts (or SQL `23505` duplicate keys) based on abandoned uncommitted writes. If confirmation or commit fails before the deadline, the answer is `NotApplied`. |
 | `NotApplied` | Nothing was written, and nothing will be: no leader took it, the leader was degraded or at `max_uncommitted_writes` / `max_uncommitted_bytes`, or a refusal could not be confirmed on a majority. Retrying is safe. |
@@ -1562,12 +1564,13 @@ asymmetric links, lost replies, and `Swapped::Unknown`.
   a non-breaking v2 extension.
 - **Un-replicated `Ack::Caller` writes can be lost on failover.** Under the
   default `Ack::Caller`, a write from a follower with `here = true` is durable
-  on 2 nodes (leader + caller: already a majority on 3 nodes, and surviving any
-  single-node crash on 5 nodes), while a write on the leader (or with
-  `here = false`) is durable on 1 node until a follower pulls it. If those
-  copies fail or partition from a majority before another node pulls the write,
-  failover drops it; callers that require zero RPO on any minority failure pass
-  `Ack::Majority`.
+  on 2 nodes (leader + caller: on 3 nodes, survives a single-node crash when
+  the controller names the highest-ranked promising node; on 5+ nodes, a leader
+  crash can still lose it if a majority of the other nodes promises without the
+  caller), while a write on the leader (or with `here = false`) is durable on
+  1 node until a follower pulls it. If failover elects a leader that lacks the
+  write, failover drops it; callers that require zero RPO on any minority
+  failure pass `Ack::Majority`.
 - **Full DB copy is still needed** when a disk is lost, a new member is added,
   or a forked node stayed offline past `retain_after` / `max_vacuum_floor` so
   `DB::truncate_after` cannot rewind it.

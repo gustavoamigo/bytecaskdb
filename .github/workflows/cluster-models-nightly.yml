@@ -19,7 +19,8 @@ permissions:
 
 env:
   P_VERSION: "3.1.0"
-  UCLID_VERSION: "0.9.5"
+  UCLID_COMMIT: "a4e4e7a22780833c86d6a650af2fcf88a7d00a06"
+  SBT_VERSION: "1.10.7"
   Z3_VERSION: "4.12.2"
 
 jobs:
@@ -86,13 +87,22 @@ jobs:
         with:
           dotnet-version: "8.0.x"
 
-      - name: Set up JDK 17
+      - name: Set up JDK 17 (for PEx)
+        if: ${{ !matrix.needs_uclid }}
         uses: actions/setup-java@v4
         with:
           distribution: temurin
           java-version: "17"
 
+      - name: Set up JDK 11 (for UCLID5)
+        if: matrix.needs_uclid
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "11"
+
       - name: Cache Maven repository
+        if: ${{ !matrix.needs_uclid }}
         uses: actions/cache@v4
         with:
           path: ~/.m2/repository
@@ -114,7 +124,7 @@ jobs:
       - name: Add P to PATH
         run: echo "$HOME/.dotnet/tools" >> "$GITHUB_PATH"
 
-      - name: Cache Z3 ${{ env.Z3_VERSION }} and UCLID5 ${{ env.UCLID_VERSION }}
+      - name: Cache Z3 ${{ env.Z3_VERSION }} and UCLID5
         if: matrix.needs_uclid
         id: uclid-cache
         uses: actions/cache@v4
@@ -122,9 +132,9 @@ jobs:
           path: |
             ~/.local/z3-${{ env.Z3_VERSION }}
             ~/.local/uclid
-          key: uclid-zip-v${{ env.UCLID_VERSION }}-z3-${{ env.Z3_VERSION }}-${{ runner.os }}
+          key: uclid-${{ env.UCLID_COMMIT }}-z3-${{ env.Z3_VERSION }}-${{ runner.os }}
 
-      - name: Install Z3 ${{ env.Z3_VERSION }} and UCLID5 ${{ env.UCLID_VERSION }}
+      - name: Install Z3 ${{ env.Z3_VERSION }} and build UCLID5
         if: matrix.needs_uclid && steps.uclid-cache.outputs.cache-hit != 'true'
         run: |
           set -euo pipefail
@@ -138,26 +148,52 @@ jobs:
           rm -rf "$HOME/.local/z3-${Z3_VERSION}"
           mv "$RUNNER_TEMP/z3-${Z3_VERSION}-x64-glibc-2.31" "$HOME/.local/z3-${Z3_VERSION}"
 
-          # UCLID5 0.9.5 prebuilt release archive (avoids sbt 1.0.3 / Scala 2.12.0 build issues on JDK 17)
-          UCLID_ZIP="uclid-${UCLID_VERSION}.zip"
-          curl -fsSLo "$RUNNER_TEMP/$UCLID_ZIP" \
-            "https://github.com/uclid-org/uclid/releases/download/v${UCLID_VERSION}/${UCLID_ZIP}"
+          # Standalone sbt launcher (respects project/build.properties sbt.version=1.4.9)
+          SBT_TGZ="sbt-${SBT_VERSION}.tgz"
+          curl -fsSLo "$RUNNER_TEMP/$SBT_TGZ" \
+            "https://github.com/sbt/sbt/releases/download/v${SBT_VERSION}/${SBT_TGZ}"
+          tar -xzf "$RUNNER_TEMP/$SBT_TGZ" -C "$RUNNER_TEMP"
+
+          # UCLID5 built from pinned upstream commit on JDK 11 (supports P 3.1 `datatype`)
+          git clone https://github.com/uclid-org/uclid.git "$RUNNER_TEMP/uclid"
+          cd "$RUNNER_TEMP/uclid"
+          git checkout "${UCLID_COMMIT}"
+          mkdir -p lib
+          cp "$HOME/.local/z3-${Z3_VERSION}/bin/com.microsoft.z3.jar" lib/
+          LD_LIBRARY_PATH="$HOME/.local/z3-${Z3_VERSION}/bin:${LD_LIBRARY_PATH:-}" \
+            "$RUNNER_TEMP/sbt/bin/sbt" universal:packageBin
           rm -rf "$HOME/.local/uclid"
           mkdir -p "$HOME/.local/uclid"
-          unzip -q "$RUNNER_TEMP/$UCLID_ZIP" -d "$HOME/.local/uclid"
-          chmod +x "$HOME/.local/uclid/uclid-${UCLID_VERSION}/bin/uclid"
+          unzip -q target/universal/uclid-*.zip -d "$HOME/.local/uclid"
+          chmod +x "$HOME/.local/uclid"/uclid-*/bin/uclid
 
-      - name: Configure UCLID5 and Z3 environment
+      - name: Configure and smoke-test UCLID5 and Z3
         if: matrix.needs_uclid
         run: |
           set -euo pipefail
-          UCLID_BIN="$HOME/.local/uclid/uclid-${UCLID_VERSION}/bin"
+          UCLID_BIN="$(dirname "$(find "$HOME/.local/uclid" -path '*/bin/uclid' | head -n 1)")"
           Z3_BIN="$HOME/.local/z3-${Z3_VERSION}/bin"
           echo "$UCLID_BIN" >> "$GITHUB_PATH"
           echo "$Z3_BIN" >> "$GITHUB_PATH"
           echo "LD_LIBRARY_PATH=${Z3_BIN}:${LD_LIBRARY_PATH:-}" >> "$GITHUB_ENV"
           PATH="${UCLID_BIN}:${Z3_BIN}:$PATH" LD_LIBRARY_PATH="${Z3_BIN}:${LD_LIBRARY_PATH:-}" z3 --version
-          PATH="${UCLID_BIN}:${Z3_BIN}:$PATH" LD_LIBRARY_PATH="${Z3_BIN}:${LD_LIBRARY_PATH:-}" uclid --help >/dev/null
+          cat > "$RUNNER_TEMP/uclid_smoke.ucl" <<'UCL'
+          module main {
+            datatype t = a(x: integer) | b;
+            var v : t;
+            init { v = a(1); }
+            next { v' = v; }
+            invariant ok : v == a(1);
+            control {
+              bmc(1);
+              check;
+              print_results;
+            }
+          }
+          UCL
+          SMOKE_OUT="$(PATH="${UCLID_BIN}:${Z3_BIN}:$PATH" LD_LIBRARY_PATH="${Z3_BIN}:${LD_LIBRARY_PATH:-}" uclid "$RUNNER_TEMP/uclid_smoke.ucl" 2>&1)"
+          echo "$SMOKE_OUT"
+          echo "$SMOKE_OUT" | grep -q "1 assertions passed"
 
       - name: Run ${{ matrix.name }}
         run: python3 bytecaskdb-cluster/model-check/run.py ${{ matrix.args }}

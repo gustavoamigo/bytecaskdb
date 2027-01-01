@@ -119,6 +119,11 @@ UCLID_SHIM = """#!/bin/bash
 set -o pipefail
 sed -i 's/":Timeout", 600)/":Timeout", 30000)/' "${{@: -1}}" || exit
 {real} "$@" | {{ grep -v '^ *PASSED ->' || true; }}
+rc=${{PIPESTATUS[0]}}
+if [ "$rc" -ne 0 ]; then
+  echo "UCLID_SHIM_ERROR: uclid exited with status $rc" >&2
+  exit "$rc"
+fi
 """
 
 
@@ -145,14 +150,14 @@ class Result:
 
 
 def run(args, cwd, timeout):
-    """The combined output, and whether it ended by itself."""
+    """The combined output, whether it ended by itself, and exit status."""
     try:
         done = subprocess.run(args, cwd=cwd, timeout=timeout, text=True, env=ENV,
                               stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
-        return done.stdout, True
+        return done.stdout, True, done.returncode
     except subprocess.TimeoutExpired as e:
         out = e.stdout or b""
-        return out.decode(errors="replace") if isinstance(out, bytes) else out, False
+        return out.decode(errors="replace") if isinstance(out, bytes) else out, False, -1
 
 
 def stage(model, name):
@@ -165,9 +170,9 @@ def stage(model, name):
 
 
 def compile_model(directory, mode, timeout=600):
-    out, ended = run(["p", "compile", "--mode", mode], directory, timeout)
-    if not ended or "Compilation succeeded" not in out:
-        why = "failed" if ended else f"did not end in {timeout} s"
+    out, ended, rc = run(["p", "compile", "--mode", mode], directory, timeout)
+    if not ended or rc != 0 or "Compilation succeeded" not in out:
+        why = f"failed (exit {rc})" if ended else f"did not end in {timeout} s"
         raise RuntimeError(f"{directory.name}: compile --mode {mode} {why}\n{out}")
     return out
 
@@ -228,10 +233,10 @@ def check(directory, testcase, expect, backend_spec, budget, sch_pex_override=No
     outdir = f"PCheckerOutput/{backend}-{testcase}"
     if backend == "pex":
         sch = sch_pex_override or strategy or "dfs"
-        out, ended = run(["p", "check", "--mode", "pex", "-tc", testcase, "-o", outdir,
-                          "--timeout", budget, "--memout", "4", "--sch-pex", sch,
-                          "--checker-args", ":--schedules-per-task:1000000"],
-                         directory, int(budget) + 60)
+        out, ended, _ = run(["p", "check", "--mode", "pex", "-tc", testcase, "-o", outdir,
+                             "--timeout", budget, "--memout", "4", "--sch-pex", sch,
+                             "--checker-args", ":--schedules-per-task:1000000"],
+                            directory, int(budget) + 60)
         found = re.search(r"Result: (.*?)\s*(?:\x1b|$)", out, re.M)
         verdict = found.group(1) if found else "no result"
         clean = verdict == "correct for any depth"
@@ -239,8 +244,8 @@ def check(directory, testcase, expect, backend_spec, budget, sch_pex_override=No
         states = re.search(r"Explored ([\d,]+) distinct states", out)
         detail = verdict + (f", {states.group(1)} states" if states else "")
     elif backend == "check":
-        out, ended = run(["p", "check", "-tc", testcase, "-o", outdir, "-s", budget,
-                          "--seed", "1"], directory, 600)
+        out, ended, _ = run(["p", "check", "-tc", testcase, "-o", outdir, "-s", budget,
+                             "--seed", "1"], directory, 600)
         found = re.search(r"Found (\d+) bug", out)
         clean = ended and found is not None and found.group(1) == "0"
         bug = found is not None and found.group(1) != "0"
@@ -262,6 +267,14 @@ def check(directory, testcase, expect, backend_spec, budget, sch_pex_override=No
     return Result(f"{testcase} [{backend}]", ok, detail, time.monotonic() - start, out)
 
 
+UCLID_ERROR_RE = re.compile(
+    r"(?:UCLID_SHIM_ERROR|Parser error|Syntax error|Type error|"
+    r"Exception in thread|Cannot run program|uclid: not found|"
+    r"Command failed|0 assertions passed|exit(?:ed)? with (?:status|code) [1-9])",
+    re.I,
+)
+
+
 def prove(directory):
     """Whether every goal is proven, how many, and the output."""
     try:
@@ -269,7 +282,9 @@ def prove(directory):
     except RuntimeError as e:
         return False, 0, str(e)
     verified = re.search(r"Verified (\d+) invariants", out)
+    has_uclid_error = UCLID_ERROR_RE.search(out) is not None
     complete = (verified is not None and int(verified.group(1)) > 0
+                and not has_uclid_error
                 and "Failed to verify" not in out and "Remaining Goals" not in out
                 and "default P proof obligations" in out)
     return complete, int(verified.group(1)) if verified else 0, out
@@ -337,7 +352,7 @@ def prove_mutant(model, patch):
     name = f"{model.name}: {patch.stem}"
     breaks = re.search(r"^Breaks: (\S+)", patch.read_text(), re.M).group(1)
     directory = stage(model, f"{model.name}-{patch.stem}")
-    applied, _ = run(["patch", "-p1", "-i", str(patch)], directory, 30)
+    applied, _, _ = run(["patch", "-p1", "-i", str(patch)], directory, 30)
     if "FAILED" in applied or "patching file" not in applied:
         return Result(name, False, "patch does not apply", 0, applied)
     _, _, out = prove(directory)

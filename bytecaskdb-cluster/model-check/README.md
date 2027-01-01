@@ -149,9 +149,11 @@ both PVerifier proofs nightly. Running PEx/PVerifier locally needs:
 
 - P 3.1.0: `dotnet tool install --global P --version 3.1.0` (.NET SDK 8);
 - a JDK 17 and Maven, for PEx;
-- for the two proofs, [UCLID5](https://github.com/uclid-org/uclid) 0.9.5 as `uclid` and
-  [Z3](https://github.com/Z3Prover/z3) 4.12.2 as `z3` on the `PATH`, with Z3's Java
-  library on `LD_LIBRARY_PATH`.
+- for the two proofs, [UCLID5](https://github.com/uclid-org/uclid) built on JDK 11 from
+  commit `a4e4e7a22780833c86d6a650af2fcf88a7d00a06` as `uclid` (its `--version` string
+  still reports `0.9.5`, but the 2018 `v0.9.5` release zip cannot parse P 3.1's
+  `datatype` syntax) and [Z3](https://github.com/Z3Prover/z3) 4.12.2 as `z3` on the
+  `PATH`, with Z3's Java library on `LD_LIBRARY_PATH`.
 
 `run.py` works around three things in P 3.1, each explained where it does: the verifier can
 hang on long output, its time limit is read in the wrong unit, and it accepts proofs that

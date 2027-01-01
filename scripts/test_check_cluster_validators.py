@@ -154,6 +154,19 @@ class ClusterQuotesValidatorTest(unittest.TestCase):
             _, _, errors = cq.check_repo(root)
             self.assertTrue(any("zero `// >` doc quotes" in e for e in errors), errors)
 
+    def test_catches_missing_space_after_gt(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = pathlib.Path(tmp)
+            _make_mini_repo(root)
+            p = root / "bytecaskdb-cluster/model-check/demo/PSrc/Machine.p"
+            p.write_text(
+                '// >[cluster] "A node adopts term first"\n'
+                "machine M {}\n",
+                encoding="utf-8",
+            )
+            _, _, errors = cq.check_repo(root)
+            self.assertTrue(any("malformed doc-quote comment" in e for e in errors), errors)
+
 
 class ClusterContractValidatorTest(unittest.TestCase):
     def test_repo_passes(self):
@@ -313,6 +326,37 @@ class RunPyValidationTest(unittest.TestCase):
         self.assertEqual(len(results), 1)
         self.assertFalse(results[0].ok)
         self.assertIn("patch binary not found", results[0].detail)
+
+    def test_prove_fails_on_uclid_parse_error_or_nonzero_exit(self):
+        import unittest.mock
+        d = pathlib.Path("/tmp/fake-proof")
+        # Case 1: p compile exits non-zero even if stdout says Compilation succeeded
+        fake_nonzero = ("Compilation succeeded\nVerified 125 invariants\ndefault P proof obligations\n", True, 1)
+        with unittest.mock.patch.object(self.mod, "run", return_value=fake_nonzero):
+            ok, count, _ = self.mod.prove(d)
+            self.assertFalse(ok)
+            self.assertEqual(count, 0)
+        # Case 2: uclid emits a parse error / UCLID_SHIM_ERROR while p compile exits 0
+        fake_parse_err = (
+            "Parser error at line 12: unexpected token 'datatype'\n"
+            "UCLID_SHIM_ERROR: uclid exited with status 1\n"
+            "Verified 125 invariants\ndefault P proof obligations\nCompilation succeeded\n",
+            True,
+            0,
+        )
+        with unittest.mock.patch.object(self.mod, "run", return_value=fake_parse_err):
+            ok, _, _ = self.mod.prove(d)
+            self.assertFalse(ok)
+        # Case 3: clean verification passes
+        fake_ok = (
+            "Verified 125 invariants\ndefault P proof obligations\nCompilation succeeded\n",
+            True,
+            0,
+        )
+        with unittest.mock.patch.object(self.mod, "run", return_value=fake_ok):
+            ok, count, _ = self.mod.prove(d)
+            self.assertTrue(ok)
+            self.assertEqual(count, 125)
 
 
 if __name__ == "__main__":
