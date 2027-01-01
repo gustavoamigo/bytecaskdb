@@ -29,9 +29,9 @@ The layer is close to this already:
 | A conflict is a concurrent commit on the same key. | The same, more often: a node can be behind, and an insert may be refused because the leader no longer remembers old deletes (`TooOld`). Both are 40001. |
 | 08007 needs a failing disk. | Also when the leader dies, or stays out of reach, with a commit in flight. |
 | A commit can skip its `fdatasync` (`SyncMode`). | `bytecask.synchronous_commit` selects `'local'` (default: `Ack::Caller`, leader + calling node synced, immediate local-session consistency) or `'on'` (`Ack::Majority`, synced on a majority of voting members, survives every failover). `open` refuses `SyncMode::NoSync` / `AtInterval`. |
-| A new snapshot sees every commit that returned. | Under `synchronous_commit = 'local'` (default), DML reads pin `node.db()->snapshot()` so a session immediately sees its own `Ack::Caller` writes (DDL always commits with `Ack::Majority` and reads/publishes `LiveCatalog` against `node.snapshot()`). Under `synchronous_commit = 'on'`, all reads pin `node.snapshot()` (majority-committed only, never rolls back). Another connection, on this node or another, may be behind; a `'local'` commit may not yet be visible to an `'on'` session on the same node until majority replication catches up or the `'on'` session calls `catch_up()`. A session that changes from `'local'` to `'on'`, or runs DDL, waits for its own. |
+| A new snapshot sees every commit that returned. | Under `synchronous_commit = 'local'` (default), DML reads pin `node.db()->snapshot()` so a session immediately sees its own `Ack::Caller` writes (DDL always commits with `Ack::Majority` and reads/publishes `LiveCatalog` against `node.snapshot()`). Under `synchronous_commit = 'on'`, all reads pin `node.snapshot()` (majority-committed only, never rolls back). Another connection, on this node or another, may be behind; a `'local'` commit may not yet be visible to an `'on'` session on the same node until majority replication catches up or the `'on'` session calls `catch_up()`. A session that changes from `'local'` to `'on'`, or runs DDL outside a transaction, waits for its own. |
 | A new connection reads at once. | Its first read waits only for **orphaned** commits on this node (statements whose client socket disconnected mid-commit or during an autocommit retry) and any unreached position they or a disconnected connection left behind, plus node-wide `Unknown` / startup `catch_up()`. Healthy in-flight statements (such as a retrying `CREATE INDEX` on another live session) do not stall new logins. |
-| There is no leader to lose. | With no majority reachable, a commit that writes is refused with nothing written. Reads go on from committed snapshots, except on a node that has just started or has an unsettled `Unknown`, on a connection whose own last commit or refusal has not reached the node, for a committed snapshot on a connection whose own last `'local'` commit is not on a majority yet, or on a new connection waiting on an orphaned commit. |
+| There is no leader to lose. | With no majority reachable, a commit that writes is refused with nothing written. Reads go on from committed snapshots, except on a node that has just started or has an unsettled `Unknown`, on a connection whose own last commit or refusal has not reached the node, for a committed snapshot on a connection whose own last `'local'` commit is not on a majority yet, or on a new connection waiting on an orphaned commit or, for a committed snapshot, on a `'local'` commit of a connection that has closed. |
 | After 08007 and a reopen, a read shows whether the commit happened. | Once a healthy leader answers, a read on the same node shows it, on any connection, in a transaction begun after the error. On another node a missing row proves nothing: a driver that is given several hosts must not go to another one to find out. |
 
 ## Opening a database on a node
@@ -152,7 +152,9 @@ A read on this node is then conclusive: the row is there, or it never will be.
 
 **A position is kept per connection.** The server keeps it. An embedded caller
 gets it with the result or the error, and gives it to its next call, also to a
-database it has opened again.
+database it has opened again. Each result and each error returns everything that
+is still to be waited for, a read's too, so the caller keeps only the last one it
+got. That can be two positions, a commit's and a refusal's.
 
 - **A reply with `here = false`**, `Committed` or a refusal, leaves its
   position **tagged with its required `Ack` level** (`Ack::Majority` for DDL,
@@ -171,10 +173,15 @@ database it has opened again.
     node holds the write. So `'local'` DML does not wait for a majority because
     of a `'local'` commit;
   - one from `node.snapshot()` waits at `Ack::Majority`. That is the next
-    transaction after `SET bytecask.synchronous_commit = 'on'`, and every DDL,
-    also in a `'local'` session. Without the wait, the transaction would miss
+    transaction after `SET bytecask.synchronous_commit = 'on'`, and every DDL
+    that takes its own snapshot, also in a `'local'` session. Without the wait, the transaction would miss
     the session's own `INSERT`, `CREATE TABLE AS` would copy the table without
     it, and a `CREATE INDEX` would conflict with it.
+- **DDL in a transaction uses the transaction's snapshot**, as on one node, and
+  does not wait. That may be one from `node.db()`, which shows the session's own
+  writes. The transaction then commits at `Ack::Majority` with all it holds. The
+  leader refuses a plan whose base is on another history, so once the commit
+  returns success, everything the transaction read is on a majority too.
 - **The position of a refusal is kept beside that of a commit**, not in its
   place. After a failover that lost the commit, the next plan is refused because
   its base is on another history. With the commit's position gone, nothing would
@@ -200,9 +207,12 @@ database it has opened again.
      process, where startup `catch_up()` covers them.
 
      A `'local'` commit leaves its watermark with `here = true` too, until
-     `node.snapshot()` shows it. The new connection waits for it as for a commit
-     of its own: at `Ack::Caller` before a snapshot from `node.db()`, at
-     `Ack::Majority` before one from `node.snapshot()`. The node keeps the
+     `node.snapshot()` shows it. The new connection takes over the watermarks
+     at its first call, and keeps each until `node.snapshot()` shows it, not only
+     for its first snapshot: that is often a `'local'` one, and a later one may
+     not be. It waits for them as for a commit of its own: at `Ack::Caller`
+     before a snapshot from `node.db()`, at `Ack::Majority` before one from
+     `node.snapshot()` or for a commit at `Ack::Majority`. The node keeps the
      highest position of each marker and `Ack`, not one for all markers: a commit
      that a failover lost can have a higher sequence than one made after it.
   Because healthy live sessions are not waited for, a long-running or retrying
@@ -400,7 +410,7 @@ Each is named in the pull request that builds it:
   leader remembers, the refusal when no leader can be reached, the refusal of a
   read on a node that has not reached a leader since it started or since an
   08007, on a connection that waits for its own last commit or for what refused
-  it, or on a new one that waits for an orphaned commit, and what a read on
+  it, or on a new one that waits for an orphaned commit or for a `'local'` commit of a closed connection, and what a read on
   another connection or node may miss.
 - **Durability on failover.** Unchanged under `bytecask.synchronous_commit = 'on'`
   (`Ack::Majority`, and all DDL): a commit that returned survives every
@@ -432,6 +442,11 @@ Two and three databases in one process, over the package's in-process transport:
   `CREATE TABLE AS` and a `CREATE INDEX` in the same session, and a read at
   `'on'` on a new connection after the first has closed: each waits, and sees
   the row once a majority holds it. A read at `'local'` does not wait;
+- the same on a new connection that reads at `'local'` first, and by an embedded
+  caller with a read at `'local'` between the `INSERT` and the read at `'on'`;
+- a transaction at `'local'` that inserts and then runs `CREATE TABLE AS`: the new
+  table has the row, and a failover that lost what the transaction read refuses
+  its commit;
 - the same `INSERT` lost in a failover: the session's next call is refused once,
   also after a refused commit, and a new connection is not refused;
 - a lost reply to an `INSERT` into a table without a primary key, then a

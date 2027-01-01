@@ -4,7 +4,8 @@
 // > [sql] *What a connection must see*
 //
 // One client of one node, one call at a time. Each call is made at 'local' or at 'on',
-// as if a SET came before it, or is a CREATE TABLE AS. Connection.p has one kind of
+// as if a SET came before it, or is a CREATE TABLE AS, alone or in a transaction that
+// has a 'local' snapshot. Connection.p has one kind of
 // commit and one kind of snapshot. Here there are two of each: a commit returns at
 // Ack::Caller or at Ack::Majority, and a snapshot is the node's latest state (`mine`) or
 // its committed one (the first `shown` entries). One failover may lose what no majority
@@ -13,11 +14,14 @@
 // L1  a snapshot holds every commit of its own connection that returned success, unless
 //     the client was told that it is lost
 // L2  a client is told of a lost commit only if one of that connection is lost, and once
-// L3  a 'local' snapshot never waits for a majority because of a 'local' commit
+// L3  a 'local' snapshot never waits for a majority because of a 'local' commit that the
+//     node holds
 // L4  the snapshots of a new connection hold every commit that had returned success on
 //     this node, and whose connection was gone, when its first call began. Except what a
 //     failover has lost
 // L5  a wait before a snapshot ends by itself, while a leader and a majority are there
+// L6  once a commit at Ack::Majority returns success, a majority holds all that its
+//     snapshot showed
 //
 // Taken for granted: wait() answers OtherHistory as soon as the node shows an entry of
 // the new leader, and the leader refuses a plan whose base is on another history.
@@ -43,6 +47,11 @@ enum tLevelRule {
   LevelGoneLeavesNothing,     // a connection that is gone leaves the node only here = false
   LevelNewWaitsAsCommitted,   // a new connection waits at Ack::Caller, whatever it reads
   LevelKeepsHighest,          // the node keeps one position, the highest of any history
+  LevelIgnoresAck,            // a 'local' snapshot waits at Ack::Caller for a commit at Ack::Majority
+  LevelKeepsOneAck,           // the node keeps one position of a marker, whatever its Ack
+  LevelNewFirstOnly,          // a new connection waits before its first snapshot only
+  LevelNoOtherHistory,        // the package: wait() never answers OtherHistory
+  LevelBaseNotChecked,        // the package: a plan is taken whatever history its base is on
   LevelNewIsTold              // a new connection is refused for a lost commit of another
 }
 
@@ -58,7 +67,7 @@ type tLevelConfig = (
   others: int,        // 'local' commits of another client of this node, which then leaves
   waits: int);        // waits before a snapshot that run out
 
-enum tLevelCall { LevelReadLocal, LevelReadOn, LevelInsertLocal, LevelInsertOn, LevelCreateAs }
+enum tLevelCall { LevelReadLocal, LevelReadOn, LevelInsertLocal, LevelInsertOn, LevelCreateAs, LevelCreateAsInside }
 enum tLevelPc {
   LevelIdle,
   LevelWaits,         // for what its snapshot must hold
@@ -156,12 +165,14 @@ machine Levels {
   // DDL too:
   // > [sql] "used by synchronous_commit = 'on' sessions, by DDL"
   fun readsCommitted(): bool { return call == LevelReadOn || call == LevelInsertOn || call == LevelCreateAs; }
-  fun atMajority(): bool { return call == LevelInsertOn || call == LevelCreateAs; }
+  // > [sql] "DDL in a transaction uses the transaction's snapshot"
+  // > [sql] "The transaction then commits at Ack::Majority with all it holds."
+  fun atMajority(): bool { return call == LevelInsertOn || call == LevelCreateAs || call == LevelCreateAsInside; }
 
   // > [sql] "one from node.db() waits at Ack::Caller, which returns at once while the node holds the write."
   // > [sql] "one from node.snapshot() waits at Ack::Majority."
   fun waitsAtMajority(p: tLevelPos, another: bool): bool {
-    if (p.majority || ruleIs(LevelAlwaysMajority)) return true;
+    if ((p.majority && !ruleIs(LevelIgnoresAck)) || ruleIs(LevelAlwaysMajority)) return true;
     if (ruleIs(LevelAsBefore) || ruleIs(LevelWaitsAsCommitted)) return false;
     if (another && ruleIs(LevelNewWaitsAsCommitted)) return false;
     if (ruleIs(LevelCreateAsDoesNotWait) && call == LevelCreateAs) return false;
@@ -197,6 +208,12 @@ machine Levels {
       kept = default(map[(int, bool), int]);
     }
     k = (p.epoch, p.majority);
+    if (ruleIs(LevelKeepsOneAck)) {
+      k = (p.epoch, !p.majority);
+      if (k in kept && kept[k] > p.at) return;
+      kept -= (k);
+      k = (p.epoch, p.majority);
+    }
     if (!(k in kept) || kept[k] < p.at) kept[k] = p.at;
   }
 
@@ -238,6 +255,7 @@ machine Levels {
   // > [cluster] "answers OtherHistory where a bare sequence would let the client miss its own write"
   fun otherHistory(p: tLevelPos): bool {
     var i: int;
+    if (ruleIs(LevelNoOtherHistory)) return false;
     i = p.at;
     if (shown < i) i = shown;
     return i > 0 && log[i - 1] > p.epoch;
@@ -299,6 +317,7 @@ machine Levels {
         may(LevelClientCalls, 2);
         may(LevelClientCalls, 3);
         may(LevelClientCalls, 4);
+        may(LevelClientCalls, 5);
       }
     }
     if (breaks < cfg.breaks && (pc == LevelCommits || (pc == LevelIdle && sizeof(acked) > 0))) may(LevelClientBreaks, 0);
@@ -310,7 +329,7 @@ machine Levels {
     }
     if (pc == LevelPinned) {
       // > [sql] "the next plan is refused because its base is on another history"
-      if (reachedByLeader(base)) may(LevelSends, 0);
+      if (reachedByLeader(base) || ruleIs(LevelBaseNotChecked)) may(LevelSends, 0);
       else may(LevelSends, 1);
       if (reachedByLeader(base) && refusals < cfg.refusals && sizeof(log) > 0) may(LevelSends, 1);
     }
@@ -382,6 +401,7 @@ machine Levels {
       if (i == 1) refused();
       else sendsPlan();
     } else if (s == LevelReplies) {
+      assert !running.majority || base.at == 0 || holds(log, held, base), "L6 a commit at Ack::Majority read what no majority holds";
       acked += (sizeof(acked), running);
       leavesPosition(running, reached(running, running.majority));
       callEnds();
@@ -400,7 +420,8 @@ machine Levels {
     if (i == 1) return LevelReadOn;
     if (i == 2) return LevelInsertLocal;
     if (i == 3) return LevelInsertOn;
-    return LevelCreateAs;
+    if (i == 4) return LevelCreateAs;
+    return LevelCreateAsInside;
   }
 
   fun callEnds() {
@@ -484,16 +505,18 @@ machine Levels {
   fun takesSnapshot() {
     var i: int;
     while (i < sizeof(acked)) {
-      assert reached(acked[i], readsCommitted()), "L1 a commit of its own is not in its snapshot";
+      assert reached(acked[i], readsCommitted() || acked[i].majority), "L1 a commit of its own is not in its snapshot";
       if (!readsCommitted() && !reached(acked[i], true)) reach("R5 a 'local' snapshot holds a commit of its own that is on no majority");
       i = i + 1;
     }
     i = 0;
     while (i < sizeof(owed)) {
-      assert isLost(owed[i]) || reached(owed[i], readsCommitted()), "L4 a commit whose connection is gone is not in the snapshot of a new one";
+      assert isLost(owed[i]) || reached(owed[i], readsCommitted() || owed[i].majority), "L4 a commit whose connection is gone is not in the snapshot of a new one";
       i = i + 1;
     }
     if (ruleIs(LevelAsBefore) || (ruleIs(LevelLocalReadDrops) && !readsCommitted())) own = default(tLevelPos);
+    // > [sql] "keeps each until node.snapshot() shows it, not only for its first snapshot"
+    if (ruleIs(LevelNewFirstOnly)) taken = default(map[(int, bool), int]);
     if (readsCommitted() && shown > 0) base = (at = shown, epoch = log[shown - 1], majority = true);
     if (!readsCommitted() && sizeof(mine) > 0) base = (at = sizeof(mine), epoch = mine[sizeof(mine) - 1], majority = false);
     if (call == LevelReadLocal || call == LevelReadOn) callEnds();

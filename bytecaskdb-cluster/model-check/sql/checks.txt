@@ -225,9 +225,9 @@ tcIdNumberMovedLater | ok | pex | 240 | a number is given on once the leader has
 
 # A session that changes synchronous_commit (PSrc/Levels.p)
 # The text as it is.
-tcLevelReference | ok | pex | 300 | four calls at either level or CREATE TABLE AS, two of them write, and the leader fails over
+tcLevelReference | ok | pex | 300 | four calls at either level or CREATE TABLE AS, alone or in a transaction, two of them write, and the leader fails over
 tcLevelThree | ok | pex | 300 | four calls, three of them write
-tcLevelRefused | ok | pex | 300 | the same as the first, and a plan is refused
+tcLevelRefused | ok | pex | 300 | the same, no wait runs out, and a plan is refused
 tcLevelLeads | ok | pex | 300 | this node leads at first
 tcLevelBack | ok | pex | 300 | the connection breaks, idle or with its commit running, and a new one reads at either level
 tcLevelBackTwice | ok | pex | 300 | the connection breaks twice
@@ -257,3 +257,8 @@ tcLevelGoneLeavesNothing | bug:L4 | pex | 90 | a connection breaks after an INSE
 tcLevelNewWaitsAsCommitted | bug:L4 | pex | 90 | the new connection waits at Ack::Caller, and reads at 'on'
 tcLevelKeepsHighest | bug:L4 | pex | 300 | a connection leaves with the position of a lost commit. It is higher than that of a commit made after the failover, and takes its place
 tcLevelNewIsTold | bug:L2 | pex | 90 | a new connection is refused because a failover lost a commit of another
+tcLevelIgnoresAck | bug:L1 | pex | 90 | a CREATE TABLE returns with here = false, and a 'local' statement after it does not wait for the committed snapshot
+tcLevelKeepsOneAck | bug:L4 | pex | 90 | a closed connection left a CREATE TABLE, another a later 'local' commit that takes its place: a 'local' read on a new one waits at Ack::Caller only
+tcLevelNewFirstOnly | bug:L4 | pex | 90 | a new connection reads at 'local' first, and its read at 'on' after that misses a commit of one that has closed
+tcLevelNoOtherHistory | bug:L5 | pex | 90 | the package: a session waits for ever for a commit that a failover lost
+tcLevelBaseNotChecked | bug:L6 | pex | 90 | the package: CREATE TABLE AS in a transaction copies a 'local' row that a failover then loses, and its commit returns success

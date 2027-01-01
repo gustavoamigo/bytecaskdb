@@ -434,3 +434,13 @@ machine TestLevelKeepsHighest { start state S { entry { var c: tLevelConfig; c.r
 test tcLevelKeepsHighest [main=TestLevelKeepsHighest]: { TestLevelKeepsHighest, Levels };
 machine TestLevelNewIsTold { start state S { entry { var c: tLevelConfig; c.rule = LevelNewIsTold; c.deny = ""; c.calls = 2; c.commits = 1; c.failovers = 1; c.breaks = 1; new Levels(c); } } }
 test tcLevelNewIsTold [main=TestLevelNewIsTold]: { TestLevelNewIsTold, Levels };
+machine TestLevelIgnoresAck { start state S { entry { var c: tLevelConfig; c.rule = LevelIgnoresAck; c.deny = ""; c.calls = 2; c.commits = 1; new Levels(c); } } }
+test tcLevelIgnoresAck [main=TestLevelIgnoresAck]: { TestLevelIgnoresAck, Levels };
+machine TestLevelKeepsOneAck { start state S { entry { var c: tLevelConfig; c.rule = LevelKeepsOneAck; c.deny = ""; c.calls = 2; c.commits = 1; c.breaks = 1; c.others = 1; new Levels(c); } } }
+test tcLevelKeepsOneAck [main=TestLevelKeepsOneAck]: { TestLevelKeepsOneAck, Levels };
+machine TestLevelNewFirstOnly { start state S { entry { var c: tLevelConfig; c.rule = LevelNewFirstOnly; c.deny = ""; c.calls = 2; c.others = 1; new Levels(c); } } }
+test tcLevelNewFirstOnly [main=TestLevelNewFirstOnly]: { TestLevelNewFirstOnly, Levels };
+machine TestLevelNoOtherHistory { start state S { entry { var c: tLevelConfig; c.rule = LevelNoOtherHistory; c.deny = ""; c.calls = 2; c.commits = 1; c.failovers = 1; new Levels(c); } } }
+test tcLevelNoOtherHistory [main=TestLevelNoOtherHistory]: { TestLevelNoOtherHistory, Levels };
+machine TestLevelBaseNotChecked { start state S { entry { var c: tLevelConfig; c.rule = LevelBaseNotChecked; c.deny = ""; c.calls = 2; c.commits = 2; c.failovers = 1; new Levels(c); } } }
+test tcLevelBaseNotChecked [main=TestLevelBaseNotChecked]: { TestLevelBaseNotChecked, Levels };
