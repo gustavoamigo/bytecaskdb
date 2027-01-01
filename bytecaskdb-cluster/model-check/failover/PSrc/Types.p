@@ -42,7 +42,7 @@ enum tDo {
   // A message is delivered a second time: which one, and when.
   kKeepPull, kKeepSlice, kKeepCopy, kPullAgain, kSliceAgain, kCopyAgain,
   // The operator.
-  kRecordLost, kStartAgain, kDisksLost, kRankRest,
+  kRecordLost, kStartAgain, kDisksLost, kRankRest, kStartControllers,
   // Assert a follower shows a committed position it already holds (5-node snapshot gap check).
   kCheckShows,
   // ... who changes the members and goes by what his calls answer.
@@ -215,6 +215,8 @@ enum tVariant {
   LostBehind,             // a node that has not reached the chosen one starts with its own log
   LostControllerAtOnce,   // the controllers start before the chosen leader's marker is committed
   LostFirstTermOne,       // the new record begins at term 1 again
+  LostRedoAsGone,         // the operator begins again as if the record that he made were gone, and takes the longest log
+  LostMarkersDropped,     // he makes a new record where there is one, without its markers
 
   // Adding and removing members.
   ChangeBeforeMarker,     // the leader changes the list before its own marker is on a majority
@@ -320,7 +322,7 @@ enum tReach {
   RcPullAgain,         // a pull that is delivered again raises a report
   RcSliceAgain,        // a slice that is delivered again brings entries
   RcRecoverLed,        // failover is started again, and a leader that the controllers chose acknowledges
-  RcRedone,            // the operator begins again, since the chosen leader failed before its marker was committed
+  RcRedone,            // the operator begins again, since he does not know that the chosen leader's marker is committed
   RcRankedRest,        // a majority of five disks is lost, and the logs that are left are ranked
   RcCopyAgain          // a request for a copy that is delivered again makes the leader forget a report
 }

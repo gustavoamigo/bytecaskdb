@@ -325,9 +325,8 @@ public:
   static void initialize(std::filesystem::path dir, const NodeOptions&);
   // Creates the initial term record: term `first_term`, this leader, these
   // members, no marker, and sequential slot numbers starting at
-  // `first_node_number`. After a lost record both must be above every earlier
-  // one (*If the record or a majority of the disks is lost*): `first_term`
-  // above every term reached, so a node that was not stopped cannot act in a
+  // `first_node_number`. After a lost record (*If the record or a majority of
+  // the disks is lost*), `first_term` must be above every term reached, so a node that was not stopped cannot act in a
   // term of the new record, and `first_node_number` at or above the prior
   // `next_node_number`, so new slots never collide with existing row ids.
   // Validates 1 <= members.size() <= 32767, no duplicates, leader in members,
@@ -338,6 +337,13 @@ public:
                           std::vector<std::string> members,
                           std::uint64_t first_term = 1,
                           std::uint16_t first_node_number = 1);
+  // Recovery with a record that is there, every node and controller stopped:
+  // one swap to the next term with this leader and these members, and no
+  // `previous`. Keeps `markers` and `node_numbers`, and numbers new members from
+  // `next_node_number`. Validates as make_record does; throws if there is no
+  // record.
+  static void recover_record(TermStore&, std::string leader,
+                             std::vector<std::string> members);
 
   // Opens what the directory holds and returns immediately without waiting for
   // peers. `dir` must be a subdirectory inside its mount point (not a mount
@@ -485,8 +491,9 @@ outcomes, parked handle count, and copies served).
 A **term** is a number that only grows. Each has at most one leader, and that
 leader has at most one registered change marker.
 
-Once the record is made, only five changes are made to it, each by
-compare-and-swap on the version just read:
+Once the record is made, only five changes are made to it while the cluster
+runs, each by compare-and-swap on the version just read. (A sixth,
+`recover_record`, is the operator's, with everything stopped.)
 
 | Change | Caller | Allowed when | Effect |
 |---|---|---|---|
@@ -1455,21 +1462,25 @@ majority of the members still has its data. Recovery requires the operator:
    offline (reading its `durable_sequence()` and `markers()`, completing any
    pending `.copy-ready` swap first). If the record is intact and a majority
    has data after completing pending swaps, simply start the nodes and
-   controller again.
+   controller again. Do not if a recovery was begun and not finished (step 5).
 2. **Choose a log**, in one of the two ways below.
-3. **Delete the record** (if one exists) while every node and controller is
-   stopped. Create a fresh record with
-   `Node::make_record(store, leader, members, first_term, first_node_number)`
-   naming the chosen node as leader and the desired members.
-   - **`first_term` must be above every term that the cluster has reached.** If
-     terms were used again, a node that was not stopped could act in a term of
-     the new record: an old leader would count the pulls of the new followers
-     and acknowledge commits that the new history lacks. It would also take a
-     record with a lower term for a store that is away, and answer nobody.
-   - `first_node_number` must be at or above the old `next_node_number`.
-   - Data files store neither. The controller logs both on every change; the
-     old record has them if it is intact. If the term is not known, take one
-     far above: it has 64 bits, and an election uses one.
+3. **Name the chosen node in the record**, with the desired members, while every
+   node and controller is stopped.
+   - **If there is a record**, change it with
+     `Node::recover_record(store, leader, members)`, which raises the term by
+     one. Keep its markers and node numbers: if recovery has to begin again,
+     they still tell the logs apart.
+   - **If the record is gone:** Create a fresh record with
+     `Node::make_record(store, leader, members, first_term, first_node_number)`
+     naming the chosen node as leader and the desired members.
+     **`first_term` must be above every term that the cluster has reached.** If
+     terms were used again, an old leader that was not stopped could count the
+     pulls of the new followers, and acknowledge commits that the new history
+     lacks. Any node in a higher term would take the record for a store that is
+     away, and answer nobody. `first_node_number` must be at or above the old
+     `next_node_number`. Data files store neither, so the controller logs both
+     on every change. If the term is not known, take one far above: it has 64
+     bits, and an election uses one.
 4. **Start the chosen leader, then the other nodes.** Empty the directory of
    any other node that was not a member (vacuum may not have waited for it).
    Every other member keeps its directory until the node has rewound it, or
@@ -1478,19 +1489,22 @@ majority of the members still has its data. Recovery requires the operator:
    other copy of a commit.
 5. **Start the controllers only once the chosen leader's marker is committed.**
    The leader's `Node::status()` shows a committed position at or past its
-   marker then. Until a majority holds that marker, the other logs all rank the
-   same, and a controller could name one that lacks commits. If the chosen
-   leader fails before that, begin again at step 1, and take the record as gone.
+   marker then. Until a majority holds that marker, the other logs rank below
+   it, and a controller could name one that lacks commits. **If that does not
+   happen, or you cannot tell, stop every node and choose again at step 2.** A
+   leader that restarts after it has registered does not lead again in its
+   term, so this can be needed though no disk is lost.
 
-**If the record is intact**, take the best log by *Which log is the best*, or
-the next best if that one cannot be opened. Commits may be lost if the chosen
-log is not the best or lacks the newest registered marker. The best log has
-every commit acknowledged before the term of its newest registered marker. If
-the record holds no marker of any log that is left, as after more than 32
-terms, nothing tells them apart.
+**If there is a record and some log left has a marker that it holds**, take the
+best log by *Which log is the best*. This holds too when the record is one that
+step 3 wrote: the chosen leader's new marker ranks highest, wherever it has
+reached. If the best one cannot be opened, take the next best. The best log has
+every commit acknowledged before the term of its newest registered marker.
+Commits may be lost if no majority has data, or if the log taken is not the
+best.
 
-**If the record is gone**, nothing says which markers were registered. What a
-majority has in common decides instead:
+**If the record is gone, or holds no marker of any log that is left**, nothing
+says how the logs rank. What a majority has in common decides instead:
 
 - Two logs agree up to the end of the shorter one, or up to the first marker
   that only one of them has, without it. For each majority of the member list,
@@ -1498,12 +1512,17 @@ majority has in common decides instead:
   furthest.
 - Choose the longest log of that majority. Any acknowledged commit is on a
   majority, which shares a node with this one.
+- **If a member's log is missing**, this decides only if a majority has data and
+  all logs that are left are on one history: take the longest. If they differ,
+  the missing log may have been the one that a commit shared with the shorter
+  of them, and nothing tells.
 - **Which member list to use:** of the list after the last `Done` change and
   the list asked for since (or `previous` if none was asked for), take **the
   one with an odd number of nodes**. A majority of the even list contains a
   majority of the odd one, so every commit is on a majority of the odd list.
   Both lists must be logged by the operator/controller, and a next change is
-  requested only after `Done`.
+  requested only after `Done`. If recovery begins again, the lists are those
+  from before it, not the one that step 3 wrote.
 - If the chosen node cannot be started as leader, take the longest log among
   the other nodes of that same majority.
 
@@ -1515,16 +1534,23 @@ alone:
 - **`recover inspect <dir>`** runs on each node. It takes the directory's lock,
   so it refuses one that a process has open. It completes a pending
   `.copy-ready` swap and prints the node's position and markers.
-- **`recover start`** takes those reports, chooses the log, and makes the
-  record. It refuses if a member has neither a report nor `--lost <id>`; if the
-  rules above do not decide between the logs, unless `--accept-loss <id>` names
-  the one to take; and if `first_term` or `first_node_number` is not above what
-  the old record shows, or is not given and that record is gone. It then waits until the chosen
-  leader's marker is committed, and only then says that the controllers may be
-  started.
+- **`recover start`** takes those reports and the desired members, chooses the
+  log, and writes the record. If the record is gone it also takes the two member
+  lists above, `first_term` and `first_node_number`. It changes nothing if the
+  record is intact and a majority of its members reports the marker of its term:
+  then the nodes and controllers can simply be started. It refuses
+  - if a member has neither a report nor `--lost <id>`;
+  - if no majority has data, or the rules above do not decide, unless
+    `--accept-loss <id>` names the log to take;
+  - if the record is gone and a list, `first_term` or `first_node_number` is not
+    given. It cannot tell whether the values are high enough.
+
+  It then waits until the chosen leader's marker is committed, and only then says
+  that the controllers may be started. If it is interrupted, or the leader fails,
+  it is run again from `inspect`.
 
 It cannot see a process on a machine that it does not reach, nor a controller
-that still runs. Before it deletes the record it asks the operator to confirm
+that still runs. Before it writes the record it asks the operator to confirm
 that both are stopped.
 
 ## What applications in this repository need
@@ -1595,9 +1621,8 @@ asymmetric links, lost replies, and `Swapped::Unknown`.
 - **Marker pruning.** Repeated failovers leave at most 32 entries in
   `TermRecord::markers` while preserving election safety.
 - **Recovery.** `recover` refuses an open directory, a member without a report,
-  logs it cannot decide between, and a first term or node number that is not
-  above the old ones. A controller started when it says so never names a log
-  that lacks an acknowledged commit.
+  and logs it cannot decide between, and can be interrupted and run again at any
+  point. Without `--accept-loss`, no acknowledged commit is lost.
 - **Asymmetric links.** Dropping large slice replies while allowing small
   `PULL` requests is detected via un-echoed `reply_token`s.
 - **Two-step directory swaps.** Crash injection at every rename step during

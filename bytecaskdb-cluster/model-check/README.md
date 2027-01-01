@@ -99,6 +99,7 @@ request.
 | Lost-record recovery takes the majority agreeing furthest (on the odd-sized list of the last two) | *If the record or a majority of the disks is lost* | `World.p` BestMajorities, CannotLead, ListsToTry | `tcLostAnyMajority`, `tcLostByList`, `tcLostLastList`, `tcLostListBefore`, `tcLostOlderList` | The operator promotes a log lacking an acknowledged commit. |
 | After a lost record the controllers start only once the chosen leader's marker is committed | *If the record or a majority of the disks is lost* | `World.p` ChooserSteps, Acknowledge (`gated`); `PTst/Recovery.p` | `tcLostControllerAtOnce` | The other logs all rank the same, and one that lacks a commit is named. |
 | The new record begins at a term above every earlier one | *If the record or a majority of the disks is lost* | `World.p` TermBefore | `tcLostFirstTermOne`, `tcLostFirstTermWaits` | An old leader that was not stopped acknowledges commits in a term of the new record, or a node in a higher term answers nobody. |
+| A recovery that is begun again goes by the record there is, and that keeps its markers | *If the record or a majority of the disks is lost* | `World.p` BeginByRank, NewRecord | `tcLostRedoAsGone`, `tcLostMarkersDropped` | An abandoned tail is taken, though another log has the chosen leader's marker or a later term's. |
 | Pruning leaves the newest markers of earlier terms | *The term record* | `World.p` PruneMarkers, RankWhatIsLeft | `tcPruneAllOlder` | With a majority of the disks lost, an abandoned tail ranks the same as a log with later commits. |
 
 ### The SQL layer on a node: `sql`
@@ -130,8 +131,8 @@ are implemented.
 ```
 bytecaskdb-cluster/model-check/run.py                         # everything
 bytecaskdb-cluster/model-check/run.py --validate-only         # fast static validation (no P/Java)
-bytecaskdb-cluster/model-check/run.py failover                # one model (all 407 rows)
-bytecaskdb-cluster/model-check/run.py failover --tier pr      # curated PR subset (~10-12 min)
+bytecaskdb-cluster/model-check/run.py failover                # one model (all 411 rows)
+bytecaskdb-cluster/model-check/run.py failover --tier pr      # curated PR subset (~10-15 min)
 bytecaskdb-cluster/model-check/run.py failover --shard 1/4    # 1-indexed shard for parallel runs
 bytecaskdb-cluster/model-check/run.py failover tcCommits      # one check, with its output
 bytecaskdb-cluster/model-check/run.py sql --sch-pex random    # override PEx scheduler strategy (dfs or random)
