@@ -1852,7 +1852,7 @@ machine World {
       m = MarkerAt(log[n], sizeof(log[n]));
       if (has[n] && !(n in hidden) && log[n][sizeof(log[n]) - 1] > 0 && m in registered
           && (registered[m] == term[n] || Is(CallerAnyTerm))
-          && (Serves(n) || named[term[n]] != n) && !(c.here && Serves(n))) {
+          && (Serves(n) || named[registered[m]] != n) && !(c.here && Serves(n))) {
         Can(kCallerReturns, n, 0);
       }
       n = n + 1;
