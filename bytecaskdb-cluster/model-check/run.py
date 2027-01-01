@@ -9,7 +9,7 @@ reason its row names. See README.md for what each backend can and cannot show.
   run.py outcomes                one model
   run.py outcomes tcFoo          one check of it, with its output
   run.py --validate-only         fast static validation (no P/Java needed)
-  run.py failover --tier pr      curated PR subset of failover (~10-12 min)
+  run.py failover --tier pr      curated PR subset of failover (~5-20 min per CI shard)
   run.py failover --shard 1/4    deterministic 1-indexed shard of checks.txt
 
 Each model is a directory with one .pproj and either
@@ -38,7 +38,7 @@ PROOF_JOBS = 2
 PROOF_TIMEOUT = 7200  # seconds; see README.md, Running the checks
 ENV = {**os.environ, "JAVA_OPTS": "-XX:+UseSerialGC -XX:TieredStopAtLevel=1 -Xss16m"}
 
-# Curated ~10-12 min PR subset for `failover`, covering core commits, reads,
+# Curated PR subset (~5-20 min per CI shard) for `failover`, covering core commits, reads,
 # refusals, catch_up, Unknown, vacuum, 5-node boundary snapshots, POSIX dir swaps,
 # offline tail rewind, db()/wait() applications, handover, membership, repeated
 # messages, and representative mutants for each area.

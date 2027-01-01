@@ -593,6 +593,10 @@ directly, watches `TermRecord`, and runs three loops:
      Once a majority has promised, wait up to `promise_wait` for the other
      members to promise too. Committed writes do not need this wait;
      `Ack::Caller` commits do (*What an `Ack::Caller` commit survives*).
+     `promise_wait` is a setting of the controller, 500 ms by default. The wait
+     ends early once every member has promised. A dead leader never does, so an
+     unplanned failover normally takes this much longer, also for a cluster that
+     uses only `Ack::Majority`. Such a cluster may set it to 0.
    - **Name one node that ranks at least as high as a majority** (*Which log is
      the best*): those that promised and do not rank higher than it (itself
      counted) must form a majority of `members`. Of those, name the one that
@@ -794,12 +798,12 @@ and anything else is `Unknown`, even if the engine is healthy again later.
 | Commit | Survives a failover |
 |---|---|
 | From a follower, `here = true`, three or four members | Yes, whichever node may be named. The leader and the caller either reported it with their promise or have not promised, and the others are no majority. |
-| From a follower, `here = true`, five or more members | If a node that held it when it promised did so before the new leader was named, and the highest-ranked node can lead. |
-| On the leader, or `here = false` | Only if a node that held it when it promised did so in time, as above. If nobody has pulled it, that is the old leader alone. |
+| From a follower, `here = true`, five or more members | If the controller had the promise of a node that held the write when it promised, before it named the new leader, and the highest-ranked node can lead. |
+| On the leader, or `here = false` | Only if the controller had such a promise in time, as above. If nobody has pulled it, that is the old leader alone. |
 
 So with five members a follower's commit survives a crash of the leader alone,
-as long as the caller answers the controller within `promise_wait`. It is lost
-if:
+as long as the caller's answer reaches the controller within `promise_wait`. It
+can be lost if:
 
 - the caller is down, cut off or slower than that;
 - the highest-ranked node cannot lead, and the next one lacks the write;
@@ -919,11 +923,19 @@ Each node other than the leader runs one pull loop over `Transport`:
   a marker from after it, the leader would count entries that the node no longer
   has.
 - **The state lock.** A rewind and the swap of a copy hold it exclusively.
-  Reports, adopting a term, `ingest()`, and promotion hold it shared, so they do
-  not wait for one another. The term also has a lock of its own, held only to
-  change it or to compare it: the check for `here = true` is made under it. A request that needs the state
-  lock during a rewind or a swap is parked: `handle()` never blocks the
-  transport thread.
+  Reports, adopting a term, `ingest()`, `resume()`, and promotion hold it
+  shared, so they do not wait for one another. The last three give up a copy
+  under that hold, one at a time, before they do anything else. A request that
+  needs the state lock during a rewind or a swap is parked: `handle()` never
+  blocks the transport thread.
+- **The term lock.** The term has a lock of its own, held only to change it or
+  to compare it, and always taken after the state lock. A pull reads its
+  position first and then, still under the state lock, compares the term. If it
+  is no longer the term the pull is for, the position is dropped. The other
+  order would let an entry that lands after a promise be reported to the old
+  leader, which would acknowledge it. The check for `here = true` goes the same
+  way: first that the node holds `at`, then that the term is still the same.
+  `PROMISE` adopts the term first and reads the position after.
 - The leader checks the sender's term, membership, configuration limits, and
   history first:
   - A node ahead of the leader, or with a different marker at its position, is
@@ -1007,7 +1019,8 @@ Each node other than the leader runs one pull loop over `Transport`:
   starts above what the node shows (`m.since_sequence > S_c`), the marker may
   be one that the node has not received yet, or one that a failover abandoned.
   On an idle cluster nothing more arrives to decide it. At either level
-  `wait()` then runs a `catch_up()` of its own, begun after the call. If that
+  `wait()` then runs a `catch_up()` begun after the call; calls that wait
+  together may share one that began after all of them. If that
   succeeds and the node does not show `p`, the answer is `OtherHistory`. The
   position existed before the question, so a leader confirmed after it either
   has `p` in its log or never will. The answer of a `catch_up()` that was
@@ -1590,8 +1603,8 @@ covers, which rule each check is about, and how to run them:
 - **Checked in every order, for a small cluster** (`outcomes`, `failover`,
   `sql`): majority commits, committed-only snapshots (including 5-node
   slice-boundary snapshots), vacuum retention, directory copies and two-step
-  POSIX swaps, handover draining, what an `Ack::Caller` commit survives (three
-  to five nodes), member additions/removals, lost-record recovery, SQL
+  POSIX swaps, handover draining, `wait()` for an abandoned position, what an
+  `Ack::Caller` commit survives (three to five nodes), member additions/removals, lost-record recovery, SQL
   connection waits on orphaned commits, catalog publication, and row-id seeding.
 - **Mutation-tested:** rules are removed one at a time in each model and proof
   (`mutants/`) to verify that the corresponding check or invariant fails.

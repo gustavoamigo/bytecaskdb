@@ -1862,6 +1862,7 @@ machine World {
   }
 
   // No write comes any more, and node n shows all that the leader x has.
+  // That the leader's answer arrives is A6 and tcCatchUpIdle; what it then decides is WaitAsked.
   fun WaitIdle(n: int, x: int) {
     if (!c.waits || baseAt == NotTaken || waited != NoAnswer || !has[n]) { return; }
     assert Shows(n) || IsAbandoned(n) || (LastMarkerPosition(base) > shows[n] && !Is(WaitNeverAsks)),
@@ -1931,7 +1932,7 @@ machine World {
     called = log[n];
   }
 
-  // > [cluster] "If a node that held it when it promised did so before the new leader was named, and the highest-ranked node can lead."
+  // > [cluster] "If the controller had the promise of a node that held the write when it promised, before it named the new leader, and the highest-ranked node can lead."
   // C1, when node n is named. What a node got since it promised ranks higher than its promise.
   fun LookAtCalled(n: int) {
     var p: int; var holders: int;
