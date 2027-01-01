@@ -77,8 +77,7 @@ event eRestart: (disk: bool);
 pure listed(registry: map[int, tMarker], m: tMarker): bool =
   m.term in registry && registry[m.term] == m;
 
-// Which of two ranks is higher: "Its term comes first, and then the sequence up to which the
-// log counts."
+// > [cluster] *Which log is the best*: "Its term comes first, and then the sequence up to which the log counts."
 pure higher(term: int, at: int, thanTerm: int, thanAt: int): bool =
   term > thanTerm || (term == thanTerm && at > thanAt);
 
@@ -100,8 +99,8 @@ pure drew(n: Node, m: tMarker): bool;
 // ofList() is that list.
 pure isIn(q: int, n: machine): bool;
 pure ofList(q: int): int;
-// The two lists differ by one node at most. "Two lists that differ by one node have no two
-// majorities without a node in common." That is all that is used, and meet() names the node.
+// > [cluster] "Two lists that differ by one node have no two majorities without a node in common."
+// That is all that is used, and meet() names the node.
 pure near(a: int, b: int): bool;
 pure meet(a: int, b: int): machine;
 
@@ -172,12 +171,11 @@ machine NodeWorld {
   }
 }
 
-// *The term record*: "Reads and swaps are linearizable". Each handler is one of them.
-//
-// "After `Unknown` the caller sends the same swap again until the answer is `Yes` or `No`."
-// So each may arrive any number of times. "One of them has settled it then, and a late copy
-// does nothing. Then it reads the record, where each change can be recognised by its result."
-// So no answer is needed here.
+// > [cluster] *The term record*: "Reads and swaps are linearizable"
+// Each handler is one of them.
+// > [cluster] "After Swapped::Unknown the caller sends the same swap again until the answer is Yes or No"
+// > [cluster] "One of them has settled it then, and a late copy does nothing. Then it reads the record, where each change is recognised by its result."
+// So each may arrive any number of times, and no answer is needed here.
 machine Store {
   var term: int;
   var leaders: map[int, Node];     // the record's leader is leaders[term]; the rest is history
@@ -209,12 +207,12 @@ machine Store {
   var lostVer: map[int, int];
 
   start state Serving {
-    // Raise, allowed always: "`term + 1`, no leader". Anyone may do it at any time, on any
-    // version: the text allows it to fewer.
+    // > [cluster] "term + 1, empty leader"
+    // Anyone may do it at any time, on any version: the text allows it to fewer.
     on eRaise do {
       term = term + 1;
     }
-    // Name, allowed when "the term has no leader": "sets the leader".
+    // > [cluster] "term has no leader" "sets leader"
     on eName do (m: (term: int, leader: Node, majority: int, best: tMarker, at: int, pruned: int)) {
       var next: map[int, int];
       var by: map[int, int];
@@ -231,7 +229,7 @@ machine Store {
         lostVer = over;
       }
     }
-    // Register, allowed when "the caller is the leader, and the term has no marker".
+    // > [cluster] "caller is leader, term has no marker"
     on eRegister do (m: (term: int, leader: Node, marker: tMarker)) {
       if ($) { send this, eRegister, m; }
       if (m.term == term && term in leaders && leaders[term] == m.leader && !(term in markers)) {
@@ -240,10 +238,11 @@ machine Store {
         send m.leader, eRegistered, (term=term, marker=m.marker, ver=ver, members=lists[ver]);
       }
     }
-    // Change, allowed when "the caller is the leader, and its marker is registered". The
-    // leader "swaps, on the version that it read". With the same term, still with a marker,
-    // and the same list, the record is the one it read. The leader finds the new list with
-    // eNodeReads. What the change had to wait for was looked at by the leader (eChangeNow).
+    // > [cluster] "caller is leader, markers[term] is registered"
+    // > [cluster] "Execute the Change CAS on the read version"
+    // With the same term, still with a marker, and the same list, the record is the one
+    // it read. The leader finds the new list with eNodeReads. What the change had to wait
+    // for was looked at by the leader (eChangeNow).
     on eChange do (m: (term: int, leader: Node, marker: tMarker, ver: int, wanted: int, at: int, majority: int)) {
       if ($) { send this, eChange, m; }
       if (m.term == term && term in leaders && leaders[term] == m.leader && term in markers
@@ -255,8 +254,8 @@ machine Store {
         baseBy[ver] = m.majority;
       }
     }
-    // Prune, allowed when the caller is the leader and markers[term] is committed on a
-    // majority of members (CAS guards record version m.ver == ver). Removes markers < term.
+    // > [cluster] "caller is leader, markers[term] is committed on a majority of members"
+    // > [cluster] "removes entries with t < term from markers"
     on ePrune do (m: (term: int, leader: Node, marker: tMarker, ver: int, at: int, majority: int)) {
       if ($) { send this, ePrune, m; }
       if (m.term == term && term in leaders && leaders[term] == m.leader && term in markers
@@ -281,7 +280,7 @@ machine Store {
   }
 }
 
-// *Choosing a leader*: "Any node may do this, or a separate process, or several at once."
+// > [cluster] *Choosing a leader and externalized liveness*: "Even if two controllers overlap briefly, Node and TermStore CAS preserve 100% of safety"
 machine Chooser {
   var term: int;
   var registry: map[int, tMarker];
@@ -306,20 +305,20 @@ machine Chooser {
         found = false;
       }
     }
-    // 2. "Ask every member to promise the term", as often as it likes. It may ask others
-    // too, and even name one: only the majority matters here.
+    // > [cluster] "Ask every member in TermRecord::members to PROMISE(term)."
+    // As often as it likes. It may ask others too, and even name one: only the majority matters here.
     on eAsk do (m: (n: Node)) {
       send m.n, ePromise, (term=term, c=this);
     }
-    // *Which log is the best*: "Take the newest of the node's markers that the record holds."
-    // "The log counts up to the next marker after that one, without it, or to its end if
-    // there is none." `at` is that sequence. A log with no registered marker ranks by the
-    // origin.
-    // 4. "Name one that ranks at least as high as a majority": "so many must not rank higher
-    // that they are a majority of the members." It may be any such node, for any reason. So a
-    // promise that ranks higher than the one it would name now may be taken in its place, or
-    // passed over, and then it does not count. To name a lower one it begins again (eOpenTerm):
-    // promises may arrive in any order, and again.
+    // > [cluster] *Which log is the best*: "Take the newest of the node's markers that TermRecord::markers holds."
+    // > [cluster] "The log counts up to the next marker after that one, without it, or to its end if there is none."
+    // `at` is that sequence. A log with no registered marker ranks by the origin.
+    // > [cluster] "Name one node that ranks at least as high as a majority"
+    // > [cluster] "those that promised and do not rank higher than it (itself counted) must form a majority of members."
+    // It may be any such node, for any reason. So a promise that ranks higher than the one
+    // it would name now may be taken in its place, or passed over, and then it does not
+    // count. To name a lower one it begins again (eOpenTerm): promises may arrive in any
+    // order, and again.
     on ePromised do (m: (term: int, node: Node, len: int, log: map[int, tMarker], kept: int)) {
       var at: int;
       var take: bool;
@@ -336,8 +335,7 @@ machine Chooser {
         }
       }
     }
-    // 3. "Wait for promises from a majority, all for this term. The majority is of the
-    // members in the record of this term".
+    // > [cluster] "Wait for promises from a majority of TermRecord::members for this term"
     on eDecide do (m: (majority: int)) {
       if (found && ofList(m.majority) == members && voted(m.majority, votes)) {
         send store(), eName, (term=term, leader=leader, majority=m.majority, best=best, at=bestAt,
@@ -373,15 +371,10 @@ machine Node {
 
   start state Running {
     // A node may read the record at any time, and the record may have moved on since.
-    // *Adopting a term*: a leader that finds a higher one steps down. It may step down
-    // without one: when its engine fails, or its promotion did. A named node then "starts
-    // again at step 1 of *Becoming the leader*".
-    // *Becoming the leader*, 1 and 2, if this node is named and there is no marker.
-    // "A leader reads the record every `poll_interval`, when it registers its marker, and
-    // before and after each change of the members. It takes the list it finds." It "has one
-    // call to the record at a time, and uses the answer before it makes the next. The answer
-    // of a call that it gave up is not used." So its list never goes back: here it leaves out
-    // an older one that comes late.
+    // > [cluster] *Becoming the leader*
+    // > [cluster] "A leader reads the record every poll_interval, when it registers its marker, and before and after each membership change. It adopts the list it finds."
+    // > [cluster] "It has one call to the record at a time, and uses the answer before making the next. The answer of a call that timed out or was abandoned is never used"
+    // So its list never goes back: here it leaves out an older one that comes late.
     on eRecord do (m: (term: int, named: bool, leader: Node, registered: bool, ver: int, members: int)) {
       var marker: tMarker;
       if (m.term > term) {
@@ -410,8 +403,8 @@ machine Node {
         members = m.members;
       }
     }
-    // 3. "Register the marker. Only then does the node lead." It takes the list that it finds
-    // in the record then.
+    // > [cluster] "Register the marker via compare-and-swap. Only then does the node lead."
+    // It takes the list that it finds in the record then.
     on eRegistered do (m: (term: int, marker: tMarker, ver: int, members: int)) {
       if ($) { send this, eRegistered, m; }
       if (role == PROMOTING && m.term == term && m.marker == log[len]) {
@@ -423,8 +416,8 @@ machine Node {
         committedAt = 0;
       }
     }
-    // "A node adopts the term first, and only then reads its position and its markers."
-    // "Only nodes with data count."
+    // > [cluster] "A node adopts term first, and only then reads its position, markers, and local health"
+    // > [cluster] "only nodes with data count"
     on ePromise do (m: (term: int, c: Chooser)) {
       if (m.term > term) {
         term = m.term;
@@ -435,11 +428,10 @@ machine Node {
         send m.c, ePromised, (term=term, node=this, len=len, log=log, kept=kept);
       }
     }
-    // *Following in a term*: "reads its term and its position together and sends both. That
-    // pull is its only acknowledgement." It counts for a commit only at or above the
-    // marker of the term it is sent in. Under a marker that the node wrote itself, for a
-    // promotion or when it called resume(), it acknowledges nothing: no other node leads
-    // with that one.
+    // > [cluster] *Following in a term*: "A node reads its term and its durable position (durable_sequence() and its marker there) together"
+    // It counts for a commit only at or above the marker of the term it is sent in. Under
+    // a marker that the node wrote itself, for a promotion or when it called resume(), it
+    // acknowledges nothing: no other node leads with that one.
     on ePullNow do (m: (l: Node)) {
       if (role == FOLLOWER && hasData) {
         send m.l, ePull, (term=term, node=this, at=len, marker=log[len]);
@@ -462,9 +454,9 @@ machine Node {
       }
     }
     // ingest() checks that the slice's marker is this node's at the lower of the two ends.
-    // "a slice already inside `ingest()` may finish": any slice of a lower term, here.
-    // "A copy that is given up is renamed back to the first before the node leads or ingests":
-    // so also if ingest() throws. Then entries of the slice may be in the file, up to `upto`
+    // > [cluster] "a slice already inside ingest() may finish"
+    // > [cluster] "If a copy is given up before the swap begins, rename .copy-ready back to .copy-staging and fsync the parent before leading, ingesting, or resuming."
+    // So also if ingest() throws. Then entries of the slice may be in the file, up to `upto`
     // here, and resume() or an open finds them later, whatever the node has promised since. It
     // may have begun another copy too, and finding them does not end that one. The slice itself
     // does not arrive again then: the node pulls again.
@@ -486,15 +478,14 @@ machine Node {
         }
       } else if ($) { send this, eSlice, m; }
     }
-    // "If the engine fails, the node calls `resume()` by itself, again until it works". What
-    // had reached the file when the engine failed is there again, and that is more than the
-    // node said it holds if it has promised a term in between: a part of a slice (eSlice), a
-    // write that this node made while it led, or the marker of a promotion that failed. An
+    // > [cluster] "If the engine fails on a follower, the node calls resume() automatically (retrying until healthy)"
+    // What had reached the file when the engine failed is there again, and that is more than
+    // the node said it holds if it has promised a term in between: a part of a slice (eSlice),
+    // a write that this node made while it led, or the marker of a promotion that failed. An
     // open finds them too. That marker is like one of no term, since nobody registers it.
-    // "The engine starts a new history then, with a marker that belongs to no term": the
-    // engine writes that one with a leader's next write, and "a leader never writes after
-    // `resume()`". Here a follower may get one all the same, and a write as well, at any time
-    // and whether its engine failed or not. None of it gives up a copy.
+    // > [cluster] "A leader never writes after resume(). The engine starts a new history then, with a marker that belongs to no term."
+    // Here a follower may get one all the same, and a write as well, at any time and whether
+    // its engine failed or not. None of it gives up a copy.
     on eResume do {
       var marker: tMarker;
       if (role == FOLLOWER && hasData) {
@@ -519,10 +510,9 @@ machine Node {
         acked[log[len]] = len;
       }
     }
-    // *When a commit counts*: "once a majority holds it, the leader included, and that
-    // majority also holds the leader's own marker." "Commits and confirmations
-    // are counted on the leader's list only." "A committed position never
-    // goes back. If a majority of a new list has reached less, it waits where it is."
+    // > [cluster] *When a commit counts*: "A commit is acknowledged once a majority of members holds it (the leader included), and that majority also holds the leader's own marker."
+    // > [cluster] "Commits and confirmations are counted on the leader's list only."
+    // > [cluster] "A committed position never goes back. If a majority of a new list has reached less, it waits where it is."
     on eCommit do (m: (at: int, majority: int)) {
       if (role == LEADING && 0 <= m.at && m.at <= len && log[m.at] == log[len]
           && ofList(m.majority) == members && held(m.majority, this, reported, m.at)) {
@@ -530,13 +520,12 @@ machine Node {
         if (committedAt < m.at) { committedAt = m.at; }
       }
     }
-    // *Adding and removing members*: "The leader changes the list only when a majority of
-    // the present one holds its own marker and everything up to its committed position."
-    // The second condition, that "a majority of the *next* list holds the same", is left
-    // out. It only "keeps the cluster going": a leader that waits for it as well does
-    // nothing that this one may not do. Which node comes or goes, and whether it has caught
-    // up, does not matter here either. Nor does it whether the leader has read the record
-    // just before: a swap on an old version does nothing.
+    // > [cluster] *Adding and removing members*: "The leader changes the list only when a majority of the present one holds its own marker and everything up to its committed position."
+    // > [cluster] "A second condition preserves liveness: a majority of the next list holds the same"
+    // The second condition is left out: a leader that waits for it as well does nothing that
+    // this one may not do. Which node comes or goes, and whether it has caught up, does not
+    // matter here either. Nor does it whether the leader has read the record just before: a
+    // swap on an old version does nothing.
     on eChangeNow do (m: (at: int, majority: int, wanted: int)) {
       if (role == LEADING && near(members, m.wanted)
           && 0 <= m.at && m.at <= len && log[m.at] == log[len]
@@ -546,8 +535,8 @@ machine Node {
                                 at=m.at, majority=m.majority);
       }
     }
-    // *The term record* (Prune): once the leader's own marker is committed on a majority
-    // of members, it may prune markers with term < term from the live record.
+    // > [cluster] *The term record*: "Once the leader of term T knows that its own registered marker M_T is held by a majority of members"
+    // It may prune markers with term < term from the live record.
     on ePruneNow do (m: (at: int, majority: int)) {
       if (role == LEADING && 0 <= m.at && m.at <= len && log[m.at] == log[len]
           && ofList(m.majority) == members && held(m.majority, this, reported, m.at)) {
@@ -555,11 +544,10 @@ machine Node {
                                at=m.at, majority=m.majority);
       }
     }
-    // *A node on an abandoned history*: "The copy comes from the leader of the term the node
-    // is in when it begins. It is given up if the node restarts before it is complete, is
-    // about to lead, or ingests an entry." The swap is one step. The node may ask for a new
-    // copy, or again for the one in progress. The text has it given up also "when the node
-    // learns of another leader, or if the copy stalls".
+    // > [cluster] *A node on an abandoned history*: "The copy comes from the leader of the term the node is in when it begins. It is given up for good if the node restarts before completion, begins a promotion, or gets an entry via ingest() or resume()."
+    // The swap is one step. The node may ask for a new copy, or again for the one in
+    // progress.
+    // > [cluster] "To save time it is also abandoned if another leader registers or the copy stalls."
     // Here it may be abandoned, and may as well be finished.
     on eCopyNow do (m: (l: Node)) {
       if (role == FOLLOWER) {
@@ -580,10 +568,11 @@ machine Node {
         send m.node, eCopied, (term=term, id=m.id, len=len, log=log);
       }
     }
-    // "A higher term with the same leader does not end it." Nor does any other here. What is
-    // copied is fixed when the copy begins: "A copy is of one directory". The message arrives
-    // whatever has become of either node's term and role: the node that gave it may no longer
-    // lead.
+    // > [cluster] "A higher term with the same leader does not end it."
+    // > [cluster] "A copy is of one directory"
+    // Nor does any other here. What is copied is fixed when the copy begins. The message
+    // arrives whatever has become of either node's term and role: the node that gave it may
+    // no longer lead.
     on eCopied do (m: (term: int, id: int, len: int, log: map[int, tMarker])) {
       if ($) { send this, eCopied, m; }
       if (copying != 0 && m.id == copying) {
@@ -595,7 +584,8 @@ machine Node {
         copying = 0;
       }
     }
-    // "a node reads the record before it sends or answers anything". `disk`: it still has one.
+    // > [cluster] "a node reads the record before it sends or answers anything."
+    // `disk`: it still has one.
     on eRestart do (m: (disk: bool)) {
       role = FOLLOWER;
       reported = default(map[machine, int]);

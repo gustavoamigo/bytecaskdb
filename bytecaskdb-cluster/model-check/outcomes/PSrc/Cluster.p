@@ -13,7 +13,7 @@
 // had; history checks and OtherHistory are in ../failover and ../sql.
 //
 // A catch_up() that has its position and runs out of time returns it, and wait()
-// for it "completes the call". That is a call that has its position and goes on
+// for it completes the call. That is a call that has its position and goes on
 // waiting: whatever may happen in between may happen while it waits. The one
 // thing that would end the call and not the position is a restart of the node, so
 // a call that has its position outlives one here. It counts for the commits that
@@ -78,7 +78,7 @@ machine Cluster {
   var minAccepted: map[int, int];        // monotonic leader-side eviction watermark per session
   var openWaits: map[int, set[int]];     // running requests its OPEN waits for
   var replaces: map[int, int];           // the session its OPEN names, 0 for none
-  var refusedFor: map[int, int];         // refused: the session that is open, or -1 for "not the leader"
+  var refusedFor: map[int, int];         // refused: the session that is open, or -1 for not-the-leader
 
   // By node.
   var process: map[int, int];
@@ -303,8 +303,8 @@ machine Cluster {
       s = opening[k];
       if (n == 0) { continue; }
       if (s == 0) {
-        // "A node opens one session at a time. The other threads wait." Two that
-        // do not can refuse each other forever, so the mutant's second one stops.
+        // > [cluster] "A node opens one session at a time. Other threads wait for the answer"
+        // Two that do not can refuse each other forever, so the mutant's second one stops.
         if (session[n] == 0 && WantSession(n) > OpensOut(n) && (k < 10 || sizeof(openCall) < 4)) {
           if (cfg.maxOpens > 0 && sizeof(openCall) == cfg.maxOpens) {
             acts += (sizeof(acts), ("calls that wait for a session time out, node", n));
@@ -549,7 +549,8 @@ machine Cluster {
 
   // ---- commit() on the sending node ----
 
-  // "Encode the plan and send it." On the leader: calls apply_batch.
+  // > [cluster] "Encode the plan (including the requested Ack) and send it in the node's open session."
+  // On the leader: calls apply_batch.
   fun StartCommit(p: int) {
     thread[p] = Sent;
     if (home[p] != 0) {
@@ -561,7 +562,7 @@ machine Cluster {
     }
   }
 
-  // "After a lost reply, the thread that sent the plan sends SETTLE."
+  // > [cluster] "After a lost reply, the thread sends SETTLE(session, request)."
   fun SendSettle(p: int) {
     thread[p] = Settling;
     call[p] = Flying;
@@ -592,14 +593,15 @@ machine Cluster {
     }
   }
 
-  // The deadline passes: "Unknown is left for the cases where nobody can answer".
+  // > [cluster] "The deadline passed, the leader stepped down, apply_batch threw (other than std::invalid_argument), or the reply was lost and could not be settled."
   fun GiveUp(p: int) {
     losses = losses - 1;
     LeaveInNetwork(p);
     Return(p, Unknown, 0);
   }
 
-  // "NotApplied. The leader was not reachable." The number is used up.
+  // > [cluster] "Nothing was written, and nothing will be: no leader took it"
+  // The number is used up.
   fun NotSent(p: int) {
     losses = losses - 1;
     done[p] = true;
@@ -624,8 +626,7 @@ machine Cluster {
     Return(p, a.outcome, a.at);
   }
 
-  // "All threads of a node share one session, and replace it only when the
-  // leader refuses it."
+  // > [cluster] "All threads of a node share one session, replacing it only when the leader refuses it."
   fun SessionRefused(n: int, s: int) {
     if (session[n] == s || Broken(AnyRefusalReplaces)) { session[n] = 0; }
   }
@@ -636,8 +637,8 @@ machine Cluster {
     call[p] = NoCall;
     answer[p] = default(tAnswer);
     unsettled[p] = what == Unknown && home[p] != 0;
-    // "The node waits for it before returning", both for its write and for what
-    // refused its plan.
+    // > [cluster] "The calling node waits until it holds at"
+    // Both for its write and for what refused its plan.
     if (home[p] != 0 && ((what == Committed && !Broken(HereWithoutWait)) ||
                          (what == Conflict && !Broken(ConflictWithoutWait)))) {
       if (what == Conflict && holds[home[p]] < position) { Reached("Conflict waits for what refused the plan"); }
@@ -674,16 +675,14 @@ machine Cluster {
     if (s == NotKnown) { Reached("plan after a leader restart"); }
 
     if (s == Closed || (s == NotKnown && !Broken(UnknownSessionTakesPlan))) {
-      // "A session the leader does not know, or has ended, gets no new work: a
-      // plan in it is NotApplied, since a plan is sent once."
+      // > [cluster] "A plan in an unknown or ended session returns NotApplied (plans are sent once)."
       if (awaited) { Answer(p, (outcome = NotApplied, at = 0, refused = true)); }
     } else if (IsLower(p) && !Broken(LowerNumberTaken)) {
-      // "Any arriving plan with request < min_accepted is refused (NotApplied)."
+      // > [cluster] "Any arriving plan with request < min_accepted, or whose number is already running, settled, or answered, is refused (NotApplied)."
       Reached("plan below min_accepted");
       if (awaited) { Answer(p, (outcome = NotApplied, at = 0, refused = false)); }
     } else if (memory[p] != Unseen && !(Broken(RunningNumberTaken) && IsRunning(p))) {
-      // "The leader refuses a plan whose number is running, or that it has
-      // settled or answered."
+      // > [cluster] "Any arriving plan with request < min_accepted, or whose number is already running, settled, or answered, is refused (NotApplied)."
       if (IsRunning(p)) { Reached("plan whose number is running"); }
       if (awaited) { Answer(p, (outcome = NotApplied, at = 0, refused = false)); }
     } else if (Broken(AcceptInTwoSteps)) {
@@ -694,7 +693,7 @@ machine Cluster {
     }
   }
 
-  // "A leader that is degraded answers NotApplied without calling apply_batch."
+  // > [cluster] "A degraded leader answers NotApplied without calling apply_batch."
   fun CallApplyBatch(p: int) {
     if (degraded && !Broken(DegradedTakesPlan)) {
       Reached("plan refused by a degraded leader");
@@ -706,16 +705,16 @@ machine Cluster {
     }
   }
 
-  // "A plan that lost to a write not yet published waits for that write to be
-  // published" (CONTRACT.md), so a plan conflicts only with a published one. Of
-  // these, the last is the one that asks most of the position.
+  // Per CONTRACT.md, a plan that lost to a write not yet published waits for
+  // that write to be published, so a plan conflicts only with a published one.
+  // Of these, the last is the one that asks most of the position.
   fun Winner(): int {
     if (Broken(ConflictWithUnpublished) && sizeof(file) > 0) { return file[sizeof(file) - 1]; }
     if (visible > 0) { return file[visible - 1]; }
     return 0;
   }
 
-  // "After the refusal the leader takes its position."
+  // > [cluster] "takes end of log after the check, confirms the term on a majority, waits until that position is committed"
   fun RefusePlan(p: int) {
     lostTo[p] = Winner();
     if (Broken(ConflictPositionFirst)) { EndRequest(p, Conflict, early[p]); }
@@ -738,9 +737,9 @@ machine Cluster {
     }
   }
 
-  // The fdatasync that covers every write appended so far fails. 1: "a write
-  // whose file rotation failed after the write itself was synced is visible and
-  // still thrown" (CONTRACT.md).
+  // The fdatasync that covers every write appended so far fails. 1: per
+  // CONTRACT.md, a write whose file rotation failed after the write itself was
+  // synced is visible and still thrown.
   fun FailFlush(published: int) {
     var p: int;
     failures = failures - 1;
@@ -751,8 +750,7 @@ machine Cluster {
     if (published == 1) { visible = sizeof(file); }
   }
 
-  // "std::invalid_argument means nothing was written, and anything else is
-  // Unknown, even if the engine is healthy again by the time it is looked at."
+  // > [cluster] "Once apply_batch is called, std::invalid_argument means nothing was written (NotApplied), and anything else is Unknown, even if the engine is healthy again later."
   fun FinishPlan(p: int) {
     if (memory[p] == Appended) {
       EndRequest(p, Committed, Position(p));
@@ -794,7 +792,7 @@ machine Cluster {
     }
   }
 
-  // "What reached the file is kept; what did not is cut" (CONTRACT.md).
+  // Per CONTRACT.md, what reached the file is kept and what did not is cut.
   fun Recover(kept: int) {
     while (sizeof(file) > visible + kept) { file -= (sizeof(file) - 1); }
     visible = sizeof(file);
@@ -807,8 +805,8 @@ machine Cluster {
     Recover(kept);
   }
 
-  // The exception to "not after the OPEN that ended it is answered": the request
-  // has ended with a throw, and its write appears later.
+  // Exception to earlier-session requests finishing before OPEN is answered:
+  // the request ended with a throw, and resume() brings its write back later.
   fun LateThrown(kept: int) {
     var i: int;
     var s: int;
@@ -869,9 +867,8 @@ machine Cluster {
     if (s == NotKnown) { Reached("SETTLE after a leader restart"); }
     if (s == Closed) { Reached("SETTLE in a closed session"); }
     if (s != Open) {
-      // "A SETTLE in it is Unknown: the write may be in the log of a leader that
-      // restarted before it could answer." So must be the "not the leader" of one
-      // that does not lead any more.
+      // > [cluster] "A SETTLE for a non-running request below min_accepted, or in an unknown or ended session, returns Unknown."
+      // So must a not-the-leader reply from a node that no longer leads.
       if (!leads) {
         Reached("SETTLE at a leader that was replaced");
         if (Broken(NotLeaderSaysNotApplied)) {
@@ -885,8 +882,7 @@ machine Cluster {
       return (waits = false, answer = (outcome = Unknown, at = 0, refused = true));
     }
     if (IsRunning(p) && !(Broken(EvictedBeforeRunning) && IsLower(p))) {
-      // "A SETTLE for a request that is still running waits for it, even if its
-      // number is below min_accepted."
+      // > [cluster] "A SETTLE for a request that is still running waits for it, even if its number is below min_accepted."
       if (IsLower(p)) { Reached("SETTLE below min_accepted finds the request running"); }
       else { Reached("SETTLE finds the request running"); }
       if (Broken(SettleIgnoresRunning)) {
@@ -895,7 +891,7 @@ machine Cluster {
       return (waits = true, answer = default(tAnswer));
     }
     if (letGo[p] || IsLower(p)) {
-      // "A SETTLE for a non-running request below min_accepted returns Unknown."
+      // > [cluster] "A SETTLE for a non-running request below min_accepted, or in an unknown or ended session, returns Unknown."
       if (IsLower(p)) { Reached("SETTLE below min_accepted"); }
       else { Reached("SETTLE after its outcome was let go"); }
       if (Broken(LetGoSaysNotApplied)) {
@@ -904,11 +900,10 @@ machine Cluster {
       return (waits = false, answer = (outcome = Unknown, at = 0, refused = false));
     }
     if (memory[p] == Ended) {
-      // "If the leader holds the outcome, it returns it."
+      // > [cluster] "If the leader holds the outcome, it returns it."
       return (waits = false, answer = (outcome = result[p], at = resultAt[p], refused = false));
     }
-    // "If the request never arrived (and is at or above min_accepted), the
-    // leader records a NotApplied tombstone and returns NotApplied."
+    // > [cluster] "If the request never arrived (and is at or above min_accepted), the leader records a NotApplied tombstone for that request number so a late arrival is refused, and returns NotApplied."
     if (memory[p] == Unseen && !Broken(SettleForgets)) {
       memory[p] = Refused;
       if ("O10" in cfg.promises && sessionOf[p] != 0 && sessionMemory[sessionOf[p]] == Open) {
@@ -930,8 +925,9 @@ machine Cluster {
     }
   }
 
-  // "When the cache exceeds max_session_outcomes, the leader evicts the
-  // lowest-numbered non-running entry k and sets min_accepted = max(min_accepted, k + 1)."
+  // > [cluster] "When the cache exceeds max_session_outcomes, the leader evicts the
+  // > lowest-numbered non-running entry k (never evicting a running request)
+  // > and sets min_accepted = max(min_accepted, k + 1)."
   fun EvictThrough(s: int, num: int) {
     var p: int;
     var next: int;
@@ -1001,8 +997,8 @@ machine Cluster {
     return out;
   }
 
-  // "A node opens a session with the leader, named by a random id." A node needs
-  // one at the start, after each restart of its own or the leader's, and after a
+  // > [cluster] "A node opens a session with the leader, named by a random id."
+  // A node needs one at the start, after each restart of its own or the leader's, and after a
   // lost OPEN. Each of these can cost one more: an OPEN from before it that gets
   // the new one refused.
   fun SendOpen(k: int) {
@@ -1036,20 +1032,18 @@ machine Cluster {
       return;
     }
     if (!leads) {
-      // "A node that does not lead answers every request", this one too, with "not
-      // the leader".
+      // A node that no longer leads refuses OPEN as not-the-leader.
       if (awaited) { openCall[s] = Answered; refusedFor[s] = -1; }
       return;
     }
-    // "If the leader has another one open for that node, it refuses and answers
-    // with that one's id."
+    // > [cluster] "If the leader has another open session for that node, it refuses and returns that session's id"
     if (open != 0 && open != replaces[s] && !Broken(OpenNamesNothing)) {
       Reached("OPEN refused, it names another session");
       if (awaited) { openCall[s] = Answered; refusedFor[s] = open; }
       return;
     }
-    // "Opening a session refuses the same node's earlier ones from that moment,
-    // and is answered once their running requests have ended."
+    // > [cluster] "Opening a session ends the same node's earlier sessions immediately and is
+    // > answered only once their running requests have ended."
     sessionMemory[s] = Open;
     foreach (i in keys(thread)) {
       if (SameId(home[i], n) && sessionOf[i] != s && IsRunning(i) && awaited &&
@@ -1069,7 +1063,7 @@ machine Cluster {
     }
   }
 
-  // The leader knows a node by its id: "an id belongs to one running process".
+  // The leader knows a node by its id (one running process per node id).
   fun SameId(n: int, m: int): bool {
     return n == m || (Broken(TwoProcessesOneId) && n != 0 && m != 0);
   }
@@ -1084,8 +1078,8 @@ machine Cluster {
     }
   }
 
-  // "One that was running when the session was ended may still be applied, but
-  // not after the OPEN that ended it is answered."
+  // > [cluster] "Opening a session ends the same node's earlier sessions immediately and is answered only once their running requests have ended."
+  // No earlier-session request may still be running when the new OPEN is answered.
   fun AnswerOpen(s: int) {
     var p: int;
     foreach (p in keys(thread)) {
@@ -1107,7 +1101,7 @@ machine Cluster {
     if (refusedFor[s] == -1) {
       NoSession(n);
     } else if (refusedFor[s] != 0) {
-      // "And the node opens again, naming it."
+      // > [cluster] "and the node opens again naming it."
       if (!Broken(RefusalHidesId)) { known[n] = refusedFor[s]; }
     } else {
       known[n] = s;
@@ -1117,7 +1111,7 @@ machine Cluster {
     replaces[s] = 0;
   }
 
-  // "Not the leader", or the deadline passed with no session. Nothing was sent,
+  // Not-the-leader, or the deadline passed with no session. Nothing was sent,
   // so commit() is NotApplied. catch_up() is empty.
   fun NoSession(n: int) {
     var i: int;
@@ -1129,7 +1123,7 @@ machine Cluster {
     }
   }
 
-  // "An OPEN that got no answer is not sent again: the next one has a new id."
+  // > [cluster] "An OPEN that gets no answer is not sent again: the next one uses a new id."
   // It may still arrive.
   fun OpenUnanswered(k: int) {
     var s: int;
@@ -1150,9 +1144,9 @@ machine Cluster {
     opening[k] = 0;
   }
 
-  // The process ends and another starts: "a node that has just started". What
-  // it had sent stays in the network. A commit() it was in never returned, so
-  // the application knows as little as after Unknown.
+  // The process ends and a fresh process starts. What it had sent stays in the
+  // network. A commit() it was in never returned, so the application knows as
+  // little as after Unknown.
   fun CrashNode(n: int) {
     var i: int;
     nodeCrashes = nodeCrashes - 1;
@@ -1200,8 +1194,8 @@ machine Cluster {
     }
   }
 
-  // "Settle first every request whose commit() has returned Unknown", then ask
-  // for the position, "in an open session".
+  // > [cluster] "Run in an open session"
+  // > [cluster] "Settle every request of this node whose commit() returned Unknown (and not commits still running on other threads)."
   fun NextQuestion(c: int) {
     var p: int;
     var next: int;
@@ -1241,8 +1235,9 @@ machine Cluster {
     }
   }
 
-  // "The leader refuses the question in a session that is not open." One that
-  // does not lead any more refuses it in any.
+  // > [cluster] "Run in an open session"
+  // A leader refuses the catch_up() position question in an unknown/ended
+  // session, and a node that no longer leads refuses it in any session.
   fun AskArrives(c: int) {
     if (!leads || (!Broken(AskInAnySession) && !Broken(CatchUpWithoutSession) &&
                    sessionMemory[askSession[c]] != Open)) {
@@ -1254,7 +1249,7 @@ machine Cluster {
     LeaderLooks(c);
   }
 
-  // "The leader checks that it is healthy first, and takes its position after."
+  // > [cluster] "On the leader: check that the engine is healthy first, then take the end of its log (including its own marker)."
   fun LeaderLooks(c: int) {
     askCall[c] = AtLeader;
     if (Broken(PositionFirst)) {
@@ -1461,7 +1456,7 @@ machine Cluster {
     }
   }
 
-  // A "reach" row denies one situation, and must fail.
+  // A reachability row denies one situation, and must fail.
   fun Reached(situation: string) {
     assert cfg.deny != situation, format("reach {0}", situation);
   }

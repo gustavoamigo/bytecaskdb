@@ -38,7 +38,8 @@ machine World {
 
   // On each node's disk.
   var log: seq[seq[int]];
-  var has: seq[bool];               // "a node has data when its directory holds a complete database"
+  // > [cluster] "A node has data when its directory holds a complete database."
+  var has: seq[bool];
   var dropped: seq[int];            // the highest retain_after a vacuum used here
   var vfloor: seq[int];             // the highest vacuum_floor recorded in data files here
   var unclampedDrop: seq[bool];     // VacuumUnclamped: vacuum dropped entries in (shows, retain_after] above vfloor
@@ -341,9 +342,9 @@ machine World {
     return l;
   }
 
-  // *Starting a cluster*: initial equal logs (-9 is their initial marker).
-  // marker, 50 and 51 were acknowledged. "Wait until every member has reached the
-  // leader's position(). A member that cannot starts again from an empty directory."
+  // > [cluster] *Starting a cluster*
+  // Initial equal logs (-9 is their initial marker). Marker, 50 and 51 were acknowledged.
+  // Empty followers copy from the first leader automatically.
   fun StartToUseFailover() {
     var i: int;
     while (i < 3) {
@@ -357,9 +358,10 @@ machine World {
     NewRecord(0);
   }
 
-  // "Stop every node." "Make the record with Node::make_record: the present leader, and the
-  // members." "Start the nodes with the store." A pull of an earlier process may still
-  // arrive.
+  // > [cluster] "Stop every node and every controller."
+  // > [cluster] "Call Node::make_record(store, leader_id, members) to write term 1 with the initial leader, member list, and initial node numbers 1..N."
+  // > [cluster] "Start every node with Node::open(dir, options, transport, store)."
+  // A pull of an earlier process may still arrive.
   fun NewRecord(leader: int) {
     var n: int; var i: int;
     recTerm = 1;
@@ -394,8 +396,8 @@ machine World {
   fun StillRuns(n: int): bool { return Is(StartRunning) && n == 0; }
 
   // =========================================================================
-  // The chooser: *Choosing a leader*. "A chooser keeps nothing that matters and
-  // may stop between any two steps."
+  // > [cluster] *Choosing a leader and externalized liveness*
+  // > [cluster] "One stateless external controller owns liveness."
   // =========================================================================
 
   fun ChooserSteps() {
@@ -412,16 +414,15 @@ machine World {
     }
   }
 
-  // "The majority is of the members in the record of this term, and only they are asked
-  // and named."
+  // > [cluster] "Wait for promises from a majority of TermRecord::members for this term"
   fun Voters(): seq[bool] {
     if (Is(ElectOnFirstList)) { return FirstList(); }
     return members;
   }
 
-  // Raise is always allowed: the term + 1, and no leader. "Reports made for a lower
-  // term are never used." That "a term that has no leader is not raised" saves time, and so do
-  // the questions before it: here anybody may raise it at any moment.
+  // > [cluster] "Raise the term in TermStore (term + 1, empty leader). Do not raise a term that already has no leader"
+  // > [cluster] "reports for lower terms are never used"
+  // Not raising a leaderless term saves time; here anybody may raise at any moment.
   fun Raise() {
     recTerm = recTerm + 1;
     if (!Is(ChangeUnfenced)) { changing = default(map[int, bool]); }
@@ -430,9 +431,9 @@ machine World {
     if (!Is(OldReports)) { promises = default(map[int, bool]); }
   }
 
-  // "A node adopts the term first, and only then reads its position and its
-  // markers." "Only nodes with data count." A node that already promised may be
-  // asked again, by a chooser that took over.
+  // > [cluster] "A node adopts term first, and only then reads its position, markers, and local health"
+  // > [cluster] "only nodes with data count"
+  // A node that already promised may be asked again, by a chooser that took over.
   fun PromiseTerm(n: int) {
     if (has[n]) { promises[MyPromise(n)] = true; }
     if (term[n] < recTerm && !KeepsTerm(n)) { Adopt(n, recTerm); }
@@ -449,12 +450,13 @@ machine World {
     return Of(n, Rank(log[n]));
   }
 
-  // *Which log is the best*: "Take the newest of the node's markers that the record holds. Its
-  // term comes first, and then the sequence up to which the log counts." "The log counts up to
-  // the next marker after that one, without it, or to its end if there is none." Unregistered
-  // ones below it cut nothing: its leader had them in its log too. One number: the term * 100
-  // and the sequence. If the record holds none of the markers, the log counts up to the first of
-  // them, and "the other logs all rank the same".
+  // > [cluster] *Which log is the best*: "Take the newest of the node's markers that TermRecord::markers holds. Its
+  // > term comes first, and then the sequence up to which the log counts."
+  // > [cluster] "The log counts up to the next marker after that one, without it, or to its end if there is none."
+  // > [cluster] "and such logs rank the same."
+  // Unregistered ones below it cut nothing: its leader had them in its log too. One number:
+  // the term * 100 and the sequence. If the record holds none of the markers, the log counts
+  // up to the first of them.
   fun Rank(l: seq[int]): int {
     var i: int; var p: int;
     p = sizeof(l);
@@ -474,9 +476,10 @@ machine World {
     return p;
   }
 
-  // *The term record* (Prune): once the leader's own marker is committed on a
-  // majority of members and no membership change is in flight, prune markers
-  // with term < leads[x] from TermRecord::markers.
+  // > [cluster] *The term record*: "Once the leader of term T knows that its own registered marker M_T is held by a majority of members"
+  // > [cluster] "removes entries with t < term from markers"
+  // Prune markers with term < leads[x] once committed on a majority and no membership change
+  // is in flight.
   fun PruneMarkers(x: int, p: int) {
     var m: int;
     var keptM: map[int, int];
@@ -495,9 +498,10 @@ machine World {
     return i;
   }
 
-  // "Name one that ranks at least as high as a majority": "of those that promised, itself
-  // counted, so many must not rank higher that they are a majority of the members". More may have
-  // promised, and rank higher. Which of these nodes is taken saves time, so here any may be.
+  // > [cluster] "Name one node that ranks at least as high as a majority"
+  // > [cluster] "those that promised and do not rank higher than it (itself counted) must form a majority of members."
+  // More may have promised, and rank higher. Which of these nodes is taken saves time, so
+  // here any may be.
   fun CanWin(n: int): bool {
     var p: int; var o: int;
     foreach (p in keys(promises)) {
@@ -531,7 +535,7 @@ machine World {
     return k / 2 + 1;
   }
 
-  // Name is allowed when "the term has no leader".
+  // > [cluster] "term has no leader"
   fun Name(n: int) {
     if (recTerm in named) { ghost = -1; }
     if (c.deny == RcNamedBelow) { LookNamedBelow(n); }
@@ -553,7 +557,7 @@ machine World {
   }
 
   // =========================================================================
-  // The leader: *Becoming the leader*, *When a commit counts*.
+  // > [cluster] *Becoming the leader* *When a commit counts*
   // =========================================================================
 
   fun LeaderSteps() {
@@ -563,7 +567,7 @@ machine World {
       foreach (t in keys(named)) {
         if (!StillRuns(n) && MayPromote(n, t)) {
           Can(kPromote, n, t);
-          // "A crash between the two leaves one that no term knows."
+          // > [cluster] "A leader writes its marker before it can register it, so a crash between the two leaves an unregistered marker."
           if (restarts < c.restarts && t == recTerm) {
             Can(kPromoteCrash, n, t);
             if (c.lands) { Can(kPromoteCrashSent, n, t); }
@@ -584,19 +588,20 @@ machine World {
     }
   }
 
-  // "Read the record again: the term is this one, this node is named, and there is no marker. The
-  // node has data, and its engine is not degraded." The record may have moved on since the node
-  // read it. "Every plan that it took in an earlier term has ended, or a write that hung could
-  // still be made after a read has shown that it never was."
-  // "A node that raised the term here and answered NotLeading does not lead in that term."
+  // > [cluster] "Read the record again: the term is this one, this node is named, and there is no marker for this term. The node has data, and its engine is not degraded."
+  // > [cluster] "Every plan that it took in an earlier term has ended"
+  // > [cluster] "or a write that hung could still be made after a read has shown that it never was."
+  // The record may have moved on since the node read it. A node that raised the term to
+  // hand over and answered NotLeading does not lead in that term.
   fun MayPromote(n: int, t: int): bool {
     return named[t] == n && t >= term[n] && tried[n] < t && role[n] == Following && (!HasQuit(n, t) || Is(HandoverLeadsAgain))
         && (has[n] || Is(EmptyNodeLeads)) && !(n in hidden) && (!HasTaken(n) || Is(PlanOutlivesTerm))
         && (!(t in values(registered)) || NamesBlindly() || c.lands);
   }
 
-  // "set_mode(Mode::Leader). The engine appends its marker and syncs it." A copy is
-  // given up "before the node leads". Registering follows at once: nothing else can
+  // > [cluster] "set_mode(Mode::Leader). The engine appends its marker at durable_sequence() + 1 and syncs it."
+  // > [cluster] "before leading, ingesting, or resuming."
+  // A copy is given up before the node leads. Registering follows at once: nothing else can
   // see the node in between, but for a crash, which is a step of its own.
   fun Promote(x: int, t: int) {
     if (term[x] < t) { term[x] = t; RefuseSlices(x); }
@@ -615,10 +620,9 @@ machine World {
     log[x] += (sizeof(log[x]), -markers);
   }
 
-  // "Register the marker. Only then does the node lead. If the record has moved on,
-  // the node steps down." "A leader reads the record every poll_interval, when it registers its
-  // marker, and before and after each change of the members. It takes the list it finds": it is
-  // not in `behind` now.
+  // > [cluster] "Register the marker via compare-and-swap. Only then does the node lead. If the record has moved on, the node steps down."
+  // > [cluster] "A leader reads the record every poll_interval, when it registers its marker, and before and after each membership change. It adopts the list it finds."
+  // It is not in `behind` now.
   fun Register(x: int) {
     var t: int;
     t = leads[x];
@@ -647,8 +651,7 @@ machine World {
     if (Alone(x)) { Acknowledge(x, sizeof(log[x])); }
   }
 
-  // Whether slices and acknowledgements leave this node: "until the marker is
-  // registered the node sends no slice, takes no plan and answers no question".
+  // > [cluster] "Until the marker is registered, the node sends no slice, takes no plan, and answers no question."
   fun Serves(x: int): bool {
     return role[x] == Leading
         || (role[x] == Promoting && (Is(SendBeforeRegister) || Is(RegisterAfterAck)));
@@ -674,9 +677,9 @@ machine World {
     if (Is(ReadLiveState)) { Show(x, log[x]); }
   }
 
-  // "That pull is its only acknowledgement." The leader compares it with its own
-  // log, and "a pull the leader refuses is not a report" (cluster_design.md). It refuses
-  // a node outside its list, and one that is being added below the end of its copy.
+  // > [cluster] "A refused pull is never counted as a report for commits or vacuum."
+  // The leader compares the pull with its own log; refuses a node outside its list, and one
+  // that is being added below the end of its copy.
   fun HearPull(t: int, n: int) {
     var m: tPull;
     m = pulls[Of(n, t)];
@@ -691,7 +694,7 @@ machine World {
     }
     if (Is(MovedWhileWaiting)) { toldLast[Of(n, t)] = Committed(x); }
     if ((m.pos > sizeof(log[x]) || MarkerAt(log[x], m.pos) != m.marker) && !Is(CountRefused)) { return; }
-    // "A pull below what the same member has already reported is refused" (cluster_design.md).
+    // > [cluster] "A pull below what the same member has already reported in this term is refused, and the node copies again."
     if (!Is(LowerPullCounts)) { m.pos = Max(reported[x][n], m.pos); }
     reported[x][n] = m.pos;
     if (x in kept && Reaches(x) >= kept[x]) { kept -= (x); }
@@ -699,8 +702,8 @@ machine World {
     if (Committed(x) > 0) { Acknowledge(x, Min(Committed(x), sizeof(log[x]))); }
   }
 
-  // The furthest position that a majority has reached, the leader x included. "Commits,
-  // confirmations are counted on the leader's list only."
+  // The furthest position that a majority has reached, the leader x included.
+  // > [cluster] "Commits and confirmations are counted on the leader's list only."
   fun Reaches(x: int): int {
     var l: seq[bool]; var i: int; var o: int; var p: int;
     var need: int; var have: int; var far: int;
@@ -722,10 +725,9 @@ machine World {
     return far;
   }
 
-  // How far x knows its log to be committed: "once a majority holds it, the leader
-  // included, and that majority also holds the leader's own marker". 0 until then.
-  // "A committed position never goes back. If a majority of a new list has reached less, it
-  // waits where it is."
+  // > [cluster] "A commit is acknowledged once a majority of members holds it (the leader included), and that majority also holds the leader's own marker."
+  // > [cluster] "A committed position never goes back. If a majority of a new list has reached less, it waits where it is."
+  // 0 until the leader's own marker is held by a majority.
   fun Committed(x: int): int {
     var p: int;
     if (role[x] == Following) { return 0; }
@@ -764,8 +766,8 @@ machine World {
     Answer();
   }
 
-  // Adopting a higher term, a crash, or an engine that failed. "It sends no
-  // acknowledgement, slice or answer of the old term afterwards."
+  // Adopting a higher term, a crash, or an engine that failed.
+  // > [cluster] "and sends no acknowledgement, slice or answer of the old term afterwards."
   fun StepDown(x: int) {
     var k: int; var i: int;
     if (role[x] == Following) { return; }
@@ -782,9 +784,9 @@ machine World {
     while (i < c.nodes) { reported[x][i] = 0; i = i + 1; }
   }
 
-  // Whether a waiting pull is answered: "as soon as the leader has a higher one of
-  // either, and not only when there are new entries". Safety must not rest on when
-  // an answer comes, so without c.idle every answer that shows something may.
+  // > [cluster] "A waiting PULL is answered as soon as there are new entries, or committed > last_committed, or vacuum_bound > last_vacuum_bound, or after poll_interval."
+  // Safety must not rest on when an answer comes, so without c.idle every answer that shows
+  // something may.
   fun HasNews(x: int, n: int): bool {
     if (sizeof(log[x]) > sizeof(log[n])) { return true; }
     if (Is(PullWaitsForEntries)) { return false; }
@@ -801,11 +803,12 @@ machine World {
   fun LeaderKeepsTrack(): bool { return Is(ToldOnce) || Is(MovedWhileWaiting); }
 
   // =========================================================================
-  // The leader and its members: *Adding and removing members*.
+  // > [cluster] *Adding and removing members*
   // =========================================================================
 
-  // "The leader changes it, one node at a time." Only the leader of the record's term can:
-  // the compare-and-swap of another one fails, and it steps down.
+  // > [cluster] "The leader changes it one node at a time."
+  // Only the leader of the record's term can: the compare-and-swap of another one fails, and
+  // it steps down.
   fun MemberSteps() {
     var x: int; var n: int; var o: int; var k: int;
     if (c.changes == 0) { return; }
@@ -839,9 +842,9 @@ machine World {
     foreach (k in keys(changing)) { Can(kChangeLands, k, 0); }
   }
 
-  // *The term record*: allowed when "the caller is the leader, and its marker is
-  // registered". It "adds one member, or removes one that is not the leader". A leader that
-  // is behind has not read the record, and its swap would fail.
+  // > [cluster] *The term record*: "caller is leader, markers[term] is registered"
+  // > [cluster] "adds one member" "or removes one that is not the leader"
+  // A leader that is behind has not read the record, and its swap would fail.
   fun MayChange(x: int, n: int): bool {
     if (changes >= c.changes || !Holds(x, n) || !Wants(n)) { return false; }
     if (Waits(x)) { return false; }
@@ -854,8 +857,7 @@ machine World {
     return Ready(x, n);
   }
 
-  // "The leader changes the list only when a majority of the present one holds its own
-  // marker and everything up to its committed position."
+  // > [cluster] "The leader changes the list only when a majority of the present one holds its own marker and everything up to its committed position."
   fun MayCount(x: int): bool {
     if (!Is(ChangeBeforeAcked) && x in kept) { return false; }
     return Is(ChangeBeforeMarker) || Reaches(x) >= LastMarkerPosition(log[x]);
@@ -876,10 +878,10 @@ machine World {
     return without < MajorityOf(next);
   }
 
-  // "A majority of the *next* list holds the same", counted when the change is made: a call may
-  // have waited for the first condition, or for the node that is added, and more may be
-  // committed by then. NextAtCall counts what was committed when the call was made, and that
-  // was no more than the marker.
+  // > [cluster] "A second condition preserves liveness: a majority of the next list holds the same"
+  // Counted when the change is made: a call may have waited for the first condition, or for
+  // the node that is added, and more may be committed by then. NextAtCall counts what was
+  // committed when the call was made, and that was no more than the marker.
   fun HoldsNext(x: int, n: int): bool {
     var i: int; var have: int; var need: int; var next: seq[bool];
     if (Is(ChangeByNextList) || Is(WithoutNext)) { return true; }
@@ -899,9 +901,9 @@ machine World {
     if (leads[x] == recTerm && !(x in behind) && MayCount(x)) { settled = true; }
   }
 
-  // The node n has its copy and follows. The text asks for more: "a pull that arrived after the
-  // call is at or past the end that the leader's log had at the pull before". That saves time,
-  // and nothing safe rests on it.
+  // The node n has its copy and follows.
+  // > [cluster] "Once it is close (a pull arriving after the copy is at or past the leader's head at the previous pull)"
+  // That saves time, and nothing safe rests on it.
   fun Ready(x: int, n: int): bool {
     var k: int;
     k = Of(n, x);
@@ -909,10 +911,10 @@ machine World {
     return Is(AddedWithoutData) || (joining[k] > 0 && reported[x][n] >= joining[k]);
   }
 
-  // add_member on x: "The leader notes that the node is being added." "A removed node can be
-  // added again, running or not": it goes on with what it has in memory, its copy too, or begins
-  // as a new process. One that goes on, or that another leader was adding, finds the term in the
-  // record.
+  // > [cluster] "The leader notes that the node is being added"
+  // A removed node can be added again, running or not: it goes on with what it has in
+  // memory, its copy too, or begins as a new process. One that goes on, or that another
+  // leader was adding, finds the term in the record.
   fun NoteJoiner(n: int, x: int, running: bool) {
     joining[Of(n, x)] = 0;
     if (n in stopped) {
@@ -923,10 +925,10 @@ machine World {
     if (term[n] < recTerm) { Adopt(n, recTerm); }
   }
 
-  // remove_member of a node that is being added: "that ends first". "When no swap is open, and
-  // the record read after that shows that the node is not a member, the leader forgets all it
-  // knows of it: its position, and any copy it gave it." A swap that is open and settles makes
-  // it a member here, unless the term is raised. The process of that node may go on.
+  // > [cluster] "If the node is being added, stop starting any new add swap, settle any open swap first, and if it landed as a member, remove it."
+  // > [cluster] "Only when no swap is open and a subsequent read shows the node is not a member does the leader forget its position and copy state."
+  // A swap that is open and settles makes it a member here, unless the term is raised. The
+  // process of that node may go on.
   fun MayForget(x: int, n: int): bool {
     if (c.told && (sizeof(wanted) == 0 || AskedFor()[n])) { return false; }
     if (!c.told && forgets >= c.forgets) { return false; }
@@ -940,11 +942,13 @@ machine World {
   }
 
   // The swap on the record: n is added or removed. `by` is the leader that knows of it, -1
-  // if the answer is lost. The leader swaps "on the version that it read". "After Unknown the
-  // caller sends the same swap again until the answer is Yes or No. One of them has settled it
-  // then, and a late copy does nothing": the change lands once, at any moment, if the term
-  // allows. The other three changes go by the same rule. A raise or a naming that lands late is
-  // that step taken later. A registration that does is kRegistrationLands.
+  // if the answer is lost.
+  // > [cluster] "Execute the Change CAS on the read version"
+  // > [cluster] "After Swapped::Unknown the caller sends the same swap again until the answer is Yes or No"
+  // > [cluster] "One of them has settled it then, and a late copy does nothing."
+  // The change lands once, at any moment, if the term allows. The other three changes go by
+  // the same rule. A raise or a naming that lands late is that step taken later. A
+  // registration that does is kRegistrationLands.
   fun ChangeList(n: int, by: int) {
     var y: int; var was: int; var old: seq[bool];
     if (Is(OldListForEver)) { by = -1; }
@@ -964,8 +968,8 @@ machine World {
     if (by >= 0) { TakeList(by, was); }
   }
 
-  // "When the swap is settled, it reads the record again", and it does so "every poll_interval",
-  // too. "It takes the list it finds." It may at any moment, or never.
+  // > [cluster] "A leader reads the record every poll_interval, when it registers its marker, and before and after each membership change. It adopts the list it finds."
+  // It may at any moment, or never.
   fun ReadList(x: int) {
     var was: int;
     was = Committed(x);
@@ -973,12 +977,11 @@ machine World {
     TakeList(x, was);
   }
 
-  // "It has one call to the record at a time, and uses the answer before it makes the next."
+  // > [cluster] "It has one call to the record at a time, and uses the answer before making the next."
   fun Waits(x: int): bool { return x in answers && !Is(OldAnswerUsed); }
 
-  // The same where the answer is late: the record may have another list by now. With "one call
-  // to the record at a time" only a swap that was sent before the read, and given up, can have
-  // changed it: a leader that is not replaced "may count on a list that is one change behind".
+  // The same where the answer is late: the record may have another list by now.
+  // > [cluster] "It has one call to the record at a time, and uses the answer before making the next. The answer of a call that timed out or was abandoned is never used, or an old answer could move the leader back by more than one member list."
   fun UseList(x: int) {
     var was: int; var l: seq[bool]; var n: int; var differ: int;
     was = Committed(x);
@@ -1006,7 +1009,7 @@ machine World {
     if (Committed(x) > 0) { Acknowledge(x, Min(Committed(x), sizeof(log[x]))); }
   }
 
-  // The list that x counts on: it "may count on a list that is one change behind".
+  // The list that x counts on: at most one membership change behind.
   fun ListOf(x: int): seq[bool] {
     if (x in behind) { return behind[x]; }
     return members;
@@ -1015,9 +1018,9 @@ machine World {
   // x is the only member in its list: what it writes is committed.
   fun Alone(x: int): bool { return c.changes > 0 && MajorityOf(ListOf(x)) == 1; }
 
-  // Whether x serves n, which is at this position, and takes its pull for a report. "The
-  // leader refuses its pulls until it has given it a copy that was begun after step 1, and
-  // then any below the end of the first such copy." Here a copy is noted when it begins.
+  // Whether x serves n, which is at this position, and takes its pull for a report.
+  // > [cluster] "The leader refuses its pulls until it has served that copy, and refuses any pull below the end of that copy."
+  // Here a copy is noted when it begins.
   fun Served(x: int, n: int, position: int): bool {
     var k: int;
     k = Of(n, x);
@@ -1057,12 +1060,10 @@ machine World {
   }
 
   // =========================================================================
-  // The leader hands over: *Handing over to a chosen node*, from its second step on. The first
-  // one, that it "waits until the chosen node is close", saves time. To go back to it is to take
-  // plans again, and to begin again. Everything else goes on meanwhile. When the term is raised,
-  // choosing is what it always is, for any chooser. That the chosen node "is taken if it can lead"
-  // holds for this chooser only, so here any that ranks as high as a majority may be named, the
-  // old leader too.
+  // > [cluster] *Choosing a leader and externalized liveness*: "Graceful handover (hand_over)."
+  // Models the drain-before-raise and commit-to-target safety invariants (leader-driven in
+  // this model; controller-driven via DRAIN_FOR_HANDOVER in the design). Any node ranking as
+  // high as a majority may be named, the old leader too.
   // =========================================================================
 
   fun HandoverSteps() {
@@ -1082,36 +1083,33 @@ machine World {
     }
   }
 
-  // "It refuses new plans with NotApplied."
+  // > [cluster] "immediately refuses new plans with NotApplied"
   fun TakesPlans(x: int): bool { return !(x in handing) || Is(HandoverTakesPlans); }
 
-  // It "waits until every plan it has taken is answered, its whole log is committed, and the
-  // chosen node has reported the leader's own position". A plan in the log is answered as soon
-  // as it is committed. HasTaken: one that was taken and is not in the log yet. It has to end: an
-  // Unknown from a deadline is no answer here.
+  // > [cluster] "waits until every in-flight plan is answered, its whole log is committed, and target has reported the leader's own position"
+  // A plan in the log is answered as soon as it is committed. HasTaken: one that was taken
+  // and is not in the log yet. It has to end: an Unknown from a deadline is no answer here.
   fun MayRaise(x: int): bool {
     if (Is(HandoverEarly)) { return true; }
     if (HasTaken(x) && !Is(HandoverTakenLate)) { return false; }
     if (reported[x][handing[x]] < sizeof(log[x])) { return false; }
     if (Committed(x) < sizeof(log[x]) && !Is(HandoverUncommitted)) { return false; }
-    // "If the chosen node is not in the list of the record that it is about to raise, it goes
-    // back to step 1."
+    // > [cluster] "The leader verifies target is in TermRecord::members (refusing otherwise, and aborting/refusing if target is removed mid-drain)"
     if (In(members, handing[x]) || Is(HandoverToRemoved)) { return true; }
     Reach(RcHandedAway);
     return false;
   }
 
-  // "If the leader stays drained until the drain window expires without a higher term, it
-  // takes them again", and "if the timeout comes before the leader knows of a higher term, it
-  // takes plans again and answers NotYet". "Only if it has taken plans again, and the raise
-  // arrives after that, is it a failover like any other": what it takes from now on may be lost.
+  // > [cluster] "The leader stays drained until the term advances or its local drain_ttl timer expires (so if the controller crashes mid-handover, the leader resumes accepting plans instead of staying wedged)."
+  // Once it resumes taking plans, a later raise is a failover like any other: what it takes
+  // from now on may be lost.
   fun NotYet(x: int) {
     handing -= (x);
     if (c.deny == RcHandedLater) { ghost = 1; }
   }
 
-  // "It raises the term and chooses as in *Choosing a leader*", and the chosen node "ranks as
-  // high as any". It does not if it has lost its disk since. The leader steps
+  // > [cluster] "runs Raise -> PROMISE (waiting for target's promise) -> Name(target)."
+  // The chosen node ranks as high as any unless it lost its disk since. The leader steps
   // down when it promises or hears of the next one. Until then its raise may be on its way.
   fun RaiseToHandOver(x: int) {
     var i: int; var n: int;
@@ -1129,8 +1127,8 @@ machine World {
     }
   }
 
-  // The timeout comes after the raise, and nobody is named yet: "the answer is NotYet when the
-  // record names this node, and otherwise NotLeading". It has met the higher term.
+  // The timeout comes after the raise, and nobody is named yet: NotYet when the record names
+  // this node, otherwise NotLeading. It has met the higher term.
   fun MayQuit(x: int): bool {
     return handedTerm > 0 && recTerm == handedTerm + 1 && named[handedTerm] == x && !(recTerm in named)
         && !saidNotLeading;
@@ -1141,7 +1139,7 @@ machine World {
     if (term[x] < recTerm) { Adopt(x, recTerm); }
   }
 
-  // "If it is named all the same, it does not promote, and the others raise the term."
+  // If the draining old leader is named again in the handover term, it does not promote.
   fun HasQuit(n: int, t: int): bool {
     return saidNotLeading && t == handedTerm + 1 && named[handedTerm] == n;
   }
@@ -1154,8 +1152,7 @@ machine World {
     if (!(x in handing) && handedTerm > 0 && leads[x] == handedTerm) { Reach(RcTakenAfter); }
   }
 
-  // "Nothing is lost then, whoever leads next, not even a write whose client got no answer." And
-  // the old leader "need not be copied either": the next one has its whole log, the marker too.
+  // > [cluster] "Because the old leader's full log is committed and on target, nothing is lost, no write becomes Unknown, and the old leader rejoins as a follower without needing a full DB copy."
   fun LeadsAfterHandover(x: int, t: int) {
     if (handedTerm == 0 || t <= handedTerm) { return; }
     assert IsPrefix(handed, log[x]),
@@ -1165,8 +1162,7 @@ machine World {
   }
 
   // =========================================================================
-  // A follower: *Adopting a term*, *Following in a term*, *A node on an abandoned
-  // history*.
+  // > [cluster] *What a node keeps in memory* *Following in a term* *A node on an abandoned history*
   // =========================================================================
 
   fun FollowerSteps() {
@@ -1191,8 +1187,8 @@ machine World {
     }
   }
 
-  // "Each node other than the leader runs one loop" (cluster_design.md): it asks for
-  // nothing more until it is through with a slice. A copy may be swapped in meanwhile.
+  // > [cluster] "Each node other than the leader runs one pull loop over Transport"
+  // It asks for nothing more until it is through with a slice. A copy may be swapped in meanwhile.
   fun Ingesting(n: int): bool {
     var k: int;
     foreach (k in keys(slices)) { if (NodeOf(k) == n) { return true; } }
@@ -1204,8 +1200,8 @@ machine World {
     return Is(RemovedServed) || Is(RemovedCounted) || Is(OutsidersConfirm);
   }
 
-  // What passes between node n and x, which leads. A node that is being added "fetches a
-  // copy, whatever its directory holds".
+  // What passes between node n and x, which leads.
+  // > [cluster] "The node fetches a copy, whatever its directory holds."
   fun StepsTowards(n: int, x: int) {
     if (term[n] == leads[x] && !(n in hidden) && !Ingesting(n) && !(n in stopped && Is(OutsidersConfirm))) {
       if (has[n] && OnHistory(log[n], log[x]) && Served(x, n, sizeof(log[n]))) {
@@ -1234,7 +1230,8 @@ machine World {
         && Agree(log[n], log[x], 0) > 0 && Agree(log[n], log[x], 0) < sizeof(log[n])) {
       Can(kRewind, n, x);
     }
-    // "Then it asks the members to confirm the term." A degraded node still does.
+    // > [cluster] "The leader asks the members to CONFIRM(term, nonce) with a fresh nonce"
+    // A degraded node still confirms.
     if (q.at == AtLeader && q.leader == x && !(n in q.confirmed) && (has[n] || Is(EmptyConfirms))
         && (In(ListOf(x), n) || Is(OutsidersConfirm))
         && (term[n] == leads[x] || (Is(ConfirmAnyTerm) && term[n] > leads[x]))) {
@@ -1242,38 +1239,34 @@ machine World {
     }
   }
 
-  // A copy is on its way to n that it does not give up for one from x. It "begins again from
-  // the leader of its term".
+  // A copy is on its way to n that it does not give up for one from x.
+  // > [cluster] "The copy comes from the leader of the term the node is in when it begins."
   fun CopiesFrom(n: int, x: int): bool {
     return Copying(n) && (copy[n].from == x || Is(CopyKeptForAnother) || Is(CopyWaitsForEver));
   }
 
-  // n has an answer from the leader of its term, or finds that one registered. A copy is "given up
-  // when the node learns of another leader, or gets no part from one that has registered", and
-  // "a higher term with the same leader does not end it". Until then it may still be completed
-  // and swapped in, also while a node is named that never leads.
+  // n has an answer from the leader of its term, or finds that one registered.
+  // > [cluster] "To save time it is also abandoned if another leader registers or the copy stalls. A higher term with the same leader does not end it."
+  // Until then it may still be completed and swapped in, also while a node is named that never leads.
   fun LearnLeader(n: int, x: int) {
     if (Copying(n) && !CopiesFrom(n, x)) { Reach(RcCopyOfAnother); GiveUpCopy(n); }
   }
 
-  // "A node that meets a higher term reads the record and adopts it before it does
-  // anything else."
+  // > [cluster] "A node that meets a higher term reads the record and adopts it before doing anything else."
   fun Adopt(n: int, t: int) {
     StepDown(n);
     term[n] = t;
     RefuseSlices(n);
   }
 
-  // "Nothing of another term is ever acted on, with two exceptions: a slice already
-  // inside ingest() may finish, and a copy may go on."
+  // > [cluster] "Nothing of another term is acted on, with two exceptions: a slice already inside ingest() may finish, and a copy may go on"
   fun RefuseSlices(n: int) {
     var k: int;
     if (c.late) { return; }
     foreach (k in keys(slices)) { if (NodeOf(k) == n && TermOf(k) < term[n]) { slices -= (k); } }
   }
 
-  // The leader's reply: entries after the node's position, "how far the log is
-  // committed, and the bound for vacuum".
+  // > [cluster] "The reply carries the slice, the leader's committed position, the leader's vacuum bound"
   fun PullFrom(x: int, n: int, one: bool) {
     SendSlice(x, n, one);
     if (!c.late || over) { Ingest(leads[x], n); }
@@ -1331,15 +1324,14 @@ machine World {
       if (p != 0 && !(p in everRegistered)) { Reach(RcUnregisteredSpread); }
     }
     if (t == term[n]) {
-      // "A pull carries the values of both that the node used last, 0 after a restart
-      // or a swap."
+      // > [cluster] "A waiting PULL is answered as soon as there are new entries, or committed > last_committed, or vacuum_bound > last_vacuum_bound"
+      // Pull carries the last used committed and vacuum bound, reset to 0 after restart or swap.
       if (c.vacuums > 0) { bound[n] = Max(bound[n], m.bound); }
       if (c.idle) { carries[n] = m.committed; }
       Report(n);
       Learn(n, m.committed);
     } else {
-      // "If the term has changed while ingest ran, the entries stay and nothing
-      // else in the reply is used."
+      // > [cluster] "If the term changed while ingest() ran, the ingested entries stay and nothing else in the reply is used."
       if (Is(ReportOldTerm)) { pulls[Of(n, t)] = MyPull(n); }
       if (Is(LearnOldTerm)) { Learn(n, m.committed); }
     }
@@ -1352,9 +1344,9 @@ machine World {
         && MarkerAt(log[n], sizeof(log[n])) == MarkerAt(entries, sizeof(log[n]));
   }
 
-  // ingest() throws. "Nothing from the slice is visible", and its entries may be in the file
-  // (CONTRACT.md). The copy was given up before that: "is renamed back to the first before the
-  // node leads or ingests".
+  // ingest() throws: nothing from the slice is visible, and its entries may be in the file
+  // (CONTRACT.md).
+  // > [cluster] "If a copy is given up before the swap begins, rename .copy-ready back to .copy-staging and fsync the parent before leading, ingesting, or resuming."
   fun IngestThrows(t: int, n: int) {
     var l: seq[int]; var i: int;
     throws = throws + 1;
@@ -1365,7 +1357,7 @@ machine World {
     hidden[n] = l;
   }
 
-  // "A node reads its term and its position together and sends both."
+  // > [cluster] "A node reads its term and its durable position (durable_sequence() and its marker there) together"
   fun Report(n: int) {
     var k: int;
     k = Of(n, term[n]);
@@ -1387,9 +1379,8 @@ machine World {
         || (reported[x][n] >= sizeof(log[n]) && !(Is(CountRefused) && k in pulls));
   }
 
-  // "The node fetches the leader's files into a second directory beside its own",
-  // because it has no data, or was told that it has forked. The leader's position
-  // came with that refusal, and "what came with a refusal does not count".
+  // > [cluster] "A committed position is used only if the leader accepted the pull it answers, and only after the slice is ingested."
+  // Node fetches a copy into <dir>.copy-staging because it has no data or was told it forked.
   fun FetchCopy(n: int, x: int) {
     GiveCopy(n, x);
     if (has[n]) {
@@ -1401,9 +1392,8 @@ machine World {
     if (c.deny == RcCopyGoesOn) { ghost = term[n]; }
   }
 
-  // The leader's part of it. "A member that is copied again counts as new" (cluster_design.md),
-  // and "a committed position never goes back". Of a node that is being added the leader
-  // notes the end of the copy, once: "a further copy does not raise it".
+  // > [cluster] "A committed position never goes back."
+  // > [cluster] "A node being added counts too, at 0 until the leader has given it a copy begun after add_member, then at the end of that copy, and then at what it reports in accepted pulls. A further copy does not raise it."
   fun GiveCopy(n: int, x: int) {
     var was: int; var k: int;
     k = Of(n, x);
@@ -1423,14 +1413,14 @@ machine World {
   // The node has a copy that may be swapped in.
   fun Copying(n: int): bool { return n in copy && !copy[n].undone; }
 
-  // "The node closes its database and swaps the directories by renaming." Dirs.p
-  // has the renames one by one. "Snapshots not shown yet are dropped." The swap is
-  // over when the node pulls again.
+  // > [cluster] "Close the live DB."
+  // > [cluster] "Snapshots above the old committed position are dropped when the directory is swapped."
+  // Dirs.p has the renames one by one. The swap is over when the node pulls again.
   fun SwapIn(n: int) {
     var k: int;
     if (c.deny == RcCopyGoesOn && ghost > 0 && term[n] > ghost && LeaderOf(term[n]) == copy[n].from) { Reach(RcCopyGoesOn); }
-    // "The leader refuses its pulls until it has given it a copy that was begun after step 1":
-    // this one was begun before, or GiveCopy() has noted it.
+    // > [cluster] "The leader refuses its pulls until it has served that copy"
+    // This one was begun before, or GiveCopy() has noted it.
     k = Of(n, copy[n].from);
     if (k in joining && joining[k] == 0) {
       Reach(RcEarlierCopy);
@@ -1441,8 +1431,7 @@ machine World {
     Report(n);
   }
 
-  // "A copy is of one directory: a leader that has restarted, or replaced its own directory, since
-  // the copy began does not go on with it." So a copy is what the leader had when it began.
+  // > [cluster] "A copy is of one directory: a leader that restarted or swapped its own directory since the copy began aborts serving it, so files of two histories are never mixed."
   // Without the rule the files that the node has not fetched yet are of what the leader has now.
   fun FetchTheRest(n: int) {
     if (Is(CopyOfTwoDirectories)) { copy[n].entries = WithTheRest(copy[n].entries, log[copy[n].from]); }
@@ -1474,12 +1463,11 @@ machine World {
     Snapshot(n);
     if (Is(ShownAtOnce)) { Show(n, log[n]); }
     if (!Is(CarriesOverSwap) && !Is(CarriesAll)) { carries[n] = 0; }
-    // The bound "is 0 again after the directory is swapped: a bound speaks of one history".
+    // > [cluster] "resets its vacuum bound to 0"
     if (!Is(BoundKept)) { bound[n] = 0; }
   }
 
-  // "A copy that is given up is renamed back to the first before the node leads or
-  // ingests", and the rename is synced: it is gone.
+  // > [cluster] "If a copy is given up before the swap begins, rename .copy-ready back to .copy-staging and fsync the parent before leading, ingesting, or resuming."
   fun GiveUpCopy(n: int) {
     if (!Copying(n)) { return; }
     if (copy[n].complete) { Reach(RcGivenUp); }
@@ -1499,9 +1487,10 @@ machine World {
     return true;
   }
 
-  // *A node on an abandoned history* (Fast path: offline tail rewind via
-  // DB::truncate_after). Rewinds a forked follower to the exact common prefix
-  // shared with a registered leader of its current term.
+  // > [cluster] *Fast path: offline tail rewind (DB::truncate_after)*
+  // > [cluster] "A node never truncates against an unregistered leader or an older term."
+  // Rewinds a forked follower to the exact common prefix shared with a registered leader of
+  // its current term.
   fun Rewind(n: int, x: int) {
     var s: int;
     s = Agree(log[n], log[x], 0);
@@ -1519,7 +1508,7 @@ machine World {
     Report(n);
   }
 
-  // "One without data promises nothing, confirms nothing, raises no term, and cannot be named."
+  // > [cluster] "One without data promises nothing, confirms nothing, and cannot be named."
   fun Empty(n: int) {
     log[n] = default(seq[int]);
     dropped[n] = 0;
@@ -1530,7 +1519,7 @@ machine World {
   }
 
   // =========================================================================
-  // A client: *catch_up()*, *Outcomes of a commit under failover*.
+  // > [cluster] *Settling Unknown with wait() and catch_up()* *Commit outcomes and lost replies*
   // =========================================================================
 
   fun ClientSteps() {
@@ -1558,16 +1547,16 @@ machine World {
         Can(kQuestionArrives, q.node, x);
       }
     }
-    // "The node returns once it shows that position."
+    // > [cluster] "The calling node waits until it shows that position."
     if (q.at == Answered && has[q.node]
         && (Is(ReturnsEarly) || (shows[q.node] >= q.position && MarkerAt(log[q.node], q.position) == q.marker))) {
       Can(kReturns, q.node, 0);
     }
   }
 
-  // "If the request is running, it answers when it ends" (cluster_design.md). A session "ends when
-  // its leader steps down", so a leader of a later term does not know the request, though it may
-  // be the same node.
+  // > [cluster] "If the request is running, it waits and returns when it ends."
+  // > [cluster] "A session ends when its leader steps down."
+  // So a leader of a later term does not know the request, though it may be the same node.
   fun SettleWaits(x: int): bool {
     return q.settles && plan.at == Hanging && plan.by == x && plan.term == leads[x] && !Is(NoSettle);
   }
@@ -1586,9 +1575,10 @@ machine World {
     q.settles = plan.at != NotSent && plan.node == n && !byPlan;
   }
 
-  // "The leader settles the caller's unknown requests." "Then it takes the end of
-  // its log." "Then it asks the members to confirm the term." For a plan the check
-  // comes first, against the same log.
+  // > [cluster] "Settle every request of this node whose commit() returned Unknown (and not commits still running on other threads)."
+  // > [cluster] "On the leader: check that the engine is healthy first, then take the end of its log (including its own marker)."
+  // > [cluster] "The leader asks the members to CONFIRM(term, nonce) with a fresh nonce"
+  // For a plan the check comes first, against the same log.
   fun QuestionArrives(x: int) {
     var i: int;
     q.at = AtLeader;
@@ -1612,8 +1602,8 @@ machine World {
     Answer();
   }
 
-  // "It needs an answer from a majority, itself included." "It waits until that
-  // position is committed, and answers."
+  // > [cluster] "waits for replies from a majority (itself included)."
+  // > [cluster] "The leader waits until that position is committed, and replies."
   fun Answer() {
     if (q.at != AtLeader) { return; }
     if (Confirmations() < MajorityOf(ListOf(q.leader)) && !Is(AnswerUnconfirmed) && !Is(RefusalUnconfirmed)) { return; }
@@ -1629,7 +1619,7 @@ machine World {
     q.confirmed = default(map[int, bool]);
   }
 
-  // "Counted on the leader's list only", whoever confirms.
+  // > [cluster] "Commits and confirmations are counted on the leader's list only."
   fun Confirmations(): int {
     var n: int; var r: int;
     foreach (n in keys(q.confirmed)) {
@@ -1638,8 +1628,8 @@ machine World {
     return r;
   }
 
-  // The leader stepped down. catch_up() asks again, in the next term. A plan that
-  // was refused or wrote nothing: "the answer is NotApplied".
+  // The leader stepped down. catch_up() asks again, in the next term.
+  // > [cluster] "If confirmation or commit fails before the deadline, the answer is NotApplied."
   fun Unanswered() {
     if (q.byPlan) { Reach(RcRefusedStale); q = NobodyAsks(); return; }
     q.at = OnItsWay;
@@ -1647,8 +1637,7 @@ machine World {
     q.confirmed = default(map[int, bool]);
   }
 
-  // "A refusal shows the client what the leader holds, and so does the Committed of
-  // a plan that wrote nothing."
+  // > [cluster] "A plan that wrote nothing is answered as catch_up() is (confirmed on a majority), and the call does not wait for here."
   fun Refused() {
     var l: seq[int];
     if (Is(RefusalCheckedLast)) { q.checked = sizeof(log[q.leader]); }
@@ -1681,8 +1670,8 @@ machine World {
     return (plan.at == Hanging && plan.by == n) || (baseAt == Checked && baseBy == n);
   }
 
-  // The plan reached the leader, late or not, and is applied now; its reply never arrives. The
-  // outcome is Unknown, and "it carries the position if the leader gave one".
+  // The plan reached the leader, late or not, and is applied now; its reply never arrives.
+  // > [cluster] "Carries at if the leader gave one."
   fun PlanLands(x: int) {
     log[x] += (sizeof(log[x]), 100);
     plan.at = Applied;
@@ -1695,8 +1684,8 @@ machine World {
   }
 
   // It comes to the engine of a node that does not lead any more: that one refuses it, and nothing
-  // is written. An application may try the plan on its snapshot again: "NotApplied for a plan that
-  // wrote nothing".
+  // is written.
+  // > [cluster] "and NotApplied for a plan that wrote nothing"
   fun PlanEnds(n: int, onBase: bool) {
     if (onBase) { baseAt = Taken; baseBy = 0; return; }
     plan.at = Settled;
@@ -1704,18 +1693,17 @@ machine World {
     if (c.deny == RcHungLeadsAgain && verdict == 1) { ghost = n + 1; }
   }
 
-  // After an Unknown without a position, "catch_up() settles it": what a read then
-  // says is final.
+  // > [cluster] "once a catch_up() called after it succeeds, a read on this node is conclusive: the write is there, or it never will be."
   fun Conclusive(l: seq[int]) {
     assert verdict != 1 || !(100 in l), format("A4 read as absent, now in {0}", l);
   }
 
   // =========================================================================
-  // An application: *What `snapshot()` and `db()` guarantee*, and "The leader checks the
-  // history of its own plans too" (cluster_design.md). It takes one snapshot of a node's live
-  // state at any time and keeps it, whatever happens to the node. It may ask any node and
-  // any leader about it, more than the text allows: a plan is given to the node that the
-  // snapshot is from.
+  // > [cluster] *What snapshot() and db() guarantee*
+  // > [cluster] "SnapshotCheck::admit() in the engine checks the snapshot's sequence and marker against the head before checking any guard or write set, returning PlanRefusal::TooOld if the snapshot came from a replaced database or another history"
+  // An application takes one snapshot of a node's live state at any time and keeps it,
+  // whatever happens to the node. It may ask any node and any leader about it, more than
+  // the text allows: a plan is given to the node that the snapshot is from.
   // =========================================================================
 
   fun ApplicationSteps() {
@@ -1736,8 +1724,9 @@ machine World {
     }
   }
 
-  // "db(): the node's latest state." "A sync = true write is never visible before it is
-  // durable" (CONTRACT.md), and one that threw is not visible: it is the log.
+  // > [cluster] "The node's latest state"
+  // A sync = true write is never visible before it is durable (CONTRACT.md), and one that
+  // threw is not visible: it is the log.
   fun TakeBase(n: int) {
     base = log[n];
     baseAt = Taken;
@@ -1747,18 +1736,18 @@ machine World {
 
   fun LooksAtBase(): bool { return c.deny == RcBaseLater || c.deny == RcBaseReached || c.deny == RcBaseOther; }
 
-  // "commit() compares the base's sequence and marker with the leader's log before
-  // apply_batch, and answers TooOld if they differ." Without the marker "the plan would pass
-  // as if nothing had changed": the engine finds no write after that sequence that touches
-  // what the plan read. Whether it finds one is left open, so a plan that passes may be
-  // refused all the same, and then the application goes on as if it had not sent it.
+  // > [cluster] "returning PlanRefusal::TooOld if the snapshot came from a replaced database or another history"
+  // Without the marker check, the plan would pass as if nothing had changed: the engine finds
+  // no write after that sequence that touches what the plan read. Whether it finds one is
+  // left open, so a plan that passes may be refused all the same, and then the application
+  // goes on as if it had not sent it.
   fun OnThisHistory(x: int): bool {
     if (Is(BaseBySequence)) { return sizeof(base) <= sizeof(log[x]); }
     return OnHistory(base, log[x]);
   }
 
-  // apply_batch, which may come long after the check, but in the same term. "No other leader comes
-  // between the two" (cluster_design.md): MayPromote() has the rule.
+  // apply_batch, which may come long after the check, but in the same term: MayPromote()
+  // ensures every earlier-term plan ended before a new leader promotes.
   fun CommitBase(x: int) {
     log[x] += (sizeof(log[x]), 101);
     baseAt = Placed;
@@ -1768,7 +1757,7 @@ machine World {
     if (Alone(x)) { Acknowledge(x, sizeof(log[x])); }
   }
 
-  // "position() and wait() speak of what is shown."
+  // > [cluster] "status().committed and wait(..., Ack::Majority) speak of what is shown"
   fun HasPosition(n: int, p: int): bool {
     if (Is(WaitOnHeld)) { return sizeof(log[n]) >= p; }
     return shows[n] >= p;
@@ -1779,8 +1768,8 @@ machine World {
     return Is(WaitBelow) && shows[n] >= 0 && MarkerAt(log[n], shows[n]) != MarkerAt(base, sizeof(base));
   }
 
-  // "The sequence() and marker() of a snapshot are a Position", and a client asks a node to
-  // wait() for it.
+  // > [cluster] "its snapshot's sequence() and marker() form a Position."
+  // A client asks a node to wait() for it.
   fun WaitForBase(n: int) {
     var p: int; var had: seq[int];
     p = sizeof(base);
@@ -1793,10 +1782,9 @@ machine World {
     if (ghost == 1 && waited == IsOther) { Reach(RcBaseOther); }
   }
 
-  // l is acknowledged, or shown, or the log of a new leader. "When wait() for it returns
-  // Reached, all that the snapshot holds is committed." "OtherHistory means that its last
-  // entries are lost." "If it is Committed, so is everything it read: the leader has checked
-  // that its base is in the same log, before the plan."
+  // l is acknowledged, or shown, or the log of a new leader.
+  // > [cluster] "Once wait(pos, timeout, Ack::Majority) returns Reached, everything in that snapshot (and every changes_since entry up to it) is majority-committed. OtherHistory means its tail was abandoned."
+  // > [cluster] "If commit(..., Ack::Majority) returns Committed, everything it read is majority-committed because the engine verified its base is on the same history."
   fun LookAtBase(l: seq[int], leader: bool) {
     var i: int; var had: seq[int];
     if (baseAt == NotTaken) { return; }
@@ -1867,7 +1855,8 @@ machine World {
   }
 
   // =========================================================================
-  // Crashes and failures: *Restarting a node*, a lost disk, an engine that fails.
+  // > [cluster] *Restarting a node*
+  // Crashes and failures: restarts, a lost disk, an engine that fails.
   // =========================================================================
 
   fun CrashSteps() {
@@ -1915,8 +1904,7 @@ machine World {
     Open(n, powerCut);
   }
 
-  // "It opens in Mode::Follower, always." "A node reads the record before it sends or answers
-  // anything."
+  // > [cluster] "A node always opens in Mode::Follower, reads TermRecord before sending or answering anything, and adopts its term."
   fun Open(n: int, powerCut: bool) {
     var k: int;
     doubted -= (n);
@@ -1930,13 +1918,12 @@ machine World {
     term[n] = recTerm;
     if (Is(StartWithoutAsking)) { term[n] = 1; }
     if (n in copy && copy[n].undone && !powerCut) { copy -= (n); }
-    // "A directory under the first name is deleted, and one under the second is
-    // swapped in, before anything else."
+    // > [cluster] "On startup (Node::open), before opening <dir>: if <dir>.copy-ready exists"
+    // > [cluster] "Then delete any .copy-staging or .copy-old directory and fsync the parent."
     if (n in copy) {
       if (c.names && copy[n].complete) { Reach(RcSwappedAtOpen); SwapIn(n); } else { copy -= (n); }
     }
-    // "After a restart a node shows nothing until such a position has reached
-    // everything it recovered."
+    // > [cluster] "After a restart a node shows nothing until a committed position reaches everything it recovered."
     shows[n] = -1;
     snaps[n] = default(seq[seq[int]]);
     Snapshot(n);
@@ -1947,8 +1934,7 @@ machine World {
     }
   }
 
-  // "A node whose disk was lost, or a new machine under the same id, starts with no
-  // data."
+  // > [cluster] "A node whose disk was lost, or a new machine under the same id, starts with an empty directory and copies in the same way, counting once the copy completes."
   fun LoseDisk(n: int) {
     losses = losses + 1;
     StepDown(n);
@@ -1959,8 +1945,8 @@ machine World {
   }
 
   // apply_batch throws on the leader. The write may be in the file; it is not in
-  // durable_sequence(), and nobody sees it before resume(). "Any failure of
-  // the engine ends its leadership."
+  // durable_sequence(), and nobody sees it before resume().
+  // > [cluster] "Any failure of the engine ends its leadership: it steps down, calls resume() as a follower"
   fun WriteThrows(x: int, ofPlan: bool) {
     var one: seq[int];
     fails = fails + 1;
@@ -1971,9 +1957,10 @@ machine World {
     if (!Is(FailedLeaderAnswers)) { StepDown(x); }
   }
 
-  // It "calls resume() as a follower", and any other node does it, too. "What reached the file is
-  // kept; what did not is cut" (CONTRACT.md): that is the first `there` entries. "A node takes one
-  // when it opens, resumes or swaps its database." A restart does the same to the log.
+  // > [cluster] "it steps down, calls resume() as a follower"
+  // > [cluster] "A node takes a snapshot on open, resume, directory swap"
+  // What reached the file is kept; what did not is cut (CONTRACT.md): that is the first
+  // `there` entries. A restart does the same to the log.
   fun Resume(n: int, there: int) {
     var i: int;
     while (i < there) { log[n] += (sizeof(log[n]), hidden[n][i]); i = i + 1; }
@@ -1985,8 +1972,7 @@ machine World {
     hidden -= (n);
   }
 
-  // ResumeAndLead: "the engine starts a new history then, with a marker that
-  // belongs to no term".
+  // > [cluster] "The engine starts a new history then, with a marker that belongs to no term."
   fun ResumeAndGoOn(x: int) {
     ghost = -1;
     AppendMarker(x);
@@ -2011,8 +1997,7 @@ machine World {
   }
 
   // =========================================================================
-  // The operator: *If the record or a majority of the disks is lost*, and *Going back to a
-  // cluster without failover*.
+  // > [cluster] *If the record or a majority of the disks is lost*
   // =========================================================================
 
   fun OperatorSteps() {
@@ -2069,9 +2054,9 @@ machine World {
     if (Is(LostRunning)) { Chosen(decided - 1); return; }
     gone = WithoutData();
     foreach (n in BestMajorities(gone)) {
-      // "Choose the longest log of this majority." Any node of it has every acknowledged commit,
-      // so both are looked at. With one node away: "the longest of them holds every acknowledged
-      // commit".
+      // > [cluster] "Choose the longest log of that majority. Any acknowledged commit is on a majority, which shares a node with this one."
+      // Both nodes of the majority are looked at; with one node away, the longest holds every
+      // acknowledged commit.
       o = Next(n);
       if (Is(LostShorter) && gone < 3) { if (sizeof(log[n]) < sizeof(log[o])) { Chosen(n); } else { Chosen(o); } return; }
       if (gone == 3 || sizeof(log[n]) >= sizeof(log[o])) { Chosen(n); }
@@ -2081,10 +2066,8 @@ machine World {
     }
   }
 
-  // "Stop every node, and every other process that chooses leaders. Open each one as
-  // cluster_design.md describes, without the store." "At the next open, with the
-  // store or without it, a directory under the first name is deleted, and one under
-  // the second is swapped in." there: a write that threw on a leader is in its file.
+  // > [cluster] "Stop every node and every controller. Inspect each node's directory offline (reading its durable_sequence() and markers(), completing any pending .copy-ready swap first)."
+  // there: a write that threw on a leader is in its file.
   fun OpenWithoutStore(there: bool) {
     var n: int; var i: int;
     while (n < c.nodes) {
@@ -2108,10 +2091,10 @@ machine World {
     return gone;
   }
 
-  // "For each majority of the members, find how far all its logs are the same, and
-  // take the majority where that is the furthest." The majorities are the pairs n,
-  // Next(n). "If a minority has none, it is still safe when all the others are on one
-  // history"; if they differ the operator may lose commits, and the model stops.
+  // > [cluster] "For each majority of the member list, find how far all its logs agree, and take the majority where that is the furthest."
+  // The majorities are the pairs n, Next(n). If a minority has no data, it is still safe
+  // when all the others are on one history; if they differ the operator may lose commits,
+  // and the model stops.
   fun BestMajorities(gone: int): seq[int] {
     var r: seq[int]; var n: int; var most: int; var past: int;
     if (gone == 4) { return r; }
@@ -2137,8 +2120,9 @@ machine World {
   fun ChooseWithLists() {
     var m: seq[int]; var n: int;
     foreach (m in BestGroups()) {
-      // "Choose the longest log of this majority": the variants look at that one only, and so
-      // does he if a node has no data. Any other node of it has every acknowledged commit, too.
+      // > [cluster] "Choose the longest log of that majority."
+      // The variants look at that one only, and so does the operator if a node has no data.
+      // Any other node of it has every acknowledged commit, too.
       if (!SomeWithoutData(ListsToTry()) && !Is(LostLastList) && !Is(LostListBefore) && !Is(LostOlderList)) {
         foreach (n in m) { Chosen(n); }
       }
@@ -2169,8 +2153,8 @@ machine World {
     return false;
   }
 
-  // "Choose the longest log of this majority. It may be that of a node which was just removed." Of
-  // equal ones he may take any.
+  // > [cluster] "Choose the longest log of that majority."
+  // It may be that of a node which was just removed. Of equal ones the operator may take any.
   fun LongestOf(m: seq[int]): seq[int] {
     var r: seq[int]; var listed: seq[int]; var n: int; var most: int;
     foreach (n in m) { if (In(LastList(), n)) { listed += (sizeof(listed), n); } }
@@ -2186,8 +2170,7 @@ machine World {
     return noted;
   }
 
-  // The members here are those of the last list, or of the list before the last change: "of
-  // these two, the one with an odd number of nodes."
+  // > [cluster] "of the list after the last Done change and the list asked for since (or previous if none was asked for), take the one with an odd number of nodes."
   fun ListsToTry(): seq[seq[bool]] {
     var r: seq[seq[bool]];
     if (c.told) { r += (0, NotedList()); return r; }
@@ -2201,9 +2184,8 @@ machine World {
     return r;
   }
 
-  // "The last list that is known, from the last Done", and "the one that was asked for since,
-  // whether that change was made or not". "If none was asked for since, the other one is the
-  // list before the last change." "If the list was never changed, it is the one, odd or even."
+  // > [cluster] "of the list after the last Done change and the list asked for since (or previous if none was asked for), take the one with an odd number of nodes."
+  // If the list was never changed, it is that one list, odd or even.
   fun NotedList(): seq[bool] {
     var other: seq[bool];
     other = notedBefore;
@@ -2218,8 +2200,8 @@ machine World {
     return k / 2 * 2 != k;
   }
 
-  // "If a minority has none, it is still safe when all the others are on one history: the
-  // longest of them holds every acknowledged commit."
+  // If a minority has no data, it is still safe when all the others are on one history: the
+  // longest of them holds every acknowledged commit.
   fun ThoseWithData(lists: seq[seq[bool]]): seq[seq[int]] {
     var l: seq[bool]; var n: int; var o: int; var have: int; var some: seq[int]; var r: seq[seq[int]];
     foreach (l in lists) {
@@ -2237,7 +2219,7 @@ machine World {
     return r;
   }
 
-  // "How far all its logs are the same."
+  // > [cluster] "find how far all its logs agree"
   fun AgreeAll(m: seq[int]): int {
     var n: int; var o: int; var r: int;
     r = 99;
@@ -2263,8 +2245,8 @@ machine World {
     return next;
   }
 
-  // The whole way: the record is lost, "choose the longest log of this majority",
-  // and go on with that node. The run goes on.
+  // > [cluster] "Choose the longest log of that majority."
+  // The record is lost, choose that log and go on with that node. The run goes on.
   fun StartAgain(behind: int, there: bool) {
     var n: int; var m: int; var best: seq[int];
     startedAgain = true;
@@ -2282,8 +2264,7 @@ machine World {
     StartWith(m, behind);
   }
 
-  // The same with a list. "The members are those that are wanted from now on, the chosen node
-  // among them": those of the last list, or any others.
+  // > [cluster] "Create a fresh record with Node::make_record(store, leader, members, first_node_number) naming the chosen node as leader and the desired members"
   fun StartWithList(late: int) {
     var m: int; var n: int; var g: seq[int]; var best: seq[int]; var last: seq[bool]; var left: int;
     foreach (g in BestGroups()) {
@@ -2300,13 +2281,13 @@ machine World {
       if (n != m && c.other) { members[n] = OneOf(2) == 1; }
       if (n != m && members[n]) {
         left = left + 1;
-        // "A directory that was out of the cluster cannot come back" (cluster_design.md).
+        // > [cluster] "Empty the directory of any other node that was not a member (vacuum may not have waited for it)"
         if (!last[n]) { Empty(n); }
       }
       n = n + 1;
     }
     if (Is(LostChosenLeftOut) && left > 0) { members[m] = false; }
-    // "A majority must have reached it."
+    // A majority must have reached the chosen leader before starting failover again.
     if (left < MajorityOf(members)) { late = c.nodes; }
     StartWith(m, late);
   }
@@ -2317,12 +2298,10 @@ machine World {
     Reach(RcRemovedChosen);
   }
 
-  // "If the chosen node cannot be promoted, or cannot be started as leader after that, or the
-  // If the chosen node cannot be opened or others cannot reach it, pick the next best:
-  // no list says which of the other logs is good. Take the longest log among the other nodes of
-  // that majority." The model does not ask why the promoted node is given up. Of three nodes
-  // there is one, n or the next. The chosen node m has a marker more if it was promoted, or if
-  // "a promotion that throws may have written its marker" (cluster_design.md).
+  // > [cluster] "If the chosen node cannot be started as leader, take the longest log among the other nodes of that same majority."
+  // The model does not ask why the promoted node is given up. Of three nodes there is one,
+  // n or the next. The chosen node m has a marker more if it was promoted or crashed after
+  // writing its marker.
   fun CannotLead(m: int, n: int): int {
     var o: int; var away: int;
     o = n;
@@ -2353,10 +2332,9 @@ machine World {
     return best;
   }
 
-  // Step 3 there: "ask each node, for every marker in the list, to wait() for the
-  // position". A node with another marker there does not count. One that ends before it
-  // "counts if its position().marker is the last marker of the list at or below its
-  // position, or if both have none there".
+  // Check whether each node's markers agree with the candidate leader's marker list. A node
+  // with another marker does not count; one ending before it counts if its marker matches the
+  // last marker at or below its position.
   fun Counts(l: seq[int], list: seq[int]): bool {
     var p: int;
     while (p < Min(sizeof(l), sizeof(list))) {
@@ -2366,9 +2344,9 @@ machine World {
     return MarkerAt(l, sizeof(l)) == MarkerAt(list, p);
   }
 
-  // Promote m, let the others follow it without the store, "and start as in
-  // *Starting a cluster* with a new record". `behind`: a node that has not
-  // reached m by then, c.nodes for none.
+  // > [cluster] *Starting a cluster*
+  // Promote m, let the others follow it, and start with a new record. `behind`: a node that
+  // has not reached m by then, c.nodes for none.
   fun StartWith(m: int, behind: int) {
     var n: int; var before: seq[seq[int]]; var onAll: bool;
     // Starting the chosen node as leader writes the marker that starts its history.
@@ -2378,8 +2356,7 @@ machine World {
     onAll = Holding(-1) == Holding(-2) && Holding(-2) > 2;
     while (n < c.nodes) {
       if (n != m && In(members, n) && !(has[n] && OnHistory(log[n], log[m]))) {
-        // "Empty and copy one node after another in step 3: until a copy is complete, the
-        // chosen node's disk may be the only one with a commit."
+        // > [cluster] "start the chosen leader first, copying other nodes one after another so the chosen disk is never the only copy left uncopied."
         Empty(n);
         assert !onAll || Holding(m) > 0,
           format("A1 {0} was on every node, and is on the chosen one alone", acked);
@@ -2387,8 +2364,8 @@ machine World {
       if (n != m && In(members, n) && !Is(LostEmptiedAtOnce)) { Reached(n, m); }
       n = n + 1;
     }
-    // "Wait until every member has reached the leader's position(). A member that
-    // cannot starts again from an empty directory."
+    // Wait until every member has reached the chosen leader, copying any forked node from an
+    // empty directory.
     if (behind < c.nodes && behind != m && In(members, behind)) {
       Empty(behind);
       if (Is(LostBehind)) { log[behind] = before[behind]; has[behind] = true; }
@@ -2414,9 +2391,9 @@ machine World {
     has[n] = true;
   }
 
-  // An operator who changes the members, and notes what his calls answer. "The next change is
-  // asked for only after Done. The opposite call may be made at any time, since the two lists stay
-  // the same." Any leader does what he wants: he calls again after another one takes over.
+  // > [cluster] "Both lists must be logged by the operator/controller, and a next change is requested only after Done."
+  // The opposite call may be made at any time, since the two lists stay the same. Any leader
+  // does what the operator wants: the operator calls again after another one takes over.
   fun CallSteps() {
     var n: int; var x: int;
     x = LeaderOf(recTerm);
@@ -2446,17 +2423,17 @@ machine World {
 
   fun AskedFor(): seq[bool] { if (undoing) { return noted; } return wanted; }
 
-  // "The call answers Done when the leader counts on the new list, and a majority of that holds
-  // its marker and everything up to its committed position." A call "first waits for the change
-  // before it", so after the opposite one no swap is open. And if the node was being added, the
-  // leader has forgotten it.
+  // > [cluster] "Answer Done when the leader counts on the new list and a majority of that list holds its marker and everything up to its committed position."
+  // > [cluster] "Wait for any previous change."
+  // So after the opposite call no swap is open, and if the node was being added, the leader
+  // has forgotten it.
   fun AnswersDone(x: int): bool {
     if (role[x] != Leading || x in hidden || ListOf(x) != AskedFor()) { return false; }
     if (undoing && (leads[x] != recTerm || x in behind || sizeof(changing) > 0 || sizeof(joining) > 0)) { return false; }
     return Is(DoneAtOnce) || MayCount(x);
   }
 
-  // After the opposite call "the two lists stay the same".
+  // After the opposite call, the two lists stay the same.
   fun IsDone() {
     if (undoing) { LookUndone(); notedBefore = wanted; }
     else { notedBefore = noted; noted = wanted; }
@@ -2483,9 +2460,8 @@ machine World {
     promises = default(map[int, bool]);
   }
 
-  // The record is there. "The cluster stops if there is no leader left and the record is gone, or
-  // no majority of the members has its data any more. Only the operator can go on." He may think
-  // that there is no leader.
+  // > [cluster] "The cluster stops if no leader can be elected because the record is gone, or no majority of the members still has its data. Recovery requires the operator:"
+  // The operator may think that there is no leader.
   fun DisksLostSteps() {
     var n: int;
     if (Is(DisksLostRunning)) {
@@ -2506,21 +2482,21 @@ machine World {
       if (Is(DisksLostCopyMissed) && !has[n]) { copy -= (n); }
       n = n + 1;
     }
-    // "Open one with a lost disk too: a complete copy beside its directory counts."
+    // > [cluster] "Inspect each node's directory offline (reading its durable_sequence() and markers(), completing any pending .copy-ready swap first)."
     OpenWithoutStore(sizeof(hidden) > 0 && OneOf(2) == 1);
     m = -1; n = 0;
     while (n < 3) { StepDown(n); if (has[n]) { m = n; } n = n + 1; }
     if (m < 0) { over = true; return; }
     if (decided > 0) { m = decided - 1; }
     else if (WithoutData() < 4) {
-      // "If the record is there and a majority has data then, start the nodes again with the
-      // store."
+      // > [cluster] "If the record is intact and a majority has data after completing pending swaps, simply start the nodes and controller again."
       openedAgain = true;
       n = 0;
       while (n < 3) { Open(n, false); n = n + 1; }
       return;
     }
-    // "Take the best log by *Which log is the best*": of three nodes only one is left.
+    // > [cluster] "If the record is intact, take the best log by Which log is the best"
+    // Of three nodes only one is left.
     assert !held || IsPrefix(acked, log[m]),
       format("A1 acknowledged {0} is on a disk, the operator took a node with {1}", acked, log[m]);
     if (Is(DisksLostRunning)) { over = true; return; }
@@ -2553,11 +2529,10 @@ machine World {
   }
 
   // =========================================================================
-  // Every node: *What a read shows*.
+  // > [cluster] *What a read shows*
   // =========================================================================
 
-  // "A node takes one when it opens, resumes or swaps its database and after each slice it
-  // ingests, and a leader after its marker and after each write."
+  // > [cluster] "A node takes a snapshot on open, resume, directory swap, at every commit-unit boundary above committed during ingest(), and (on the leader) after its marker and after each write."
   fun SnapshotAt(n: int, len: int) {
     var s: seq[int];
     if (!c.reads || !has[n]) { return; }
@@ -2576,8 +2551,8 @@ machine World {
     return false;
   }
 
-  // snapshot() "returns the newest snapshot the node has taken at or below the
-  // committed position", which is p. The older ones are dropped.
+  // > [cluster] "snapshot() returns the newest snapshot the node has taken at or below the committed position."
+  // > [cluster] "Snapshots strictly below the newest committed snapshot are dropped immediately as committed advances."
   fun Learn(n: int, p: int) {
     var s: seq[int]; var best: seq[int]; var rest: seq[seq[int]];
     if (!c.reads || !CanLearn(n, p)) { return; }
@@ -2602,8 +2577,7 @@ machine World {
     assert OneLine(l, acked), format("A2 node {0} shows {1}, acknowledged {2}", n, l, acked);
     LookAtBase(l, false);
     if (sizeof(l) > Max(sizeof(acked), sizeof(shown))) { shown = l; }
-    // "After an Unknown with a position, wait() settles it: Reached means applied,
-    // and OtherHistory means it never will be."
+    // > [cluster] "After an Unknown carrying at, wait(at) settles it: Reached means committed, OtherHistory means abandoned and never committed."
     if (plan.at == Applied && p >= plan.position) {
       if (MarkerAt(s, plan.position) == plan.marker) {
         assert s[plan.position - 1] == 100, "A4 Reached, and the write is not there";
@@ -2616,16 +2590,13 @@ machine World {
   }
 
   // =========================================================================
-  // Every node: *Vacuum under failover*.
+  // > [cluster] *Vacuum under failover*
   // =========================================================================
 
-  // The leader "uses the lowest position the other members have reported in this
-  // term. One not heard from counts as 0." Another node "uses the highest value any
-  // leader has sent it since it started, and 0 before the first", and again after a swap.
-  // "A node that is being added counts here too, at 0 until the leader has given it a copy
-  // that was begun after the call, then at the end of that copy, and then at what it reports in
-  // pulls that the leader accepts." A leader that is the only member, and adds nobody, waits for
-  // nobody.
+  // > [cluster] "On the leader: the lowest position the other members have reported in this term in accepted pulls. A member that has not reported in this term counts as 0."
+  // > [cluster] "On followers: the highest vacuum bound any leader has sent since start, 0 before the first reply and 0 again after a rewind or directory swap."
+  // > [cluster] "A node being added counts too, at 0 until the leader has given it a copy begun after add_member, then at the end of that copy, and then at what it reports in accepted pulls."
+  // A leader that is the only member, and adds nobody, waits for nobody.
   fun RetainAfter(n: int): int {
     var i: int; var lo: int; var hi: int; var heard: int;
     if (c.vacuums == 0) { return 0; }
@@ -2726,7 +2697,7 @@ machine World {
     return up >= MajorityOf(members) || (well >= MajorityOf(members) && x >= 0 && x != away && !(x in hidden));
   }
 
-  // "If the engine fails, the node calls resume() by itself, again until it works."
+  // > [cluster] "If the engine fails on a follower, the node calls resume() automatically (retrying until healthy)"
   fun ResumeAll(away: int) {
     var n: int;
     if (c.full || Is(ResumeByHand)) { return; }
@@ -2737,8 +2708,7 @@ machine World {
   }
 
   // The leader is there, and no member hears it. The controller raises the term once
-  // a majority with data reports it cannot reach the leader. "One that has no
-  // data, cannot write, or has not been up for as long says that it cannot tell."
+  // a majority with data reports it cannot reach the leader (nodes without data do not vote).
   fun LeaderUnheard(away: int) {
     var x: int; var n: int; var tell: int;
     x = LeaderOf(recTerm);
@@ -2752,8 +2722,8 @@ machine World {
   }
 
   // The leader there is, or one that is chosen now. One that counts on the list before may
-  // wait for a node that was removed, though a majority of the members is up: "a leader reads
-  // the record every poll_interval".
+  // wait for a node that was removed, though a majority of the members is up:
+  // > [cluster] "A leader reads the record every poll_interval"
   fun LeaderNow(away: int): int {
     var x: int;
     x = LeaderOf(recTerm);
@@ -2763,11 +2733,11 @@ machine World {
     return x;
   }
 
-  // *Choosing a leader*. The chooser hears every node that is up. "A term that has no leader is not
-  // raised": there "promises are as good later as at once". A node that is named and does not
-  // promote "does not raise the term", so somebody else has to be there who does. It says that its
-  // promotion "has not ended" from then on: a plan hangs, and it waits at step 1 of *Becoming the
-  // leader*.
+  // > [cluster] *Choosing a leader and externalized liveness* *Becoming the leader*
+  // > [cluster] "Do not raise a term that already has no leader; resume collecting promises for it instead."
+  // The chooser hears every node that is up. A node that is named and cannot promote (e.g. a
+  // plan hangs at step 1 of Becoming the leader) reports that health status to probes so the
+  // controller applies cooldowns and chooses another candidate.
   fun Elect(away: int): int {
     var n: int; var x: int; var rounds: int; var waits: set[int];
     while (rounds < 3 * c.nodes) {
@@ -2789,8 +2759,10 @@ machine World {
     return -1;
   }
 
-  // "Take the best that can lead." "If there is still none, name one that cannot, each in turn: the
-  // number of the term says whose turn it is." -1 if none ranks as high as a majority.
+  // Prefers a healthy eligible candidate; when every eligible candidate says it
+  // cannot lead, approximates local controller cooldowns with deterministic
+  // term-modulo rotation turn[recTerm % sizeof(turn)]. -1 if none ranks as high
+  // as a majority.
   fun BestToName(away: int, waits: set[int]): int {
     var n: int; var best: int; var turn: seq[int];
     best = -1;
@@ -2809,15 +2781,14 @@ machine World {
     return turn[recTerm % sizeof(turn)];
   }
 
-  // "Its engine is degraded", "its engine failed while it led", and "it has ingested nothing and
-  // completed no copy since". Or it has raised the term to hand over: it "says with its own promise
-  // that it cannot lead". A node whose promotion failed has restarted here. That no majority pulled
-  // from it is not here.
+  // > [cluster] "local health (whether its engine is degraded, a promotion is still running, or disk is unhealthy)."
+  // Also reports stepped-down / handing-over status so the controller picks another node.
   fun SaysItCannot(n: int): bool {
     return n in hidden || n in doubted || (handedTerm > 0 && recTerm == handedTerm + 1 && named[handedTerm] == n);
   }
 
-  // Another member that may raise the term: "has data, and can write".
+  // > [cluster] "A node has data when its directory holds a complete database."
+  // Another healthy member with data that may trigger election.
   fun SomebodyElse(x: int, away: int): bool {
     var n: int;
     while (n < c.nodes) {
@@ -2894,17 +2865,16 @@ machine World {
     assert 200 in acked, format("A5 no commit, node {0} is away", away);
   }
 
-  // "Several nodes that are gone are removed one after another, the one that is furthest
-  // behind first. In another order the second condition can answer NotYet." The operator calls
-  // add_member for that one then, and nothing has changed. "This works even when no majority is
-  // left, if the leader still leads and had its marker on a majority before." All but the leader x
-  // are gone, and it takes any order that the conditions allow.
+  // > [cluster] "Several gone nodes are removed furthest-behind first."
+  // In another order the liveness condition on the next list can answer NotYet. This works
+  // even when no majority is left, if the leader still leads and had its marker on a majority
+  // before. All but the leader x are gone, and it takes any order that the conditions allow.
   fun GoAlone(x: int) {
     var n: int; var left: seq[int];
     over = true;
     changing = default(map[int, bool]);
     if (x in behind) { ReadList(x); }
-    // "If it had not, NotYet does not end."
+    // If the leader had not committed its marker on a majority before, NotYet does not end.
     if (!Is(ChangeByNextList) && !MayCount(x)) { return; }
     while (!Alone(x)) {
       left = Leaving(x);

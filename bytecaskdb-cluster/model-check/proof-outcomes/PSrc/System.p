@@ -1,10 +1,10 @@
 // SPDX-License-Identifier: MIT
-// "Commit outcomes and lost replies" of bytecaskdb-cluster/docs/cluster_design.md:
-// sessions, bounded leader-side outcome cache with monotonic min_accepted watermark,
+// > [cluster] *Commit outcomes and lost replies*
+// Sessions, bounded leader-side outcome cache with monotonic min_accepted watermark,
 // SETTLE, the named OPEN, catch_up, a leader that restarts and one that degrades.
 // Any number of nodes, sessions, requests and restarts.
 //
-// "An id belongs to one running process": a Node is one id, and its restart ends the old
+// One running process per node id: a Node is one id, and its restart ends the old
 // process before the new one starts. Messages of the old one may still arrive.
 //
 // The verifier delivers a message in flight once, in any order, or never. A timeout is
@@ -112,9 +112,9 @@ machine Node {
   var returned: set[tReq];  // requests whose commit() has returned Unknown, ever
 
   start state Running {
-    // "A node opens one session at a time", and "replace it only when the leader refuses
-    // it". After a timeout as well: "an OPEN that got no answer is not sent again: the
-    // next one has a new id".
+    // > [cluster] "A node opens one session at a time."
+    // > [cluster] "All threads of a node share one session, replacing it only when the leader refuses it."
+    // > [cluster] "An OPEN that gets no answer is not sent again: the next one uses a new id."
     on eStartOpen do {
       if (!hasSession) {
         attempt = attempt + 1;
@@ -132,14 +132,15 @@ machine Node {
         ready += (m.s.session);
       }
     }
-    // "And the node opens again, naming it."
+    // > [cluster] "and the node opens again naming it."
     on eOpenRefused do (m: (s: tSession, other: int)) {
       if (isOpening && m.s.session == attempt) {
         isOpening = false;
         names = m.other;
       }
     }
-    // "No plan is sent in a session before its OPEN is answered", and it is sent once.
+    // > [cluster] "no plan is sent in a session before its OPEN is answered."
+    // Sent once.
     on eStartCommit do {
       if (hasSession) {
         send leader(), ePlan, (q=(node=this, session=session, num=num),);
@@ -171,8 +172,8 @@ machine Node {
         returned += (m.q);
       }
     }
-    // "After a lost reply, the thread that sent the plan sends SETTLE", and catch_up()
-    // for "every request whose commit() has returned Unknown".
+    // > [cluster] "After a lost reply, the thread sends SETTLE(session, request)."
+    // > [cluster] "Settle every request of this node whose commit() returned Unknown (and not commits still running on other threads)."
     on eStartSettle do (m: (q: tReq)) {
       if (m.q in waiting || m.q in unsure) {
         send leader(), eSettle, (q=m.q,);
@@ -194,8 +195,8 @@ machine Node {
         send leader(), eGot, (q=m.q,);
       }
     }
-    // "Settle first every request whose commit() has returned Unknown, and no other": the
-    // list as it is when catch_up() is called. Any number of them may run.
+    // > [cluster] "Settle every request of this node whose commit() returned Unknown (and not commits still running on other threads)."
+    // The list as it is when catch_up() is called. Any number of them may run.
     on eStartCatchUp do {
       send this, eCatchUp, (node=this, todo=unsure, owed=returned);
     }
@@ -214,7 +215,8 @@ machine Node {
       }
     }
     ignore ePositionIs;
-    // "A node that has just started names none."
+    // > [cluster] "An OPEN names the session it replaces, or none."
+    // A node that has just started names none.
     on eNodeRestart do {
       hasSession = false;
       isOpening = false;
@@ -254,8 +256,8 @@ machine Leader {
   var evicted: set[tReq];     // requests passed by minAccepted eviction
 
   start state Serving {
-    // "If the leader has another one open for that node, it refuses and answers with that
-    // one's id." "Opening a session refuses the same node's earlier ones from that moment."
+    // > [cluster] "If the leader has another open session for that node, it refuses and returns that session's id"
+    // > [cluster] "Opening a session ends the same node's earlier sessions immediately"
     on eOpen do (m: (s: tSession, names: int)) {
       if (m.s.node in latest && latest[m.s.node] != m.names) {
         send m.s.node, eOpenRefused, (s=m.s, other=latest[m.s.node]);
@@ -267,7 +269,7 @@ machine Leader {
         ever += (m.s);
       }
     }
-    // "And is answered once their running requests have ended."
+    // > [cluster] "and is answered only once their running requests have ended."
     on eAnswerOpen do (m: (s: tSession)) {
       if (m.s in unanswered && (forall (q: tReq) ::
             (q in running && q.node == m.s.node) ==> q.session == m.s.session)) {
@@ -276,8 +278,9 @@ machine Leader {
         told += (m.s);
       }
     }
-    // "When the cache exceeds max_session_outcomes, the leader evicts the lowest-numbered
-    // non-running entry k and sets min_accepted = max(min_accepted, k + 1)."
+    // > [cluster] "When the cache exceeds max_session_outcomes, the leader evicts the
+    // > lowest-numbered non-running entry k (never evicting a running request)
+    // > and sets min_accepted = max(min_accepted, k + 1)."
     on eEvict do (m: (q: tReq)) {
       var kept: set[tReq];
       var keptOutcomes: map[tReq, tOutcome];
@@ -296,14 +299,14 @@ machine Leader {
     }
     on ePlan do (m: (q: tReq)) {
       if (!(m.q.node in latest && latest[m.q.node] == m.q.session)) {
-        // "A session the leader does not know, or has ended, gets no new work."
+        // > [cluster] "A plan in an unknown or ended session returns NotApplied (plans are sent once)."
         send m.q.node, eReply, (q=m.q, outcome=NOT_APPLIED, at=tip, refused=true);
       } else if (m.q in closed || m.q in running || m.q.num < minAccepted[m.q.node]) {
-        // "Any arriving plan with request < min_accepted, or whose number is already
-        // running, settled, or answered, is refused (NotApplied)."
+        // > [cluster] "Any arriving plan with request < min_accepted, or whose number is already
+        // > running, settled, or answered, is refused (NotApplied)."
         send m.q.node, eReply, (q=m.q, outcome=NOT_APPLIED, at=tip, refused=false);
       } else if (undecided != default(set[tReq])) {
-        // "A leader that is degraded answers NotApplied without calling apply_batch."
+        // > [cluster] "A degraded leader answers NotApplied without calling apply_batch."
         closed += (m.q);
         outcomes[m.q] = NOT_APPLIED;
         send m.q.node, eReply, (q=m.q, outcome=NOT_APPLIED, at=tip, refused=false);
@@ -313,7 +316,8 @@ machine Leader {
         given += (m.q);
       }
     }
-    // apply_batch returns or throws. "The leader keeps, in memory, the outcome."
+    // apply_batch returns or throws.
+    // > [cluster] "For each open session, the leader keeps a map of completed/settled outcomes up to NodeOptions::max_session_outcomes"
     on eEnd do (m: (q: tReq, how: tEnd)) {
       if (m.q in running) {
         running -= (m.q);
@@ -337,35 +341,36 @@ machine Leader {
     }
     on eSettle do (m: (q: tReq)) {
       if (!(m.q.node in latest && latest[m.q.node] == m.q.session)) {
-        // "A SETTLE in it is Unknown." The request may still run.
+        // > [cluster] "A SETTLE for a non-running request below min_accepted, or in an unknown or ended session, returns Unknown."
+        // The request may still run.
         settled += (m.q);
         send m.q.node, eSettled, (q=m.q, outcome=UNKNOWN, at=tip, refused=true);
       } else if (m.q in running) {
-        // "A SETTLE for a request that is still running waits for it, even if its
-        // number is below min_accepted."
+        // > [cluster] "A SETTLE for a request that is still running waits for it, even if its
+        // > number is below min_accepted."
         send this, eSettle, (q=m.q,);
       } else {
         settled += (m.q);
         if (m.q in outcomes) {
           send m.q.node, eSettled, (q=m.q, outcome=outcomes[m.q], at=tip, refused=false);
         } else if (m.q in closed || m.q.num < minAccepted[m.q.node]) {
-          // "A SETTLE for a non-running request below min_accepted returns Unknown."
+          // > [cluster] "A SETTLE for a non-running request below min_accepted, or in an unknown or ended session, returns Unknown."
           if (m.q.num < minAccepted[m.q.node]) { evicted += (m.q); }
           send m.q.node, eSettled, (q=m.q, outcome=UNKNOWN, at=tip, refused=false);
         } else {
-          // "The leader records a NotApplied tombstone for that request number."
+          // > [cluster] "the leader records a NotApplied tombstone for that request number so a late arrival is refused, and returns NotApplied."
           closed += (m.q);
           outcomes[m.q] = NOT_APPLIED;
           send m.q.node, eSettled, (q=m.q, outcome=NOT_APPLIED, at=tip, refused=false);
         }
       }
     }
-    // "Letting go of an outcome does not let go of its number."
+    // Dropping a delivered outcome still keeps the request number closed until eviction.
     on eGot do (m: (q: tReq)) {
       outcomes -= (m.q);
     }
-    // The question of catch_up(). "The leader refuses the question in a session that is
-    // not open", and "checks that it is healthy first".
+    // > [cluster] "Run in an open session"
+    // > [cluster] "On the leader: check that the engine is healthy first, then take the end of its log (including its own marker)."
     on ePosition do (m: (s: tSession, owed: set[tReq])) {
       if (!(m.s.node in latest && latest[m.s.node] == m.s.session)) {
         send m.s.node, ePositionRefused, (s=m.s,);
@@ -373,8 +378,8 @@ machine Leader {
         send this, eTakePosition, (s=m.s, owed=m.owed);
       }
     }
-    // "And takes its position after." Anything may have happened in between; that a
-    // restart would drop this step is not used.
+    // > [cluster] "then take the end of its log (including its own marker)."
+    // Anything may have happened in between; that a restart would drop this step is not used.
     on eTakePosition do (m: (s: tSession, owed: set[tReq])) {
       send m.s.node, ePositionIs, (s=m.s, at=tip, owed=m.owed);
     }

@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: MIT
-// Messages that are delivered twice, the second time at any later moment. *What the
-// transport must guarantee* in cluster_design.md: "A request arrives at most once, or
-// never."
+// Messages that are delivered twice, the second time at any later moment:
+// > [cluster] *What the transport must guarantee*: "A request arrives at most once, or
+// > never."
 
 fun TwiceCfg(repeats: int, terms: int, writes: int): tCfg { var c: tCfg; c = Cfg(terms, writes); c.repeats = repeats; return c; }
 

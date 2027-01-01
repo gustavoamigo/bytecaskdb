@@ -7,8 +7,8 @@ Only the line of the Proof that breaks is kept.
 
 --- a/PSrc/System.p
 +++ b/PSrc/System.p
-@@ -412,7 +412,7 @@
-     // with that one.
+@@ -434,7 +434,7 @@
+     // acknowledges nothing: no other node leads with that one.
      on ePullNow do (m: (l: Node)) {
        if (role == FOLLOWER && hasData) {
 -        send m.l, ePull, (term=term, node=this, at=len, marker=log[len]);
@@ -18,7 +18,8 @@ Only the line of the Proof that breaks is kept.
            acked[log[len]] = len;
 --- a/PSrc/Proof.p
 +++ b/PSrc/Proof.p
-@@ -796,49 +796,5 @@
+@@ -799,50 +799,6 @@
+ }
  
  Proof {
 -  prove place, senders, typed, config, unique, quorums, histories, name_fits, name_joined,

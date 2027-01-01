@@ -405,7 +405,7 @@ machine TLetGoSaysNotApplied {
 }
 test tcLetGoSaysNotApplied [main=TLetGoSaysNotApplied]: { TLetGoSaysNotApplied, Cluster };
 
-// The operator breaks "an id belongs to one running process": nodes 1 and 2 are two processes under one id
+// The operator breaks the one-process-per-node-id condition: nodes 1 and 2 are two processes under one id
 machine TOneIdNeedlessUnknown {
   start state S { entry { new Cluster(Only(OneId(Faults(AlsoCommit(AsDesigned(), 2), 1, 0, 0, 0), 3), "O7")); } }
 }

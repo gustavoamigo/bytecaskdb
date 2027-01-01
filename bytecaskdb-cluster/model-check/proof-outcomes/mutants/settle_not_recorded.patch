@@ -6,10 +6,10 @@ Only the group of goals that breaks is kept.
 
 --- a/PSrc/System.p
 +++ b/PSrc/System.p
-@@ -345,8 +345,6 @@
+@@ -359,8 +359,6 @@
            send m.q.node, eSettled, (q=m.q, outcome=UNKNOWN, at=tip, refused=false);
          } else {
-           // "The leader records a NotApplied tombstone for that request number."
+           // > [cluster] "the leader records a NotApplied tombstone for that request number so a late arrival is refused, and returns NotApplied."
 -          closed += (m.q);
 -          outcomes[m.q] = NOT_APPLIED;
            send m.q.node, eSettled, (q=m.q, outcome=NOT_APPLIED, at=tip, refused=false);
@@ -17,11 +17,12 @@ Only the group of goals that breaks is kept.
        }
 --- a/PSrc/Proof.p
 +++ b/PSrc/Proof.p
-@@ -283,7 +283,5 @@
+@@ -296,7 +296,5 @@
  // `No longer proven` says that the solver could not close a goal, not that a promise can
  // be broken: a run that breaks one is what the outcomes model shows.
  Proof {
 -  prove config, sessions;
    prove in_use, requests, answers, numbers, the_list, safety using config, sessions;
 -  prove default using config, sessions, in_use, requests, answers, numbers, the_list, safety;
- }
+-}
++}

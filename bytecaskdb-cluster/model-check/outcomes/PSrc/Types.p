@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: MIT
-// The words of the cluster design's "Commit outcomes and lost replies".
+// > [cluster] *Commit outcomes and lost replies*
 
 enum tOutcome { NoOutcome, Committed, Conflict, NotApplied, Unknown }
 
@@ -41,9 +41,9 @@ enum tMutant {
   AnyRefusalReplaces, AnyUnknownReplaces,
   CatchUpWithoutSession, CatchUpWithoutSettle, CatchUpSettlesAll, AskBeforeSettle,
   AskInAnySession, AskAnyLeader, PositionFirst, CatchUpWithoutWait, RunningCatchUpCounts,
-  // Not rules of the package: the transport's promise, "at most once", and the
-  // operator's, "an id belongs to one running process". Nodes 1 and 2 are then
-  // two processes under one id.
+  // > [cluster] "A request arrives at most once, or never."
+  // Also tests breaking the operator rule that an id belongs to one running process.
+  // Nodes 1 and 2 are then two processes under one id.
   TransportDeliversTwice, TwoProcessesOneId,
   // Not a mutant: another reading. Unknown to a SETTLE in a session that is not
   // open makes the node replace it, not only the refusal of a plan or question.

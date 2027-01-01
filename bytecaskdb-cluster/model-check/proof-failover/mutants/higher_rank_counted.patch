@@ -6,7 +6,7 @@ Only the line of the Proof that breaks is kept.
 
 --- a/PSrc/System.p
 +++ b/PSrc/System.p
-@@ -302,9 +302,7 @@
+@@ -330,9 +330,7 @@
            bestAt = at;
            found = true;
          }
@@ -16,10 +16,11 @@ Only the line of the Proof that breaks is kept.
 +        votes += (m.node);
        }
      }
-     // 3. "Wait for promises from a majority, all for this term. The majority is of the
+     // > [cluster] "Wait for promises from a majority of TermRecord::members for this term"
 --- a/PSrc/Proof.p
 +++ b/PSrc/Proof.p
-@@ -796,49 +796,6 @@
+@@ -799,50 +799,7 @@
+ }
  
  Proof {
 -  prove place, senders, typed, config, unique, quorums, histories, name_fits, name_joined,

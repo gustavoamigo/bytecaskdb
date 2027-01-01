@@ -6,7 +6,7 @@ Only the group of goals that breaks is kept.
 
 --- a/PSrc/System.p
 +++ b/PSrc/System.p
-@@ -40,7 +40,7 @@
+@@ -39,7 +39,7 @@
  event ePositionRefused: (s: tSession);
  
  // The leader to itself: healthy, and the position still to be taken.
@@ -15,7 +15,7 @@ Only the group of goals that breaks is kept.
  // Leader-side bounded cache eviction: evicts non-running closed entries through q.num,
  // advancing minAccepted[q.node] to max(minAccepted[q.node], q.num + 1).
  event eEvict: (q: tReq);
-@@ -361,14 +361,16 @@
+@@ -374,14 +374,16 @@
      on ePosition do (m: (s: tSession, owed: set[tReq])) {
        if (!(m.s.node in latest && latest[m.s.node] == m.s.session)) {
          send m.s.node, ePositionRefused, (s=m.s,);
@@ -25,8 +25,8 @@ Only the group of goals that breaks is kept.
 +        send this, eTakePosition, (s=m.s, at=tip, owed=m.owed);
        }
      }
-     // "And takes its position after." Anything may have happened in between; that a
-     // restart would drop this step is not used.
+     // > [cluster] "then take the end of its log (including its own marker)."
+     // Anything may have happened in between; that a restart would drop this step is not used.
 -    on eTakePosition do (m: (s: tSession, owed: set[tReq])) {
 -      send m.s.node, ePositionIs, (s=m.s, at=tip, owed=m.owed);
 +    on eTakePosition do (m: (s: tSession, at: int, owed: set[tReq])) {
@@ -38,11 +38,12 @@ Only the group of goals that breaks is kept.
      // arbitrary, and nothing happens unless they are such a log.
 --- a/PSrc/Proof.p
 +++ b/PSrc/Proof.p
-@@ -283,7 +283,5 @@
+@@ -296,7 +296,5 @@
  // `No longer proven` says that the solver could not close a goal, not that a promise can
  // be broken: a run that breaks one is what the outcomes model shows.
  Proof {
 -  prove config, sessions;
    prove in_use, requests, answers, numbers, the_list, safety using config, sessions;
 -  prove default using config, sessions, in_use, requests, answers, numbers, the_list, safety;
- }
+-}
++}

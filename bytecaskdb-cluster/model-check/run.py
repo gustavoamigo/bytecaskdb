@@ -5,12 +5,15 @@
 A model is clean when its reference checks pass and every mutant fails for the
 reason its row names. See README.md for what each backend can and cannot show.
 
-  run.py                 every model
-  run.py outcomes        one model
-  run.py outcomes tcFoo  one check of it, with its output
+  run.py                         every model
+  run.py outcomes                one model
+  run.py outcomes tcFoo          one check of it, with its output
+  run.py --validate-only         fast static validation (no P/Java needed)
+  run.py failover --tier pr      curated PR subset of failover (~10-12 min)
+  run.py failover --shard 1/4    deterministic 1-indexed shard of checks.txt
 
 Each model is a directory with one .pproj and either
-  checks.txt   rows of `testcase | ok or bug:<text> | pex or check | budget | what`
+  checks.txt   rows of `testcase | ok or bug:<text> | pex[:strategy] or check | budget | what`
                budget: seconds for pex, schedules for check
   mutants/     patches of a PVerifier proof, each with a `Breaks: <invariant>` line
 """
@@ -32,19 +35,119 @@ BUILD = HERE.parent.parent / "build" / "cluster-model-check"
 JOBS = max(1, (os.cpu_count() or 2) // 4)
 # The verifier starts one JVM per goal and core, so two proofs fill a machine.
 PROOF_JOBS = 2
-PROOF_TIMEOUT = 3600  # seconds; see README.md, Running the checks
+PROOF_TIMEOUT = 7200  # seconds; see README.md, Running the checks
 ENV = {**os.environ, "JAVA_OPTS": "-XX:+UseSerialGC -XX:TieredStopAtLevel=1 -Xss16m"}
+
+# Curated ~10-12 min PR subset for `failover`, covering core commits, reads,
+# refusals, catch_up, Unknown, vacuum, 5-node boundary snapshots, POSIX dir swaps,
+# offline tail rewind, db()/wait() applications, handover, membership, repeated
+# messages, and representative mutants for each area.
+PR_TIER_TESTS = {
+    "failover": {
+        # Core commits, reads, refusals, catch_up, Unknown, restarts, copies
+        "tcCommits",
+        "tcCommitsInParts",
+        "tcRestart",
+        "tcDiskLoss",
+        "tcEngineFails",
+        "tcCopyNames",
+        "tcReads",
+        "tcRefusal",
+        "tcCatchUp",
+        "tcUnknown",
+        "tcVacuum",
+        "tcStart",
+        "tcProceeds",
+        "tcCatchUpIdle",
+        "tcBoundIdle",
+        # Five-node vacuum & commit-unit boundary snapshots
+        "tcFiveSnapshotGap",
+        "tcNoUnitBoundarySnapshots",
+        # POSIX two-step directory swaps (PSrc/Dirs.p)
+        "tcDirsSteps",
+        "tcDirsSyncedAtRemoval",
+        "tcDirsOldNotCleared",
+        # Offline tail rewind via DB::truncate_after & vacuum-floor clamping
+        # (tcRewindVacuum and tcRewindVacuumPromoted run in nightly due to 500s+ runtime)
+        "tcRewind",
+        "tcRewindReads",
+        "tcRewindUnregistered",
+        "tcRewindPastVacuum",
+        "tcVacuumUnclamped",
+        # db() snapshots, wait() & plans on db() (PTst/Applications.p)
+        "tcBaseTwoWrites",
+        "tcBaseWait",
+        # Handover (PTst/Handover.p)
+        "tcHandover",
+        "tcHandoverOfFive",
+        "tcHandoverEarly",
+        # Membership & lost record (PTst/Members.p)
+        "tcMembersThree",
+        "tcMembersTwoWrites",
+        "tcMembersGone",
+        "tcMembersLostRecord",
+        # Repeated messages (PTst/Repeated.p)
+        "tcTwiceTwoWrites",
+        "tcTwiceIdle",
+        # Key mutants across protocol areas
+        "tcRegisterUnfenced",
+        "tcMarkersPruned",
+        "tcReportWithoutPromise",
+        "tcLongestLogWins",
+        "tcAckAlone",
+        "tcAckBeforeOwnMarker",
+        "tcReadAllAfterRestart",
+        "tcShownAtOnce",
+        "tcAnswerUnconfirmed",
+        "tcCopyKeptOnLead",
+        "tcCopyOfTwoDirectories",
+        "tcRetainMajority",
+        "tcBoundKept",
+        "tcReportsKept",
+        "tcChangeBeforeMarker",
+        "tcLostAnyMajority",
+        "tcLostLastList",
+    },
+}
 
 # P 3.1 reads the verifier's output only after it has exited, so output that
 # fills the pipe hangs both. It parses the FAILED and UNDEF lines and the exit
-# status; the shim drops the rest that grows with the proof. It also raises the
+# status; the shim drops the rest that grows with the proof. P also discards
+# uclid's stdout/stderr rather than forwarding it, so the shim records any
+# non-zero exit or missing `Finished execution for module` line to a per-proof
+# marker file (`UCLID_SHIM_ERR_FILE`) checked by `prove()`. It also raises the
 # time limit of a query: P writes 600 for seconds, z3 reads milliseconds, and a
 # busy machine then leaves a good proof undecided. More time proves nothing false.
 UCLID_SHIM = """#!/bin/bash
-set -o pipefail
 sed -i 's/":Timeout", 600)/":Timeout", 30000)/' "${{@: -1}}" || exit
-{real} "$@" | {{ grep -v '^ *PASSED ->' || true; }}
+tmp="$(mktemp)"
+trap 'rm -f "$tmp"' EXIT
+{real} "$@" >"$tmp" 2>&1
+rc=$?
+grep -v '^ *PASSED ->' "$tmp" || true
+if [ "$rc" -ne 0 ] || ! grep -q 'Finished execution for module' "$tmp"; then
+  msg="UCLID_SHIM_ERROR: uclid exited with status $rc (non-zero exit or missing 'Finished execution for module')"
+  if [ -n "${{UCLID_SHIM_ERR_FILE:-}}" ]; then
+    {{
+      echo "$msg"
+      grep -v '^ *PASSED ->' "$tmp" | head -n 40 || true
+    }} >> "$UCLID_SHIM_ERR_FILE"
+  fi
+  echo "$msg" >&2
+  if [ "$rc" -ne 0 ]; then
+    exit "$rc"
+  fi
+  exit 1
+fi
 """
+
+
+def write_uclid_shim(real, shim):
+    shim.parent.mkdir(parents=True, exist_ok=True)
+    staged = shim.with_name(f"{shim.name}.{os.getpid()}")
+    staged.write_text(UCLID_SHIM.format(real=shlex.quote(str(real))))
+    staged.chmod(0o755)
+    staged.replace(shim)  # another run may be using it
 
 
 def install_uclid_shim():
@@ -52,11 +155,7 @@ def install_uclid_shim():
     if real is None:
         raise RuntimeError("uclid is not on PATH; see README.md, Running the checks")
     shim = BUILD / "bin" / "uclid"
-    shim.parent.mkdir(parents=True, exist_ok=True)
-    staged = shim.with_name(f"uclid.{os.getpid()}")
-    staged.write_text(UCLID_SHIM.format(real=shlex.quote(real)))
-    staged.chmod(0o755)
-    staged.replace(shim)  # another run may be using it
+    write_uclid_shim(real, shim)
     ENV["PATH"] = f"{shim.parent}{os.pathsep}{os.environ['PATH']}"
 
 
@@ -69,15 +168,16 @@ class Result:
     output: str = ""
 
 
-def run(args, cwd, timeout):
-    """The combined output, and whether it ended by itself."""
+def run(args, cwd, timeout, extra_env=None):
+    """The combined output, whether it ended by itself, and exit status."""
+    env = {**ENV, **extra_env} if extra_env else ENV
     try:
-        done = subprocess.run(args, cwd=cwd, timeout=timeout, text=True, env=ENV,
+        done = subprocess.run(args, cwd=cwd, timeout=timeout, text=True, env=env,
                               stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
-        return done.stdout, True
+        return done.stdout, True, done.returncode
     except subprocess.TimeoutExpired as e:
         out = e.stdout or b""
-        return out.decode(errors="replace") if isinstance(out, bytes) else out, False
+        return out.decode(errors="replace") if isinstance(out, bytes) else out, False, -1
 
 
 def stage(model, name):
@@ -89,12 +189,33 @@ def stage(model, name):
     return target
 
 
-def compile_model(directory, mode, timeout=600):
-    out, ended = run(["p", "compile", "--mode", mode], directory, timeout)
-    if not ended or "Compilation succeeded" not in out:
-        why = "failed" if ended else f"did not end in {timeout} s"
+def compile_model(directory, mode, timeout=600, extra_env=None):
+    out, ended, rc = run(["p", "compile", "--mode", mode], directory, timeout,
+                         extra_env=extra_env)
+    if not ended or rc != 0 or "Compilation succeeded" not in out:
+        why = f"failed (exit {rc})" if ended else f"did not end in {timeout} s"
         raise RuntimeError(f"{directory.name}: compile --mode {mode} {why}\n{out}")
     return out
+
+
+VALID_PEX_STRATEGIES = ("dfs", "random")
+
+
+def parse_backend(spec):
+    """Splits `pex`, `pex:<strategy>`, or `check` into (backend, strategy)."""
+    if spec == "check":
+        return "check", None
+    if spec == "pex":
+        return "pex", "dfs"
+    if spec.startswith("pex:") and len(spec) > 4:
+        strategy = spec.split(":", 1)[1]
+        if strategy not in VALID_PEX_STRATEGIES:
+            raise RuntimeError(
+                f"unknown PEx scheduler strategy {strategy!r} "
+                f"(expected one of {', '.join(VALID_PEX_STRATEGIES)})"
+            )
+        return "pex", strategy
+    raise RuntimeError(f"unknown backend specification: {spec!r}")
 
 
 def read_checks(path):
@@ -106,14 +227,37 @@ def read_checks(path):
             yield fields
 
 
-def check(directory, testcase, expect, backend, budget):
+def ptst_names(model):
+    return {n for source in model.rglob("PTst/*.p")
+            for n in re.findall(r"^\s*test\s+(?:param\s*\(.*?\)\s*)?(\w+)",
+                                source.read_text(), re.M)}
+
+
+def declared_invariants(source):
+    source = re.sub(r"//.*", "", source)
+    groups = {}
+    for group, body in re.findall(r"\b(?:Lemma|Theorem)\s+(\w+)\s*\{(.*?)\}", source, re.S):
+        groups[group] = {f"{group}_{i}" for i in re.findall(r"\binvariant\s+(\w+)\s*:", body)}
+    outside = re.sub(r"\b(?:Lemma|Theorem)\s+\w+\s*\{.*?\}", "", source, flags=re.S)
+    outside = re.sub(r"\bforeach\b.*?\{", "", outside, flags=re.S)
+    bare = set(re.findall(r"\binvariant\s+(\w+)\s*:", outside))
+    # Also collect unqualified names inside Lemma/Theorem blocks, because PVerifier
+    # prints `<group>_<inv>` or `<inv>` depending on context.
+    inner_bare = {i for _, body in re.findall(r"\b(?:Lemma|Theorem)\s+(\w+)\s*\{(.*?)\}", source, re.S)
+                  for i in re.findall(r"\binvariant\s+(\w+)\s*:", body)}
+    return bare.union(*groups.values()) | inner_bare, set(groups.keys())
+
+
+def check(directory, testcase, expect, backend_spec, budget, sch_pex_override=None):
     start = time.monotonic()
+    backend, strategy = parse_backend(backend_spec)
     outdir = f"PCheckerOutput/{backend}-{testcase}"
     if backend == "pex":
-        out, ended = run(["p", "check", "--mode", "pex", "-tc", testcase, "-o", outdir,
-                          "--timeout", budget, "--memout", "4", "--sch-pex", "dfs",
-                          "--checker-args", ":--schedules-per-task:1000000"],
-                         directory, int(budget) + 60)
+        sch = sch_pex_override or strategy or "dfs"
+        out, ended, _ = run(["p", "check", "--mode", "pex", "-tc", testcase, "-o", outdir,
+                             "--timeout", budget, "--memout", "4", "--sch-pex", sch,
+                             "--checker-args", ":--schedules-per-task:1000000"],
+                            directory, int(budget) + 60)
         found = re.search(r"Result: (.*?)\s*(?:\x1b|$)", out, re.M)
         verdict = found.group(1) if found else "no result"
         clean = verdict == "correct for any depth"
@@ -121,8 +265,8 @@ def check(directory, testcase, expect, backend, budget):
         states = re.search(r"Explored ([\d,]+) distinct states", out)
         detail = verdict + (f", {states.group(1)} states" if states else "")
     elif backend == "check":
-        out, ended = run(["p", "check", "-tc", testcase, "-o", outdir, "-s", budget,
-                          "--seed", "1"], directory, 600)
+        out, ended, _ = run(["p", "check", "-tc", testcase, "-o", outdir, "-s", budget,
+                             "--seed", "1"], directory, 600)
         found = re.search(r"Found (\d+) bug", out)
         clean = ended and found is not None and found.group(1) == "0"
         bug = found is not None and found.group(1) != "0"
@@ -144,17 +288,35 @@ def check(directory, testcase, expect, backend, budget):
     return Result(f"{testcase} [{backend}]", ok, detail, time.monotonic() - start, out)
 
 
+UCLID_ERROR_RE = re.compile(
+    r"(?:UCLID_SHIM_ERROR|Parser error|Syntax error|Type error|"
+    r"Exception in thread|Cannot run program|uclid: not found|"
+    r"Command failed|0 assertions passed|exit(?:ed)? with (?:status|code) [1-9])",
+    re.I,
+)
+
+
 def prove(directory):
     """Whether every goal is proven, how many, and the output."""
+    err_file = directory / ".uclid_shim_err"
+    err_file.unlink(missing_ok=True)
+    extra_env = {"UCLID_SHIM_ERR_FILE": str(err_file)}
     try:
-        out = compile_model(directory, "pverifier", PROOF_TIMEOUT)
+        out = compile_model(directory, "pverifier", PROOF_TIMEOUT, extra_env=extra_env)
     except RuntimeError as e:
-        return False, 0, str(e)
+        shim_err = err_file.read_text(errors="replace").strip() if err_file.exists() else ""
+        msg = f"{e}\n{shim_err}" if shim_err else str(e)
+        return False, 0, msg
+    shim_err = err_file.read_text(errors="replace").strip() if err_file.exists() else ""
+    if shim_err:
+        out = f"{out}\n{shim_err}\n"
     verified = re.search(r"Verified (\d+) invariants", out)
+    has_uclid_error = bool(shim_err) or (UCLID_ERROR_RE.search(out) is not None)
     complete = (verified is not None and int(verified.group(1)) > 0
+                and not has_uclid_error
                 and "Failed to verify" not in out and "Remaining Goals" not in out
                 and "default P proof obligations" in out)
-    return complete, int(verified.group(1)) if verified else 0, out
+    return complete, int(verified.group(1)) if (verified and not has_uclid_error) else 0, out
 
 
 def prove_reference(model):
@@ -219,7 +381,7 @@ def prove_mutant(model, patch):
     name = f"{model.name}: {patch.stem}"
     breaks = re.search(r"^Breaks: (\S+)", patch.read_text(), re.M).group(1)
     directory = stage(model, f"{model.name}-{patch.stem}")
-    applied, _ = run(["patch", "-p1", "-i", str(patch)], directory, 30)
+    applied, _, _ = run(["patch", "-p1", "-i", str(patch)], directory, 30)
     if "FAILED" in applied or "patching file" not in applied:
         return Result(name, False, "patch does not apply", 0, applied)
     _, _, out = prove(directory)
@@ -241,28 +403,128 @@ def check_proof(model, pool):
 
 def ambiguous_names(model, rows):
     """`p check -tc X` runs every test whose name starts with X, not only X."""
-    names = {n for source in model.rglob("PTst/*.p")
-             for n in re.findall(r"^\s*test\s+(?:param\s*\(.*?\)\s*)?(\w+)", source.read_text(), re.M)}
-    for testcase, _, backend, *_ in rows:
+    names = ptst_names(model)
+    for testcase, _, backend_spec, *_ in rows:
+        backend, _ = parse_backend(backend_spec)
         longer = sorted(n for n in names if n != testcase and n.startswith(testcase))
         if backend == "check" and longer:
             yield Result(f"{testcase} [check]", False, f"also runs {', '.join(longer)}: rename it", 0)
 
 
-def check_model(model, only, pool):
-    rows = [r for r in read_checks(model / "checks.txt") if only is None or r[0] == only]
+def filter_rows(model_name, rows, only=None, tier="all", shard=None):
+    if only is not None:
+        rows = [r for r in rows if r[0] == only]
+    elif tier == "pr" and model_name in PR_TIER_TESTS:
+        allowed = PR_TIER_TESTS[model_name]
+        rows = [r for r in rows if r[0] in allowed]
+    if shard is not None:
+        idx, total = shard
+        rows = [r for pos, r in enumerate(rows) if pos % total == idx - 1]
+    return rows
+
+
+def parse_shard(spec):
+    m = re.fullmatch(r"(\d+)/(\d+)", spec)
+    if not m:
+        raise argparse.ArgumentTypeError(f"invalid shard {spec!r}; expected i/N (1-indexed)")
+    idx, total = int(m.group(1)), int(m.group(2))
+    if total < 1 or idx < 1 or idx > total:
+        raise argparse.ArgumentTypeError(f"shard {spec!r} out of range (1 <= i <= N)")
+    return idx, total
+
+
+def validate_model(model):
+    """Static validation for a single model or proof (Python + patch only)."""
+    start = time.monotonic()
+    checks_path = model / "checks.txt"
+    if checks_path.exists():
+        rows = list(read_checks(checks_path))
+        names = ptst_names(model)
+        seen = set()
+        errors = []
+        for testcase, expect, backend_spec, budget, _ in rows:
+            if testcase in seen:
+                errors.append(f"duplicate row: {testcase}")
+            seen.add(testcase)
+            if testcase not in names:
+                errors.append(f"checks.txt names nonexistent test: {testcase}")
+            if expect != "ok" and not expect.startswith("bug:"):
+                errors.append(f"{testcase}: invalid expected value {expect!r}")
+            try:
+                parse_backend(backend_spec)
+            except RuntimeError as e:
+                errors.append(f"{testcase}: {e}")
+            if not budget.isdigit() or int(budget) <= 0:
+                errors.append(f"{testcase}: non-positive budget {budget!r}")
+        for dead in sorted(names - seen):
+            errors.append(f"PTst test not listed in checks.txt: {dead}")
+        for res in ambiguous_names(model, rows):
+            errors.append(f"{res.name}: {res.detail}")
+        # Also verify comments in checks.txt don't point to removed tc* names.
+        for lineno, line in enumerate(checks_path.read_text().splitlines(), 1):
+            if line.startswith("#"):
+                for tc in re.findall(r"\btc[A-Z]\w+\b", line):
+                    if tc not in names:
+                        errors.append(f"checks.txt:{lineno}: comment references nonexistent test {tc}")
+        if model.name in PR_TIER_TESTS:
+            missing_pr = sorted(PR_TIER_TESTS[model.name] - seen)
+            if missing_pr:
+                errors.append(f"PR_TIER_TESTS references missing checks: {', '.join(missing_pr)}")
+        detail = f"{len(rows)} rows, {len(names)} PTst tests" if not errors else "; ".join(errors)
+        yield Result(f"{model.name} [validate]", not errors, detail, time.monotonic() - start)
+    else:
+        sources = "\n".join(p.read_text() for p in sorted(model.rglob("*.p")))
+        errors = list(unsound_uses(sources))
+        invs, _ = declared_invariants(sources)
+        patches = sorted((model / "mutants").glob("*.patch"))
+        if not patches:
+            errors.append("no mutant patches found")
+        patch_bin = shutil.which("patch")
+        if patch_bin is None:
+            errors.append("patch binary not found on PATH; cannot dry-run mutant patches")
+        for patch in patches:
+            m = re.search(r"^Breaks: (\S+)", patch.read_text(), re.M)
+            if not m:
+                errors.append(f"{patch.name}: missing `Breaks:` header")
+            elif m.group(1) not in invs:
+                errors.append(f"{patch.name}: Breaks `{m.group(1)}` not declared in Proof.p")
+            if patch_bin is not None:
+                r = subprocess.run([patch_bin, "--dry-run", "--fuzz=0", "-p1", "-i", str(patch.resolve())],
+                                   cwd=model, capture_output=True, text=True)
+                if r.returncode != 0:
+                    errors.append(f"{patch.name}: patch does not apply cleanly (--fuzz=0)")
+        detail = f"{len(invs)} invariants, {len(patches)} mutants" if not errors else "; ".join(errors)
+        yield Result(f"{model.name} [validate]", not errors, detail, time.monotonic() - start)
+
+
+def check_model(model, only, pool, tier="all", shard=None, sch_pex=None):
+    all_rows = list(read_checks(model / "checks.txt"))
+    rows = filter_rows(model.name, all_rows, only=only, tier=tier, shard=shard)
+    if not rows:
+        yield Result(f"{model.name}", False,
+                     "no checks selected (check testcase / --tier / --shard)", 0)
+        return
     yield from ambiguous_names(model, rows)
     directory = stage(model, model.name)
+    backends = {parse_backend(r[2])[0] for r in rows}
     for mode, backend in (("bugfinding", "check"), ("pex", "pex")):
-        if any(r[2] == backend for r in rows):
+        if backend in backends:
             compile_model(directory, mode)
-    yield from pool.map(lambda r: check(directory, *r[:4]), rows)
+    yield from pool.map(lambda r: check(directory, *r[:4], sch_pex_override=sch_pex), rows)
 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     parser.add_argument("model", nargs="?")
     parser.add_argument("testcase", nargs="?")
+    parser.add_argument("--validate-only", action="store_true",
+                        help="Validate checks.txt, PTst tests, Proof.p soundness, and mutant patches without running P")
+    parser.add_argument("--tier", choices=("all", "pr"), default="all",
+                        help="Check tier: 'pr' runs curated PR subset for failover; 'all' runs every row")
+    parser.add_argument("--shard", type=parse_shard, default=None,
+                        help="1-indexed shard i/N across checks.txt rows (e.g. 1/4)")
+    parser.add_argument("--sch-pex", choices=VALID_PEX_STRATEGIES, default=None,
+                        help="Override PEx scheduler strategy (dfs or random)")
     args = parser.parse_args()
 
     models = sorted(p.parent for p in HERE.glob("*/*.pproj"))
@@ -271,6 +533,26 @@ def main():
         if not models:
             parser.error(f"no model named {args.model}")
 
+    proof_models = [m.name for m in models if not (m / "checks.txt").exists()]
+    if proof_models:
+        if args.shard is not None:
+            parser.error(f"--shard is not supported for PVerifier proof(s): {', '.join(proof_models)}")
+        if args.tier != "all":
+            parser.error(f"--tier {args.tier} is not supported for PVerifier proof(s): {', '.join(proof_models)}")
+        if args.testcase is not None:
+            parser.error(f"testcase filter {args.testcase!r} is not supported for PVerifier proof(s): {', '.join(proof_models)}")
+        if args.sch_pex is not None:
+            parser.error(f"--sch-pex is not supported for PVerifier proof(s): {', '.join(proof_models)}")
+
+    if args.validate_only:
+        failed = 0
+        for model in models:
+            for r in validate_model(model):
+                failed += not r.ok
+                print(f"{'ok  ' if r.ok else 'FAIL'} {r.name}: {r.detail} ({r.seconds:.2f} s)", flush=True)
+        print(f"{failed} failed" if failed else "all valid")
+        return 1 if failed else 0
+
     if any(not (m / "checks.txt").exists() for m in models):
         install_uclid_shim()
 
@@ -278,7 +560,8 @@ def main():
     with (concurrent.futures.ThreadPoolExecutor(JOBS) as pool,
           concurrent.futures.ThreadPoolExecutor(PROOF_JOBS) as proof_pool):
         for model in models:
-            results = (check_model(model, args.testcase, pool)
+            results = (check_model(model, args.testcase, pool,
+                                   tier=args.tier, shard=args.shard, sch_pex=args.sch_pex)
                        if (model / "checks.txt").exists() else check_proof(model, proof_pool))
             print(f"== {model.name}", flush=True)
             for r in results:

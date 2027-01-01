@@ -6,19 +6,19 @@ Only the line of the Proof that breaks is kept.
 
 --- a/PSrc/System.p
 +++ b/PSrc/System.p
-@@ -310,8 +310,8 @@
-     // 3. "Wait for promises from a majority, all for this term. The majority is of the
-     // members in the record of this term".
+@@ -337,7 +337,7 @@
+     }
+     // > [cluster] "Wait for promises from a majority of TermRecord::members for this term"
      on eDecide do (m: (majority: int)) {
 -      if (found && ofList(m.majority) == members && voted(m.majority, votes)) {
 +      if (found && ofList(m.majority) == members) {
          send store(), eName, (term=term, leader=leader, majority=m.majority, best=best, at=bestAt,
                                pruned=pruned);
        }
-     }
 --- a/PSrc/Proof.p
 +++ b/PSrc/Proof.p
-@@ -796,49 +796,6 @@
+@@ -799,50 +799,7 @@
+ }
  
  Proof {
 -  prove place, senders, typed, config, unique, quorums, histories, name_fits, name_joined,

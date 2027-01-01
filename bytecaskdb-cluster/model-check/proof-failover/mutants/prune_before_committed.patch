@@ -5,8 +5,8 @@ Only the line of the Proof that breaks is kept.
 
 --- a/PSrc/System.p
 +++ b/PSrc/System.p
-@@ -550,7 +550,7 @@
-     // of members, it may prune markers with term < term from the live record.
+@@ -539,7 +539,7 @@
+     // It may prune markers with term < term from the live record.
      on ePruneNow do (m: (at: int, majority: int)) {
        if (role == LEADING && 0 <= m.at && m.at <= len && log[m.at] == log[len]
 -          && ofList(m.majority) == members && held(m.majority, this, reported, m.at)) {
@@ -16,7 +16,8 @@ Only the line of the Proof that breaks is kept.
        }
 --- a/PSrc/Proof.p
 +++ b/PSrc/Proof.p
-@@ -796,49 +796,5 @@
+@@ -799,50 +799,6 @@
+ }
  
  Proof {
 -  prove place, senders, typed, config, unique, quorums, histories, name_fits, name_joined,

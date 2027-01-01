@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: MIT
 // An application that keeps a snapshot from db(): a plan on it, and wait() for its position.
-// *What `snapshot()` and `db()` guarantee* in cluster_design.md, under failover.
+// > [cluster] *What snapshot() and db() guarantee*
+// Under failover.
 
 fun BaseCfg(terms: int, writes: int): tCfg { var c: tCfg; c = Cfg(terms, writes); c.base = true; return c; }
 

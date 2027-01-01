@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: MIT
-// *Handing over to a chosen node*. In the rows with c.hands the leader's steps are taken
+// > [cluster] *Choosing a leader and externalized liveness*: "Graceful handover (hand_over)."
+// In the rows with c.hands the leader's steps are taken
 // one by one, and everything else goes on in between. In those with c.hand the failures end
 // in some state, and the leader hands over from there. With three nodes the leader and the
 // chosen one are a majority, so the rule that all of the log is committed needs four or five.

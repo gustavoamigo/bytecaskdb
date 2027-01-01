@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: MIT
-// Changing the list of members: *Adding and removing members*, and what *Vacuum under
-// failover* and *If the record or a majority of the disks is lost* say of it. Four nodes, or
+// > [cluster] *Adding and removing members* *Vacuum under failover* *If the record or a majority of the disks is lost*
+// Changing the list of members. Four nodes, or
 // three where the list shrinks and grows again. Two majorities without a node in common need two
 // changes, a commit and an election, so most rows start after a given run-up, as in FiveNodes.p.
 

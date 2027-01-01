@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: MIT
-// The published catalog of one node (bytecaskdb-sql-layer/docs/cluster_design.md,
-// *Seeing another node's schema changes*).
+// The published catalog of one node:
+// > [sql] *Seeing another node's schema changes*
 //
 // Statements and DDLs of one follower run side by side while it ingests DDLs of
 // its own and of another node. Each step is one read or write of what the threads
@@ -26,7 +26,7 @@ enum tCatRule {
   CatPublishUnknown,       // a commit publishes its own after an Unknown
   CatPinStoresAny,         // pin() stores what it loaded, newer or not
   CatCommitStoresAny,      // a commit stores its own, newer or not
-  CatCheckThenStore,       // "newer" is checked, and the store is a step of its own
+  CatCheckThenStore,       // newer is checked, and the store is a step of its own
   CatPinKeepsPublished,    // pin() uses the published catalog once it has lost the swap
   CatPinTrustsPublished,   // pin() does not compare the versions of the catalog and the snapshot
   CatRunsOldPlan,          // a plan bound before a DDL arrived runs on the newer snapshot
@@ -178,7 +178,7 @@ machine Catalog {
       others = others + 1;
       log += (sizeof(log), latest() + 1);
     } else if (s == CatLeaderDecides) {
-      // "It guards the catalog's version, so of two on any nodes one conflicts."
+      // > [sql] "It guards the catalog's version, so of two on any nodes one conflicts, and object ids cannot be given out twice."
       if (latest() == actors[i].cat.ver) {
         actors[i].request = Applied;
         log += (sizeof(log), actors[i].own.ver);
@@ -203,7 +203,7 @@ machine Catalog {
   }
 
   fun ended(i: int, publish: bool) {
-    // "A commit publishes its own only when the node has reached it."
+    // > [sql] "A DDL commit publishes its own only when node.snapshot() shows it (here = true)."
     if (publish) {
       actors[i].pc = CatPublishOwn;
     } else {
@@ -229,8 +229,7 @@ machine Catalog {
     } else if (a.pc == CatSnap) {
       snapshot(i);
     } else if (a.pc == CatPublish) {
-      // "It is only ever replaced by a newer version ... comparing and replacing in one
-      // atomic step."
+      // > [sql] "It is only ever replaced by a newer version, by pin() and by a DDL commit, comparing and replacing in one atomic step."
       if (a.cat.ver > published.ver || cfg.rule == CatPinStoresAny) {
         if (cfg.rule == CatCheckThenStore) {
           actors[i].pc = CatStore;
@@ -264,7 +263,7 @@ machine Catalog {
     }
   }
 
-  // pin(): "When the versions differ it loads the catalog from its own snapshot."
+  // > [sql] "When the versions differ it loads the catalog from its own snapshot, as it does already for a change it did not make."
   fun snapshot(i: int) {
     actors[i].snap = log[engine];
     if (actors[i].cat.ver == log[engine] || (cfg.rule == CatPinTrustsPublished && !actors[i].binding)) {
@@ -299,8 +298,7 @@ machine Catalog {
     actors[i].pc = CatDone;
   }
 
-  // "A statement is bound against a catalog at least as new as the engine holds when it
-  // starts."
+  // > [sql] "a statement is bound against a catalog at least as new as the committed snapshot holds when it starts."
   fun bind(i: int) {
     assert actors[i].cat.ver >= actors[i].began, "S4 bound against a catalog older than the engine";
     actors[i].bound = actors[i].cat.ver;

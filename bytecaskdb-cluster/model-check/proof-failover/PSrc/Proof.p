@@ -13,7 +13,8 @@
 //                             in a later one, for as long as that node leads;
 //   A1_one_history            any two of them are in one history: the log of the one with the
 //                             higher sequence has the other.
-// So "every later leader has every acknowledged commit". It also has every other entry that
+// > [cluster] "Every later leader has every majority-committed write"
+// So every later leader has every acknowledged commit. It also has every other entry that
 // is committed as far as any leader knew, and only of such entries may a node show anything:
 // those of a client that got Unknown, of a plan that nobody waits for, and of earlier terms.
 // The list may change between the commit and the later leader, any number of times.
@@ -144,8 +145,9 @@ init-condition history_since() && history_self() && history_below() && history_t
   && history_run();
 init-condition origin().term == 0 && origin().since == 0 && origin().num == 0;
 
-// *Starting a cluster*: the record has term 1, a leader and no marker. A node has the
-// log of that leader, or no data. The first list has version 0 and may be any.
+// > [cluster] *Starting a cluster*
+// The record has term 1, a leader and no marker. A node has the log of that leader, or no
+// data. The first list has version 0 and may be any.
 init-condition store().term == 1
   && (forall (t: int) :: t in store().leaders == (t == 1)) && store().leaders[1] == first()
   && (forall (t: int) :: t in store().markers == (t == 0)) && store().markers[0] == origin()

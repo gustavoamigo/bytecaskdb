@@ -6,8 +6,8 @@ Only the line of the Proof that breaks is kept.
 
 --- a/PSrc/System.p
 +++ b/PSrc/System.p
-@@ -467,7 +467,7 @@
-     // and whether its engine failed or not. None of it gives up a copy.
+@@ -488,7 +488,7 @@
+     // its engine failed or not. None of it gives up a copy.
      on eResume do {
        var marker: tMarker;
 -      if (role == FOLLOWER && hasData) {
@@ -17,7 +17,8 @@ Only the line of the Proof that breaks is kept.
              log[len + 1] = log[len];
 --- a/PSrc/Proof.p
 +++ b/PSrc/Proof.p
-@@ -798,47 +798,3 @@
+@@ -801,48 +801,4 @@
+ Proof {
    prove place, senders, typed, config, unique, quorums, histories, name_fits, name_joined,
      name_ranks, name_voted, name_held, name_loses, name_pruned_registry, record, clock, terms, own, registries;
 -  prove placed, logs, within using histories, name_fits, name_joined, place, senders, config,

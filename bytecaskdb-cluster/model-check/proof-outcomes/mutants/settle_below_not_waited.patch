@@ -7,23 +7,24 @@ Only the group of goals that breaks is kept.
 
 --- a/PSrc/System.p
 +++ b/PSrc/System.p
-@@ -331,6 +331,9 @@
-         // "A SETTLE in it is Unknown." The request may still run.
+@@ -345,6 +345,9 @@
+         // The request may still run.
          settled += (m.q);
          send m.q.node, eSettled, (q=m.q, outcome=UNKNOWN, at=tip, refused=true);
 +      } else if (m.q.num < minAccepted[m.q.node]) {
 +        settled += (m.q);
 +        send m.q.node, eSettled, (q=m.q, outcome=UNKNOWN, at=tip, refused=false);
        } else if (m.q in running) {
-         // "A SETTLE for a request that is still running waits for it, even if its
-         // number is below min_accepted."
+         // > [cluster] "A SETTLE for a request that is still running waits for it, even if its
+         // > number is below min_accepted."
 --- a/PSrc/Proof.p
 +++ b/PSrc/Proof.p
-@@ -283,7 +283,5 @@
+@@ -296,7 +296,5 @@
  // `No longer proven` says that the solver could not close a goal, not that a promise can
  // be broken: a run that breaks one is what the outcomes model shows.
  Proof {
 -  prove config, sessions;
    prove in_use, requests, answers, numbers, the_list, safety using config, sessions;
 -  prove default using config, sessions, in_use, requests, answers, numbers, the_list, safety;
- }
+-}
++}

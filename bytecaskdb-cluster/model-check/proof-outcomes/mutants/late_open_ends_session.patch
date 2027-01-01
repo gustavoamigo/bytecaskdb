@@ -7,9 +7,9 @@ Only the group of goals that breaks is kept.
 
 --- a/PSrc/System.p
 +++ b/PSrc/System.p
-@@ -269,7 +269,7 @@
-     // "If the leader has another one open for that node, it refuses and answers with that
-     // one's id." "Opening a session refuses the same node's earlier ones from that moment."
+@@ -259,7 +259,7 @@
+     // > [cluster] "If the leader has another open session for that node, it refuses and returns that session's id"
+     // > [cluster] "Opening a session ends the same node's earlier sessions immediately"
      on eOpen do (m: (s: tSession, names: int)) {
 -      if (m.s.node in latest && latest[m.s.node] != m.names) {
 +      if (false) {
@@ -18,11 +18,12 @@ Only the group of goals that breaks is kept.
          latest[m.s.node] = m.s.session;
 --- a/PSrc/Proof.p
 +++ b/PSrc/Proof.p
-@@ -329,7 +329,5 @@
+@@ -296,7 +296,5 @@
  // `No longer proven` says that the solver could not close a goal, not that a promise can
  // be broken: a run that breaks one is what the outcomes model shows.
  Proof {
 -  prove config, sessions;
    prove in_use, requests, answers, numbers, the_list, safety using config, sessions;
 -  prove default using config, sessions, in_use, requests, answers, numbers, the_list, safety;
- }
+-}
++}
