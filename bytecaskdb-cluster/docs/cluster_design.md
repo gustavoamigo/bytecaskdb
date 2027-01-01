@@ -1467,7 +1467,9 @@ majority of the members still has its data. Recovery requires the operator:
    has data after completing pending swaps, simply start the nodes and
    controller again. Do not if a recovery was begun and not finished: its
    leader's marker may not be committed (step 5), or the node that it held back
-   may not be emptied (step 4).
+   may not be emptied (step 4). **A record that the store brought back from a
+   backup counts as gone**: it can rank an abandoned log above one with later
+   commits. Delete it while everything is stopped.
 2. **Choose a log**, in one of the two ways below.
 3. **Name the chosen node in the record**, while every node and controller is
    stopped. **The members stay as they are**: a commit made before and one made
@@ -1500,14 +1502,15 @@ majority of the members still has its data. Recovery requires the operator:
    abandoned history*). Do not empty a member's directory by hand: it may hold
    the only other copy of a commit.
    - **One node may have to be held back.** With the record gone, step 2 goes by
-     two lists. Write down which node this is: no record says it. A node that is
-     on only one of those two lists, and is not the chosen leader, is not
-     started yet. Vacuum may not have waited for it, and with its old log it
-     would miss deletes without a sign. Once the chosen leader's marker is
-     committed (step 5), empty that directory and start the node: it copies. The
-     other members of the odd list are a majority without it. If recovery begins
-     again before that, its log counts like any other, and it is still held back
-     unless it is chosen.
+     two lists. Write down which node this is, also if it is chosen now and
+     another one may be chosen later: no record says it. A node that is on only
+     one of those two lists, and is not the chosen leader, is not started yet.
+     Vacuum may not have waited for it, and with its old log it would miss
+     deletes without a sign. Once the chosen leader's marker is committed (step
+     5), empty that directory and start the node: it copies. The other members
+     of the odd list are a majority without it. If recovery begins again before
+     that, its log counts like any other, and it is still held back unless it is
+     chosen.
 5. **Start the controllers only once the chosen leader's marker is committed.**
    The leader's `Node::status()` shows a committed position at or past its
    marker then. Until a majority holds that marker, the other logs rank below
@@ -1570,13 +1573,14 @@ alone:
 - **`recover start`** takes those reports, chooses the log, and writes the
   record. If the record is gone it also takes the two member lists above,
   `first_term` and `first_node_number`, and logs the list that it used and the
-  node that step 4 holds back. It refuses
+  node that is on only one of the two. It refuses
   - if a member has neither a report nor `--lost <id>`;
   - if no majority has data, or the rules above do not decide, unless
-    `--accept-loss <id>` names the log to take, of a node on the list that is
-    written;
+    `--accept-loss <id>` names the log to take. If only the other of the two
+    lists has that node, that list is written;
   - unless `--held-back <id>` or `--held-back none` says which node an earlier
-    recovery held back and did not empty yet;
+    recovery held back, or chose while it was on only one list, and did not
+    empty yet;
   - if the record is gone and a list, `first_term` or `first_node_number` is not
     given. It cannot tell whether the values are high enough.
 
@@ -1595,7 +1599,8 @@ alone:
 
 It cannot see a process on a machine that it does not reach, nor a controller
 that still runs. Before it writes the record it asks the operator to confirm
-that both are stopped.
+that both are stopped, and that a record that is there did not come from a
+backup.
 
 ## What applications in this repository need
 
@@ -1662,8 +1667,8 @@ asymmetric links, lost replies, and `Swapped::Unknown`.
   bounded.
 - **Async `handle()` under saturation.** Filling transport threads with
   blocking commits/settles never stalls `PULL`, `PROMISE`, or `CONFIRM`.
-- **Marker pruning.** Repeated failovers leave at most 32 entries in
-  `TermRecord::markers` while preserving election safety.
+- **Marker pruning.** A `Prune` after repeated failovers leaves at most 32
+  entries in `TermRecord::markers` while preserving election safety.
 - **Recovery.** `recover` refuses an open directory, a member without a report,
   and logs it cannot decide between, and can be interrupted and run again at any
   point. Without `--accept-loss`, no acknowledged commit is lost.
