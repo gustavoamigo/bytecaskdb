@@ -342,7 +342,8 @@ public:
   Node(const Node&) = delete;
   Node& operator=(const Node&) = delete;
   // Cancels and completes all parked handle() callbacks, interrupts pending
-  // TermStore swap retries, stops background loops, and closes the engine.
+  // TermStore swap retries, cancels a running vacuum and waits for it, stops
+  // background loops, and closes the engine.
   void close();
 
   // Committed writes only: no failover loses what it shows, and it never goes
@@ -953,9 +954,13 @@ Each node other than the leader runs one pull loop over `Transport`:
   held. A vacuum runs from when it takes the `DB` until it returns. The engine
   polls one flag, so each vacuum gets a flag of its own. The node sets it for a
   rewind or a swap, and when the caller's flag is set, which the node polls
-  while the vacuum runs. A vacuum that either one stops returns `false`.
-- **If a step fails under the exclusive lock** once the old `DB` is closed, the
-  node releases the lock without an open `DB` and reports `Degraded`. Until a
+  while the vacuum runs. A vacuum that either one stops returns `false`. So does
+  a call made during the rewind or the swap, at once and without waiting.
+  Checking for that, taking the `DB` and counting the vacuum as running are one
+  step. It stops counting however it ends, also when the engine throws, and
+  vacuums are allowed again however the rewind or the swap ends.
+- **If a step fails under the exclusive lock** once the old `DB` is closed (also
+  by a `DB::close()` that throws), the node releases the lock without an open `DB` and reports `Degraded`. Until a
   restart, which finishes the swap or the rewind, it promises nothing, confirms
   nothing, starts no copy and does not retry `resume()`. A refusal by
   `DB::truncate_after` is no failure: under the same lock the node opens its old
@@ -1129,7 +1134,8 @@ leader of its current term**:
    and nothing majority-committed is ever truncated. **A node never truncates
    against an unregistered leader or an older term.**
 2. **Serialized offline truncation on the closed `DB`.** If `can_serve_from_S`
-   is true and `S >= shows`, the node acquires its exclusive state/lifecycle
+   is true and `S >= shows`, and once no vacuum runs (*Following in a term*),
+   the node acquires its exclusive state/lifecycle
    lock so the `term == T` re-check, `DB::close()`, `DB::truncate_after()`, and
    `DB::open()` are strictly serialized against `PROMISE`, `Adopt`, `ingest()`,
    and promotion (if the term changed before the lock is acquired, the rewind
@@ -1210,7 +1216,8 @@ swap, the node keeps its old directory open, continuing to answer `PROMISE`,
    mount point (never the mount point itself, which would fail `rename()` with
    `EBUSY` or `EXDEV`). POSIX `rename()` cannot overwrite a non-empty directory
    (`ENOTEMPTY`), so swapping `.copy-ready` over `<dir>` uses two synced
-   renames. The node holds its state lock exclusively from the check that the
+   renames. Once no vacuum runs (*Following in a term*), the node holds its
+   state lock exclusively from the check that the
    copy has not been given up until the new `DB` is open:
    - Remove any pre-existing `<dir>.copy-old` (e.g. from a prior failed cleanup
      without a restart) and `fsync` the parent directory.
