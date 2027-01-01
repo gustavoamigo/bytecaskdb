@@ -593,8 +593,8 @@ tcDirsReached | bug:happened | pex | 300 | a copy is opened in the place of the 
 # == Offline tail rewind via DB::truncate_after (PSrc/World.p). ==
 tcRewind | ok | pex | 600 | a forked follower rewinds its tail to the common prefix with a registered leader of its term (including crashes and elections right after rewind before ingesting the new marker)
 tcRewindReads | ok | pex | 600 | the same with reads and catch_up(): committed snapshots never go back
-tcRewindVacuum | ok | pex | 600 | the same with vacuum and committed snapshots: vacuum clamps retain_after <= committed_snap, records vacuum_floor, and rewind falls back to copy when needed
-tcRewindVacuumPromoted | ok | pex | 600 | three terms after promotion where retain_after > shows: clamping effective_retain_after <= committed_snap keeps rewind safe
+tcRewindVacuum | ok | pex | 1200 | the same with vacuum and committed snapshots: vacuum clamps retain_after <= committed_snap, records vacuum_floor, and rewind falls back to copy when needed
+tcRewindVacuumPromoted | ok | pex | 1200 | three terms after promotion where retain_after > shows: clamping effective_retain_after <= committed_snap keeps rewind safe
 tcRewindUnregistered | bug:A1 | pex | 300 | rewinding against a stale leader of another term drops an acknowledged commit
 tcRewindPastVacuum | bug:V1 | pex | 300 | vacuum compacts past committed and rewind skips the vacuum-floor check, losing superseded data
 tcVacuumUnclamped | bug:V1 | pex | 300 | vacuum fails to clamp retain_after <= committed_snap, dropping entries in (committed_snap, retain_after] while recording vacuum_floor = committed_snap and corrupting a later rewind

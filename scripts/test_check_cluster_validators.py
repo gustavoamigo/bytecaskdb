@@ -229,6 +229,57 @@ class ClusterContractValidatorTest(unittest.TestCase):
                 stats["errors"],
             )
 
+    def test_trailing_space_on_separator_still_checks_rows(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = pathlib.Path(tmp)
+            _make_mini_repo(root)
+            c = root / "bytecaskdb-cluster" / "CONTRACT.md"
+            # Trailing whitespace on the separator line must NOT drop the table rows.
+            c.write_text(
+                c.read_text().replace("|---|---|\n| **G1**", "|---|---|   \n| **G1**"),
+                encoding="utf-8",
+            )
+            stats = cc.check_contract(root, c)
+            self.assertEqual(stats["errors"], [])
+            self.assertEqual(stats["guarantee_rows"], 2)
+            # And a broken token inside that table is still caught!
+            c.write_text(
+                c.read_text().replace("| not verified |", "| unrecognized prose |"),
+                encoding="utf-8",
+            )
+            stats2 = cc.check_contract(root, c)
+            self.assertTrue(any("unrecognized" in e for e in stats2["errors"]), stats2["errors"])
+
+    def test_catches_missing_trailing_pipe(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = pathlib.Path(tmp)
+            _make_mini_repo(root)
+            c = root / "bytecaskdb-cluster" / "CONTRACT.md"
+            c.write_text(
+                c.read_text().replace("| **G2** | not verified |", "| **G2** | not verified"),
+                encoding="utf-8",
+            )
+            stats = cc.check_contract(root, c)
+            self.assertTrue(
+                any("malformed table row" in e for e in stats["errors"]),
+                stats["errors"],
+            )
+
+    def test_catches_blank_line_splitting_table(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = pathlib.Path(tmp)
+            _make_mini_repo(root)
+            c = root / "bytecaskdb-cluster" / "CONTRACT.md"
+            c.write_text(
+                c.read_text().replace("\n| **G2** |", "\n\n| **G2** |"),
+                encoding="utf-8",
+            )
+            stats = cc.check_contract(root, c)
+            self.assertTrue(
+                any("orphaned or malformed table line" in e for e in stats["errors"]),
+                stats["errors"],
+            )
+
 
 class RunPyValidationTest(unittest.TestCase):
     @classmethod

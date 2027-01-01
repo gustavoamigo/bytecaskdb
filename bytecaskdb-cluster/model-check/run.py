@@ -68,10 +68,9 @@ PR_TIER_TESTS = {
         "tcDirsSyncedAtRemoval",
         "tcDirsOldNotCleared",
         # Offline tail rewind via DB::truncate_after & vacuum-floor clamping
+        # (tcRewindVacuum and tcRewindVacuumPromoted run in nightly due to 500s+ runtime)
         "tcRewind",
         "tcRewindReads",
-        "tcRewindVacuum",
-        "tcRewindVacuumPromoted",
         "tcRewindUnregistered",
         "tcRewindPastVacuum",
         "tcVacuumUnclamped",

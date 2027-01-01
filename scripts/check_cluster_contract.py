@@ -233,25 +233,38 @@ def load_contract_headings(root: pathlib.Path) -> dict[str, set[str]]:
 def iter_contract_cells(text: str):
     """Yields (lineno, section, col_kind, cell) for every Proved by / Backed by row.
 
-    When a Markdown table has no `Proved by` or `Backed by` column, yields
-    (header_lineno, section, None, header_line) so callers report an explicit
-    error instead of silently skipping the table.
+    Special `col_kind` error sentinels yielded so callers report explicit errors
+    instead of silently dropping rows:
+      - "__missing_col__": table header lacks `Proved by` or `Backed by`
+      - "__malformed_row__": table row is missing its trailing `|` or has wrong column count
+      - "__orphan_pipe__": non-empty `|` line outside any valid Markdown table
     """
     lines = text.splitlines()
     section = ""
+    in_fence = False
     i = 0
     while i < len(lines):
-        m_sec = re.match(r"^##\s+(.+?)\s*$", lines[i])
+        raw = lines[i]
+        stripped = raw.strip()
+        if stripped.startswith("```"):
+            in_fence = not in_fence
+            i += 1
+            continue
+        if in_fence:
+            i += 1
+            continue
+        m_sec = re.match(r"^##\s+(.+?)\s*$", stripped)
         if m_sec:
             section = normalize_heading(m_sec.group(1))
             i += 1
             continue
         if (
             i + 1 < len(lines)
-            and lines[i].startswith("|")
-            and SEPARATOR_RE.match(lines[i + 1])
+            and stripped.startswith("|")
+            and stripped.endswith("|")
+            and SEPARATOR_RE.match(lines[i + 1].strip())
         ):
-            header = [c.lower() for c in split_table_cells(lines[i])]
+            header = [c.lower() for c in split_table_cells(stripped)]
             col = next(
                 (
                     n
@@ -261,16 +274,24 @@ def iter_contract_cells(text: str):
                 None,
             )
             if col is None:
-                yield i + 1, section, None, lines[i]
+                yield i + 1, section, "__missing_col__", raw
             col_kind = header[col] if col is not None else ""
             j = i + 2
-            while j < len(lines) and lines[j].startswith("|"):
-                if col is not None:
-                    row = split_table_cells(lines[j])
-                    cell = row[col] if col < len(row) else ""
-                    yield j + 1, section, col_kind, cell
+            while j < len(lines) and lines[j].strip().startswith("|"):
+                row_stripped = lines[j].strip()
+                if not row_stripped.endswith("|"):
+                    yield j + 1, section, "__malformed_row__", lines[j]
+                elif col is not None:
+                    row = split_table_cells(row_stripped)
+                    if len(row) != len(header):
+                        yield j + 1, section, "__malformed_row__", lines[j]
+                    else:
+                        yield j + 1, section, col_kind, row[col]
                 j += 1
             i = j
+        elif stripped.startswith("|"):
+            yield i + 1, section, "__orphan_pipe__", raw
+            i += 1
         else:
             i += 1
 
@@ -303,9 +324,19 @@ def check_contract(root: pathlib.Path, contract_path: pathlib.Path):
     }
 
     for lineno, section, col_kind, cell in iter_contract_cells(text):
-        if col_kind is None:
+        if col_kind == "__missing_col__":
             errors.append(
                 f"{rel_contract}:{lineno}: table header missing `Proved by` or `Backed by` column: {cell}"
+            )
+            continue
+        if col_kind == "__malformed_row__":
+            errors.append(
+                f"{rel_contract}:{lineno}: malformed table row (missing trailing `|` or column count mismatch): {cell}"
+            )
+            continue
+        if col_kind == "__orphan_pipe__":
+            errors.append(
+                f"{rel_contract}:{lineno}: orphaned or malformed table line outside a valid Markdown table: {cell}"
             )
             continue
         is_assumption = col_kind.startswith("backed by")
