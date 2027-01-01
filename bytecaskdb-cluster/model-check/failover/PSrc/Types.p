@@ -97,6 +97,7 @@ enum tVariant {
   NameSick,               // the best log is named, also if its node says that it cannot lead
   NeverNamesThem,         // a node that says so is never named
   NameAnyEligible,        // any node that may be named is, though another that promised ranks higher
+  CallerAnyTerm,          // commit() returns with here = true on a node that has adopted a higher term
   NameAtMajority,         // the chooser does not wait for the others once a majority has promised
   NoUnitBoundarySnapshots,// ingest() takes only one snapshot at slice end, not per commit unit above committed
   RewindUnregistered,     // a forked follower rewinds against a stale leader of another term
@@ -164,6 +165,7 @@ enum tVariant {
   WaitBelow,              // it compares markers before the node has come to the position
 
   WaitOtherOnHeld,        // it compares markers with what the node holds, not with what it shows
+  WaitOnlyAtEnd,          // it compares markers only once the node shows as much as the position has
   WaitNeverAsks,          // it does not ask the leader about a position above what the node shows
   WaitOnRunningAsk,       // ... or takes the answer of a catch_up() that was running before
 

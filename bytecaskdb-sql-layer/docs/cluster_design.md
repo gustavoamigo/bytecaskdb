@@ -375,10 +375,9 @@ Each is named in the pull request that builds it:
   (`Ack::Majority`, and all DDL): a commit that returned survives every
   minority failover and never rolls back. Narrowed under the default
   `bytecask.synchronous_commit = 'local'` (`Ack::Caller`): DML is synced on the
-  leader and calling node for immediate local visibility, and an un-replicated
-  leader-originated write — or a follower-originated write on 5+ nodes if a
-  majority of the other nodes promises without the caller — can be lost on
-  failover.
+  leader and calling node for immediate local visibility, and a failover can
+  lose it: see *What an `Ack::Caller` commit survives* in
+  `bytecaskdb-cluster/docs/cluster_design.md`.
 - **Unchanged:** a table without a primary key keeps every row and its inserts
   never conflict with each other.
 

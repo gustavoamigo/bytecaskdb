@@ -96,7 +96,8 @@ request.
 | Vacuum bound resets to 0 after swap; leader uses only reports of this term | *Vacuum under failover* | `World.p` PutInPlace, StepDown, RetainAfter | `tcBoundKept`, `tcReportsKept` | On five nodes, a node vacuums past a slower member, which silently misses a delete. |
 | Membership changes one at a time by CAS after a majority holds the leader's marker and committed position | *Adding and removing members* | `World.p` MayChange, ChangeList, HoldsNext | `tcChangeBeforeMarker`, `tcChangeBeforeAcked`, `tcCommittedGoesBack`, `tcTwoAtOnce`, `tcChangeUnfenced`, `tcLeaderRemovesItself`, `tcWithoutNext`; proof: `change_below_the_marker`, `change_forgets_committed`, `changed_by_more_than_one`, `changed_without_comparing`, `changed_in_an_old_term` | Two lists have disjoint majorities, losing a commit or wedging the cluster. |
 | `wait()` for a position whose marker is above all that the node shows asks the leader, as a `catch_up()` begun after the call | *What a read shows* | `World.p` WaitAsked, WaitIdle | `tcWaitNeverAsks`, `tcWaitOnRunningAsk` | On an idle cluster `wait()` never ends for a position that a failover abandoned; with an older answer, a live commit is called abandoned. |
-| `wait()` compares markers with the committed snapshot only, at both `Ack` levels | *What a read shows* | `World.p` IsAbandoned | `tcWaitOtherOnHeld` | A node that has forked calls a live commit abandoned. |
+| `wait()` compares markers with the committed snapshot only, at both `Ack` levels | *What a read shows* | `World.p` IsAbandoned | `tcWaitOtherOnHeld`, `tcWaitOnlyAtEnd` | A node that has forked calls a live commit abandoned. Without the early answer, `wait()` never ends where the new history is shorter. |
+| `commit()` with `Ack::Caller` answers `here = true` only while the node is in the term whose leader wrote the write | *Commit outcomes and lost replies* | `World.p` CallerSteps | `tcCallerAnyTerm` | A slice lands after the caller promised a new term, and a commit on two of three nodes is lost. |
 | The controller waits up to `promise_wait` for every member, and names the highest-ranked log | *Choosing a leader and externalized liveness* | `World.p` HasHeard, IsBest | `tcCallerNotHeard`, `tcCallerAnyNamed` | On five nodes only the leader crashes, and an `Ack::Caller` commit is lost though the caller has it. Committed writes do not need this rule. |
 | Before handover, a leader refuses plans and commits its whole log to the chosen node | *Choosing a leader and externalized liveness* | `World.p` RaiseToHandOver, HasQuit | `tcHandoverEarly`, `tcHandoverUncommitted`, `tcHandoverTakesPlans`, `tcHandoverTakenLate`, `tcHandoverLeadsAgain` | A planned switch loses a write, forks the old leader, or cannot elect the target. |
 | Lost-record recovery takes the majority agreeing furthest (on the odd-sized list of the last two) | *If the record or a majority of the disks is lost* | `World.p` BestMajorities, CannotLead, ListsToTry | `tcLostAnyMajority`, `tcLostByList`, `tcLostLastList`, `tcLostListBefore`, `tcLostOlderList` | The operator promotes a log lacking an acknowledged commit. |
@@ -117,12 +118,12 @@ request.
 
 *Scope note:* The P models above verify majority-committed safety, committed-only
 `node.snapshot()` visibility, uncommitted `db()->snapshot()` base/wait safety
-(`B1`–`B3`), offline tail rewind + vacuum-floor clamping, and SQL `LiveCatalog`
+(`B1`–`B4`), offline tail rewind + vacuum-floor clamping, and SQL `LiveCatalog`
 / connection-wait / row-id safety. `World.p`'s `HandoverSteps()` still models
 leader-driven `hand_over()` (verifying the core drain-before-raise and
 commit-to-target safety invariants; in the doc, pre-drain catch-up and
 `Raise -> PROMISE -> Name` are driven by the external controller). What an
-`Ack::Caller` commit survives is modelled for three and five nodes
+`Ack::Caller` commit survives is modelled for three, four and five nodes
 (`failover/PTst/Callers.p`), not proven for any size, and without lost disks or
 membership changes. `max_uncommitted_writes` / `max_uncommitted_bytes`
 backpressure caps, and `EntryType::VacuumFloor` on-disk persistence are
@@ -132,7 +133,7 @@ are implemented.
 ```
 bytecaskdb-cluster/model-check/run.py                         # everything
 bytecaskdb-cluster/model-check/run.py --validate-only         # fast static validation (no P/Java)
-bytecaskdb-cluster/model-check/run.py failover                # one model (all 409 rows)
+bytecaskdb-cluster/model-check/run.py failover                # one model (all 414 rows)
 bytecaskdb-cluster/model-check/run.py failover --tier pr      # curated PR subset (~10-12 min)
 bytecaskdb-cluster/model-check/run.py failover --shard 1/4    # 1-indexed shard for parallel runs
 bytecaskdb-cluster/model-check/run.py failover tcCommits      # one check, with its output
