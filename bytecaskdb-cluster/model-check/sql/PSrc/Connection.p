@@ -1126,7 +1126,7 @@ machine Connection {
     if (!ruleIs(ConnAskedOutlives)) asked = default(tPos);
     refusedFor = default(tPos);
     returned = default(tPos);
-    // > [sql] "The watermarks are kept by the node until reached and end with the node's process, where startup catch_up() covers them."
+    // > [sql] "The watermarks are kept by the node until reached, or until wait() answers OtherHistory, and end with the node's process, where startup catch_up() covers them."
     if (!ruleIs(ConnKeptOutlives)) kept = default(tPos);
     unsettled = !ruleIs(ConnNodeForgets);
     doubtOf = 0;
