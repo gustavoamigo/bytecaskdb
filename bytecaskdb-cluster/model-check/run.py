@@ -273,7 +273,10 @@ def check(directory, testcase, expect, backend_spec, budget, sch_pex_override=No
         sch = sch_pex_override or strategy or "dfs"
         out, ended, _ = run(["p", "check", "--mode", "pex", "-tc", testcase, "-o", outdir,
                              "--timeout", budget, "--memout", "4", "--sch-pex", sch,
-                             "--checker-args", ":--schedules-per-task:1000000"],
+                             # A long run may draw more than PEx's default of 250 choices
+                             # from one statement, depending on the order of the search.
+                             "--checker-args", ":--schedules-per-task:1000000"
+                                               ":--max-choices-per-schedule:10000"],
                             directory, int(budget) + 60)
         found = re.search(r"Result: (.*?)\s*(?:\x1b|$)", out, re.M)
         verdict = found.group(1) if found else "no result"
