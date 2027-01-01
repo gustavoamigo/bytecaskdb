@@ -318,6 +318,13 @@ enum class Changed {
   Exhausted,   // add_member: new member id would exceed max slot number 32,767
 };
 
+// Where a new term record starts to count. Named, so that the two cannot be
+// swapped.
+struct RecordStart {
+  std::uint64_t first_term = 1;
+  std::uint16_t first_node_number = 1;
+};
+
 class Node {
 public:
   // Creates the database of a cluster's first leader and returns. Throws if the
@@ -335,9 +342,7 @@ public:
   // std::invalid_argument). Idempotent if the existing record already matches;
   // throws if another exists.
   static void make_record(TermStore&, std::string leader,
-                          std::vector<std::string> members,
-                          std::uint64_t first_term = 1,
-                          std::uint16_t first_node_number = 1);
+                          std::vector<std::string> members, RecordStart = {});
   // Recovery with a record that is there, every node and controller stopped:
   // Raise and Name in one swap. Nothing else in the record changes. Throws if
   // there is no record, or if `leader` is not one of its members.
@@ -1471,7 +1476,7 @@ majority of the members still has its data. Recovery requires the operator:
      names the leader. Its markers stay: if recovery has to begin again, they
      still tell the logs apart.
    - **If the record is gone:** Create a fresh record with
-     `Node::make_record(store, leader, members, first_term, first_node_number)`
+     `Node::make_record(store, leader, members, {first_term, first_node_number})`
      naming the chosen node as leader and the member list used in step 2.
      **`first_term` must be above every term that the cluster has reached.** If
      terms were used again, an old leader that was not stopped could count the
@@ -1489,6 +1494,14 @@ majority of the members still has its data. Recovery requires the operator:
    rewound it, or replaced it with a copy from the chosen leader (*A node on an
    abandoned history*). Do not empty a member's directory by hand: it may hold
    the only other copy of a commit.
+   - **One node may have to be held back.** With the record gone, step 2 goes by
+     two lists. A node that is on only one of those two lists, and is not the
+     chosen leader, is not started yet. Vacuum may not have waited for it, and
+     with its old log it would miss deletes without a sign. Once the chosen
+     leader's marker is committed (step 5), empty that directory and start the
+     node: it copies. The other members of the odd list are a majority without
+     it. If recovery begins again before that, its log counts like any other,
+     and it is still held back unless it is chosen.
 5. **Start the controllers only once the chosen leader's marker is committed.**
    The leader's `Node::status()` shows a committed position at or past its
    marker then. Until a majority holds that marker, the other logs rank below
@@ -1500,10 +1513,11 @@ majority of the members still has its data. Recovery requires the operator:
 **If there is a record and some log left has a marker that it holds**, take the
 best log of its members by *Which log is the best*. This holds too when the
 record is one that step 3 wrote: the chosen leader's new marker ranks highest,
-wherever it has reached. If the best one cannot be opened, take the next best.
-The best log has every commit acknowledged before the term of its newest
-registered marker, unless an earlier recovery accepted a loss. Commits may be
-lost if no majority has data, or if the log taken is not the best.
+wherever it has reached. If the best one cannot be opened, its log is missing:
+choose again without it. The best log has every commit acknowledged before the
+term of its newest registered marker, unless an earlier recovery accepted a
+loss. Commits may be lost if no majority has data, or if the log taken is not
+the best.
 
 **If the record is gone, or holds no marker of any log that is left**, nothing
 says how the logs rank. What a majority has in common decides instead:
@@ -1525,6 +1539,9 @@ says how the logs rank. What a majority has in common decides instead:
   Both lists must be logged by the operator/controller, and a next change is
   requested only after `Done`. If there was never a change, take the one list,
   odd or even. A record that is there has the lists: `members` and `previous`.
+- **A log is missing** if the disk is lost, if the directory holds no complete
+  database (that of a new machine, say), or if it cannot be opened. It does not
+  count as an empty log.
 - If the chosen node cannot be started as leader, take the longest log among
   the other nodes of that same majority.
 
@@ -1535,22 +1552,27 @@ alone:
 
 - **`recover inspect <dir>`** runs on each node. It takes the directory's lock,
   so it refuses one that a process has open. It completes a pending
-  `.copy-ready` swap and prints the node's position and markers.
+  `.copy-ready` swap and prints the node's position and markers, or that there
+  is no complete database. That counts as a missing log.
 - **`recover start`** takes those reports, chooses the log, and writes the
   record. If the record is gone it also takes the two member lists above,
-  `first_term` and `first_node_number`, and logs the list that it used. It
-  changes nothing if the record is intact and a majority of its members reports
-  the marker of its term: then the nodes and controllers can simply be started.
-  It refuses
+  `first_term` and `first_node_number`, and logs the list that it used and the
+  node that step 4 holds back. It changes nothing if the record is intact and a
+  majority of its members reports the marker of its term: then the nodes and
+  controllers can simply be started. It refuses
   - if a member has neither a report nor `--lost <id>`;
   - if no majority has data, or the rules above do not decide, unless
     `--accept-loss <id>` names the log to take;
+  - if the record has no `previous`, so that a recovery may have made it, unless
+    `--held-back <id>` or `--held-back none` says which node that one held back;
   - if the record is gone and a list, `first_term` or `first_node_number` is not
     given. It cannot tell whether the values are high enough.
 
-  It then waits until the chosen leader's marker is committed, and only then says
-  that the controllers may be started. If it is interrupted, or the leader fails,
-  it is run again from `inspect`.
+  It then says which node to start first, and which to hold back. It waits until
+  the chosen leader's marker is committed, and only then says that the
+  controllers may be started, and the node that was held back, emptied. If it is
+  interrupted, or the leader fails, it is run again from `inspect`. A leader that
+  cannot be opened or started is then given as `--lost <id>`.
 
 It cannot see a process on a machine that it does not reach, nor a controller
 that still runs. Before it writes the record it asks the operator to confirm

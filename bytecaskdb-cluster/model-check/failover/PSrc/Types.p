@@ -216,6 +216,8 @@ enum tVariant {
   LostControllerAtOnce,   // the controllers start before the chosen leader's marker is committed
   LostFirstTermOne,       // the new record begins at term 1 again
   LostRedoAsGone,         // the operator begins again as if the record that he made were gone, and takes the longest log
+  LostOneListStarts,      // a node that was just removed is in the new list, and starts with its directory
+  LostOneListEmptied,     // such a node is emptied before the chosen leader's marker is committed
   LostMarkersDropped,     // he makes a new record where there is one, without its markers
 
   // Adding and removing members.
@@ -323,6 +325,7 @@ enum tReach {
   RcSliceAgain,        // a slice that is delivered again brings entries
   RcRecoverLed,        // failover is started again, and a leader that the controllers chose acknowledges
   RcRedone,            // the operator begins again, since he does not know that the chosen leader's marker is committed
+  RcHeldBack,          // the operator does not start a node that is on one of the two lists only
   RcRankedRest,        // a majority of five disks is lost, and the logs that are left are ranked
   RcCopyAgain          // a request for a copy that is delivered again makes the leader forget a report
 }

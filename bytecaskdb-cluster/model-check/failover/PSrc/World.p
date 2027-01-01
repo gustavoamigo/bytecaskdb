@@ -113,6 +113,7 @@ machine World {
   var mayStart: bool;               // the chosen leader has said that its marker is committed
   var redone: bool;                 // he has begun again once, before he started them
   var missed: int;                  // c.missed: 1 + the node that he did not stop, within his one step
+  var waits: int;                   // 1 + the node that he does not start before the controllers, 0 for none
   var over: bool;                   // the failures have ended, or the record is lost: nothing follows
 
   // For the properties only.
@@ -269,7 +270,7 @@ machine World {
     else if (s.what == kStartAgain) { StartAgain(n, x == 1); }
     else if (s.what == kDisksLost) { DisksLost(); }
     else if (s.what == kRankRest) { RankWhatIsLeft(); }
-    else if (s.what == kStartControllers) { gated = false; over = c.rest; }   // the rows of five end there
+    else if (s.what == kStartControllers) { StartControllers(); }
     else if (s.what == kCheckShows) {
       assert shows[n] >= x,
         format("A6 follower {0} holds committed position {1} but only shows {2}", n, x, shows[n]);
@@ -885,7 +886,8 @@ machine World {
   // > [cluster] "adds one member" "or removes one that is not the leader"
   // A leader that is behind has not read the record, and its swap would fail.
   fun MayChange(x: int, n: int): bool {
-    if (changes >= c.changes || !Holds(x, n) || !Wants(n)) { return false; }
+    // > [cluster] "Add and remove members when it is done."
+    if (gated || changes >= c.changes || !Holds(x, n) || !Wants(n)) { return false; }
     if (Waits(x)) { return false; }
     if (Is(OldListForEver)) { return n != x && (In(members, n) || Ready(x, n)); }
     if (x in behind) { return false; }
@@ -1212,7 +1214,7 @@ machine World {
       }
       x = 0;
       while (x < c.nodes) {
-        if (x != n && Serves(x) && (In(ListOf(x), n) || Of(n, x) in joining || Outsider(n))) { StepsTowards(n, x); }
+        if (x != n && n + 1 != waits && Serves(x) && (In(ListOf(x), n) || Of(n, x) in joining || Outsider(n))) { StepsTowards(n, x); }
         x = x + 1;
       }
       if (Copying(n)) {
@@ -2296,10 +2298,10 @@ machine World {
     if (startedAgain) { Reach(RcRedone); redone = true; }
     startedAgain = true;
     OpenWithoutStore(there);
-    if (c.changes > 0) { StartWithList(behind); return; }
     missed = 0;
     if (c.missed && behind < c.nodes) { missed = behind + 1; }
     if (c.olds && (c.rest || redone) && !(redone && Is(LostRedoAsGone)) && BeginByRank(behind)) { return; }
+    if (c.changes > 0) { StartWithList(behind); return; }
     best = BestMajorities(NotRead());
     if (sizeof(best) == 0) { over = true; return; }
     n = best[Pick(sizeof(best))];
@@ -2317,11 +2319,11 @@ machine World {
   fun BeginByRank(behind: int): bool {
     var n: int; var most: int; var best: seq[int];
     known = registered;
-    while (n < c.nodes) { if (has[n] && n + 1 != missed) { most = Max(most, Rank(log[n])); } n = n + 1; }
+    while (n < c.nodes) { if (has[n] && In(members, n) && n + 1 != missed) { most = Max(most, Rank(log[n])); } n = n + 1; }
     if (c.rest && !OnSomeDisk()) { over = true; return true; }
     if (most < 100 && !c.rest) { return false; }
     n = 0;
-    while (n < c.nodes) { if (has[n] && n + 1 != missed && Rank(log[n]) == most) { best += (sizeof(best), n); } n = n + 1; }
+    while (n < c.nodes) { if (has[n] && In(members, n) && n + 1 != missed && Rank(log[n]) == most) { best += (sizeof(best), n); } n = n + 1; }
     if (sizeof(best) == 0) { over = true; return true; }
     n = best[Pick(sizeof(best))];
     Chosen(n);
@@ -2337,17 +2339,22 @@ machine World {
     return 4;
   }
 
-  // > [cluster] "Create a fresh record with Node::make_record(store, leader, members, first_term, first_node_number) naming the chosen node as leader and the member list used in step 2."
-  // With c.other he takes any list, which the text leaves for later, and so he has to empty the
-  // directories of nodes that were not in it.
+  // > [cluster] "Create a fresh record with Node::make_record(store, leader, members, {first_term, first_node_number}) naming the chosen node as leader and the member list used in step 2."
+  // With c.olds that is done in ListOfRecord(). Else he starts with the last list, or with c.other
+  // with any list, and a node that it adds begins with an empty directory. The text has no such
+  // step, and leaves another list for later.
   fun StartWithList(late: int) {
-    var m: int; var n: int; var g: seq[int]; var best: seq[int]; var last: seq[bool]; var left: int;
+    var m: int; var n: int; var gone: int; var g: seq[int]; var best: seq[int]; var last: seq[bool]; var left: int;
     foreach (g in BestGroups()) {
       foreach (n in LongestOf(g)) { if (!(n in best)) { best += (sizeof(best), n); } }
     }
+    while (c.olds && n < c.nodes) { if (members[n] && !has[n]) { gone = gone + 1; } n = n + 1; }
+    assert gone <= losses,
+      format("A1 {0} disks are lost, and {1} members have no data: the operator emptied one too early", losses, gone);
     if (sizeof(best) == 0) { over = true; return; }
     m = best[Pick(sizeof(best))];
     Chosen(m);
+    if (c.olds) { ListOfRecord(m); StartWith(m, c.nodes); return; }
     last = members;
     if (!last[m]) { LookRemovedChosen(); }
     members[m] = true;
@@ -2356,7 +2363,6 @@ machine World {
       if (n != m && c.other) { members[n] = OneOf(2) == 1; }
       if (n != m && members[n]) {
         left = left + 1;
-        // > [cluster] "A node outside the list is not started: add_member copies it later, whatever its directory holds (vacuum may not have waited for it)."
         if (!last[n]) { Empty(n); }
       }
       n = n + 1;
@@ -2365,6 +2371,32 @@ machine World {
     // A majority must have reached the chosen leader before starting failover again.
     if (left < MajorityOf(members)) { late = c.nodes; }
     StartWith(m, late);
+  }
+
+  // The new record has the list that he went by. Only the first time: the record has one list then.
+  // > [cluster] "A node that is on only one of those two lists, and is not the chosen leader, is not started yet."
+  // > [cluster] "If recovery begins again before that, its log counts like any other, and it is still held back unless it is chosen."
+  fun ListOfRecord(m: int) {
+    var n: int; var l: seq[bool]; var other: seq[bool];
+    if (waits == m + 1) { waits = 0; }
+    if (redone || sizeof(earlier) == 0) { return; }
+    l = ListsToTry()[0];
+    if (Odd(members)) { other = earlier; } else { other = members; }
+    members = l;
+    while (n < c.nodes) {
+      if (l[n] && !other[n] && n != m) {
+        Reach(RcHeldBack);
+        if (Is(LostOneListEmptied)) { Empty(n); }
+        else if (!Is(LostOneListStarts)) { waits = n + 1; }
+      }
+      n = n + 1;
+    }
+  }
+
+  // > [cluster] "Once the chosen leader's marker is committed (step 5), empty that directory and start the node"
+  fun StartControllers() {
+    gated = false; over = c.rest;   // the rows of five end there
+    if (waits > 0) { Empty(waits - 1); Open(waits - 1, false); waits = 0; }
   }
 
   fun LookRemovedChosen() {
@@ -3131,6 +3163,7 @@ machine World {
   fun ListKey(n: int): int {
     var k: int; var x: int;
     if (members[n]) { k = 3000017; }
+    if (waits == n + 1) { k = k + 870011; }
     if (sizeof(earlier) > 0 && earlier[n]) { k = k + 190027; }
     if (n in stopped) { k = k + 370009; if (stopped[n]) { k = k + 140009; } }
     if (n in changing) { k = k + 710009; }
@@ -3168,6 +3201,7 @@ machine World {
     var k: int; var bs: map[int, seq[bool]]; var js: map[int, int];
     var st: map[int, bool]; var ch: map[int, bool];
     members = SwapBools(members, a, b);
+    if (waits > 0) { waits = Other(waits - 1, a, b) + 1; }
     earlier = SwapBools(earlier, a, b);
     noted = SwapBools(noted, a, b);
     notedBefore = SwapBools(notedBefore, a, b);

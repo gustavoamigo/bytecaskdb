@@ -113,7 +113,8 @@
 #   nodes follow it after starting, but in PTst/Recovery.p. In the other rows they are copied one
 #   after another in one step, the operator makes no mistake but those of the rows,
 #   and nothing is vacuumed.
-# - In PTst/Recovery.p: a list that changes, more than one node that was not stopped, and the
+# - In PTst/Recovery.p: a list that changes, but for one change before the record is lost
+#   (tcRecoverList and the rows after it), more than one node that was not stopped, and the
 #   operator beginning again more than once. The list stays, as the text says.
 # - With the record lost and a list that has changed: a chosen node that cannot be promoted or
 #   started, and an operator who goes by what his calls answered and starts failover again. The
@@ -619,6 +620,12 @@ tcLostControllerAtOnce | bug:A1 | pex | 300 | the controllers start with the nod
 tcLostFirstTermOne | bug:A1 | pex | 300 | the new record begins at term 1 again. An old leader that was not stopped leads in that term too, counts what a new follower reports, and acknowledges what the new leader lacks
 tcLostFirstTermWaits | bug:A5 | pex | 300 | the same, and a node that was not stopped is in a higher term. It answers nobody, and with one more node away no commit is made
 tcLostRedoAsGone | bug:A1 | pex | 300 | he begins again as if that record were gone, and takes the longest log: an old leader's tail
+tcRecoverList | ok | pex | 900 | one member may be removed at any point before the record is lost. The list with an odd number of nodes is the new one, and a node that is on only one of the two is not started before the controllers
+tcRecoverRemoved | ok | pex | 600 | the same where a node was removed and the leader has vacuumed since. That node is emptied before it starts, and misses no delete
+tcRecoverAdded | ok | pex | 600 | the same where a node was added, and it and the leader alone have a commit. The leader loses its disk before its marker is committed, and the operator begins again with the log of that node
+tcLostOneListStarts | bug:V1 | pex | 300 | the removed node is in the new list and starts with its directory: it pulls from a position that the vacuum did not wait for, and misses a delete
+tcLostOneListEmptied | bug:A1 | pex | 300 | the added node is emptied at once. The chosen leader loses its disk, and with one disk lost no majority has data
+tcReachHeldBack | bug:happened | pex | 300 | a node is held back
 tcReachRecoverLed | bug:happened | pex | 300 | a leader that the controllers chose after the recovery commits
 tcReachRedone | bug:happened | pex | 300 | the operator begins again
 

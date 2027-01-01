@@ -93,6 +93,9 @@ PR_TIER_TESTS = {
         "tcRecoverAfterCommit",
         "tcLostRedoAsGone",
         "tcLostMarkersDropped",
+        "tcRecoverAdded",
+        "tcLostOneListStarts",
+        "tcLostOneListEmptied",
         "tcRestOfFive",
         "tcPruneAllOlder",
         # Repeated messages (PTst/Repeated.p)

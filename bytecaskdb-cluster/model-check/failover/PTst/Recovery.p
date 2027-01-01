@@ -148,3 +148,43 @@ test tcLostMarkersDropped [main=TestLostMarkersDropped]: { TestLostMarkersDroppe
 // Elections, with a marker of an earlier term left in the record.
 machine TestRecentMarkers { start state S { entry { var c: tCfg; c = Cfg(4, 1); c.recent = 1; new World(c); } } }
 test tcRecentMarkers [main=TestRecentMarkers]: { TestRecentMarkers, World };
+
+// The list was changed before the record was lost. Three members and node 2 was removed: the
+// list before is the odd one. A write is on nodes 0 and 1, and node 0 has vacuumed.
+fun RemovedAndVacuumed(): seq[tStep] {
+  var s: seq[tStep];
+  s = Then(s, kChange, 0, 2);
+  s = Then(s, kWrite, 0, 0); s = Then(s, kPull, 1, 0); s = Then(s, kHearPull, 1, 1);
+  s = Then(s, kVacuum, 0, 0);
+  return s;
+}
+
+// Two members and node 2 was added: the last list is the odd one. A write is acknowledged, on
+// nodes 0 and 2.
+fun AddedAndWritten(): seq[tStep] {
+  var s: seq[tStep];
+  s = Then(s, kAdd, 2, 0); s = Copied(s, 2, 0); s = Then(s, kHearPull, 2, 1);
+  s = Then(s, kChange, 0, 2);
+  s = Then(s, kWrite, 0, 0); s = Then(s, kPull, 2, 0); s = Then(s, kHearPull, 2, 1);
+  return s;
+}
+
+fun RecoverList(v: tVariant, members: int, writes: int): tCfg {
+  var c: tCfg;
+  c = Recover(v, 2, writes);
+  c.nodes = 3; c.members = members; c.changes = 1;
+  return c;
+}
+
+machine TestRecoverRemoved { start state S { entry { var c: tCfg; c = RecoverList(Reference, 3, 1); c.vacuums = 1; c.script = RemovedAndVacuumed(); new World(c); } } }
+test tcRecoverRemoved [main=TestRecoverRemoved]: { TestRecoverRemoved, World };
+machine TestRecoverAdded { start state S { entry { var c: tCfg; c = RecoverList(Reference, 2, 1); c.losses = 1; c.script = Then(AddedAndWritten(), kStartAgain, 3, 0); new World(c); } } }
+test tcRecoverAdded [main=TestRecoverAdded]: { TestRecoverAdded, World };
+machine TestRecoverList { start state S { entry { var c: tCfg; c = RecoverList(Reference, 3, 1); new World(c); } } }
+test tcRecoverList [main=TestRecoverList]: { TestRecoverList, World };
+machine TestLostOneListStarts { start state S { entry { var c: tCfg; c = RecoverList(LostOneListStarts, 3, 1); c.vacuums = 1; c.script = RemovedAndVacuumed(); new World(c); } } }
+test tcLostOneListStarts [main=TestLostOneListStarts]: { TestLostOneListStarts, World };
+machine TestLostOneListEmptied { start state S { entry { var c: tCfg; c = RecoverList(LostOneListEmptied, 2, 1); c.losses = 1; c.script = Then(AddedAndWritten(), kStartAgain, 3, 0); new World(c); } } }
+test tcLostOneListEmptied [main=TestLostOneListEmptied]: { TestLostOneListEmptied, World };
+machine TestReachHeldBack { start state S { entry { var c: tCfg; c = RecoverList(Reference, 3, 1); c.fold = false; c.deny = RcHeldBack; c.vacuums = 1; c.script = RemovedAndVacuumed(); new World(c); } } }
+test tcReachHeldBack [main=TestReachHeldBack]: { TestReachHeldBack, World };
