@@ -241,6 +241,7 @@ tcLevelReach2 | bug:R2 | pex | 90 | reached: a failover loses a 'local' commit, 
 tcLevelReach3 | bug:R3 | pex | 90 | reached: a new connection at 'on' waits for a 'local' commit of one that is gone
 tcLevelReach4 | bug:R4 | pex | 90 | reached: a failover loses a 'local' commit, and the next commit is refused
 tcLevelReach5 | bug:R5 | pex | 90 | reached: a read at 'local' shows the INSERT of its session before a majority holds it
+tcLevelReach6 | bug:R6 | pex | 90 | reached: the node rewinds between the wait and the 'local' snapshot, and the layer waits again
 
 # The text before finding 5 of #981, then one rule removed (PSrc/Levels.p)
 tcLevelAsBefore | bug:L1 | pex | 90 | the old text: an INSERT at 'local' returns with here = true, SET 'on', and the next read does not show it
@@ -262,3 +263,6 @@ tcLevelKeepsOneAck | bug:L4 | pex | 90 | a closed connection left a CREATE TABLE
 tcLevelNewFirstOnly | bug:L4 | pex | 90 | a new connection reads at 'local' first, and its read at 'on' after that misses a commit of one that has closed
 tcLevelNoOtherHistory | bug:L5 | pex | 90 | the package: a session waits for ever for a commit that a failover lost
 tcLevelBaseNotChecked | bug:L6 | pex | 90 | the package: CREATE TABLE AS in a transaction copies a 'local' row that a failover then loses, and its commit returns success
+tcLevelPinNotChecked | bug:L1 | pex | 90 | a node that runs on after a failover still holds the INSERT, so the wait ends; it rewinds, and the snapshot lacks the row without an error
+tcLevelNewTakesAtOnce | bug:L4 | pex | 90 | a connection breaks with its commit running; the new one takes the watermarks before that commit leaves its own, and misses it at 'on'
+tcLevelInsideAtCaller | bug:L6 | pex | 90 | CREATE TABLE AS in a 'local' transaction returns success before a majority holds what it copied

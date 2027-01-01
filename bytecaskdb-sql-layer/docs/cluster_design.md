@@ -42,16 +42,17 @@ then links nothing of the package, and an embedded user of one database sees no
 change. The server connects the two. The interface has:
 
 - **snapshot**, for majority-committed reads (`Node::snapshot()`): used by
-  `synchronous_commit = 'on'` sessions, by DDL, and by `LiveCatalog` so schema
-  state and `'on'` reads never observe uncommitted rows or roll back. It throws
-  while a node that has just started has nothing to show; a first read waits
-  for `catch_up()` there, so it comes after that. The catalog is loaded from
-  that first committed snapshot, and opening the database reads none;
+  `synchronous_commit = 'on'` sessions, by DDL outside a transaction, and by
+  `LiveCatalog` so schema state and `'on'` reads never observe uncommitted rows
+  or roll back. It throws while a node that has just started has nothing to
+  show; a first read waits for `catch_up()` there, so it comes after that. The
+  catalog is loaded from that first committed snapshot, and opening the
+  database reads none;
 - **the `DB`**, as `const`, asked for at each use because a node that is
   rewound or copied replaces it. Used for counters, engine state, and
-  `synchronous_commit = 'local'` DML reads (`db()->snapshot()`), which expose
-  locally synced `Ack::Caller` writes (rows read there before majority
-  replication may be lost on failover);
+  `synchronous_commit = 'local'` DML reads (`db()->snapshot()`), also those of
+  a transaction that then runs DDL, which expose locally synced `Ack::Caller`
+  writes (rows read there before majority replication may be lost on failover);
 - **commit**, a `WritePlan` with `Ack` (`Ack::Caller` for `'local'` DML,
   `Ack::Majority` for `'on'` and for all DDL) returning an outcome, a position,
   and whether this node holds it;
@@ -174,9 +175,16 @@ got. That can be two positions, a commit's and a refusal's.
     of a `'local'` commit;
   - one from `node.snapshot()` waits at `Ack::Majority`. That is the next
     transaction after `SET bytecask.synchronous_commit = 'on'`, and every DDL
-    that takes its own snapshot, also in a `'local'` session. Without the wait, the transaction would miss
-    the session's own `INSERT`, `CREATE TABLE AS` would copy the table without
-    it, and a `CREATE INDEX` would conflict with it.
+    that takes its own snapshot, also in a `'local'` session. Without the wait,
+    the transaction would miss the session's own `INSERT`, `CREATE TABLE AS`
+    would copy the table without it, and a `CREATE INDEX` would conflict with
+    it.
+- **A snapshot from `node.db()` is checked again once it is pinned.** The node
+  may rewind between the wait and the pin, and the snapshot then lacks a commit
+  that the wait called `Reached`. So the layer checks that the pinned snapshot
+  holds each position, by sequence and marker. If one is missing, it drops the
+  snapshot and waits again, within the same limit. `node.snapshot()` never goes
+  back, so it needs no second check.
 - **DDL in a transaction uses the transaction's snapshot**, as on one node, and
   does not wait. That may be one from `node.db()`, which shows the session's own
   writes. The transaction then commits at `Ack::Majority` with all it holds. The
@@ -208,8 +216,9 @@ got. That can be two positions, a commit's and a refusal's.
 
      A `'local'` commit leaves its watermark with `here = true` too, until
      `node.snapshot()` shows it. The new connection takes over the watermarks
-     at its first call, and keeps each until `node.snapshot()` shows it, not only
-     for its first snapshot: that is often a `'local'` one, and a later one may
+     once the orphaned statements it waits for have finished, since those leave
+     some too. It keeps each until `node.snapshot()` shows it, not only for its
+     first snapshot: that is often a `'local'` one, and a later one may
      not be. It waits for them as for a commit of its own: at `Ack::Caller`
      before a snapshot from `node.db()`, at `Ack::Majority` before one from
      `node.snapshot()` or for a commit at `Ack::Majority`. The node keeps the
@@ -376,7 +385,8 @@ ids would be a commit to the leader in the middle of a statement.
 ## Isolation on a cluster
 
 **A cluster supports snapshot isolation**, the layer's default level, on every
-node. A transaction reads one committed snapshot of its node. Its commit is
+node. A transaction reads one snapshot of its node, a committed one at
+`synchronous_commit = 'on'`. Its commit is
 refused with 40001 if another transaction, on any node, changed a row it writes
 since that snapshot. The snapshot may be older than the latest commit on
 another node. As on one database, write skew is possible, and `SELECT … FOR
@@ -410,8 +420,9 @@ Each is named in the pull request that builds it:
   leader remembers, the refusal when no leader can be reached, the refusal of a
   read on a node that has not reached a leader since it started or since an
   08007, on a connection that waits for its own last commit or for what refused
-  it, or on a new one that waits for an orphaned commit or for a `'local'` commit of a closed connection, and what a read on
-  another connection or node may miss.
+  it, or on a new one that waits for an orphaned commit or for a `'local'`
+  commit of a closed connection, and what a read on another connection or node
+  may miss.
 - **Durability on failover.** Unchanged under `bytecask.synchronous_commit = 'on'`
   (`Ack::Majority`, and all DDL): a commit that returned survives every
   minority failover and never rolls back. Narrowed under the default
@@ -444,6 +455,8 @@ Two and three databases in one process, over the package's in-process transport:
   the row once a majority holds it. A read at `'local'` does not wait;
 - the same on a new connection that reads at `'local'` first, and by an embedded
   caller with a read at `'local'` between the `INSERT` and the read at `'on'`;
+- a node that rewinds between the wait and the snapshot of a `'local'` read: the
+  session is told that its `INSERT` is lost;
 - a transaction at `'local'` that inserts and then runs `CREATE TABLE AS`: the new
   table has the row, and a failover that lost what the transaction read refuses
   its commit;

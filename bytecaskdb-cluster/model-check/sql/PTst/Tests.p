@@ -404,6 +404,8 @@ machine TestLevelReach4 { start state S { entry { var c: tLevelConfig; c.rule = 
 test tcLevelReach4 [main=TestLevelReach4]: { TestLevelReach4, Levels };
 machine TestLevelReach5 { start state S { entry { var c: tLevelConfig; c.rule = LevelAsWritten; c.deny = "R5 a 'local' snapshot holds a commit of its own that is on no majority"; c.calls = 2; c.commits = 1; new Levels(c); } } }
 test tcLevelReach5 [main=TestLevelReach5]: { TestLevelReach5, Levels };
+machine TestLevelReach6 { start state S { entry { var c: tLevelConfig; c.rule = LevelAsWritten; c.deny = "R6 a node rewound between the wait and the snapshot, which lacks the commit"; c.calls = 2; c.commits = 1; c.failovers = 1; new Levels(c); } } }
+test tcLevelReach6 [main=TestLevelReach6]: { TestLevelReach6, Levels };
 
 // The text before finding 5 of #981, then one rule removed (PSrc/Levels.p)
 machine TestLevelAsBefore { start state S { entry { var c: tLevelConfig; c.rule = LevelAsBefore; c.deny = ""; c.calls = 2; c.commits = 1; new Levels(c); } } }
@@ -444,3 +446,9 @@ machine TestLevelNoOtherHistory { start state S { entry { var c: tLevelConfig; c
 test tcLevelNoOtherHistory [main=TestLevelNoOtherHistory]: { TestLevelNoOtherHistory, Levels };
 machine TestLevelBaseNotChecked { start state S { entry { var c: tLevelConfig; c.rule = LevelBaseNotChecked; c.deny = ""; c.calls = 2; c.commits = 2; c.failovers = 1; new Levels(c); } } }
 test tcLevelBaseNotChecked [main=TestLevelBaseNotChecked]: { TestLevelBaseNotChecked, Levels };
+machine TestLevelPinNotChecked { start state S { entry { var c: tLevelConfig; c.rule = LevelPinNotChecked; c.deny = ""; c.calls = 2; c.commits = 1; c.failovers = 1; new Levels(c); } } }
+test tcLevelPinNotChecked [main=TestLevelPinNotChecked]: { TestLevelPinNotChecked, Levels };
+machine TestLevelNewTakesAtOnce { start state S { entry { var c: tLevelConfig; c.rule = LevelNewTakesAtOnce; c.deny = ""; c.calls = 3; c.commits = 1; c.breaks = 1; new Levels(c); } } }
+test tcLevelNewTakesAtOnce [main=TestLevelNewTakesAtOnce]: { TestLevelNewTakesAtOnce, Levels };
+machine TestLevelInsideAtCaller { start state S { entry { var c: tLevelConfig; c.rule = LevelInsideAtCaller; c.deny = ""; c.calls = 2; c.commits = 2; new Levels(c); } } }
+test tcLevelInsideAtCaller [main=TestLevelInsideAtCaller]: { TestLevelInsideAtCaller, Levels };

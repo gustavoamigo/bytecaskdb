@@ -5,11 +5,11 @@
 //
 // One client of one node, one call at a time. Each call is made at 'local' or at 'on',
 // as if a SET came before it, or is a CREATE TABLE AS, alone or in a transaction that
-// has a 'local' snapshot. Connection.p has one kind of
-// commit and one kind of snapshot. Here there are two of each: a commit returns at
-// Ack::Caller or at Ack::Majority, and a snapshot is the node's latest state (`mine`) or
-// its committed one (the first `shown` entries). One failover may lose what no majority
-// holds, and the node then rewinds.
+// has a 'local' snapshot. Connection.p has one kind of commit and one kind of snapshot.
+// Here there are two of each: a commit returns at Ack::Caller or at Ack::Majority, and a
+// snapshot is the node's latest state (`mine`) or its committed one (the first `shown`
+// entries). One failover may lose what no majority holds, and the node then rewinds, also
+// between the wait for a 'local' snapshot and that snapshot.
 //
 // L1  a snapshot holds every commit of its own connection that returned success, unless
 //     the client was told that it is lost
@@ -50,6 +50,9 @@ enum tLevelRule {
   LevelIgnoresAck,            // a 'local' snapshot waits at Ack::Caller for a commit at Ack::Majority
   LevelKeepsOneAck,           // the node keeps one position of a marker, whatever its Ack
   LevelNewFirstOnly,          // a new connection waits before its first snapshot only
+  LevelPinNotChecked,         // a 'local' snapshot is not checked again once it is pinned
+  LevelNewTakesAtOnce,        // a new connection takes the watermarks before the orphans have ended
+  LevelInsideAtCaller,        // DDL in a 'local' transaction commits at Ack::Caller
   LevelNoOtherHistory,        // the package: wait() never answers OtherHistory
   LevelBaseNotChecked,        // the package: a plan is taken whatever history its base is on
   LevelNewIsTold              // a new connection is refused for a lost commit of another
@@ -71,6 +74,7 @@ enum tLevelCall { LevelReadLocal, LevelReadOn, LevelInsertLocal, LevelInsertOn, 
 enum tLevelPc {
   LevelIdle,
   LevelWaits,         // for what its snapshot must hold
+  LevelReached,       // the wait has ended, and its 'local' snapshot is not pinned yet
   LevelPinned,        // it has its snapshot, and has not sent its plan
   LevelCommits        // its commit runs
 }
@@ -83,7 +87,7 @@ type tLevelPos = (at: int, epoch: int, majority: bool);
 enum tLevelStep {
   LevelReplicates, LevelFailover, LevelNodeIngests, LevelNodeRewinds, LevelNodeShows,
   LevelClientCalls, LevelClientBreaks, LevelOtherCommits, LevelOtherLeaves,
-  LevelSnapshot, LevelWaitRunsOut, LevelSaidLost, LevelSends,
+  LevelWaitEnds, LevelSnapshot, LevelWaitRunsOut, LevelSaidLost, LevelSends,
   LevelReplies, LevelReplyLost, LevelGoneReplies
 }
 
@@ -163,11 +167,14 @@ machine Levels {
   // ---- What the design says ------------------------------------------------------------
 
   // DDL too:
-  // > [sql] "used by synchronous_commit = 'on' sessions, by DDL"
+  // > [sql] "used by synchronous_commit = 'on' sessions, by DDL outside a transaction"
   fun readsCommitted(): bool { return call == LevelReadOn || call == LevelInsertOn || call == LevelCreateAs; }
   // > [sql] "DDL in a transaction uses the transaction's snapshot"
   // > [sql] "The transaction then commits at Ack::Majority with all it holds."
-  fun atMajority(): bool { return call == LevelInsertOn || call == LevelCreateAs || call == LevelCreateAsInside; }
+  fun atMajority(): bool {
+    if (call == LevelCreateAsInside) return !ruleIs(LevelInsideAtCaller);
+    return call == LevelInsertOn || call == LevelCreateAs;
+  }
 
   // > [sql] "one from node.db() waits at Ack::Caller, which returns at once while the node holds the write."
   // > [sql] "one from node.snapshot() waits at Ack::Majority."
@@ -324,9 +331,11 @@ machine Levels {
     if (pc == LevelWaits) {
       if (own.at > 0 && otherHistory(own)) may(LevelSaidLost, 0);
       else if (ruleIs(LevelNewIsTold) && lostAmongTaken()) may(LevelSaidLost, 1);
-      else if (mayRead()) may(LevelSnapshot, 0);
+      else if (mayRead() && readsCommitted()) may(LevelSnapshot, 0);
+      else if (mayRead()) may(LevelWaitEnds, 0);
       else if (waits < cfg.waits) may(LevelWaitRunsOut, 0);
     }
+    if (pc == LevelReached) may(LevelSnapshot, 0);
     if (pc == LevelPinned) {
       // > [sql] "the next plan is refused because its base is on another history"
       if (reachedByLeader(base) || ruleIs(LevelBaseNotChecked)) may(LevelSends, 0);
@@ -381,6 +390,7 @@ machine Levels {
         isNew = false;
         waitsGone = gone.at > 0;
         if (!waitsGone) takesWhatIsKept();
+        else if (ruleIs(LevelNewTakesAtOnce)) taken = kept;
       }
     } else if (s == LevelClientBreaks) {
       connectionBreaks();
@@ -395,13 +405,21 @@ machine Levels {
       saidLost(i == 1);
     } else if (s == LevelWaitRunsOut) {
       waitRunsOut();
+    } else if (s == LevelWaitEnds) {
+      pc = LevelReached;
     } else if (s == LevelSnapshot) {
-      takesSnapshot();
+      // > [sql] "If one is missing, it drops the snapshot and waits again"
+      if (mayRead() || ruleIs(LevelPinNotChecked)) {
+        takesSnapshot();
+      } else {
+        reach("R6 a node rewound between the wait and the snapshot, which lacks the commit");
+        pc = LevelWaits;
+      }
     } else if (s == LevelSends) {
       if (i == 1) refused();
       else sendsPlan();
     } else if (s == LevelReplies) {
-      assert !running.majority || base.at == 0 || holds(log, held, base), "L6 a commit at Ack::Majority read what no majority holds";
+      assert call == LevelInsertLocal || base.at == 0 || holds(log, held, base), "L6 a commit at Ack::Majority read what no majority holds";
       acked += (sizeof(acked), running);
       leavesPosition(running, reached(running, running.majority));
       callEnds();
@@ -410,6 +428,7 @@ machine Levels {
     } else if (s == LevelGoneReplies) {
       if (i == 1) goneReturns(gone, reached(gone, gone.majority));
       gone = default(tLevelPos);
+      // > [sql] "The new connection takes over the watermarks once the orphaned statements it waits for have finished"
       if (waitsGone) takesWhatIsKept();
       waitsGone = false;
     }
@@ -431,7 +450,7 @@ machine Levels {
   }
 
   fun takesWhatIsKept() {
-    taken = kept;
+    if (!ruleIs(LevelNewTakesAtOnce) || !waitsGone) taken = kept;
     owed = orphaned;
   }
 
