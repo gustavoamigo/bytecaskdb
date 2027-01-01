@@ -6,7 +6,9 @@
 # vacuum need five nodes to be seen: PTst/FiveNodes.p. The rows where the list of members
 # changes have four nodes, or three: PTst/Members.p. PTst/Handover.p has the handover, with
 # five nodes for one rule, PTst/Applications.p what cluster_design.md says of db(), of a plan
-# on it and of wait(), and PTst/Repeated.p messages that are delivered twice.
+# on it and of wait(), PTst/Waits.p what wait() answers for an abandoned position,
+# PTst/Callers.p what an Ack::Caller commit survives, and PTst/Repeated.p messages that are
+# delivered twice.
 #
 # The first rows are the text and must hold. Every later row removes one rule, and
 # says what then goes wrong: it must fail with the property it names. `correct for
@@ -28,9 +30,10 @@
 # B2 wait() returned Reached for the position of such a snapshot: all that it holds is
 #    committed, and in every later leader's history
 # B3 wait() returned OtherHistory: its last entries never come back
-# C1 a commit that Ack::Caller acknowledged on a follower survives a failover: of three nodes
-#    always, of five if a node that holds it promised and the best log is named
 # B4 wait() ends on every node that is up, though nobody writes any more
+# C1 a commit that Ack::Caller acknowledged on a follower survives a failover: of three or four
+#    nodes always, of five if a node that held it when it promised did so in time and the best
+#    log is named
 # V1 no member resumes below what was vacuumed
 # V2 every node that is up hears the bound for vacuum, though nobody writes any more
 # D1 a node opens a whole directory that holds all it has reported, whenever it crashed
@@ -70,6 +73,8 @@
 #   the copies are counted. Of three nodes one log is left then. With five there are two,
 #   and "another one may have an acknowledged commit" that the chosen one lacks. That the
 #   operator opens the nodes without the store, which matters for the same choice.
+# - wait() that asks the leader, together with a restart, a lost disk or a change of the list. The
+#   wait() of PTst/Applications.p, which does not ask, has the first two.
 # - The Node interface: what open(), db(), snapshot(), state(), `here` and commit()
 #   return or throw. Keys and values: a refusal may happen to any plan. So a plan whose base
 #   passes the leader's check is applied or not, and which writes the engine finds is open.
@@ -604,11 +609,14 @@ tcVacuumUnclamped | bug:V1 | pex | 300 | vacuum fails to clamp retain_after <= c
 tcReachRewound | bug:happened | pex | 300 | a forked follower rewinds via DB::truncate_after instead of copying
 
 # What Ack::Caller promises when the leader is replaced: PTst/Callers.p.
-tcCallerThree | ok | pex | 300 | three nodes: a follower's commit survives, whoever may be named is
+tcCallerThree | ok | pex | 300 | three nodes: a follower's commit survives, whoever may be named is, and a slice may land after a promise
 tcCallerRestart | ok | pex | 300 | the same, and a node restarts
-tcCallerOfFive | ok | pex | 600 | five nodes: a commit survives a failover if a node that holds it promised, and the best log is named
+tcCallerFour | ok | pex | 600 | four nodes: the same
+tcCallerOfFive | ok | pex | 600 | five nodes: a commit survives a failover if a node that held it promised, and the best log is named
 tcCallerOfFiveAgain | ok | pex | 600 | the same in the next term, after the marker of the first one was pruned
+tcCallerOfFiveLate | ok | pex | 600 | a slice with the commit lands on a node after its promise, which does not count
 tcCallerLeaderLost | ok | pex | 600 | five nodes: only the leader is lost, and a follower's commit survives
+tcCallerAnyTerm | bug:C1 | pex | 300 | the caller promised a higher term, then ingested the commit, and returns here = true
 tcCallerAnyNamed | bug:C1 | pex | 300 | any node that may be named is: the caller promised, and its commit is lost
 tcCallerNotHeard | bug:C1 | pex | 300 | the best log of the first majority is named, and the caller is up and was not waited for
 tcReachCallerLost | bug:happened | pex | 300 | a commit on the leader is lost with it
@@ -621,6 +629,8 @@ tcWaitAsks | ok | pex | 600 | the same when wait() asks the leader, for a write 
 tcWaitThreeTerms | ok | pex | 600 | the same when the marker of the position is above all that the others show, and a third leader
 tcWaitIdle | ok | pex | 300 | wait() ends on every node that is up, though nobody writes any more
 tcWaitIdleThreeTerms | ok | pex | 300 | the same when the marker of the position is above all that the others show
+tcWaitIdleRestart | ok | pex | 600 | the same, and a node restarts
+tcWaitOnlyAtEnd | bug:B4 | pex | 300 | markers are compared only once the node shows as much as the position has: with fewer entries in the new history, wait() never ends
 tcWaitNeverAsks | bug:B4 | pex | 300 | the marker of the position is above all that the node shows, and no write comes: wait() never ends
 tcWaitOnRunningAsk | bug:B3 | pex | 300 | wait() takes the answer of a catch_up() that began before the position existed
 tcWaitOtherOnHeld | bug:B3 | pex | 300 | markers are compared with what the node holds: one that has forked calls a live commit abandoned
@@ -631,3 +641,4 @@ tcReachWaitAsked | bug:happened | pex | 300 | only the leader's answer could tel
 tcReportAcrossSwap | ok | pex | 300 | a node with a longer log of an old history is copied, and then reports and promises: position and marker are of one directory
 tcPullAcrossSwap | bug:A1 | pex | 300 | a pull has the position from before the swap and the marker from after it, and counts for a commit that the node does not have
 tcPromiseAcrossSwap | bug:A1 | pex | 300 | a promise has, and the node is named though another has the commit
+tcPromiseAcrossRewind | bug:A1 | pex | 300 | the same across a rewind

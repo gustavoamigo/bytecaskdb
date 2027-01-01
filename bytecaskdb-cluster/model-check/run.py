@@ -80,12 +80,14 @@ PR_TIER_TESTS = {
         # wait() for an abandoned position, both Ack levels (PTst/Waits.p)
         "tcWaitAsks",
         "tcWaitIdleThreeTerms",
+        "tcWaitOnlyAtEnd",
         "tcWaitNeverAsks",
         "tcWaitOtherOnHeld",
         # Ack::Caller when the leader is replaced (PTst/Callers.p)
         "tcCallerThree",
         "tcCallerOfFive",
         "tcCallerLeaderLost",
+        "tcCallerAnyTerm",
         "tcCallerAnyNamed",
         "tcCallerNotHeard",
         # Handover (PTst/Handover.p)
@@ -115,6 +117,7 @@ PR_TIER_TESTS = {
         "tcReportAcrossSwap",
         "tcPullAcrossSwap",
         "tcPromiseAcrossSwap",
+        "tcPromiseAcrossRewind",
         "tcRetainMajority",
         "tcBoundKept",
         "tcReportsKept",

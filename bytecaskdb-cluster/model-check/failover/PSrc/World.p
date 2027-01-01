@@ -1260,7 +1260,10 @@ machine World {
         if ((c.vacuums > 0 || !In(ListOf(x), n) || Is(AckBeforeOwnMarker)) && !Reported(x, n)) { Can(kReport, n, x); }
       } else {
         if (c.rewind && has[n] && !OnHistory(log[n], log[x]) && !(Of(n, x) in joining)) {
-          if (CanRewind(n, x)) { Can(kRewind, n, x); }
+          if (CanRewind(n, x)) {
+            if (Is(PromiseAcrossSwap) && ghost == 0) { Can(kReadPosition, n, 0); }
+            Can(kRewind, n, x);
+          }
         }
         if (!CopiesFrom(n, x) && !(Is(StopForked) && !has[n])) {
           if (Is(PartialCopyCounts) && !has[n]) { Can(kPullOne, n, x); } else { Can(kCopy, n, x); }
@@ -1837,6 +1840,7 @@ machine World {
     var k: int;
     k = shows[n];
     if (Is(WaitOtherOnHeld)) { k = sizeof(log[n]); }
+    if (Is(WaitOnlyAtEnd) && k < sizeof(base)) { return false; }
     k = Min(k, sizeof(base));
     return k >= LastMarkerPosition(base) && MarkerAt(log[n], k) != MarkerAt(base, sizeof(base));
   }
@@ -1860,7 +1864,7 @@ machine World {
   // No write comes any more, and node n shows all that the leader x has.
   fun WaitIdle(n: int, x: int) {
     if (!c.waits || baseAt == NotTaken || waited != NoAnswer || !has[n]) { return; }
-    assert Shows(n) || IsAbandoned(n) || !Is(WaitNeverAsks),
+    assert Shows(n) || IsAbandoned(n) || (LastMarkerPosition(base) > shows[n] && !Is(WaitNeverAsks)),
       format("B4 wait() for {0} never ends on node {1}, which shows {2} of {3}", base, n, shows[n], log[n]);
     assert Shows(n) == OnHistory(base, log[x]),
       format("B4 wait() for {0} on node {1}, the leader has {2}", base, n, log[x]);
@@ -1896,16 +1900,17 @@ machine World {
   // commit() with Ack::Caller.
   // =========================================================================
 
-  // > [cluster] "ingested and synced on the calling node"
-  // The caller holds the write, which the leader of its own term wrote, and is still in that term.
+  // > [cluster] "it has to be synced here while the node is still in the term whose leader wrote it."
+  // > [cluster] "If the node has adopted a higher term, the answer is here = false, even if it holds at."
   // On the leader it returns once its own log has the write; not after a restart.
   fun CallerSteps() {
     var n: int; var m: int;
     if (!c.caller || hasCalled) { return; }
     while (n < c.nodes) {
       m = MarkerAt(log[n], sizeof(log[n]));
-      if (has[n] && !(n in hidden) && log[n][sizeof(log[n]) - 1] > 0 && m in registered && registered[m] == term[n]
-          && (Serves(n) || named[term[n]] != n) && !(c.here && Serves(n))) {
+      if (has[n] && !(n in hidden) && log[n][sizeof(log[n]) - 1] > 0 && m in registered
+          && (registered[m] == term[n] || Is(CallerAnyTerm))
+          && (Serves(n) || named[registered[m]] != n) && !(c.here && Serves(n))) {
         Can(kCallerReturns, n, 0);
       }
       n = n + 1;
@@ -1926,10 +1931,11 @@ machine World {
     called = log[n];
   }
 
-  // C1, when node n is named.
+  // > [cluster] "If a node that held it when it promised did so before the new leader was named, and the highest-ranked node can lead."
+  // C1, when node n is named. What a node got since it promised ranks higher than its promise.
   fun LookAtCalled(n: int) {
     var p: int; var holders: int;
-    foreach (p in keys(promises)) { if (IsPrefix(called, log[NodeOf(p)])) { holders = holders + 1; } }
+    foreach (p in keys(promises)) { if (IsPrefix(called, log[NodeOf(p)]) && RankOf(p) >= Rank(called)) { holders = holders + 1; } }
     if (!IsPrefix(called, log[n])) { LoseCalled(called, holders > 0); }
     else if (holders == 1) { Reach(RcCallerKept); }
   }
