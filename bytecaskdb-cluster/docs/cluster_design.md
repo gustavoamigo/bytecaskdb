@@ -143,8 +143,8 @@ Rules that keep the package generic:
   memory is safe to lose on restart. `TermStore` holds the cluster's term
   record externally; `Node` never writes sidecar or WAL files on local disk.
 - **It calls nothing back.** An application that must react to changes reads a
-  version key from `snapshot()`, or reads `changes_since` and checks `wait()`
-  for the snapshot's `Position`.
+  version key from `snapshot()`, or reads `changes_since` and checks
+  `wait(..., Ack::Majority)` for the snapshot's `Position`.
 - **It has no words for tables, rows, statements or isolation levels.** The
   first program built on it is a plain key-value one.
 
