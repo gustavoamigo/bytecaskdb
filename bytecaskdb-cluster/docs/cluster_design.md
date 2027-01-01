@@ -1465,7 +1465,9 @@ majority of the members still has its data. Recovery requires the operator:
    offline (reading its `durable_sequence()` and `markers()`, completing any
    pending `.copy-ready` swap first). If the record is intact and a majority
    has data after completing pending swaps, simply start the nodes and
-   controller again. Do not if a recovery was begun and not finished (step 5).
+   controller again. Do not if a recovery was begun and not finished: its
+   leader's marker may not be committed (step 5), or the node that it held back
+   may not be emptied (step 4).
 2. **Choose a log**, in one of the two ways below.
 3. **Name the chosen node in the record**, while every node and controller is
    stopped. **The members stay as they are**: a commit made before and one made
@@ -1476,16 +1478,18 @@ majority of the members still has its data. Recovery requires the operator:
      names the leader. Its markers stay: if recovery has to begin again, they
      still tell the logs apart.
    - **If the record is gone:** Create a fresh record with
-     `Node::make_record(store, leader, members, {first_term, first_node_number})`
-     naming the chosen node as leader and the member list used in step 2.
-     **`first_term` must be above every term that the cluster has reached.** If
-     terms were used again, an old leader that was not stopped could count the
-     pulls of the new followers, and acknowledge commits that the new history
-     lacks. Any node in a higher term would take the record for a store that is
-     away, and answer nobody. `first_node_number` must be at or above the old
-     `next_node_number`. Data files store neither, so the controller logs both
-     on every change. If the term is not known, take one far above: it has 64
-     bits, and an election uses one.
+     `Node::make_record(store, leader, members, {first_term,
+     first_node_number})` naming the chosen node as leader and the member list
+     used in step 2. **`first_term` must be above every term that the cluster
+     has reached.** If terms were used again, an old leader that was not stopped
+     could count the pulls of the new followers, and acknowledge commits that
+     the new history lacks. Any node in a higher term would take the record for
+     a store that is away, and answer nobody. `first_node_number` must be at or
+     above the old `next_node_number`. Data files store neither, so log each
+     before the swap that raises it: the controller the term, the leader the
+     node number. In doubt, take values well above: a term has 64 bits, and an
+     election uses one. Node numbers end at 32,767, and each member of the new
+     record and each later one uses one.
 4. **Start the chosen leader, then the other members.** A node outside the list
    is not started: `add_member` copies it later, whatever its directory holds
    (vacuum may not have waited for it). A majority of the list has to run, so a
@@ -1495,13 +1499,14 @@ majority of the members still has its data. Recovery requires the operator:
    abandoned history*). Do not empty a member's directory by hand: it may hold
    the only other copy of a commit.
    - **One node may have to be held back.** With the record gone, step 2 goes by
-     two lists. A node that is on only one of those two lists, and is not the
-     chosen leader, is not started yet. Vacuum may not have waited for it, and
-     with its old log it would miss deletes without a sign. Once the chosen
-     leader's marker is committed (step 5), empty that directory and start the
-     node: it copies. The other members of the odd list are a majority without
-     it. If recovery begins again before that, its log counts like any other,
-     and it is still held back unless it is chosen.
+     two lists. Write down which node this is: no record says it. A node that is
+     on only one of those two lists, and is not the chosen leader, is not
+     started yet. Vacuum may not have waited for it, and with its old log it
+     would miss deletes without a sign. Once the chosen leader's marker is
+     committed (step 5), empty that directory and start the node: it copies. The
+     other members of the odd list are a majority without it. If recovery begins
+     again before that, its log counts like any other, and it is still held back
+     unless it is chosen.
 5. **Start the controllers only once the chosen leader's marker is committed.**
    The leader's `Node::status()` shows a committed position at or past its
    marker then. Until a majority holds that marker, the other logs rank below
@@ -1539,6 +1544,8 @@ says how the logs rank. What a majority has in common decides instead:
   Both lists must be logged by the operator/controller, and a next change is
   requested only after `Done`. If there was never a change, take the one list,
   odd or even. A record that is there has the lists: `members` and `previous`.
+  The leader has to be on the list that is written. If the record is there and
+  the log chosen is that of a node outside `members`, nothing decides.
 - **A log is missing** if the disk is lost, if the directory holds no complete
   database (that of a new machine, say), or if it cannot be opened. It does not
   count as an empty log.
@@ -1557,22 +1564,28 @@ alone:
 - **`recover start`** takes those reports, chooses the log, and writes the
   record. If the record is gone it also takes the two member lists above,
   `first_term` and `first_node_number`, and logs the list that it used and the
-  node that step 4 holds back. It changes nothing if the record is intact and a
-  majority of its members reports the marker of its term: then the nodes and
-  controllers can simply be started. It refuses
+  node that step 4 holds back. It refuses
   - if a member has neither a report nor `--lost <id>`;
   - if no majority has data, or the rules above do not decide, unless
-    `--accept-loss <id>` names the log to take;
-  - if the record has no `previous`, so that a recovery may have made it, unless
-    `--held-back <id>` or `--held-back none` says which node that one held back;
+    `--accept-loss <id>` names the log to take, of a node on the list that is
+    written;
+  - if the record is gone, or has no `previous`, so that a recovery may have been
+    begun before, unless `--held-back <id>` or `--held-back none` says which node
+    that one held back and did not empty yet;
   - if the record is gone and a list, `first_term` or `first_node_number` is not
     given. It cannot tell whether the values are high enough.
 
-  It then says which node to start first, and which to hold back. It waits until
+  If nothing of this applies, the record is intact, and a majority of its members
+  reports the marker of its term, it writes no record: the nodes and controllers
+  can simply be started, but for a node given with `--held-back`, which is
+  emptied first.
+
+  Else it says which node to start first, and which to hold back. It waits until
   the chosen leader's marker is committed, and only then says that the
   controllers may be started, and the node that was held back, emptied. If it is
   interrupted, or the leader fails, it is run again from `inspect`. A leader that
-  cannot be opened or started is then given as `--lost <id>`.
+  cannot be opened is then given as `--lost <id>`, and one that cannot be started
+  as leader as `--cannot-lead <id>`: its log counts, and is not chosen.
 
 It cannot see a process on a machine that it does not reach, nor a controller
 that still runs. Before it writes the record it asks the operator to confirm
