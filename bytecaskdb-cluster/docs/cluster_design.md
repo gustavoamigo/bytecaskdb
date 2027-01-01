@@ -1570,8 +1570,9 @@ covers, which rule each check is about, and how to run them:
   `sql`): majority commits, committed-only snapshots (including 5-node
   slice-boundary snapshots), vacuum retention, directory copies and two-step
   POSIX swaps, handover draining, `wait()` for an abandoned position, what an
-  `Ack::Caller` commit survives (three to five nodes), member additions/removals, lost-record recovery, SQL
-  connection waits on orphaned commits, catalog publication, and row-id seeding.
+  `Ack::Caller` commit survives (three to five nodes), member
+  additions/removals, lost-record recovery, SQL connection waits on orphaned
+  commits, catalog publication, and row-id seeding.
 - **Mutation-tested:** rules are removed one at a time in each model and proof
   (`mutants/`) to verify that the corresponding check or invariant fails.
 

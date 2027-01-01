@@ -24,7 +24,8 @@
 //     snapshot showed
 //
 // Taken for granted: wait() answers OtherHistory as soon as the node shows an entry of
-// the new leader, and the leader refuses a plan whose base is on another history.
+// the new leader at or below the position, and the leader refuses a plan whose base is on
+// another history.
 //
 // Not modelled: Unknown and a restart of the node, which a catch_up() covers
 // (Connection.p), a second failover, a statement that runs again after a refusal, and
