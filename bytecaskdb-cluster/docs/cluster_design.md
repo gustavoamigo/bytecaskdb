@@ -1579,15 +1579,15 @@ alone:
     `--accept-loss <id>` names the log to take. If only the other of the two
     lists has that node, that list is written;
   - unless `--held-back <id>` or `--held-back none` says which node an earlier
-    recovery held back, or chose while it was on only one list, and did not
-    empty yet;
+    recovery that was not finished held back, or chose while it was on only one
+    list, and did not empty yet;
   - if the record is gone and a list, `first_term` or `first_node_number` is not
     given. It cannot tell whether the values are high enough.
 
   If nothing of this applies, the record is intact, and a majority of its members
   reports the marker of its term, it writes no record: the nodes and controllers
-  can simply be started, but for a node given with `--held-back`, which is
-  emptied first.
+  can simply be started, but for a node given with `--held-back` whose own log
+  does not hold that marker, which is emptied first.
 
   Else it says which node to start first, and which to hold back. It waits until
   the chosen leader's marker is committed, and only then says that the
@@ -1598,8 +1598,8 @@ alone:
   where the rules above say so.
 
 It cannot see a process on a machine that it does not reach, nor a controller
-that still runs. Before it writes the record it asks the operator to confirm
-that both are stopped, and that a record that is there did not come from a
+that still runs. Before it writes the record, or says that the nodes can simply
+be started, it asks the operator to confirm that both are stopped, and that a record that is there did not come from a
 backup.
 
 ## What applications in this repository need
