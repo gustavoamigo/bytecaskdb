@@ -468,8 +468,13 @@ refusals, `TooOld` counts, uncommitted writes/bytes in flight, evicted session
 outcomes, parked handle count, and copies served).
 
 **`NodeOptions` validation:** `Node::open()` validates `max_session_outcomes >= 1`,
-`max_uncommitted_writes >= 1`, `max_uncommitted_bytes >= max_plan_bytes`, and
-`max_pending_handles >= 1` (throwing `std::invalid_argument` otherwise).
+`max_uncommitted_writes >= 1`, `max_uncommitted_bytes >= max_plan_bytes`,
+`max_pending_handles >= 1`, and `engine.fail_recovery_on_crc_errors == true`
+(throwing `std::invalid_argument` otherwise). With that last option off, the
+engine skips a data file it cannot read and opens without its keys. The node
+would still report its full position, and could be counted for commits or named
+leader without them. With the option on, `Node::open()` throws on such a
+directory. The operator empties it, and the node copies as after a lost disk.
 
 ## The term record
 
@@ -894,6 +899,13 @@ Each node other than the leader runs one pull loop over `Transport`:
   marker there) together and sends `PULL(term, position, max_bytes,
   last_committed, last_vacuum_bound, echo_token)`. A position read under one
   term is never sent under another.
+- **The position, the marker there and the marker list that a node reports are
+  of one directory at one moment.** That holds for `PULL`, `PROMISE` and
+  `REWIND_INFO`. One function reads all three: under the node's state lock,
+  which a rewind and the swap of a copy take too, it reads `durable_sequence()`
+  and then `markers()` from the same open `DB`, and ignores any marker above
+  that sequence. With a position from before a swap and a marker from after it,
+  the leader would count entries that the node no longer has.
 - The leader checks the sender's term, membership, configuration limits, and
   history first:
   - A node ahead of the leader, or with a different marker at its position, is
@@ -1369,7 +1381,13 @@ maps directly to a standard operator layout:
   (`/var/lib/bytecask/data`) so sibling swap renames never hit `EBUSY`/`EXDEV`;
   a headless `Service` for stable peer DNS names; a `PodDisruptionBudget`
   (`minAvailable: 2` for 3 nodes); and a `/health` endpoint backed by
-  `Node::status()`. Wire `readinessProbe` to `/health` for client routing, but
+  `Node::status()`. **Set `podManagementPolicy: Parallel` on the `StatefulSet`
+  and `publishNotReadyAddresses: true` on the headless `Service`.** By default
+  pods start one at a time, each only once the one before is ready, and DNS
+  leaves out pods that are not ready. A first pod needs a second one to commit
+  its marker and become ready, so a new or fully stopped cluster would wait
+  forever. Client traffic goes through a second `Service` that keeps the
+  default. Wire `readinessProbe` to `/health` for client routing, but
   **never wire `livenessProbe` to leader reachability or `NodeState::Following`**
   (doing so would crash-loop healthy minority pods during a network partition);
   keep `livenessProbe` strictly for local process deadlock checks.

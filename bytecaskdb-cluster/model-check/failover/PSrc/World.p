@@ -127,6 +127,8 @@ machine World {
   var decided: int;                 // DisksLostRunning, LostRunning: 1 + the node the operator took when he read the logs
   var oldTerm: int; var oldRegistered: map[int, int]; // LostChooserRuns: the record that was lost
 
+  var readBefore: map[int, int];    // PullAcrossSwap, PromiseAcrossSwap: a position that a node has read and not reported yet
+
   var todo: seq[tStep];             // for Possible() only
 
   start state Running {
@@ -284,6 +286,7 @@ machine World {
     else if (s.what == kGoAlone) { GoAlone(n); }
     else if (s.what == kGoHandOver) { GoHandOver(n, x); }
     // What the text forbids.
+    else if (s.what == kReadPosition) { ghost = 1; readBefore[n] = sizeof(log[n]); }
     else if (s.what == kForkedLearns) { Learn(n, Committed(x)); }
     else if (s.what == kResumeAndLead) { ResumeAndGoOn(n); }
     else if (s.what == kOldCopied) { oldMachine[n] = log[x]; }
@@ -445,6 +448,7 @@ machine World {
   // A node that already promised may be asked again, by a chooser that took over.
   fun PromiseTerm(n: int) {
     if (has[n]) { promises[MyPromise(n)] = true; }
+    if (Is(PromiseAcrossSwap)) { readBefore -= (n); }
     if (term[n] < recTerm && !KeepsTerm(n)) { Adopt(n, recTerm); }
   }
 
@@ -456,6 +460,7 @@ machine World {
   fun MyPromise(n: int): int {
     if (Is(ReportShown)) { return Of(n, Rank(First(log[n], Max(shows[n], 0)))); }
     if (Is(RankTermOnly)) { return Of(n, Rank(log[n]) / 100 * 100); }
+    if (Is(PromiseAcrossSwap) && n in readBefore) { return Of(n, Rank(log[n]) / 100 * 100 + readBefore[n]); }
     return Of(n, Rank(log[n]));
   }
 
@@ -1217,6 +1222,7 @@ machine World {
         x = x + 1;
       }
       if (Copying(n)) {
+        if ((Is(PullAcrossSwap) || Is(PromiseAcrossSwap)) && ghost == 0) { Can(kReadPosition, n, 0); }
         if (copy[n].complete || !c.names) { Can(kSwap, n, 0); } else { Can(kCopyComplete, n, 0); }
       }
       n = n + 1;
@@ -1405,9 +1411,12 @@ machine World {
     LearnLeader(n, LeaderOf(term[n]));
     if (k in pulls && pulls[k].pos >= sizeof(log[n]) && pulls[k].marker == MyPull(n).marker) { return; }
     pulls[k] = MyPull(n);
+    if (Is(PullAcrossSwap)) { readBefore -= (n); }
   }
 
+  // > [cluster] "The position, the marker there and the marker list that a node reports are of one directory at one moment."
   fun MyPull(n: int): tPull {
+    if (Is(PullAcrossSwap) && n in readBefore) { return (pos = readBefore[n], marker = MarkerAt(log[n], sizeof(log[n]))); }
     return (pos = sizeof(log[n]), marker = MarkerAt(log[n], sizeof(log[n])));
   }
 
