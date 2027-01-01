@@ -37,8 +37,8 @@
 #
 # Not modelled:
 # - For C1: a promise that is lost or late on its way to the chooser, which has it at once here; a
-#   best node that cannot lead; more than one write with Ack::Caller; lost disks and changes of the
-#   list; and with four nodes a restart or a third term. A commit() that returns after the next
+#   best node that cannot lead; more than one write with Ack::Caller; lost disks, handovers and changes
+#   of the list; and with four nodes a restart or a third term. A commit() that returns after the next
 #   leader was named may be lost, and whether a node with the write had promised is not looked at.
 # - More than three nodes while the list stays, but for the rows of PTst/Callers.p, what
 #   follows one given run-up of five, and a handover. A change of the list together with a majority of the disks lost.
