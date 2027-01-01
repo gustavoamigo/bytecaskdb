@@ -86,6 +86,11 @@ machine World {
   var baseBy: int;                  // the node that has checked the plan while it led, and not applied it yet
   var waited: tWaited;              // what wait() said of it
 
+  // The log of the caller when its commit() returned Committed with Ack::Caller: the write is the
+  // last entry. Empty before, and once a failover was allowed to lose it.
+  var called: seq[int];
+  var hasCalled: bool;
+
   // Of a leader that hands over: the node it has chosen.
   var handing: map[int, int];
   // For the properties: who raised the term to hand over, to whom, and the log it had.
@@ -166,6 +171,7 @@ machine World {
     FollowerSteps();
     ClientSteps();
     ApplicationSteps();
+    CallerSteps();
     RepeatedSteps();
     CrashSteps();
     OperatorSteps();
@@ -238,6 +244,7 @@ machine World {
     else if (s.what == kCheckBase) { baseAt = Checked; baseBy = n; }
     else if (s.what == kCommitBase) { CommitBase(n); }
     else if (s.what == kPlanEnds) { PlanEnds(n, x == 1); }
+    else if (s.what == kCallerReturns) { CallerReturns(n); }
     // Handing over.
     else if (s.what == kHandBegin) { hands = hands + 1; handing[x] = n; }
     else if (s.what == kHandNotYet) { NotYet(n); }
@@ -409,7 +416,8 @@ machine World {
           && ((term[n] < recTerm && !KeepsTerm(n)) || (has[n] && !(MyPromise(n) in promises)))) {
         Can(kPromise, n, 0);
       }
-      if ((!(recTerm in named) || (NamesBlindly() && ghost == 0)) && In(Voters(), n) && CanWin(n)) { Can(kName, n, 0); }
+      if ((!(recTerm in named) || (NamesBlindly() && ghost == 0)) && In(Voters(), n) && CanWin(n)
+          && (!c.caller || (IsBest(n) && HasHeard()))) { Can(kName, n, 0); }
       n = n + 1;
     }
   }
@@ -518,6 +526,34 @@ machine World {
     return false;
   }
 
+  // > [cluster] "Of those, name the one that ranks highest"
+  // With c.caller only: no rule for committed writes needs it.
+  fun IsBest(n: int): bool {
+    var p: int; var o: int; var best: int;
+    if (Is(NameAnyEligible)) { return true; }
+    foreach (o in keys(promises)) { best = Max(best, RankOf(o)); }
+    foreach (p in keys(promises)) { if (NodeOf(p) == n && RankOf(p) == best) { return true; } }
+    return false;
+  }
+
+  // > [cluster] "Once a majority has promised, wait up to promise_wait for the other members to promise too."
+  // With c.heard: only the last leader does not answer, so the wait ends when all others have.
+  fun HasHeard(): bool {
+    var n: int;
+    if (!c.heard || Is(NameAtMajority)) { return true; }
+    while (n < c.nodes) {
+      if (!(recTerm - 1 in named && named[recTerm - 1] == n) && !HasPromised(n)) { return false; }
+      n = n + 1;
+    }
+    return true;
+  }
+
+  fun HasPromised(n: int): bool {
+    var p: int;
+    foreach (p in keys(promises)) { if (NodeOf(p) == n) { return true; } }
+    return false;
+  }
+
   // The nodes but n that have promised with this rank or a lower one.
   fun NoneBetter(n: int, rank: int): set[int] {
     var o: int; var r: set[int];
@@ -539,6 +575,7 @@ machine World {
   fun Name(n: int) {
     if (recTerm in named) { ghost = -1; }
     if (c.deny == RcNamedBelow) { LookNamedBelow(n); }
+    if (sizeof(called) > 0) { LookAtCalled(n); }
     named[recTerm] = n;
     if (!NamesBlindly() && !Is(OldReports)) { promises = default(map[int, bool]); }
     if (ghost == n * 2 + 1) { Reach(RcCopiedVotes); }
@@ -638,6 +675,8 @@ machine World {
     inFlight = default(map[int, int]);
     role[x] = Leading;
     if (t >= topTerm) {
+      assert IsPrefix(called, log[x]),
+        format("C1 Ack::Caller acknowledged {0}, the leader of term {1} has {2}", called, t, log[x]);
       assert IsPrefix(acked, log[x]),
         format("A1 acknowledged {0}, the leader of term {1} has {2}", acked, t, log[x]);
       assert IsPrefix(shown, log[x]),
@@ -1797,6 +1836,55 @@ machine World {
     while (l[i] != 101) { i = i + 1; }
     if (ghost == 1) { Reach(RcBaseLater); }
     assert IsPrefix(base, First(l, i)), format("B1 the plan read {0}, and is Committed in {1}", base, l);
+  }
+
+  // =========================================================================
+  // commit() with Ack::Caller.
+  // =========================================================================
+
+  // > [cluster] "ingested and synced on the calling node"
+  // The caller holds the write, which the leader of its own term wrote, and is still in that term.
+  // On the leader it returns once its own log has the write; not after a restart.
+  fun CallerSteps() {
+    var n: int; var m: int;
+    if (!c.caller || hasCalled) { return; }
+    while (n < c.nodes) {
+      m = MarkerAt(log[n], sizeof(log[n]));
+      if (has[n] && !(n in hidden) && log[n][sizeof(log[n]) - 1] > 0 && m in registered && registered[m] == term[n]
+          && (Serves(n) || named[term[n]] != n) && !(c.here && Serves(n))) {
+        Can(kCallerReturns, n, 0);
+      }
+      n = n + 1;
+    }
+  }
+
+  // > [cluster] "the caller was cut off together with the old leader, and commit() returned after the others had named a new one"
+  fun CallerReturns(n: int) {
+    var t: int;
+    hasCalled = true;
+    foreach (t in keys(named)) {
+      if (t > term[n] && !IsPrefix(log[n], log[named[t]])) {
+        Reach(RcCallerLate);
+        LoseCalled(log[n], false);
+        return;
+      }
+    }
+    called = log[n];
+  }
+
+  // C1, when node n is named.
+  fun LookAtCalled(n: int) {
+    var p: int; var holders: int;
+    foreach (p in keys(promises)) { if (IsPrefix(called, log[NodeOf(p)])) { holders = holders + 1; } }
+    if (!IsPrefix(called, log[n])) { LoseCalled(called, holders > 0); }
+    else if (holders == 1) { Reach(RcCallerKept); }
+  }
+
+  fun LoseCalled(l: seq[int], promised: bool) {
+    assert !promised && !c.here && !IsPrefix(l, acked),
+      format("C1 Ack::Caller acknowledged {0}, and the node named for term {1} does not have it", l, recTerm);
+    Reach(RcCallerLost);
+    called = default(seq[int]);
   }
 
   // =========================================================================

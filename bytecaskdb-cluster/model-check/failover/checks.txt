@@ -28,6 +28,8 @@
 # B2 wait() returned Reached for the position of such a snapshot: all that it holds is
 #    committed, and in every later leader's history
 # B3 wait() returned OtherHistory: its last entries never come back
+# C1 a commit that Ack::Caller acknowledged on a follower survives a failover: of three nodes
+#    always, of five if a node that holds it promised and the best log is named
 # V1 no member resumes below what was vacuumed
 # V2 every node that is up hears the bound for vacuum, though nobody writes any more
 # D1 a node opens a whole directory that holds all it has reported, whenever it crashed
@@ -57,7 +59,7 @@
 #   lead any more. An Unknown from a deadline does not end it, and a leader that hands over goes
 #   on waiting for it here. That an application gets NotApplied for its plan and sends another one
 #   while the first still hangs: here it does so once the first has ended, which may be at once.
-# - Which node is named of those that may be, but in the rows for A5: any of them is. There a node
+# - Which node is named of those that may be, but in the rows for A5 and C1: any of them is. For A5 a node
 #   says that it cannot lead when its engine is degraded or failed while it led, when a plan hangs
 #   on it and keeps it from its promotion, and when it hands over. That its promotion failed, or
 #   that no majority pulled from it, is not there: it saves time, and what a node says never
@@ -599,3 +601,15 @@ tcRewindUnregistered | bug:A1 | pex | 300 | rewinding against a stale leader of 
 tcRewindPastVacuum | bug:V1 | pex | 300 | vacuum compacts past committed and rewind skips the vacuum-floor check, losing superseded data
 tcVacuumUnclamped | bug:V1 | pex | 300 | vacuum fails to clamp retain_after <= committed_snap, dropping entries in (committed_snap, retain_after] while recording vacuum_floor = committed_snap and corrupting a later rewind
 tcReachRewound | bug:happened | pex | 300 | a forked follower rewinds via DB::truncate_after instead of copying
+
+# What Ack::Caller promises when the leader is replaced: PTst/Callers.p.
+tcCallerThree | ok | pex | 300 | three nodes: a follower's commit survives, whoever may be named is
+tcCallerRestart | ok | pex | 300 | the same, and a node restarts
+tcCallerOfFive | ok | pex | 600 | five nodes: a commit survives a failover if a node that holds it promised, and the best log is named
+tcCallerOfFiveAgain | ok | pex | 600 | the same in the next term, after the marker of the first one was pruned
+tcCallerLeaderLost | ok | pex | 600 | five nodes: only the leader is lost, and a follower's commit survives
+tcCallerAnyNamed | bug:C1 | pex | 300 | any node that may be named is: the caller promised, and its commit is lost
+tcCallerNotHeard | bug:C1 | pex | 300 | the best log of the first majority is named, and the caller is up and was not waited for
+tcReachCallerLost | bug:happened | pex | 300 | a commit on the leader is lost with it
+tcReachCallerLate | bug:happened | pex | 300 | five nodes: commit() returns on a node that was cut off while the others named a leader
+tcReachCallerKept | bug:happened | pex | 300 | only the caller has the commit of those that promised, and it is kept

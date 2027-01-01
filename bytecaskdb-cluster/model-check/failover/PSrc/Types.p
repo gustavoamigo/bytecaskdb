@@ -29,6 +29,8 @@ enum tDo {
   kAsk, kAskByPlan, kQuestionArrives, kReturns, kSendPlan, kPlanArrives, kPlanLands,
   // An application: a snapshot from db(), wait() for its position, and a plan on it.
   kTake, kWait, kCheckBase, kCommitBase,
+  // ... and commit() with Ack::Caller returns Committed.
+  kCallerReturns,
   // A plan hangs on a node that has stepped down, and ends there. 1: the one on the snapshot.
   kPlanEnds,
   // Crashes and failures.
@@ -94,6 +96,8 @@ enum tVariant {
   SickLeftOut,            // what a node that cannot lead holds is not compared
   NameSick,               // the best log is named, also if its node says that it cannot lead
   NeverNamesThem,         // a node that says so is never named
+  NameAnyEligible,        // any node that may be named is, though another that promised ranks higher
+  NameAtMajority,         // the chooser does not wait for the others once a majority has promised
   NoUnitBoundarySnapshots,// ingest() takes only one snapshot at slice end, not per commit unit above committed
   RewindUnregistered,     // a forked follower rewinds against a stale leader of another term
   RewindPastVacuum,       // vacuum drops values superseded by uncommitted writes and rewind skips the floor check
@@ -314,6 +318,9 @@ enum tReach {
   RcTakenBefore,       // ... a plan that it had taken before is written while it waits
   RcTakenAfter,        // ... it takes a plan again after it tried to raise the term
   RcHandedAway,        // a leader would raise the term for a node that is not a member any more
+  RcCallerLost,        // a write that commit() acknowledged with Ack::Caller is not in the next leader's log
+  RcCallerKept,        // ... it is, and only the caller had it of those that promised
+  RcCallerLate,        // ... because that leader had been named before commit() returned
   RcPullAgain,         // a pull that is delivered again raises a report
   RcSliceAgain,        // a slice that is delivered again brings entries
   RcCopyAgain          // a request for a copy that is delivered again makes the leader forget a report
@@ -348,6 +355,9 @@ type tCfg = (
   reads: bool,     // track what each node shows
   request: bool,   // one plan whose reply is lost
   base: bool,      // one snapshot from db() that an application keeps, and a plan on it
+  caller: bool,    // one write acknowledged with Ack::Caller, and the chooser names the best log
+  here: bool,      // ... on a follower, and nothing excuses its loss
+  heard: bool,     // ... and every node but the last leader answers the chooser, which waits for them
   refusals: bool,  // a question may also be a plan that is refused or writes nothing
   full: bool,      // they throw because the disk is full, for good: resume() never works
   names: bool,     // a copy is fetched under one name and complete under another

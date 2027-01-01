@@ -77,6 +77,12 @@ PR_TIER_TESTS = {
         # db() snapshots, wait() & plans on db() (PTst/Applications.p)
         "tcBaseTwoWrites",
         "tcBaseWait",
+        # Ack::Caller when the leader is replaced (PTst/Callers.p)
+        "tcCallerThree",
+        "tcCallerOfFive",
+        "tcCallerLeaderLost",
+        "tcCallerAnyNamed",
+        "tcCallerNotHeard",
         # Handover (PTst/Handover.p)
         "tcHandover",
         "tcHandoverOfFive",
