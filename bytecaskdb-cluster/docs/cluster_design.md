@@ -219,7 +219,8 @@ struct CommitReply {
   // leader assigned one before stepping down or timing out. Otherwise empty.
   std::optional<Position> at;
   // Committed(Majority) or Conflict/TooOld: node.snapshot() shows `at`.
-  // Committed(Caller): node.db()->snapshot() (local durable state) holds `at`.
+  // Committed(Caller): node.db()->snapshot() (local durable state) holds `at`,
+  // and the node was still in the term whose leader wrote it.
   bool here{false};
 };
 
@@ -753,12 +754,21 @@ consume the first write slot, waiting up to the deadline or returning
      for any other follower).
    - Under `Ack::Majority`, the leader waits until a majority holds it and the
      leader's own marker, then replies.
-3. The calling node waits until it holds `at` (`db()->durable_sequence()` for
-   `Ack::Caller`, `node.snapshot()` for `Ack::Majority`), then returns.
+3. The calling node waits until it holds `at`, its sequence and its marker, then
+   returns:
+   - Under `Ack::Majority`, `node.snapshot()` has to show it.
+   - Under `Ack::Caller`, it has to be synced here while the node is still in the
+     term whose leader wrote it. If the node has adopted a higher term, the
+     answer is `here = false`, even if it holds `at`. The check and the adoption
+     of a term exclude each other.
+
+The term matters because a slice may be inside `ingest()` when the node promises
+a higher term, and land afterwards. The promise did not report that write, so
+the new leader may lack it.
 
 | Outcome | When |
 |---|---|
-| `Committed` (`Ack::Caller`) | Synced on the leader and (when `here = true`) ingested and synced on the calling node (`db()->durable_sequence() >= at.sequence`), visible immediately in `db()->snapshot()`. From a follower with `here = true`, that is 2 durable copies; from the leader itself (or when `here = false`), 1 copy. See *What an `Ack::Caller` commit survives*. Any later `Ack::Majority` commit promotes `at` to majority-committed. If the wait on the calling node times out or the node forked, `here = false` — call `wait(at, timeout, Ack::Caller)` (or `wait(at, timeout, Ack::Majority)` only if majority durability is desired). |
+| `Committed` (`Ack::Caller`) | Synced on the leader and (when `here = true`) ingested and synced on the calling node before it adopted a higher term, visible immediately in `db()->snapshot()`. From a follower with `here = true`, that is 2 durable copies; from the leader itself (or when `here = false`), 1 copy. See *What an `Ack::Caller` commit survives*. Any later `Ack::Majority` commit promotes `at` to majority-committed. If the wait on the calling node times out, or the node forked or adopted a higher term, `here = false` — call `wait(at, timeout, Ack::Caller)`, which says whether this node holds it and not whether it survives (or `wait(at, timeout, Ack::Majority)` only if majority durability is desired). |
 | `Committed` (`Ack::Majority`) | A majority of voting members holds it and the leader's marker. No failover undoes it. `at` is the write's sequence and marker. `here = true` means `node.snapshot()` shows `at`. If the deadline passes before `node.snapshot()` shows `at`, or if this node detects it has forked (marker mismatch on its local `durable_sequence()`, before waiting on `shows`), `commit()` returns early with `Committed` and `here = false` — the commit is durable on a majority, and a subsequent `wait(at, timeout, Ack::Majority)` waits for local rewind/copy to catch up and show `at` (never returning `OtherHistory` under normal failover). A plan that wrote nothing is answered as `catch_up()` is (confirmed on a majority), and the call does not wait for `here`. |
 | `Conflict`, `TooOld` | Under both `Ack::Caller` and `Ack::Majority`, the leader refused the plan on a committed state and confirmed it still led (takes end of log after the check, confirms the term on a majority, waits until that position is committed), and the sending node waits until `node.snapshot()` shows `at`; `here = false` says the wait ran out. Confirming refusals on a majority keeps one refusal contract and prevents a partitioned stale leader from reporting bogus conflicts (or SQL `23505` duplicate keys) based on abandoned uncommitted writes. If confirmation or commit fails before the deadline, the answer is `NotApplied`. |
 | `NotApplied` | Nothing was written, and nothing will be: no leader took it, the leader was degraded or at `max_uncommitted_writes` / `max_uncommitted_bytes`, or a refusal could not be confirmed on a majority. Retrying is safe. |
@@ -774,9 +784,9 @@ and anything else is `Unknown`, even if the engine is healthy again later.
 
 | Commit | Survives a failover |
 |---|---|
-| From a follower, `here = true`, three members | Yes, whichever node may be named: two of three nodes hold it and the leader's marker, which is a majority. |
-| From a follower, `here = true`, five or more members | If a node that holds it promised before the new leader was named, and the highest-ranked node can lead. |
-| On the leader, or `here = false` | Only if a node that holds it promised, as above. If nobody has pulled it, that is the old leader alone. |
+| From a follower, `here = true`, three or four members | Yes, whichever node may be named. The leader and the caller either reported it with their promise or have not promised, and the others are no majority. |
+| From a follower, `here = true`, five or more members | If a node that held it when it promised did so before the new leader was named, and the highest-ranked node can lead. |
+| On the leader, or `here = false` | Only if a node that held it when it promised did so in time, as above. If nobody has pulled it, that is the old leader alone. |
 
 So with five members a follower's commit survives a crash of the leader alone,
 as long as the caller answers the controller within `promise_wait`. It is lost
@@ -787,8 +797,8 @@ if:
 - the caller was cut off together with the old leader, and `commit()` returned
   after the others had named a new one.
 
-The first row holds while the member list stays as it is: adding a member
-before the leader knows the write to be committed makes two nodes a minority.
+The first row holds while the member list stays as it is. After members are
+added or replaced, the two nodes may no longer be enough to block a majority.
 Once a later write is committed on a majority, every earlier write in the log
 is too, and no failover undoes it.
 
@@ -1010,8 +1020,8 @@ the `Position` in `CaughtUp::at` and finishes with
 
 A leader that dies under load (or a follower that took `Ack::Caller` writes
 that were not elected into the new term — e.g. on 5+ nodes when a majority of
-other nodes promises without it, or after a leader+caller double fault on 3
-nodes) may hold uncommitted tail entries that the new leader does not have.
+other nodes promises without it, or when it ingested them after it had promised
+that term) may hold uncommitted tail entries that the new leader does not have.
 When it reconnects, the leader of its current term tells it that it has forked.
 
 ### Fast path: offline tail rewind (`DB::truncate_after`)
@@ -1538,7 +1548,7 @@ covers, which rule each check is about, and how to run them:
   `sql`): majority commits, committed-only snapshots (including 5-node
   slice-boundary snapshots), vacuum retention, directory copies and two-step
   POSIX swaps, handover draining, what an `Ack::Caller` commit survives (three
-  and five nodes), member additions/removals, lost-record recovery, SQL
+  to five nodes), member additions/removals, lost-record recovery, SQL
   connection waits on orphaned commits, catalog publication, and row-id seeding.
 - **Mutation-tested:** rules are removed one at a time in each model and proof
   (`mutants/`) to verify that the corresponding check or invariant fails.

@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: MIT
 // What Ack::Caller promises when the leader is replaced. With three nodes the write is on a
-// majority, so any node that may be named has it. With five it is not, and it depends on
-// whom the chooser hears and names.
+// majority, so any node that may be named has it. With four, the two nodes without it are
+// no majority. With five they are, and it depends on whom the chooser hears and names.
 
 fun Caller(v: tVariant, nodes: int, terms: int, writes: int): tCfg {
   var c: tCfg;
@@ -38,8 +38,23 @@ fun LedByThree(): seq[tStep] {
   return s;
 }
 
-machine TestCallerThree { start state S { entry { new World(Here(NameAnyEligible, 3, 3, 1, false)); } } }
+// commit() has returned on node 1. Node 3 has the slice too, and is still in ingest().
+fun PulledByTwo(): seq[tStep] {
+  var s: seq[tStep];
+  s = Then(s, kWrite, 0, 0);
+  s = Then(s, kPull, 1, 0); s = Then(s, kIngest, 1, 1);
+  s = Then(s, kCallerReturns, 1, 0);
+  s = Then(s, kPull, 3, 0);
+  s = Then(s, kRaise, 0, 0);
+  return s;
+}
+
+machine TestCallerThree { start state S { entry { var c: tCfg; c = Here(NameAnyEligible, 3, 3, 1, false); c.late = true; new World(c); } } }
 test tcCallerThree [main=TestCallerThree]: { TestCallerThree, World };
+machine TestCallerFour { start state S { entry { var c: tCfg; c = Here(NameAnyEligible, 4, 2, 1, false); c.late = true; new World(c); } } }
+test tcCallerFour [main=TestCallerFour]: { TestCallerFour, World };
+machine TestCallerOfFiveLate { start state S { entry { var c: tCfg; c = Caller(Reference, 5, 2, 1); c.late = true; c.script = PulledByTwo(); new World(c); } } }
+test tcCallerOfFiveLate [main=TestCallerOfFiveLate]: { TestCallerOfFiveLate, World };
 machine TestCallerOfFive { start state S { entry { new World(Caller(Reference, 5, 2, 1)); } } }
 test tcCallerOfFive [main=TestCallerOfFive]: { TestCallerOfFive, World };
 machine TestCallerOfFiveAgain { start state S { entry { var c: tCfg; c = Caller(Reference, 5, 3, 1); c.script = LedByThree(); new World(c); } } }
@@ -49,6 +64,8 @@ test tcCallerRestart [main=TestCallerRestart]: { TestCallerRestart, World };
 machine TestCallerLeaderLost { start state S { entry { new World(Here(Reference, 5, 2, 1, true)); } } }
 test tcCallerLeaderLost [main=TestCallerLeaderLost]: { TestCallerLeaderLost, World };
 
+machine TestCallerAnyTerm { start state S { entry { var c: tCfg; c = Here(CallerAnyTerm, 3, 2, 1, false); c.late = true; new World(c); } } }
+test tcCallerAnyTerm [main=TestCallerAnyTerm]: { TestCallerAnyTerm, World };
 machine TestCallerAnyNamed { start state S { entry { var c: tCfg; c = Here(NameAnyEligible, 5, 2, 1, true); c.fold = false; new World(c); } } }
 test tcCallerAnyNamed [main=TestCallerAnyNamed]: { TestCallerAnyNamed, World };
 machine TestCallerNotHeard { start state S { entry { new World(Here(NameAtMajority, 5, 2, 1, true)); } } }

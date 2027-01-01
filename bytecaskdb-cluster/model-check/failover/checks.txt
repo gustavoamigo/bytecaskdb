@@ -28,8 +28,9 @@
 # B2 wait() returned Reached for the position of such a snapshot: all that it holds is
 #    committed, and in every later leader's history
 # B3 wait() returned OtherHistory: its last entries never come back
-# C1 a commit that Ack::Caller acknowledged on a follower survives a failover: of three nodes
-#    always, of five if a node that holds it promised and the best log is named
+# C1 a commit that Ack::Caller acknowledged on a follower survives a failover: of three or four
+#    nodes always, of five if a node that held it when it promised did so in time and the best
+#    log is named
 # V1 no member resumes below what was vacuumed
 # V2 every node that is up hears the bound for vacuum, though nobody writes any more
 # D1 a node opens a whole directory that holds all it has reported, whenever it crashed
@@ -603,11 +604,14 @@ tcVacuumUnclamped | bug:V1 | pex | 300 | vacuum fails to clamp retain_after <= c
 tcReachRewound | bug:happened | pex | 300 | a forked follower rewinds via DB::truncate_after instead of copying
 
 # What Ack::Caller promises when the leader is replaced: PTst/Callers.p.
-tcCallerThree | ok | pex | 300 | three nodes: a follower's commit survives, whoever may be named is
+tcCallerThree | ok | pex | 300 | three nodes: a follower's commit survives, whoever may be named is, and a slice may land after a promise
 tcCallerRestart | ok | pex | 300 | the same, and a node restarts
-tcCallerOfFive | ok | pex | 600 | five nodes: a commit survives a failover if a node that holds it promised, and the best log is named
+tcCallerFour | ok | pex | 600 | four nodes: the same
+tcCallerOfFive | ok | pex | 600 | five nodes: a commit survives a failover if a node that held it promised, and the best log is named
 tcCallerOfFiveAgain | ok | pex | 600 | the same in the next term, after the marker of the first one was pruned
+tcCallerOfFiveLate | ok | pex | 600 | a slice with the commit lands on a node after its promise, which does not count
 tcCallerLeaderLost | ok | pex | 600 | five nodes: only the leader is lost, and a follower's commit survives
+tcCallerAnyTerm | bug:C1 | pex | 300 | the caller promised a higher term, then ingested the commit, and returns here = true
 tcCallerAnyNamed | bug:C1 | pex | 300 | any node that may be named is: the caller promised, and its commit is lost
 tcCallerNotHeard | bug:C1 | pex | 300 | the best log of the first majority is named, and the caller is up and was not waited for
 tcReachCallerLost | bug:happened | pex | 300 | a commit on the leader is lost with it

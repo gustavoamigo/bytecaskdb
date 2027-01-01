@@ -81,6 +81,7 @@ PR_TIER_TESTS = {
         "tcCallerThree",
         "tcCallerOfFive",
         "tcCallerLeaderLost",
+        "tcCallerAnyTerm",
         "tcCallerAnyNamed",
         "tcCallerNotHeard",
         # Handover (PTst/Handover.p)

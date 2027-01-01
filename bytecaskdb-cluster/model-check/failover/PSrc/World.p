@@ -1842,15 +1842,16 @@ machine World {
   // commit() with Ack::Caller.
   // =========================================================================
 
-  // > [cluster] "ingested and synced on the calling node"
-  // The caller holds the write, which the leader of its own term wrote, and is still in that term.
+  // > [cluster] "it has to be synced here while the node is still in the term whose leader wrote it."
+  // > [cluster] "If the node has adopted a higher term, the answer is here = false, even if it holds at."
   // On the leader it returns once its own log has the write; not after a restart.
   fun CallerSteps() {
     var n: int; var m: int;
     if (!c.caller || hasCalled) { return; }
     while (n < c.nodes) {
       m = MarkerAt(log[n], sizeof(log[n]));
-      if (has[n] && !(n in hidden) && log[n][sizeof(log[n]) - 1] > 0 && m in registered && registered[m] == term[n]
+      if (has[n] && !(n in hidden) && log[n][sizeof(log[n]) - 1] > 0 && m in registered
+          && (registered[m] == term[n] || Is(CallerAnyTerm))
           && (Serves(n) || named[term[n]] != n) && !(c.here && Serves(n))) {
         Can(kCallerReturns, n, 0);
       }
@@ -1872,10 +1873,11 @@ machine World {
     called = log[n];
   }
 
-  // C1, when node n is named.
+  // > [cluster] "If a node that held it when it promised did so before the new leader was named, and the highest-ranked node can lead."
+  // C1, when node n is named. What a node got since it promised ranks higher than its promise.
   fun LookAtCalled(n: int) {
     var p: int; var holders: int;
-    foreach (p in keys(promises)) { if (IsPrefix(called, log[NodeOf(p)])) { holders = holders + 1; } }
+    foreach (p in keys(promises)) { if (IsPrefix(called, log[NodeOf(p)]) && RankOf(p) >= Rank(called)) { holders = holders + 1; } }
     if (!IsPrefix(called, log[n])) { LoseCalled(called, holders > 0); }
     else if (holders == 1) { Reach(RcCallerKept); }
   }
