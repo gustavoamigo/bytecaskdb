@@ -3088,7 +3088,7 @@ machine World {
   // For the checker only. Nothing below says anything about the protocol.
   // =========================================================================
 
-  // The checker allows 250 options per choose and schedule, so an option is taken
+  // By default the checker allows 250 options per choose and schedule (run.py raises it), so an option is taken
   // as a group of five and one of the group, and each is spread over several
   // statements. The term and the writes only grow.
   fun Pick(n: int): int {

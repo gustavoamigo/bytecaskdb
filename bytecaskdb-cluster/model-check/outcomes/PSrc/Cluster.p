@@ -145,7 +145,7 @@ machine Cluster {
     }
   }
 
-  // PEx allows 20 options for one choose, and 250 for one place in the source
+  // PEx allows 20 options for one choose, and by default 250 for one place in the source (run.py raises it)
   // along a schedule.
   fun Pick(n: int): int {
     if (n == 1) { return 0; }
