@@ -63,6 +63,10 @@ test tcWaitIdleThreeTerms [main=TestWaitIdleThreeTerms]: { TestWaitIdleThreeTerm
 machine TestWaitIdleRestart { start state S { entry { var c: tCfg; c = WaitsIdle(Reference); c.restarts = 1; new World(c); } } }
 test tcWaitIdleRestart [main=TestWaitIdleRestart]: { TestWaitIdleRestart, World };
 
+machine TestWaitLoss { start state S { entry { var c: tCfg; c = Waits(Reference, 2, 1, 0); c.losses = 1; new World(c); } } }
+test tcWaitLoss [main=TestWaitLoss]: { TestWaitLoss, World };
+machine TestWaitMembers { start state S { entry { var c: tCfg; c = ListCfg(3, 3, 1, 2, 1); c.unsure = true; c.reads = true; c.base = true; c.waits = true; new World(c); } } }
+test tcWaitMembers [main=TestWaitMembers]: { TestWaitMembers, World };
 machine TestWaitOnlyAtEnd { start state S { entry { var c: tCfg; c = Waits(WaitOnlyAtEnd, 3, 1, 0); c.idle = true; c.script = MarkerWithin(); new World(c); } } }
 test tcWaitOnlyAtEnd [main=TestWaitOnlyAtEnd]: { TestWaitOnlyAtEnd, World };
 machine TestWaitNeverAsks { start state S { entry { var c: tCfg; c = Waits(WaitNeverAsks, 3, 1, 0); c.idle = true; c.script = MarkerAbove(); new World(c); } } }
