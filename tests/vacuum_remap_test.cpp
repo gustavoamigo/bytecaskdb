@@ -898,6 +898,191 @@ TEST_CASE("a persistent unlink failure on one dropped file does not starve "
   check_reopens(dir, expected);
 }
 
+TEST_CASE("a persistent unlink failure on a compaction source does not starve "
+          "compacting another file",
+          "[vacuum][remap][recovery]") {
+  TempDir td;
+  const auto dir = td.path / "db";
+  auto db = DB::open(dir, {.max_file_bytes = 512});
+  auto find_new_file = [&](const std::set<std::filesystem::path> &before) {
+    const auto after = data_files(dir);
+    std::vector<std::filesystem::path> diff;
+    for (const auto &p : after) {
+      if (!before.contains(p)) diff.push_back(p);
+    }
+    REQUIRE(diff.size() == 1);
+    return dir / diff.front();
+  };
+
+  // File 0: live anchor holding the open ChangeMarker (0% fragmentation).
+  db.put({.sync = true}, to_bytes("anchor"), to_bytes("keep"));
+  const auto with_f0 = data_files(dir);
+  (void)db.create_manifest();
+  const auto f1 = find_new_file(with_f0);
+
+  // File 1 (f1): higher fragmentation compaction candidate (1 live + 1 big dead).
+  db.put({.sync = true}, to_bytes("live1"), to_bytes("a"));
+  db.put({.sync = true}, to_bytes("dead1"), to_bytes(std::string(200, 'x')));
+  const auto with_f1 = data_files(dir);
+  (void)db.create_manifest();
+  const auto f2 = find_new_file(with_f1);
+
+  // File 2 (f2): second compaction candidate (1 live + 1 dead).
+  db.put({.sync = true}, to_bytes("live2"), to_bytes("b"));
+  db.put({.sync = true}, to_bytes("dead2"), to_bytes(std::string(100, 'y')));
+  (void)db.create_manifest();
+
+  // Overwrite dead1 and dead2 in a newer sealed file so both f1 and f2 need
+  // compaction (not whole-file drop).
+  db.put({.sync = true}, to_bytes("dead1"), to_bytes("n1"));
+  db.put({.sync = true}, to_bytes("dead2"), to_bytes("n2"));
+  (void)db.create_manifest();
+  const auto expected = key_values(db);
+
+  // First vacuum compacts f1 and publishes its drop, then fails to unlink f1.
+  {
+    const ScopedFaultInjector fault{"io_vacuum_compact_unlink"};
+    REQUIRE_THROWS_AS(vacuum(db), std::system_error);
+  }
+  CHECK_FALSE(db.is_degraded());
+  CHECK(std::filesystem::exists(f1));
+  CHECK(std::filesystem::exists(f2));
+  bytecask::testing::assert_data_files_match(dir, db);
+  const auto reclaimed_after_f1 =
+      db.stats().at("bytecask.vacuum_bytes_reclaimed");
+
+  // Retry vacuum while f1 still fails to unlink (match 1), letting f2's
+  // compaction unlink (match 2) succeed: f2 must still be compacted.
+  {
+    ScopedFaultInjector fault{"io_vacuum_compact_unlink"};
+    fault.inj.fail_on_nth_match = 1;
+    REQUIRE_THROWS_AS(vacuum(db), std::system_error);
+    REQUIRE(fault.inj.fired);
+  }
+  CHECK_FALSE(db.is_degraded());
+  CHECK(db.stats().at("bytecask.vacuum_bytes_reclaimed") > reclaimed_after_f1);
+  CHECK_FALSE(std::filesystem::exists(f2));
+  CHECK(std::filesystem::exists(f1));
+  bytecask::testing::assert_data_files_match(dir, db);
+
+  // Once the unlink fault clears, vacuum finishes unlinking f1.
+  CHECK(db.vacuum({.fragmentation_threshold = 1.0}));
+  CHECK_FALSE(std::filesystem::exists(f1));
+  CHECK(data_files(dir).size() == db.file_stats().size());
+  bytecask::testing::assert_data_files_match(dir, db);
+  CHECK(key_values(db) == expected);
+  assert_consistent(db);
+  db.close();
+  check_reopens(dir, expected);
+}
+
+TEST_CASE("cancelled vacuum() returns false even with a persistent pending "
+          "unlink error",
+          "[vacuum][remap][recovery]") {
+  TempDir td;
+  const auto dir = td.path / "db";
+  auto db = DB::open(dir, {.max_file_bytes = 512});
+  auto find_new_file = [&](const std::set<std::filesystem::path> &before) {
+    const auto after = data_files(dir);
+    std::vector<std::filesystem::path> diff;
+    for (const auto &p : after) {
+      if (!before.contains(p)) diff.push_back(p);
+    }
+    REQUIRE(diff.size() == 1);
+    return dir / diff.front();
+  };
+
+  db.put({.sync = true}, to_bytes("anchor"), to_bytes("keep"));
+  const auto with_f0 = data_files(dir);
+  (void)db.create_manifest();
+  const auto f_drop = find_new_file(with_f0);
+
+  db.put({.sync = true}, to_bytes("drop_k"), to_bytes(std::string(80, 'a')));
+  const auto with_f1 = data_files(dir);
+  (void)db.create_manifest();
+  const auto f_frag = find_new_file(with_f1);
+
+  db.put({.sync = true}, to_bytes("live_k"), to_bytes(std::string(40, 'l')));
+  db.put({.sync = true}, to_bytes("dead_k"), to_bytes(std::string(120, 'd')));
+  (void)db.create_manifest();
+
+  db.put({.sync = true}, to_bytes("drop_k"), to_bytes(std::string(80, 'b')));
+  db.put({.sync = true}, to_bytes("dead_k"), to_bytes(std::string(120, 'e')));
+  (void)db.create_manifest();
+  const auto expected = key_values(db);
+
+  // Put f_drop into vacuum_pending_unlinks_.
+  {
+    const ScopedFaultInjector fault{"io_vacuum_compact_unlink"};
+    REQUIRE_THROWS_AS(vacuum(db), std::system_error);
+  }
+  REQUIRE(std::filesystem::exists(f_drop));
+
+  SECTION("cancelled while scanning a candidate") {
+    std::atomic<bool> cancel{false};
+    db.test_vacuum_scan_entry_ = [&] {
+      cancel.store(true, std::memory_order_relaxed);
+    };
+    {
+      ScopedFaultInjector fault{"io_vacuum_compact_unlink"};
+      fault.inj.fail_on_nth_match = 1;
+      bool res = true;
+      REQUIRE_NOTHROW(
+          res = db.vacuum({.fragmentation_threshold = 0.0, .cancel = &cancel}));
+      CHECK_FALSE(res);
+      REQUIRE(fault.inj.fired);
+    }
+    db.test_vacuum_scan_entry_ = nullptr;
+    CHECK(std::filesystem::exists(f_drop));
+    CHECK(std::filesystem::exists(f_frag));
+    bytecask::testing::assert_data_files_match(dir, db);
+  }
+
+  SECTION("cancelled right after pending unlink fails, before candidate loop") {
+    std::atomic<bool> cancel{false};
+    {
+      ScopedFaultInjector fault{"io_vacuum_compact_unlink"};
+      fault.inj.fail_on_nth_match = 1;
+      fault.inj.on_fire = [&] {
+        cancel.store(true, std::memory_order_relaxed);
+      };
+      bool res = true;
+      REQUIRE_NOTHROW(
+          res = db.vacuum({.fragmentation_threshold = 0.0, .cancel = &cancel}));
+      CHECK_FALSE(res);
+      REQUIRE(fault.inj.fired);
+    }
+    CHECK(std::filesystem::exists(f_drop));
+    CHECK(std::filesystem::exists(f_frag));
+  }
+
+  SECTION("cancelled right after pending unlink fails, with no candidates") {
+    std::atomic<bool> cancel{false};
+    {
+      ScopedFaultInjector fault{"io_vacuum_compact_unlink"};
+      fault.inj.fail_on_nth_match = 1;
+      fault.inj.on_fire = [&] {
+        cancel.store(true, std::memory_order_relaxed);
+      };
+      bool res = true;
+      REQUIRE_NOTHROW(
+          res = db.vacuum({.fragmentation_threshold = 1.0, .cancel = &cancel}));
+      CHECK_FALSE(res);
+      REQUIRE(fault.inj.fired);
+    }
+    CHECK(std::filesystem::exists(f_drop));
+  }
+
+  // Clearing fault finishes unlinking f_drop cleanly.
+  CHECK(db.vacuum({.fragmentation_threshold = 1.0}));
+  CHECK_FALSE(std::filesystem::exists(f_drop));
+  bytecask::testing::assert_data_files_match(dir, db);
+  CHECK(key_values(db) == expected);
+  assert_consistent(db);
+  db.close();
+  check_reopens(dir, expected);
+}
+
 // CONTRACT.md: a kill between the rename and the unlink is undone. Here at
 // every step, as the device holds the files after a power cut.
 TEST_CASE("a power cut between any two steps of a vacuum loses nothing",

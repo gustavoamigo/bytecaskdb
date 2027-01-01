@@ -58,32 +58,53 @@ void DB::prune_uncommitted_file(const std::filesystem::path &path) noexcept {
 }
 
 void DB::cleanup_uncommitted_files(const EngineState &state) {
-  // Walk in reverse creation order (descending sequence order) so a power cut
-  // at any point leaves a contiguous sequence prefix with no holes.
-  while (!uncommitted_files_.empty()) {
-    const auto &entry = uncommitted_files_.back();
+  // Walk from back to front (reverse creation order / descending sequence
+  // order) so a power cut at any point leaves a contiguous prefix with no
+  // sequence holes. Active files (entry.serial.has_value()) are mandatory: a
+  // failure throws and keeps the engine degraded. Leftover vacuum copies
+  // (!entry.serial) are redundant because their source is still published, so
+  // removal here is best-effort and never blocks resume().
+  std::size_t i = uncommitted_files_.size();
+  while (i > 0) {
+    --i;
+    const auto &entry = uncommitted_files_[i];
     if (state_has_file_path(state, entry.path)) {
-      uncommitted_files_.pop_back();
+      uncommitted_files_.erase(uncommitted_files_.begin() +
+                               static_cast<std::ptrdiff_t>(i));
       continue;
-    }
-    if (pool_) {
-      if (entry.serial) {
-        std::error_code sz_ec;
-        const auto sz = std::filesystem::file_size(entry.path, sz_ec);
-        if (!sz_ec) pool_->release_file(*entry.serial, sz);
-      }
     }
     const auto stem = entry.path.stem().string();
     const auto hint_tmp = dir_ / (stem + ".hint.tmp");
     const auto hint = dir_ / (stem + ".hint");
+    if (!entry.serial) {
+      std::error_code ec;
+      bool failed = false;
+      (void)std::filesystem::remove(hint_tmp, ec);
+      if (ec) failed = true;
+      (void)std::filesystem::remove(hint, ec);
+      if (ec) failed = true;
+      (void)std::filesystem::remove(entry.path, ec);
+      if (ec) failed = true;
+      if (!failed) {
+        uncommitted_files_.erase(uncommitted_files_.begin() +
+                                 static_cast<std::ptrdiff_t>(i));
+      }
+      continue;
+    }
+    if (pool_) {
+      std::error_code sz_ec;
+      const auto sz = std::filesystem::file_size(entry.path, sz_ec);
+      if (!sz_ec) pool_->release_file(*entry.serial, sz);
+    }
     (void)std::filesystem::remove(hint_tmp);
     (void)std::filesystem::remove(hint);
     (void)std::filesystem::remove(entry.path);
-    // Always sync the directory before popping: an earlier attempt may have
-    // unlinked a file and then failed (remove [after]), or vacuum cleanup may
-    // have already removed it, leaving remove() returning false here.
+    // Always sync the directory before removing the entry: an earlier attempt
+    // may have unlinked a file and then failed (remove [after]), leaving
+    // remove() returning false here.
     sync_directory(dir_, "io_dir_sync_resume_cleanup");
-    uncommitted_files_.pop_back();
+    uncommitted_files_.erase(uncommitted_files_.begin() +
+                             static_cast<std::ptrdiff_t>(i));
   }
 }
 

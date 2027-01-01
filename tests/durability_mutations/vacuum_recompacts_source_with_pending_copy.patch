@@ -1,0 +1,28 @@
+DB::vacuum does not skip a candidate source file that still has an unremoved
+compaction copy in vacuum_pending_unlinks_, allowing a second compaction copy to
+be placed alongside the first and causing open() to reject the overlap as corrupt.
+Guarded-by: "vacuum skips a source while its earlier unremoved copy is still on disk so open() stays clean"
+
+diff --git a/bytecaskdb/db_vacuum.cpp b/bytecaskdb/db_vacuum.cpp
+index 4b38e4c3..46e4acdf 100644
+--- a/bytecaskdb/db_vacuum.cpp
++++ b/bytecaskdb/db_vacuum.cpp
+@@ -147,18 +147,11 @@ auto DB::vacuum(VacuumOptions opts) -> bool {
+   // reclaim. Nor has a file whose every entry is above effective_retain_after,
+   // or a source that still has an unremoved compaction copy on disk (creating
+   // a second copy beside it would make open() reject the overlap as corrupt).
+-  auto has_pending_copy_for = [&](std::uint32_t fid) {
+-    for (const auto &u : vacuum_pending_unlinks_) {
+-      if (u.source_file_id == fid) return true;
+-    }
+-    return false;
+-  };
+   std::vector<std::pair<double, std::uint32_t>> candidates;
+   for (const auto [fid, fs] : stats_snap.all()) {
+     if (fid == active_id) continue;
+     if (fs.total_bytes == 0) continue;
+     if (fs.min_sequence > effective_retain_after) continue;
+-    if (has_pending_copy_for(fid)) continue;
+     const auto frag = static_cast<double>(fs.reclaimable_bytes()) /
+                       static_cast<double>(fs.total_bytes);
+     if (frag > 0.0 && frag > opts.fragmentation_threshold)

@@ -5,13 +5,14 @@ leaves both names behind.
 Guarded-by: "vacuum rename_vacuum_copy cleans up placed copy when renameat2 fails after landing and retries failed removal on next vacuum"
 
 diff --git a/bytecaskdb/db_vacuum.cpp b/bytecaskdb/db_vacuum.cpp
-index 5b9b432f..b2c9285c 100644
+index 4b38e4c3..45e9c0a5 100644
 --- a/bytecaskdb/db_vacuum.cpp
 +++ b/bytecaskdb/db_vacuum.cpp
-@@ -519,19 +519,7 @@ void DB::record_unremoved_vacuum_file(
+@@ -543,20 +543,8 @@ void DB::record_unremoved_vacuum_file(
  
  void DB::rename_vacuum_copy(const std::filesystem::path &tmp_data_path,
-                             const std::filesystem::path &final_data_path) {
+                             const std::filesystem::path &final_data_path,
+-                            std::optional<std::uint32_t> source_file_id) {
 -  try {
 -    renameDataFileExclusive(tmp_data_path, final_data_path);
 -  } catch (...) {
@@ -22,9 +23,10 @@ index 5b9b432f..b2c9285c 100644
 -    // this call.
 -    std::error_code ec;
 -    std::filesystem::remove(final_data_path, ec);
--    if (ec) record_unremoved_vacuum_file(final_data_path);
+-    if (ec) record_unremoved_vacuum_file(final_data_path, source_file_id);
 -    throw;
 -  }
++                            std::optional<std::uint32_t> /*source_file_id*/) {
 +  renameDataFileExclusive(tmp_data_path, final_data_path);
  }
  

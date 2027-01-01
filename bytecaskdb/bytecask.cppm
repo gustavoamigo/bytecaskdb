@@ -1719,8 +1719,9 @@ private:
   void sync_active_file(TransientEngineState &t,
                         const std::shared_ptr<const EngineState> &current,
                         std::string_view caller);
-  // Unlinks the old data and hint files. Open fds survive (POSIX).
-  void vacuum_unlink_old_file(const DataFile &old_file);
+  // Unlinks the old hint and data files. Open fds survive (POSIX).
+  // Returns true if the .data file itself was removed on this call.
+  [[nodiscard]] auto vacuum_unlink_old_file(const DataFile &old_file) -> bool;
   // Tracks a dropped file in vacuum_pending_unlinks_ if unlinking fails so the
   // next vacuum() retries it. Caller holds vacuum_mu_ and has reserved capacity
   // in vacuum_pending_unlinks_.
@@ -1739,16 +1740,22 @@ private:
   struct VacuumCopyCleanup;
   // Hands a placed vacuum .data file whose immediate cleanup unlink failed to
   // vacuum_pending_unlinks_ (retried by vacuum()) and uncommitted_files_
-  // (cleaned by resume() if degraded). Acquires write_mu_ (valid under
-  // vacuum_mu_: lock order is vacuum_mu_ -> write_mu_). Never throws.
-  void record_unremoved_vacuum_file(const std::filesystem::path &path) noexcept;
+  // (best-effort cleaned by resume() without blocking recovery). When
+  // source_file_id is set, candidate selection skips that source until the
+  // copy is removed. Acquires write_mu_ (valid under vacuum_mu_: lock order is
+  // vacuum_mu_ -> write_mu_). Never throws.
+  void record_unremoved_vacuum_file(
+      const std::filesystem::path &path,
+      std::optional<std::uint32_t> source_file_id = std::nullopt) noexcept;
   // Places a staged vacuum .data.tmp under its final .data name via
   // renameDataFileExclusive. If the rename fails *after* placing the file
   // (e.g. post-rename EIO, or link() fallback leaving both names), removes
   // final_data_path (or records it for retry if removal also fails) before
   // rethrowing.
-  void rename_vacuum_copy(const std::filesystem::path &tmp_data_path,
-                          const std::filesystem::path &final_data_path);
+  void rename_vacuum_copy(
+      const std::filesystem::path &tmp_data_path,
+      const std::filesystem::path &final_data_path,
+      std::optional<std::uint32_t> source_file_id = std::nullopt);
   // Removes any entry from uncommitted_files_ whose path is now present in
   // state.files. Caller holds write_mu_.
   void prune_committed_files(const EngineState &state) noexcept;
@@ -2249,6 +2256,10 @@ private:
   struct PendingVacuumUnlink {
     std::shared_ptr<DataFile> file;
     std::filesystem::path path;
+    // Source file id when `path` is an unremoved compaction copy. Candidate
+    // selection skips that source until `path` is removed so a second copy of
+    // the same source cannot be created alongside it.
+    std::optional<std::uint32_t> source_file_id;
   };
   std::vector<PendingVacuumUnlink> vacuum_pending_unlinks_;
   // Keys moved per hold of write_mu_: about 0.1 ms.
