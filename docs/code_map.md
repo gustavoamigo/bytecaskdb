@@ -78,6 +78,7 @@ test: `tests/CLAUDE.md`.
 | Node.js package (WASM and native) | `bytecaskdb-node/src/` |
 | MariaDB plugin (GPL-2.0) | `bytecaskdb-mariadb-plugin/` (`bytecaskdb-mariadb-plugin/ha_bytecaskdb.cc`) |
 | SQL layer (own `CONTRACT.md` and `docs/`) | `bytecaskdb-sql-layer/`; modules listed in `docs/project_organization.md` |
+| Cluster messages: the bytes of every request and reply | `bytecaskdb-cluster/src/wire.h`, format in `bytecaskdb-cluster/docs/implementation_design.md`, tests in `bytecaskdb-cluster/tests/wire_test.cpp`, fuzzer in `bytecaskdb-cluster/fuzz/` |
 | Cluster design, contract, and P models | `bytecaskdb-cluster/CONTRACT.md`, `bytecaskdb-cluster/docs/cluster_design.md`, `bytecaskdb-cluster/model-check/run.py`; validators `scripts/check_cluster_contract.py`, `scripts/check_cluster_quotes.py` |
 | Benchmarks | `benchmarks/engine_bench.cpp`, `scripts/run_engine_bench.py` |
 

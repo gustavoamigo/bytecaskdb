@@ -415,7 +415,8 @@ public:
   // trusted from inside `request`). `Node` copies/parses `request` before
   // `handle()` returns, so `BytesView` need not outlive the call.
   // Never blocks the transport thread: long-lived RPCs (PULL, COMMIT, OPEN,
-  // SETTLE, DRAIN_FOR_HANDOVER) park `reply` (bounded by max_pending_handles).
+  // SETTLE, DRAIN_FOR_HANDOVER) park `reply` (bounded by max_pending_handles,
+  // but for one PULL of each node: parked commits wait for pulls).
   // `reply` is invoked exactly once (from an internal Node thread, with an
   // error/empty response on `deadline`, `stop`, or `Node::close()`) and must be
   // thread-safe and non-blocking.
@@ -705,6 +706,7 @@ writes in order and its guards, as views into the plan, and the marker of its
 base. The encoding stays in the package, as it does for slices. The leader
 rebuilds the plan through `WritePlan`'s public calls with its own size limits,
 so what arrives from the network passes the checks a local plan passes.
+`implementation_design.md` has the bytes of a plan and of every message.
 
 **The leader checks the sizes of its own plans too.** `apply_batch` checks only
 the total size: a key or value is checked as the plan is built, against the
@@ -1526,7 +1528,7 @@ follower (or via an explicit `CONFIRM` round-trip).
   and never blocks transport threads on waiting pulls, quorum commits, draining
   opens, or settles.
 - **Plan size:** a plan is held whole on both sides. `max_plan_bytes` bounds
-  it, the same on every node.
+  its encoded bytes, the same on every node.
 
 ## What the design rests on
 

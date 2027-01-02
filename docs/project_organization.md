@@ -89,11 +89,12 @@ what it guarantees is in `bytecaskdb-sql-layer/CONTRACT.md`, whose vocabulary
 ### MIT — Cluster Package (`bytecaskdb-cluster/`)
 
 A library that lets any node of a cluster commit through one leader, for any
-application of the engine. A design only, in
-`bytecaskdb-cluster/docs/cluster_design.md`, and the models it was checked with, in
-`bytecaskdb-cluster/model-check/` (`README.md` there says how to run them). The library will
-include `include/bytecask.hpp` and nothing from the SQL layer or the plugin; both
-may depend on it.
+application of the engine. The design is in `bytecaskdb-cluster/docs/cluster_design.md`,
+and the models it was checked with in `bytecaskdb-cluster/model-check/` (`README.md` there
+says how to run them). Of the code, only the encoding of messages exists, in
+`bytecaskdb-cluster/src/`; `bytecaskdb-cluster/docs/implementation_design.md` says how the
+rest is divided. The library includes `include/bytecask.hpp` and nothing from the SQL layer
+or the plugin; both may depend on it.
 
 ### GPL-2.0 — MariaDB Integration (`bytecaskdb-mariadb-plugin/`)
 
@@ -150,15 +151,20 @@ bytecask/
 │   ├── CONTRACT.md       # What the layer guarantees, with the tests that prove it
 │   └── xmake.lua         # sql_layer, sql_layer_testing, sql_layer_tests, sql_layer_bench, bytecask_sql; libpg_query and TinyCC package rules
 │
-├── bytecaskdb-cluster/   # MIT — any node commits through one leader (design only)
+├── bytecaskdb-cluster/   # MIT — any node commits through one leader (being built)
+│   ├── include/          # bytecask_cluster.hpp, the public header (C++20)
+│   ├── src/              # wire.h: the messages between nodes
+│   ├── tests/ fuzz/      # cluster_tests, fuzz_cluster_wire
 │   ├── docs/
-│   └── model-check/      # P models of the design, and proofs; run.py runs them all
+│   ├── model-check/      # P models of the design, and proofs; run.py runs them all
+│   ├── CONTRACT.md       # What the package guarantees, with what proves it
+│   └── xmake.lua         # bytecask_cluster, cluster_tests, fuzz_cluster_wire
 │
 ├── tests/                # MIT — engine tests (no MariaDB)
 ├── benchmarks/           # MIT — engine benchmarks
 ├── docs/                 # Documentation
 ├── scripts/              # Build and benchmark helper scripts
-└── xmake.lua             # xmake build — bytecaskdb/, tests/, benchmarks/; bytecaskdb-sql-layer/xmake.lua with --sql_layer=y
+└── xmake.lua             # xmake build — bytecaskdb/, tests/, benchmarks/; bytecaskdb-cluster/xmake.lua; bytecaskdb-sql-layer/xmake.lua with --sql_layer=y
 ```
 
 `xmake.lua` builds `bytecaskdb/bytecask_hpp.cpp` into `libbytecask.a`. The

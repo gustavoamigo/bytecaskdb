@@ -1,5 +1,6 @@
 # SPDX-License-Identifier: MIT
-# Sanitizer checks: bytecask_tests under ASan, TSan, MSan and UBSan.
+# Sanitizer checks: bytecask_tests under ASan, TSan, MSan and UBSan, and
+# cluster_tests under ASan and UBSan.
 # sql-layer.yml calls it for sql_layer_tests.
 #
 # ci.yml calls this workflow and picks the matrix: ASan, TSan and UBSan, for a
@@ -130,6 +131,13 @@ jobs:
           if [ "$TARGET" = "bytecask_tests" ] && [ "${{ matrix.sanitizer }}" = "undefined" ]; then
             xmake build btree_tests
           fi
+
+      # The messages between cluster nodes: bytes from the network, decoded.
+      - name: Run cluster_tests under address and undefined sanitizer
+        if: (inputs.target || 'bytecask_tests') == 'bytecask_tests' && (matrix.sanitizer == 'address' || matrix.sanitizer == 'undefined')
+        run: |
+          xmake build cluster_tests
+          xmake run cluster_tests
 
       # The key directory tree's own tests, where the bit arithmetic is
       # exercised most directly.

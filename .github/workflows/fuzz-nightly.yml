@@ -28,7 +28,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        target: [fuzz_data_entry, fuzz_hint_entry, fuzz_data_file_scan]
+        target: [fuzz_data_entry, fuzz_hint_entry, fuzz_data_file_scan, fuzz_cluster_wire]
     steps:
       - uses: actions/checkout@v4
 

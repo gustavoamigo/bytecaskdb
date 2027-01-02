@@ -227,7 +227,7 @@ local function add_release_opts(t)
 end
 
 -- The same flags for a native target that an included file defines
--- (bytecaskdb-sql-layer/xmake.lua), which cannot call this file's local
+-- (bytecaskdb-sql-layer/xmake.lua, bytecaskdb-cluster/xmake.lua), which cannot call this file's local
 -- functions: its targets add this rule where the targets below call them.
 -- Moving the targets below onto the rule is #502. Under MSan the test targets
 -- add what pairs with the libc++ flags through bytecask.catch2; the
@@ -1038,6 +1038,8 @@ target("wasm_tests")
     end)
 
 end -- if os.getenv("EMSDK")
+includes("bytecaskdb-cluster")
+
 -- SQL layer (#487): `xmake f --sql_layer=y` includes its targets and its
 -- packages, libpg_query and TinyCC, which are cloned and built from source.
 -- Off by default, so configuring the engine neither fetches nor builds them;
