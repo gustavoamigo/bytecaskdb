@@ -1081,9 +1081,9 @@ Each node other than the leader runs one pull loop over `Transport`:
   new leader's marker commits), bounding pinned B+ tree versions and file IDs
   (`CONTRACT.md`, *Limits — File ids*) during minority partitions.
 - **A committed position is used only if the leader accepted the pull it
-  answers**: at once as far as the log went when it was sent, and beyond that only
-  after the slice is ingested. Snapshots above the old
-  committed position are dropped when the directory is swapped.
+  answers**, and beyond the end of the log that the pull reported only after the
+  slice is ingested. Snapshots above the old committed position are dropped when
+  the directory is swapped.
 - **After a restart a node shows nothing until a committed position reaches
   everything it recovered.** It may have shown part of its recovered log before
   and must not go back; uncommitted entries at the tail may be lost and must
