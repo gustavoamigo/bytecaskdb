@@ -464,6 +464,13 @@ auto read(const pb::Position& p) -> Position {
   return {p.sequence(), read(p.marker())};
 }
 
+// As part of a plan or a slice.
+auto read_whole(const pb::Position& p) -> Position {
+  refuse_unknown_fields(p);
+  refuse_unknown_fields(p.marker());
+  return read(p);
+}
+
 void write(const std::vector<ChangeMarker>& markers, auto& out) {
   for (const auto& m : markers) write(m, *out.add_markers());
 }
@@ -491,7 +498,7 @@ void write(const Slice& s, pb::Slice& out) {
 auto read(const pb::Slice& s) -> Slice {
   refuse_unknown_fields(s);
   require_field(s.has_from());
-  const auto from = read(s.from());
+  const auto from = read_whole(s.from());
   Slice out{ChangeHeader{from.marker, from.sequence}};
   for (const auto& e : s.entries()) {
     refuse_unknown_fields(e);
@@ -619,13 +626,17 @@ auto read(const pb::OpenRequest& m) -> OpenRequest {
 }
 void write(As<OpenRequest>, const OpenReply& r, pb::Reply& out) {
   auto& m = *out.mutable_open();
-  if (const auto* other = std::get_if<OtherSession>(&r))
+  if (const auto* other = std::get_if<OtherSession>(&r)) {
     m.set_other_session(other->current);
+  } else {
+    m.mutable_opened();
+  }
 }
 auto read(As<OpenRequest>, const pb::Reply& in) -> OpenReply {
   require_field(in.has_open());
   if (in.open().has_other_session())
     return OtherSession{in.open().other_session()};
+  require_field(in.open().has_opened());
   return Opened{};
 }
 
@@ -872,8 +883,7 @@ auto decode_plan(BytesView encoded, SizeLimits limits) -> WritePlan {
   const bool has_base = in.has_base();
   auto plan = [&] {
     if (!has_base) return WritePlan{limits};
-    refuse_unknown_fields(in.base());
-    const auto base = read(in.base());
+    const auto base = read_whole(in.base());
     return WritePlan{base.sequence, base.marker, limits};
   }();
 

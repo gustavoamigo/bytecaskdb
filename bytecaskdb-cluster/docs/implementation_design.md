@@ -132,6 +132,18 @@ The rules that depend on the shell's order of steps:
    shown only if it is above the one shown, or is the same after a rewind or a swap:
    then a snapshot of the open `DB` replaces one of the closed `DB`. The core ends a
    `wait()`, or answers `here = true`, for a position only once it is shown.
+7. The core adopts a term only within a shared hold of the state lock, so never
+   during a rewind or a swap. Any message and any record can bring a higher term.
+   The shell therefore gives each to the core within such a hold, and keeps those
+   that come during a rewind or a swap until it is over. `handle()` only tries for
+   the lock, and returns.
+8. A rewind asks the core again, within its exclusive hold and before it closes
+   the `DB`, whether the term is still the one in which the leader named the
+   position. If not, it does nothing. A swap asks whether its copy is still wanted.
+9. To give up a copy, and to mark it ready, exclude each other. The check that it is
+   not given up, the rename and the `fsync` after it are one step to the follower
+   thread, and to all that give up a copy before they do anything else: `ingest()`,
+   `resume()` and a promotion.
 
 Threads:
 
@@ -175,6 +187,7 @@ reply is either the answer to its request or a refusal, and a plan is a `WritePl
 `Transport` carries bytes: one `Request` there and one `Reply` back. With gRPC it is
 the one call of the service `Node`.
 
+- **Both start with the sender's term.** Only a rejection has none.
 - **The last field is the CRC-32C of all bytes before it.** A follower writes the
   entries of a slice with checksums of its own, so a byte changed on the way
   would look sound on its disk. TLS catches that too, but it can be turned off. The
@@ -227,7 +240,7 @@ request is settled, so that `catch_up()` may go on, is another matter:
   order, a guard twice, a guard that needs a base in a plan without one, and a list
   of markers that does not ascend or goes above the `durable_sequence` beside it.
   `Committed`, `Conflict` and `TooOld` have a position, `NotApplied` has none, and
-  `Unknown` may have one.
+  `Unknown` may have one. An answer with two cases names the one it is.
 - **What decoding does not check** belongs to others: the leader rebuilds a plan
   through `WritePlan` with its own limits, and `ingest` checks a slice.
 - **A plan is encoded on its own**, and a `COMMIT` carries the bytes.
@@ -235,7 +248,13 @@ request is settled, so that `catch_up()` may go on, is another matter:
   too. The sender compares them before it sends, and the leader before it decodes.
   Decoded, a plan takes more memory than that, many times as much if its keys are
   very short.
-- **No message is over 2 GiB**, which is as much as Protocol Buffers writes.
+- **The size of a message is checked before it is decoded**, by `handle()` and in
+  gRPC's own limits, because a decoded message can take many times its size. A
+  `COMMIT` may be `max_plan_bytes` and 1 KiB long, any other request 1 MiB. A reply
+  to a `PULL` has no such limit: a single commit can be larger than `max_bytes`, and
+  the leader is trusted with everything the follower writes. gRPC's own default,
+  4 MiB, would be below `max_plan_bytes`, so the transport has to set it.
+- No message is over 2 GiB, which is as much as Protocol Buffers writes.
 - The term of `PROMISE` is the one in the request. A node with no data refuses.
 - The messages of a directory copy are not here yet. They come with the copy.
 - `status()`, `add_member()` and `remove_member()` have no message. The

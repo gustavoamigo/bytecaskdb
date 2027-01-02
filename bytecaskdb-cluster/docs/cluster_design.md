@@ -585,7 +585,8 @@ safe.
 A node **has data** when its directory holds a complete database. One without
 data promises nothing, confirms nothing, and cannot be named.
 
-**Every request and reply carries the sender's term.** A receiver in a higher
+**Every request and reply carries the sender's term**, but for the answer to a
+request that the receiver could not read. A receiver in a higher
 term refuses it and says so. A node that meets a higher term reads the record
 and adopts it before doing anything else. Nothing of another term is acted on,
 with two exceptions: a slice already inside `ingest()` may finish, and a copy
@@ -1008,8 +1009,8 @@ Each node other than the leader runs one pull loop over `Transport`:
     history*).
   - A pull below what the same member has already reported in this term is
     refused, and the node copies again.
-  - A node whose size limits are lower than the leader's, or whose protocol
-    version is incompatible, is refused (`NodeState::Refused`).
+  - A node whose size limits are lower than the leader's is refused
+    (`NodeState::Refused`).
   - A refused pull is never counted as a report for commits or vacuum.
 - **Bulk slicing preserves group commit, and unit-boundary snapshots eliminate
   the 5+ node snapshot gap.** When answering an accepted `PULL`:
@@ -1465,10 +1466,11 @@ leader sent, a leader once its marker is committed.
   whose limits are lower than its own, not one whose limits are higher. A plan
   from a higher-limit node exceeding the leader's limits returns `NotApplied`.
   Followers are therefore upgraded before the leader.
-- **Protocol versions.** Every release speaks its own version and the one
-  before. Requests are answered in the version they arrived in; an unknown
-  version is refused with the versions spoken. Clusters move one version at a
-  time.
+- **Nodes of two releases talk to each other.** The messages are a schema,
+  `proto/cluster.proto`, and have no version: a node passes over a field that it
+  does not know, and rejects a kind of request or a value that it does not know.
+  A release that adds one of those has to say how a node learns that the others
+  know it. Clusters move one release at a time.
 
 ## Running on Kubernetes
 
@@ -1855,8 +1857,8 @@ asymmetric links, lost replies, and `Swapped::Unknown`.
    sans-I/O protocol core + shell, `commit()`, `PULL` loop, in-memory
    `TermStore` and controller, key-value test program, and Elle run. Benchmark
    read-point `apply_batch` and `changes_since` + `ingest`.
-2. **The network and real `TermStore`.** Async TCP `Transport`, directory copy
-   with two-step swap, etcd / Kubernetes `TermStore` and controller.
+2. **The network and real `TermStore`.** gRPC `Transport`, directory copy
+   with two-step swap, Kubernetes `TermStore` and controller.
 3. **The SQL layer.**
 
 ## References

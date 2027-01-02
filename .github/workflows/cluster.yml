@@ -92,14 +92,15 @@ jobs:
             --reporter console::out=- \
             --reporter junit::out=test-results/cluster_tests.xml
 
-      # Run nightly by fuzz-nightly.yml; here, that the seeds' generator and
-      # the messages still agree.
+      # The fuzzer runs nightly, in fuzz-nightly.yml; here, that its seeds are
+      # those of the messages as they are. No git in this container when it was
+      # checked out, so there is no repository to compare with.
       - name: The fuzzer's seeds are up to date
         run: |
-          git config --global --add safe.directory "$PWD"
+          mv tests/fuzz/seed/cluster_wire committed-seeds
           xmake build -y gen_cluster_fuzz_corpus
           xmake run gen_cluster_fuzz_corpus
-          git diff --exit-code -- tests/fuzz/seed/cluster_wire
+          diff -r committed-seeds tests/fuzz/seed/cluster_wire
 
       - name: Upload JUnit report artifact
         if: ${{ always() && !cancelled() }}

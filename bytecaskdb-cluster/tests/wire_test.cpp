@@ -226,6 +226,7 @@ TEST_CASE("Cluster wire: released bytes stay readable") {
       "08033a570901000000000000001002180222480a0f0805120b08071108070605040302"
       "0112080a060a0161120131120312016212081a060a016312016412020a001a0208021a"
       "0508011201621a05080312017a22060a016d12016e7d5b5483fc",
+      "08033a0d090100000000000000100218017db85545b3",
       "0803420b09010000000000000010027df89eab03",
       "08034a090901000000000000007dd4dad610",
       "080352040a026e327d0e2a0420",
@@ -245,10 +246,11 @@ TEST_CASE("Cluster wire: released bytes stay readable") {
       "0504030201120a080a10011a016b220176120a080b10051a01612201627dc6b53011",
       "0803220210027d1030cc86",
       "08032a130a0f0809120b080711080706050403020110017d68272b73",
-      "080332007d3fca0633",
-      "0803320909ef000000000000007dc0bfa8fb",
+      "080332020a007d0df3070b",
+      "0803320911ef000000000000007d88ded036",
       "08033a130801120f0809120b08071108070605040302017dcc2a7073",
       "0803420208047dadae3f7e",
+      "080342130805120f0809120b08071108070605040302017dda38281e",
       "08034a110a0f0809120b08071108070605040302017d311814f3",
       "0803520308c4137d8756dd1a",
       "080458017d05fb508f",
@@ -262,6 +264,81 @@ TEST_CASE("Cluster wire: released bytes stay readable") {
     CHECK(read_reply<R>(unhex(replies[n++])) == reply);
   });
   CHECK(n == replies.size());
+}
+
+TEST_CASE("Cluster wire: each value of an enumeration has its number") {
+  // Written out, not encoded: the same mistake in reading and in writing would
+  // not show.
+  const auto number = [](unsigned field_number, std::size_t n) {
+    return Bytes{static_cast<std::byte>(field_number << 3U),
+                 static_cast<std::byte>(n)};
+  };
+  const auto position = field(2, field(2, {}));
+  const auto check = [](const auto& values, const auto& read) {
+    std::size_t n = 0;
+    for (const auto value : values) {
+      CAPTURE(n + 1);
+      CHECK(read(++n) == value);
+    }
+  };
+  check(std::initializer_list<Refusal>{
+            Refusal::HigherTerm, Refusal::NotLeading, Refusal::NotMember,
+            Refusal::NoData, Refusal::NotReady, Refusal::NoSession,
+            Refusal::BadTarget},
+        [&](std::size_t n) {
+          return std::get<Refusal>(
+              read_reply<DrainRequest>(sealed(number(11, n))).body);
+        });
+  check(std::initializer_list<RejectReason>{RejectReason::Unsupported,
+                                            RejectReason::Malformed},
+        [&](std::size_t n) {
+          return std::get<Rejection>(
+                     decode_reply<DrainRequest>(sealed(number(12, n))))
+              .reason;
+        });
+  check(std::initializer_list<PullDenied>{PullDenied::Forked,
+                                          PullDenied::CopyNeeded,
+                                          PullDenied::LimitsTooLow},
+        [&](std::size_t n) {
+          return std::get<PullDenied>(std::get<PullReply>(
+              read_reply<PullRequest>(sealed(field(4, number(2, n)))).body));
+        });
+  check(std::initializer_list<Ack>{Ack::Caller, Ack::Majority},
+        [&](std::size_t n) {
+          return std::get<CommitRequest>(
+                     decode_request(sealed(field(7, number(3, n)))).body)
+              .ack;
+        });
+  check(std::initializer_list<Outcome>{Outcome::Committed, Outcome::Conflict,
+                                       Outcome::TooOld, Outcome::NotApplied,
+                                       Outcome::Unknown},
+        [&](std::size_t n) {
+          const auto outcome = number(1, n) + (n == 4 ? Bytes{} : position);
+          return std::get<PlanOutcome>(
+                     read_reply<CommitRequest>(sealed(field(7, outcome))).body)
+              .outcome;
+        });
+  check(std::initializer_list<GuardKind>{GuardKind::Present, GuardKind::Absent,
+                                         GuardKind::Unchanged},
+        [&](std::size_t n) {
+          return decode_plan(field(1, field(2, {})) + field(3, number(1, n)), {})
+              .guards()
+              .front()
+              .kind;
+        });
+  check(std::initializer_list<EntryType>{
+            EntryType::Put, EntryType::Delete, EntryType::BulkBegin,
+            EntryType::BulkEnd, EntryType::RangeDel, EntryType::ChangeMarker},
+        [&](std::size_t n) {
+          const auto slice =
+              field(1, field(2, {})) + field(2, number(2, n));
+          const auto reply = read_reply<PullRequest>(
+              sealed(field(4, field(1, field(5, slice)))));
+          return std::get<PullAccepted>(std::get<PullReply>(reply.body))
+              .slice.entries()
+              .front()
+              .entry_type;
+        });
 }
 
 TEST_CASE("Cluster wire: a damaged message is refused") {
@@ -309,8 +386,14 @@ TEST_CASE("Cluster wire: what a later release asks for is unsupported, not malfo
   CHECK(reason(view("\x07")) == RejectReason::Malformed);
   CHECK(rejected_as([&] { (void)decode_request({}); }) ==
         RejectReason::Malformed);
-  // A PULL that says no position.
+  // A PULL that says no position, and one without its marker.
   CHECK(reason(field(4, {})) == RejectReason::Malformed);
+  CHECK(reason(field(4, field(1, {}))) == RejectReason::Malformed);
+  // Answers that name neither of their cases, or an accepted PULL no slice.
+  CHECK_THROWS_AS(decode_reply<OpenRequest>(sealed(field(6, {}))), WireError);
+  CHECK_THROWS_AS(decode_reply<PullRequest>(sealed(field(4, {}))), WireError);
+  CHECK_THROWS_AS(decode_reply<PullRequest>(sealed(field(4, field(1, {})))),
+                  WireError);
 }
 
 TEST_CASE("Cluster wire: a plan or a slice with an unknown part is refused whole") {
@@ -331,6 +414,7 @@ TEST_CASE("Cluster wire: a plan or a slice with an unknown part is refused whole
   CHECK(plan_reason(field(3, guard + later)) == RejectReason::Unsupported);
   CHECK(plan_reason(field(1, field(2, {}) + later)) ==
         RejectReason::Unsupported);
+  CHECK(plan_reason(field(1, field(2, later))) == RejectReason::Unsupported);
   CHECK(plan_reason(field(1, field(2, {})) + field(4, field(2, view("k")) + later)) ==
         RejectReason::Unsupported);
   // A write or a guard of a kind that is not in the schema.
@@ -355,7 +439,12 @@ TEST_CASE("Cluster wire: a plan or a slice with an unknown part is refused whole
         RejectReason::Unsupported);
   CHECK(slice_reason(from + field(2, Bytes{std::byte{16}, std::byte{9}})) ==
         RejectReason::Unsupported);
+  CHECK(slice_reason(field(1, field(2, {}) + later)) ==
+        RejectReason::Unsupported);
+  CHECK(slice_reason(field(1, field(2, later))) == RejectReason::Unsupported);
   CHECK(slice_reason(field(2, entry)) == RejectReason::Malformed);
+  CHECK(slice_reason(field(1, {}) + field(2, entry)) ==
+        RejectReason::Malformed);
 }
 
 TEST_CASE("Cluster wire: a reply is read only as the answer to its request") {
@@ -473,6 +562,10 @@ TEST_CASE("Cluster wire: a plan is rebuilt under the limits of the receiver") {
   CHECK_THROWS_AS(decode_plan(encoded, SizeLimits{49, 60}),
                   std::invalid_argument);
   CHECK_THROWS_AS(decode_plan(encoded, SizeLimits{50, 59}),
+                  std::invalid_argument);
+  WritePlan based{5, kMarker, SizeLimits{100, 100}};
+  based.put(bytes(std::string(50, 'k')), {});
+  CHECK_THROWS_AS(decode_plan(encode_plan(based), SizeLimits{49, 60}),
                   std::invalid_argument);
 }
 
