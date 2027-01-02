@@ -163,7 +163,8 @@ public:
       -> Actions;
   // nullopt: refused, and the old database is open again.
   [[nodiscard]] auto on_rewound(Time now, std::optional<Report> held) -> Actions;
-  // The leader's own log is durable up to here.
+  // The leader's own log is durable up to here. Of a write of this leadership: a
+  // promotion waits until every earlier plan has come back.
   [[nodiscard]] auto on_durable(Time now, std::uint64_t sequence) -> Actions;
   // The sequence of the snapshot that is now shown.
   void on_shown(std::uint64_t sequence);
@@ -475,7 +476,6 @@ auto Core::on_record(Time now, std::optional<TermStore::Entry> entry)
       register_marker();
     } else if (mine->second == marker_) {
       role_ = Role::Leading;
-      reported_.clear();
     } else {
       step_down();
     }
@@ -520,6 +520,7 @@ void Core::adopt() {
 void Core::step_down() {
   wanted_ = Mode::Follower;
   role_ = Role::Following;
+  // A node may have rewound since it reported, so no later term counts it.
   reported_.clear();
   std::vector<Ticket> pulls;
   for (const auto& [ticket, parked] : parked_)
@@ -934,12 +935,12 @@ void Core::on_pull_reply(wire::PullReply reply) {
   const auto at = held_->durable_sequence;
   committed_ = std::max(committed_, std::min(pulled_->committed, at));
   show();
-  // Units that may come to be shown on their own. A new leader commits nothing
-  // below its marker, but it may know of a position there that is committed.
-  ingest_from_ = pulled_->leader_marker_sequence;
-  if (pulled_->committed > at)
-    ingest_from_ = std::min(ingest_from_, pulled_->committed);
-  ingest_from_ = std::max(ingest_from_, committed_);
+  // Units that may come to be shown on their own: none below what is committed
+  // by then, as each snapshot costs. A new leader commits nothing below its
+  // marker, but it may know of a position there that is committed.
+  ingest_from_ = std::max(committed_, pulled_->committed > at
+                                          ? pulled_->committed
+                                          : pulled_->leader_marker_sequence);
   act(action::Ingest{std::exchange(pulled_->slice, {}), ingest_from_});
 }
 

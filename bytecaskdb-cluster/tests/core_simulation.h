@@ -103,6 +103,7 @@ private:
     std::unique_ptr<Core> core;
     std::map<std::uint64_t, Snapshot> snapshots;
     std::optional<std::uint64_t> shown;
+    std::uint64_t counted{0};  // the committed position that was checked last
   };
   using Event = std::function<void()>;
 
@@ -273,6 +274,7 @@ private:
     ++n.life;
     open_db(id);
     n.shown.reset();
+    n.counted = 0;
     CoreOptions core;
     core.self = id;
     core.max_pull_bytes = 1 + rng_() % 200;
@@ -289,6 +291,7 @@ private:
   }
 
   void act(const std::string& id, Actions actions) {
+    check_counted(nodes_.at(id));
     for (auto& a : actions)
       std::visit([&](auto& one) { act(id, std::move(one)); }, a);
   }
@@ -411,7 +414,10 @@ private:
   }
 
   void act(const std::string& id, action::Rewind a) {
-    soon(alive(id, [this, id, a](Node& n) {
+    soon(alive(id, [this, id, a, term = nodes_.at(id).core->term()](Node& n) {
+      // The shell asks the core again before it closes the DB.
+      if (n.core->term() != term)
+        return act(id, n.core->on_rewound(now_, std::nullopt));
       ++seen["rewind"];
       n.db->close();
       n.db.reset();
@@ -482,6 +488,20 @@ private:
     const auto held = report(db);
     return held.durable_sequence >= sequence &&
            marker_at(held.markers, sequence) == marker;
+  }
+
+  // What a leader counts as committed is held by a majority, above its marker.
+  void check_counted(Node& n) {
+    const auto sequence = n.core->committed();
+    if (!n.core->leads() || sequence <= n.counted) return;
+    n.counted = sequence;
+    const auto marker = n.db->snapshot().marker();
+    if (sequence < marker.since_sequence) return;  // heard from the last leader
+    const auto holders = std::ranges::count_if(nodes_, [&](const auto& e) {
+      return holds(*e.second.db, sequence, marker);
+    });
+    require(static_cast<std::size_t>(holders) * 2 > nodes_.size(),
+            "a majority holds what a leader counts as committed");
   }
 
   // All that was ever shown is in the log of every leader.

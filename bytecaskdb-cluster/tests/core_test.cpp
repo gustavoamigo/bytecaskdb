@@ -456,14 +456,61 @@ TEST_CASE("Cluster core: what a leader answers to a pull") {
     CHECK(denied("b", pull_at(4, kM1)) == Denied::CopyNeeded);
   }
   SECTION("lower size limits") {
-    auto low = pull_at(5, kM1);
-    --low.max_value_bytes;
-    CHECK(denied("b", low) == Denied::LimitsTooLow);
+    auto key = pull_at(5, kM1);
+    --key.max_key_bytes;
+    CHECK(denied("b", key) == Denied::LimitsTooLow);
+    auto value = pull_at(5, kM1);
+    --value.max_value_bytes;
+    CHECK(denied("b", value) == Denied::LimitsTooLow);
+    auto plan = pull_at(5, kM1);
+    --plan.max_plan_bytes;
+    CHECK(denied("b", plan) == Denied::LimitsTooLow);
   }
   SECTION("a node that is no member") {
     CHECK(a.refusal<wire::PullRequest>(a.ask("d", 2, pull_at(5, kM1))) ==
           wire::Refusal::NotMember);
   }
+}
+
+TEST_CASE("Cluster core: what a node reported in an earlier term is not counted") {
+  Driven a{upto5()};
+  a.leads();
+  auto five = record(2, "a", {{1, kM1}, {2, kM6}});
+  five.members = {"a", "b", "c", "d", "e"};
+  a.poll(five);
+  a.add(a.core.on_durable(a.now, 9));
+  (void)a.ask("b", 2, pull_at(9, kM6));
+  (void)a.ask("c", 2, pull_at(6, kM6));
+  CHECK(a.core.committed() == 6);
+
+  // In term 3 b leads without the writes 7 to 9.
+  const Report nine{{9, {kM1, kM6}}, 0};
+  five.term = 3;
+  five.leader = "b";
+  a.poll(five);
+  (void)a.must<action::SetMode>();
+  a.add(a.core.on_mode(a.now, nine));
+  a.denied(a.pull(nine), 3, Denied::Forked);
+  a.replies<wire::RewindInfoRequest>(a.asks_rewind(nine), 3,
+                                     wire::RewindInfoReply{{6, kM6}, true});
+  (void)a.must<action::Rewind>();
+  a.add(a.core.on_rewound(a.now, upto6()));
+
+  // In term 4 a leads again, and only c has reported its marker.
+  const ChangeMarker m7{7, 77};
+  five.term = 4;
+  five.leader = "a";
+  a.poll(five);
+  CHECK(a.must<action::SetMode>().mode == Mode::Leader);
+  a.add(a.core.on_mode(a.now, Report{{7, {kM1, kM6, m7}}, 0}));
+  const auto swap = a.must<action::SwapRecord>();
+  a.add(a.core.on_swapped(a.now, Swapped::Yes));
+  a.gets(swap.next);
+  REQUIRE(a.core.leads());
+  (void)a.ask("c", 4, pull_at(7, m7));
+  CHECK(a.core.committed() == 6);
+  (void)a.ask("d", 4, pull_at(7, m7));
+  CHECK(a.core.committed() == 7);
 }
 
 TEST_CASE("Cluster core: a leader hears of a write from whatever sees it first") {
@@ -528,6 +575,40 @@ TEST_CASE("Cluster core: a leader says whether it can serve from the fork") {
   const auto low = ask({9, {kM1, {3, 33}}});
   CHECK(low.common == Position{2, kM1});
   CHECK(!low.can_serve);
+  CHECK(a.refusal<wire::RewindInfoRequest>(
+            a.ask("d", 2, wire::RewindInfoRequest{9, {kM1}})) ==
+        wire::Refusal::NotMember);
+  // Once both have reported 5, vacuum may drop up to there.
+  (void)a.ask("b", 2, pull_at(5, kM1));
+  (void)a.ask("c", 2, pull_at(5, kM1));
+  while (a.next<action::Answer>()) {
+  }
+  CHECK(!ask({9, {kM1, {4, 44}}}).can_serve);
+}
+
+TEST_CASE("Cluster core: a leader cannot serve below what it followed another one to") {
+  Driven a{upto5()};
+  // The leader of term 2 lets it drop up to 4.
+  a.replies<wire::PullRequest>(
+      a.pulls(2), 2, wire::PullReply{Accepted{5, 4, 1, 1, {}}});
+  (void)a.ask("controller", 3, wire::ConfirmRequest{1});
+  a.gets(record(3, "a", {{1, kM1}}));
+  CHECK(a.must<action::SetMode>().mode == Mode::Leader);
+  a.add(a.core.on_mode(a.now, upto6()));
+  const auto swap = a.must<action::SwapRecord>();
+  a.add(a.core.on_swapped(a.now, Swapped::Yes));
+  a.gets(swap.next);
+  REQUIRE(a.core.leads());
+  while (a.next<action::Answer>()) {
+  }
+  const auto can_serve = [&](ChangeMarker fork) {
+    const auto reply = a.reply_to<wire::RewindInfoRequest>(
+        a.ask("b", 3, wire::RewindInfoRequest{9, {kM1, fork}}));
+    REQUIRE(reply);
+    return std::get<wire::RewindInfoReply>(reply->body).can_serve;
+  };
+  CHECK(can_serve({5, 55}));
+  CHECK(!can_serve({4, 44}));
 }
 
 TEST_CASE("Cluster core: a follower takes in a slice and shows what is committed") {
@@ -555,6 +636,12 @@ TEST_CASE("Cluster core: a follower takes in a slice and shows what is committed
     a.add(a.core.on_ingested(a.now, Report{{9, {kM1, {9, 99}}}, 0}));
     CHECK(a.must<action::Show>().sequence == 7);
   }
+  SECTION("far behind it takes no snapshots that are never shown") {
+    CHECK(accepted(1000, 1) == 1000);
+    CHECK(a.must<action::Show>().sequence == 5);
+    a.add(a.core.on_ingested(a.now, upto6()));
+    CHECK(a.must<action::Show>().sequence == 6);
+  }
   SECTION("a leader that knows of none asks for snapshots from its marker on") {
     CHECK(accepted(0, 9) == 9);
     CHECK(!a.next<action::Show>());
@@ -574,6 +661,37 @@ TEST_CASE("Cluster core: a slice that cannot be taken in is tried again later") 
   CHECK(a.core.next_deadline().value() > a.now);
   a.wait_for_deadline();
   (void)a.pull();
+}
+
+TEST_CASE("Cluster core: nothing is shown of a slice that failed once it was written") {
+  Driven a{upto5()};
+  a.replies<wire::PullRequest>(
+      a.pulls(2), 2, wire::PullReply{Accepted{5, 0, 1, 1, one_entry(6)}});
+  CHECK(a.must<action::Show>().sequence == 5);
+  (void)a.must<action::Ingest>();
+  a.add(a.core.on_ingested(a.now, std::nullopt));
+  // Two entries were written, and there is a snapshot of the second only.
+  const Report seven{{7, {kM1}}, 0};
+  (void)a.must<action::Resume>();
+  a.add(a.core.on_resumed(a.now, seven));
+  a.wait_for_deadline();
+  a.replies<wire::PullRequest>(a.pull(seven), 2,
+                               wire::PullReply{Accepted{6, 0, 1, 2, {}}});
+  CHECK(a.core.committed() == 6);
+  CHECK(!a.next<action::Show>());
+  a.replies<wire::PullRequest>(a.pull(seven), 2,
+                               wire::PullReply{Accepted{7, 0, 1, 3, {}}});
+  CHECK(a.must<action::Show>().sequence == 7);
+}
+
+TEST_CASE("Cluster core: an engine that fails is asked again soon") {
+  Driven a{upto5()};
+  a.gets(record(2, "a", {{1, kM1}}));
+  (void)a.must<action::SetMode>();
+  a.add(a.core.on_mode(a.now, std::nullopt));
+  CHECK(a.core.next_deadline().value() < a.now + CoreOptions{}.poll_interval);
+  a.wait_for_deadline();
+  CHECK(a.next<action::Resume>());
 }
 
 TEST_CASE("Cluster core: a new term ends what the last leader has said") {
