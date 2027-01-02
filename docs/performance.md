@@ -85,6 +85,39 @@ For comparison, RocksDB's `Get` falls from 1.28 Mops/s at 50k keys to 316.9 Kops
 | 16 | 42.96 Mops/s | 4.47 Mops/s |
 | 32 | 68.99 Mops/s | 6.78 Mops/s |
 
+## Plans by Read Point and Replication (1M keys)
+
+> What `bytecaskdb-cluster` asks of the engine: a plan checked against a read point (a sequence and a marker) instead of the snapshot it was read from, and a follower that ingests the slices `changes_since` produces.
+
+Measured on 2027-01-02 with the engine of commit `e739124`, on a 4-vCPU cloud VM (Intel Xeon 2.30 GHz, 15 GiB RAM), not on the machine of the tables above: compare these numbers only with each other. This VM's disk acknowledges an `fdatasync` quickly: a `Put (Sync)` takes 57 µs, against about 6 ms on the SSD above.
+
+**`apply_batch`, unsynced, after one unrelated write since the plan's base.** Medians of 5 runs for updates and inserts, 3 for range guards. An insert puts keys absent from the database, which a read point must look up in the log of recent deletes.
+
+| Plan | From a snapshot | From a read point |
+|---|---:|---:|
+| Update 1 key | 4.78 µs | 5.10 µs |
+| Update 100 keys | 149 µs | 165 µs |
+| Insert 1 key | 5.14 µs | 5.66 µs |
+| Insert 100 keys | 192 µs | 218 µs |
+| Put 1 key, range guard over 1 key | 5.36 µs | 5.06 µs |
+| Put 1 key, range guard over 10 keys | 5.53 µs | 6.45 µs |
+| Put 1 key, range guard over 40,000 keys | 6.36 µs | 5.15 ms |
+
+A range guard from a read point reads every key of the range; one from a snapshot skips the parts of the tree that have not changed. Consecutive plans guard overlapping ranges, so the 40,000-key figure is for keys read moments before.
+
+**`changes_since` and `ingest`, one slice at a time.** Medians of 3 runs. The puts overwrite existing keys. `changes_since` includes copying the entries out, and reads records the leader has just written. `ingest` includes its one `fdatasync`. With a snapshot per unit, which a follower takes above the committed position, the last column is the time to destroy those snapshots, oldest first.
+
+| Slice | `changes_since` | `ingest`, no snapshots | `ingest`, a snapshot per unit | Destroying them |
+|---|---:|---:|---:|---:|
+| 1 put | 24.2 µs | | 66.5 µs | 0.03 µs |
+| 10 puts | 29.3 µs | | 115 µs | 4.37 µs |
+| 100 puts | 61.9 µs | | 529 µs | 183 µs |
+| 100 batches of 10 puts | 230 µs | | 2.83 ms | 578 µs |
+| 1,000 puts | 242 µs | 2.35 ms | 4.30 ms | 29.1 ms |
+| 10,000 puts | 2.28 ms | 20.6 ms | | |
+
+Destroying snapshots grows faster than their number: 1,000 take about 160 times as long as 100.
+
 ## Recovery
 
 Recovery runs when ByteCaskDB opens an existing database: it rebuilds the in-memory key directory by reading compact hint files from disk. Each hint file holds its entries in zstd frames and is verified by a file-level CRC-32C trailer before parsing. This is parallelised across all available CPU cores — each core processes a disjoint set of hint files independently, and the results are merged before the database becomes available.
@@ -110,6 +143,6 @@ The benchmark's keys — prefixed UUID text written in order, with 1-byte values
 
 ---
 
-_Tested on AMD Ryzen 7 3700X (8C/16T), Samsung SSD 860 EVO SATA (488 MiB/s sequential read), 31.3 GiB RAM. Benchmark source: [`benchmarks/engine_bench.cpp`](../benchmarks/engine_bench.cpp)._
+_Tested, except where a section says otherwise, on AMD Ryzen 7 3700X (8C/16T), Samsung SSD 860 EVO SATA (488 MiB/s sequential read), 31.3 GiB RAM. Benchmark source: [`benchmarks/engine_bench.cpp`](../benchmarks/engine_bench.cpp)._
 
 _The key directory comparison, blind-leaf tree against the keyed B+ tree, is in [`docs/blind_leaf_btree_design.md`](blind_leaf_btree_design.md). The keyed tree has since been removed._
