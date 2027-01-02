@@ -1489,6 +1489,10 @@ maps directly to a standard operator layout:
   keep `livenessProbe` strictly for local process deadlock checks.
 - **Controller (`Deployment`, 2 replicas, stateless):** Uses a native
   `coordination.k8s.io/v1` `Lease` for active/standby liveness.
+- **Recovery** (*If the record or a majority of the disks is lost*)**:** Scale
+  the controller to 0, and keep the server process in each pod from opening its
+  node until the operator lets it: with `Parallel` all pods start at once, the
+  one that has to be held back too.
 - **Zero-fork rolling upgrades:** Even though offline `DB::truncate_after`
   rewinds an unplanned leader fork in milliseconds, killing a leader under
   write load still turns in-flight writes into `Unknown` and risks dropping
@@ -1629,7 +1633,9 @@ majority of the members still has its data. Recovery requires the operator:
    empty directory. Every other member keeps its directory until the node has
    rewound it, or replaced it with a copy from the chosen leader (*A node on an
    abandoned history*). Do not empty a member's directory by hand: it may hold
-   the only other copy of a commit.
+   the only other copy of a commit. One that `Node::open()` refuses is a missing
+   log: move it away, do not delete it, and start the node with an empty one,
+   like a new machine.
    - **One node may have to be held back.** With the record gone, step 2 goes by
      two lists. Write down which node this is, also if it is chosen now and
      another one may be chosen later: no record says it. A node that is on only
