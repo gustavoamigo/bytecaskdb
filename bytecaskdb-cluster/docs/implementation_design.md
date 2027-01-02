@@ -52,9 +52,9 @@ the time as an argument and returns the actions to take:
   an earlier term has come back, also one that was refused or threw.
 - **One change of the engine's mode at a time.** The core asks for the next one
   only when the last has come back, also one of an older term, and keeps the mode
-  that it left. A `Follower` that waits is never left out because a `Leader`
-  follows: the engine would go on without a new marker. Two workers could otherwise run `Leader` of an old term after
-  `Follower` of the new one.
+  that it left. Two workers could otherwise run `Leader` of an old term after
+  `Follower` of the new one. A `Follower` that waits is never left out because a
+  `Leader` follows: the engine would go on without a new marker.
 - **Random numbers come from the shell** (session ids, nonces, tokens), as the
   time does. The core is then a function of its events: a simulation that gives
   the same events gets the same run.
@@ -64,10 +64,12 @@ the time as an argument and returns the actions to take:
 
 ## Locks and threads of a node
 
-Three locks, always taken in this order, and none twice by one thread. An action
-that the core returns under a hold of the state lock is done under that hold, if
-it needs the lock. No lock is held during a call to `Transport`, to `TermStore`,
-or to the application's `reply`.
+Three locks, always taken in this order, and none twice by one thread. If the
+core returns an action under a shared hold of the state lock, and the action
+needs that too, it is done under the same hold, or handed to the thread below
+whose work it is, which takes its own. One that needs the lock exclusively is
+done after the hold is released. No lock is held during a call to `Transport`, to
+`TermStore`, or to the application's `reply`.
 
 1. **The state lock** is the one of *Following in a term*. It guards which `DB`
    is open. What uses the `DB` for the cluster holds it shared, but for vacuum,
@@ -92,8 +94,10 @@ The rules that depend on the shell's order of steps:
 4. A plan's position goes to the core before its reply is sent.
 5. The committed snapshot never goes back, whichever thread comes last, and a
    snapshot of a directory that is no longer open never replaces one. It is
-   changed under the snapshot lock, after comparing both. At the same sequence,
-   one of the open `DB` replaces one of a closed `DB`. The core counts a
+   changed under a shared hold of the state lock and, within it, the snapshot
+   lock, after comparing both. At the same sequence, one of the open `DB`
+   replaces one of a closed `DB`: after a rewind or a swap the core asks for the
+   committed position to be shown, also if it is the one shown already. The core counts a
    position as shown, and ends a `wait()` or answers `here = true` for it, only
    after the shell has told it so.
 
@@ -124,9 +128,10 @@ before, which is answered with no bytes. One that is refused at once ends nothin
 
 **A leader runs one round of `CONFIRM` at a time.** All questions that came before
 it began share it, and those that come meanwhile share the next. A question takes
-its end of the log before its round begins. A round ends with a majority, with the
-term, or after a bound of its own that no question's deadline stretches, and its
-unanswered questions join the next. So a later `CONFIRM` never ends one that is
+its end of the log before its round begins. A round ends with a majority, when the
+node stops leading the term, or after `poll_interval`, which is also the timeout
+of its calls and has to be longer than a round trip. Its unanswered questions join
+the next. So a later `CONFIRM` never ends one that is
 still of use, and one lost reply does not hold up the rest.
 
 ## Message envelope: version, kind, term, checksum
@@ -174,8 +179,8 @@ request is settled, so that `catch_up()` may go on, is another matter:
   `NotLeading` and `HigherTerm`: the session has ended, or refuses a late copy.
 - It is not settled by `NotReady`, `NoData`, a rejection or a lost reply. The session may
   still be open, and the plan may still arrive and be applied. `catch_up()` asks
-  the leader of the present term again until its timeout: a new one answers
-  `NoSession`. To go on would let it succeed, and a read then miss a
+  the leader of the present term again until its timeout. A new leader does not
+  know the session and answers `NoSession`, which settles it. To go on would let it succeed, and a read then miss a
   write that comes later.
 
 The reasons of a rejection are 1, a version that is not spoken, and 2, bytes that

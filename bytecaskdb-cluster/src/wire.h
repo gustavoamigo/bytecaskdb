@@ -38,7 +38,8 @@ enum class Kind : std::uint8_t {
 
 // Why a request was not taken. Whatever the reason, nothing was done for it,
 // and nothing will be: a node that cannot say so sends no bytes instead. A
-// refused SETTLE says nothing of the plan, and NotReady does not settle it.
+// refused SETTLE says nothing of the plan, and NotReady and NoData
+// do not settle it.
 enum class Refusal : std::uint8_t {
   HigherTerm = 1,
   NotLeading = 2,
@@ -125,8 +126,9 @@ private:
 // and writing both go by it.
 // ---------------------------------------------------------------------------
 
-// A node's own position and its history: DB::markers() without any above
-// `durable_sequence`, which the list may hold.
+// A node's own position and its history: ascending, none above
+// `durable_sequence`. DB::markers() may return such markers; the sender drops
+// them.
 [[nodiscard]] auto valid_history(std::uint64_t durable_sequence,
                                  const std::vector<ChangeMarker>& markers) noexcept
     -> bool;
