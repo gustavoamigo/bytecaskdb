@@ -1,0 +1,351 @@
+// SPDX-License-Identifier: MIT
+// Copyright (c) 2026 Gustavo Amigo
+
+#include "recovery.h"
+
+#include "term_record.h"
+#include "wire.h"
+
+#include <algorithm>
+#include <cstddef>
+#include <functional>
+#include <iterator>
+#include <stdexcept>
+#include <utility>
+
+namespace bytecask::cluster {
+
+namespace {
+
+using Nodes = std::vector<std::string>;
+using Why = RecoveryRefused::Why;
+
+// Ends decide_recovery() from any depth below it. Never leaves this file.
+struct Refuse {
+  RecoveryRefused refusal;
+};
+
+[[noreturn]] void refuse(Why why, std::string text) {
+  throw Refuse{{why, std::move(text)}};
+}
+
+auto contains(const Nodes& nodes, const std::string& node) -> bool {
+  return std::ranges::find(nodes, node) != nodes.end();
+}
+
+auto majority(const Nodes& nodes) -> std::size_t { return nodes.size() / 2 + 1; }
+
+// The nodes that are on one list only.
+auto difference(Nodes a, Nodes b) -> Nodes {
+  std::ranges::sort(a);
+  std::ranges::sort(b);
+  Nodes out;
+  std::ranges::set_symmetric_difference(a, b, std::back_inserter(out));
+  return out;
+}
+
+// The present list, and the one before or after it, if there was a change.
+struct Lists {
+  Nodes members;
+  Nodes other;
+
+  // Of two lists that differ by one node, every commit is on a majority of the
+  // one with an odd number of nodes.
+  [[nodiscard]] auto odd() const -> const Nodes& {
+    return other.empty() || members.size() % 2 == 1 ? members : other;
+  }
+  [[nodiscard]] auto has(const std::string& node) const -> bool {
+    return contains(members, node) || contains(other, node);
+  }
+};
+
+auto lists_of(const RecoveryInput& input) -> Lists {
+  if (const auto* record = std::get_if<TermRecord>(&input.record)) {
+    return {record->members, record->previous};
+  }
+  const auto& gone = std::get<GoneRecord>(input.record);
+  if (gone.members.empty() || !gone.other) {
+    refuse(Why::Missing, "the record is gone: both member lists are needed");
+  }
+  if (!gone.first_term || !gone.first_node_number) {
+    refuse(Why::Missing,
+           "the record is gone: first_term and first_node_number are needed");
+  }
+  for (const auto& list : {gone.members, *gone.other}) {
+    if (contains(list, "") ||
+        std::set<std::string>(list.begin(), list.end()).size() != list.size()) {
+      refuse(Why::Invalid, "a member list has an empty id, or one id twice");
+    }
+  }
+  return {gone.members, *gone.other};
+}
+
+void check_names(const RecoveryInput& input, const Lists& lists) {
+  if (!input.held_back) {
+    refuse(Why::Missing,
+           "say which node an unfinished recovery held back, or none");
+  }
+  if (!lists.other.empty() &&
+      difference(lists.members, lists.other).size() != 1) {
+    refuse(Why::Invalid, "the two member lists do not differ by one node");
+  }
+  const auto& held = *input.held_back;
+  if (!held.empty() && !lists.has(held)) {
+    refuse(Why::Invalid, held + " is held back, and on no member list");
+  }
+  for (const auto& [node, log] : input.logs) {
+    if (input.lost.contains(node)) {
+      refuse(Why::Invalid, node + " has a report, and is said to be lost");
+    }
+    if (!wire::valid_history(log.durable_sequence, log.markers)) {
+      refuse(Why::Invalid, "the report of " + node + " has impossible markers");
+    }
+  }
+  for (const auto& node : input.cannot_lead) {
+    if (!lists.has(node) || !input.logs.contains(node)) {
+      refuse(Why::Invalid, node + " cannot lead, and has no report or is on no "
+                                  "member list");
+    }
+  }
+  if (const auto& node = input.accept_loss) {
+    if (!lists.has(*node) || !input.logs.contains(*node)) {
+      refuse(Why::Invalid, "the log to take is that of " + *node +
+                               ", which has no report or is on no member list");
+    }
+    if (input.cannot_lead.contains(*node)) {
+      refuse(Why::Invalid, "the log to take is that of " + *node +
+                               ", which cannot lead");
+    }
+  }
+}
+
+// The rules for one member list. A node without a log is a missing one.
+class Choice {
+public:
+  // `may_lead`: the list that the record will have. A leader has to be on it.
+  Choice(const RecoveryInput& input, const Nodes& list, const Nodes& may_lead)
+      : input_{input}, list_{list}, may_lead_{may_lead} {
+    for (const auto& node : list) {
+      if (const auto it = input.logs.find(node); it != input.logs.end()) {
+        logs_.emplace_back(node, it->second);
+      } else if (!input.lost.contains(node)) {
+        refuse(Why::NoReport, "no report of " + node +
+                                  ", and it is not said to be lost");
+      }
+    }
+  }
+
+  // Whether a majority holds this marker.
+  [[nodiscard]] auto committed(ChangeMarker marker) const -> bool {
+    const auto holders = std::ranges::count_if(logs_, [&](const Entry& e) {
+      return std::ranges::find(e.log.get().markers, marker) !=
+             e.log.get().markers.end();
+    });
+    return static_cast<std::size_t>(holders) >= majority(list_);
+  }
+
+  // *Which log is the best*. nullopt if no log that can lead has a marker that the
+  // record holds: the logs then have to be compared with each other.
+  [[nodiscard]] auto by_rank(const TermRecord& record) const
+      -> std::optional<std::string> {
+    const auto rank_of = [&](const Entry& e) {
+      return rank(record, e.log.get().durable_sequence, e.log.get().markers);
+    };
+    const Entry* best = nullptr;
+    for (const auto& e : logs_) {
+      if (can_lead(e) && (best == nullptr || rank_of(e) > rank_of(*best))) {
+        best = &e;
+      }
+    }
+    if (best == nullptr || rank_of(*best).term == 0) return std::nullopt;
+    // Those that rank higher cannot lead. A majority has to do without them.
+    const auto behind = std::ranges::count_if(logs_, [&](const Entry& e) {
+      return rank_of(e) <= rank_of(*best);
+    });
+    if (static_cast<std::size_t>(behind) < majority(list_)) {
+      refuse(Why::Undecided,
+             "the best log that can lead is that of " + best->node +
+                 ", and no majority of the members has data that ranks no higher");
+    }
+    return best->node;
+  }
+
+  // What a majority has in common.
+  [[nodiscard]] auto by_agreement() const -> std::string {
+    if (logs_.size() < majority(list_)) {
+      refuse(Why::Undecided, "no majority of the members has data");
+    }
+    const auto same = agreeing_furthest();
+    const bool missing = logs_.size() < list_.size();
+    if (missing && !on_one_history()) {
+      refuse(Why::Undecided, "a log is missing, and the others differ");
+    }
+    const Entry* longest = nullptr;
+    for (const auto* e : same) {
+      if (can_lead(*e) && (longest == nullptr || length(*e) > length(*longest))) {
+        longest = e;
+      }
+    }
+    const auto is_longer = [&](const Entry* e) {
+      return longest == nullptr || length(*e) > length(*longest);
+    };
+    // Only a log that cannot lead, or is on no list to write, was passed over.
+    for (const auto* e : same) {
+      if (!is_longer(e)) continue;
+      if (!contains(may_lead_, e->node)) {
+        refuse(Why::Undecided, "the log to take is that of " + e->node +
+                                   ", which is not a member");
+      }
+      if (missing || longest == nullptr) {
+        refuse(Why::Undecided, "the log to take is that of " + e->node +
+                                   ", which cannot lead");
+      }
+    }
+    return longest->node;
+  }
+
+private:
+  struct Entry {
+    std::string node;
+    std::reference_wrapper<const Log> log;  // of input_
+  };
+
+  [[nodiscard]] static auto length(const Entry& e) -> std::uint64_t {
+    return e.log.get().durable_sequence;
+  }
+
+  [[nodiscard]] auto can_lead(const Entry& e) const -> bool {
+    return !input_.cannot_lead.contains(e.node) && contains(may_lead_, e.node);
+  }
+
+  // The logs that are the same up to the furthest point that a majority shares.
+  // Being the same up to a point divides the logs into groups, and only one can
+  // be a majority: any majority out of it agrees as far.
+  [[nodiscard]] auto agreeing_furthest() const -> std::vector<const Entry*> {
+    const Entry* one = nullptr;
+    std::uint64_t furthest = 0;
+    for (const auto& e : logs_) {
+      std::vector<std::uint64_t> shared;
+      for (const auto& o : logs_) shared.push_back(agreement(e.log, o.log));
+      std::ranges::sort(shared, std::greater{});
+      const auto with_majority = shared[majority(list_) - 1];
+      if (one == nullptr || with_majority > furthest) {
+        one = &e;
+        furthest = with_majority;
+      }
+    }
+    std::vector<const Entry*> group;
+    for (const auto& e : logs_) {
+      if (agreement(one->log, e.log) >= furthest) group.push_back(&e);
+    }
+    return group;
+  }
+
+  [[nodiscard]] auto on_one_history() const -> bool {
+    return std::ranges::all_of(logs_, [&](const Entry& a) {
+      return std::ranges::all_of(logs_, [&](const Entry& b) {
+        return agreement(a.log, b.log) == std::min(length(a), length(b));
+      });
+    });
+  }
+
+  const RecoveryInput& input_;
+  const Nodes& list_;
+  const Nodes& may_lead_;
+  std::vector<Entry> logs_;
+};
+
+auto choose(const RecoveryInput& input, const Lists& lists) -> std::string {
+  if (const auto* record = std::get_if<TermRecord>(&input.record)) {
+    const Choice members{input, lists.members, lists.members};
+    if (const auto best = members.by_rank(*record)) return *best;
+    return Choice{input, lists.odd(), lists.members}.by_agreement();
+  }
+  return Choice{input, lists.odd(), lists.odd()}.by_agreement();
+}
+
+auto decide(const RecoveryInput& input) -> RecoveryDecision {
+  const auto lists = lists_of(input);
+  check_names(input, lists);
+  const auto* record = std::get_if<TermRecord>(&input.record);
+  const auto& held = *input.held_back;
+
+  if (record != nullptr) {
+    const Choice members{input, lists.members, lists.members};
+    const auto own = record->markers.find(record->term);
+    if (own != record->markers.end() && members.committed(own->second)) {
+      const auto log = input.logs.find(held);
+      const bool holds =
+          log != input.logs.end() &&
+          std::ranges::find(log->second.markers, own->second) !=
+              log->second.markers.end();
+      return StartNodes{holds || !contains(lists.members, held) ? "" : held};
+    }
+  }
+
+  StartFrom out;
+  std::string leader;
+  try {
+    leader = choose(input, lists);
+  } catch (const Refuse& r) {
+    if (r.refusal.why != Why::Undecided || !input.accept_loss) throw;
+    leader = *input.accept_loss;
+    out.accepted_loss = true;
+  }
+
+  if (record != nullptr) {
+    if (!is_member(*record, leader)) {
+      refuse(Why::Undecided, leader + " is not a member");
+    }
+    out.next = recovered(*record, leader);
+  } else {
+    const auto& gone = std::get<GoneRecord>(input.record);
+    const auto& list =
+        contains(lists.odd(), leader)
+            ? lists.odd()
+            : (lists.members.size() % 2 == 1 ? lists.other : lists.members);
+    out.next = first_record(leader, list,
+                            {.first_term = *gone.first_term,
+                             .first_node_number = *gone.first_node_number});
+    if (!lists.other.empty()) {
+      // Vacuum may not have waited for it.
+      out.on_one_list = difference(lists.members, lists.other).front();
+    }
+  }
+  for (const auto& node : {held, out.on_one_list}) {
+    if (is_member(out.next, node) && node != leader &&
+        !contains(out.hold_back, node)) {
+      out.hold_back.push_back(node);
+    }
+  }
+  if (out.next.members.size() - out.hold_back.size() <
+      majority(out.next.members)) {
+    refuse(Why::CannotCommit,
+           "with the nodes that are held back, no majority is left to start "
+           "with " + leader);
+  }
+  return out;
+}
+
+}  // namespace
+
+auto agreement(const Log& a, const Log& b) -> std::uint64_t {
+  auto same = std::min(a.durable_sequence, b.durable_sequence);
+  const auto [x, y] = std::ranges::mismatch(a.markers, b.markers);
+  // The first marker that only one of them has.
+  if (x != a.markers.end()) same = std::min(same, last_before(*x));
+  if (y != b.markers.end()) same = std::min(same, last_before(*y));
+  return same;
+}
+
+auto decide_recovery(const RecoveryInput& input) -> RecoveryDecision {
+  try {
+    return decide(input);
+  } catch (const Refuse& r) {
+    return r.refusal;
+  } catch (const std::invalid_argument& e) {
+    return RecoveryRefused{Why::Invalid, e.what()};
+  }
+}
+
+}  // namespace bytecask::cluster

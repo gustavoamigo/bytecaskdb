@@ -153,7 +153,7 @@ bytecask/
 │
 ├── bytecaskdb-cluster/   # MIT — any node commits through one leader (being built)
 │   ├── include/          # bytecask_cluster.hpp, the public header (C++20)
-│   ├── src/              # wire.h: the messages between nodes
+│   ├── src/              # wire.h: the messages between nodes; term_record.h, recovery.h
 │   ├── tests/ fuzz/      # cluster_tests; fuzz_cluster_wire and its seeds' generator
 │   ├── docs/
 │   ├── model-check/      # P models of the design, and proofs; run.py runs them all

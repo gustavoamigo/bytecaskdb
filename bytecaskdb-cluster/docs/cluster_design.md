@@ -247,7 +247,8 @@ public:
   // the store cannot say. No record: term 0, empty version.
   virtual auto read(std::chrono::milliseconds timeout) -> std::optional<Entry> = 0;
   // Stores `next` if the record is still at `version`, or if there is none and
-  // `version` is empty. Unknown: it may have.
+  // `version` is empty. A version never comes back, also if an earlier record
+  // does. Unknown: it may have stored it, or may still do so.
   enum class Swapped { Yes, No, Unknown };
   virtual auto swap(const std::string& version, const TermRecord& next,
                     std::chrono::milliseconds timeout) -> Swapped = 0;
@@ -337,13 +338,19 @@ public:
   // 32767, no duplicates, leader in members, first_term >= 1, and
   // first_node_number >= 1 without exceeding 32,767 (throws
   // std::invalid_argument). Idempotent if the existing record already matches;
-  // throws if another exists.
+  // throws if another exists. Throws also if the store gives no answer within
+  // `timeout`. A swap that was sent may then still be carried out, so no node may
+  // be started before the same call has returned.
   static void make_record(TermStore&, std::string leader,
-                          std::vector<std::string> members, RecordStart = {});
+                          std::vector<std::string> members, RecordStart = {},
+                          std::chrono::milliseconds timeout = std::chrono::seconds{30});
   // Recovery with a record that is there, every node and controller stopped:
   // Raise and Name in one swap. Nothing else in the record changes. Throws if
-  // there is no record, or if `leader` is not one of its members.
-  static void recover_record(TermStore&, std::string leader);
+  // there is no record, if `leader` is not one of its members, or if another
+  // process changes the record meanwhile. The timeout is as for make_record. Called
+  // again, it raises the term again.
+  static void recover_record(TermStore&, std::string leader,
+                             std::chrono::milliseconds timeout = std::chrono::seconds{30});
 
   // Opens what the directory holds and returns immediately without waiting for
   // peers. `dir` must be a subdirectory inside its mount point (not a mount
@@ -1380,8 +1387,8 @@ Steps of a change (one runs at a time, ending only when its swap is settled):
    `poll_interval`) so that majority catches up to the tail.
 3. Execute the `Change` CAS on the read version (for `add_member`, reusing the
    id's existing entry in `TermRecord::node_numbers` if it was ever a member
-   before, or assigning `next_node_number++` if new; if a new id would push
-   `next_node_number` past `32,767`, refuse before CAS with
+   before, or assigning `next_node_number++` if new; if `next_node_number` is past
+   `32,767` and the id is new, refuse before CAS with
    `Changed::Exhausted`; for `remove_member`, keep the removed id's entry in
    `node_numbers` permanently so numbers are never reused). Settle
    `Swapped::Unknown` by retrying the same swap until `Yes` or `No`
@@ -1727,7 +1734,9 @@ alone:
     recovery that was not finished held back, or chose while it was on only one
     list, and did not empty yet;
   - if the record is gone and a list, `first_term` or `first_node_number` is not
-    given. It cannot tell whether the values are high enough.
+    given. It cannot tell whether the values are high enough;
+  - if the members that are not held back are no majority. The chosen leader's
+    marker could not be committed then, and nothing would end the recovery.
 
   If nothing of this applies, the record is intact, and a majority of its members
   reports the marker of its term, it writes no record: the nodes and controllers
@@ -1828,7 +1837,9 @@ asymmetric links, lost replies, and `Swapped::Unknown`.
   removed nodes miss nothing when re-added via copy; vacuum never drops entries
   still needed by a member or joiner.
 - **Any `TermStore`** passes a conformance suite: two swaps on one version,
-  linearizable read after swap, and `Swapped::Unknown` retry.
+  linearizable read after swap, and `Swapped::Unknown` retry. It is
+  `tests/term_store_conformance.h`, which needs the public header alone, so that
+  an application can check a store of its own.
 
 ## Limits of this design (v1)
 

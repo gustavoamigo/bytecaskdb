@@ -2,13 +2,14 @@
 
 `cluster_design.md` says what nodes do and why it is safe. This document says
 how the code is divided, which thread holds which lock, and what the bytes of a
-message are. Of the three layers below only the messages exist so far.
+message are. Of the layers below the messages and the record exist so far.
 
-## Layers: messages, protocol core, and node shell
+## Layers: messages, record, protocol core, and node shell
 
 | Layer | Files | Knows | Does not know |
 |---|---|---|---|
 | Messages | `src/wire.h`, `src/wire.cpp` | The bytes of every request and reply | Terms, roles, the engine's state |
+| Record | `src/term_record.h`, `src/recovery.h` | The changes of `TermRecord`, how logs rank by it, and which log a recovery takes | What a majority has reached, the store, the engine |
 | Protocol core | `src/core.h`, `src/core.cpp` | Everything in *What a node keeps in memory* | Clocks, threads, files, sockets, `DB` |
 | Node shell | `src/node.cpp` | The `DB`, `Transport`, `TermStore`, threads, locks | Why a step is allowed |
 
@@ -19,6 +20,18 @@ The public header is `include/bytecask_cluster.hpp`. It is C++20 and includes
 sends a message because the core told it to, and hands the result back. If a rule
 of `cluster_design.md` can be broken by changing the shell's order of steps, the
 rule is one of those under *Locks*, and it is listed there.
+
+**A change of the record is a function** from the record as read to the one to swap
+in, or to why there is none. It checks what the record shows: the term, the
+leader, and its marker. What a majority holds is for the caller to check, which is
+the core for the leader and the controller for an election. After a swap is
+settled, the same function on the record read again says `Done` if the change is
+in it.
+
+**Recovery is decided without I/O too.** `decide_recovery()` takes the reports of
+`recover inspect` and the operator's answers, and returns what to write and whom to
+start, or why not. Writing the record of a stopped cluster is `src/store_record.h`,
+the one place outside the shell that calls `TermStore`.
 
 ## The protocol core: events in, actions out
 
