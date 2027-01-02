@@ -234,6 +234,14 @@ fun CopiedInTermTwo(): seq[tStep] {
   return s;
 }
 
+// Node 1 leads term 2. Node 0 has forked, its log is longer than that of node 1, and it has a
+// copy that is not swapped in.
+fun CopyingOverLonger(): seq[tStep] { return Then(ForkedLonger(), kCopy, 0, 1); }
+
+fun ForkedLonger(): seq[tStep] {
+  return Then(Then(NamedInTermTwo(2), kPromote, 1, 2), kAdopt, 0, 2);
+}
+
 // Node 1 leads term 2, and nobody else has heard of it.
 fun LedInTermTwo(): seq[tStep] {
   var s: seq[tStep];
@@ -762,7 +770,19 @@ machine TestRewindVacuum { start state S { entry { var c: tCfg; c = Cfg(2, 1); c
 test tcRewindVacuum [main=TestRewindVacuum]: { TestRewindVacuum, World };
 machine TestRewindVacuumPromoted { start state S { entry { var c: tCfg; c = Cfg(3, 1); c.rewind = true; c.reads = true; c.vacuums = 1; c.script = PromotedAboveShows(); new World(c); } } }
 test tcRewindVacuumPromoted [main=TestRewindVacuumPromoted]: { TestRewindVacuumPromoted, World };
-machine TestRewindUnregistered { start state S { entry { var c: tCfg; c = Var(RewindUnregistered, 3, 2); c.rewind = true; new World(c); } } }
+// Node 1 promised with the write that it has from node 0, and leads term 2. Then it rewinds
+// against node 0, which still leads term 1 and has written more, and loses its marker. A write
+// after that could also show that two histories are mixed (E1), so there is none.
+fun RewoundToOldLeader(): seq[tStep] {
+  var s: seq[tStep];
+  s = Then(s, kWrite, 0, 0); s = Then(s, kPull, 1, 0); s = Then(s, kWrite, 0, 0);
+  s = Then(s, kRaise, 0, 0); s = Then(s, kPromise, 1, 0); s = Then(s, kPromise, 2, 0);
+  s = Then(s, kName, 1, 0); s = Then(s, kPromote, 1, 2);
+  s = Then(s, kRewind, 1, 0);
+  return s;
+}
+
+machine TestRewindUnregistered { start state S { entry { var c: tCfg; c = Var(RewindUnregistered, 3, 2); c.rewind = true; c.script = RewoundToOldLeader(); new World(c); } } }
 test tcRewindUnregistered [main=TestRewindUnregistered]: { TestRewindUnregistered, World };
 machine TestRewindPastVacuum { start state S { entry { var c: tCfg; c = Var(RewindPastVacuum, 2, 1); c.rewind = true; c.vacuums = 1; new World(c); } } }
 test tcRewindPastVacuum [main=TestRewindPastVacuum]: { TestRewindPastVacuum, World };
@@ -770,3 +790,13 @@ machine TestVacuumUnclamped { start state S { entry { var c: tCfg; c = Var(Vacuu
 test tcVacuumUnclamped [main=TestVacuumUnclamped]: { TestVacuumUnclamped, World };
 machine TestReachRewound { start state S { entry { var c: tCfg; c = Deny(RcRewound, 2, 1); c.rewind = true; new World(c); } } }
 test tcReachRewound [main=TestReachRewound]: { TestReachRewound, World };
+
+// A position and a marker that are not of one directory.
+machine TestPullAcrossSwap { start state S { entry { var c: tCfg; c = Var(PullAcrossSwap, 3, 3); c.script = CopyingOverLonger(); new World(c); } } }
+test tcPullAcrossSwap [main=TestPullAcrossSwap]: { TestPullAcrossSwap, World };
+machine TestPromiseAcrossSwap { start state S { entry { var c: tCfg; c = Var(PromiseAcrossSwap, 3, 3); c.script = CopyingOverLonger(); new World(c); } } }
+test tcPromiseAcrossSwap [main=TestPromiseAcrossSwap]: { TestPromiseAcrossSwap, World };
+machine TestPromiseAcrossRewind { start state S { entry { var c: tCfg; c = Var(PromiseAcrossSwap, 3, 3); c.rewind = true; c.script = ForkedLonger(); new World(c); } } }
+test tcPromiseAcrossRewind [main=TestPromiseAcrossRewind]: { TestPromiseAcrossRewind, World };
+machine TestReportAcrossSwap { start state S { entry { var c: tCfg; c = Cfg(3, 3); c.script = CopyingOverLonger(); new World(c); } } }
+test tcReportAcrossSwap [main=TestReportAcrossSwap]: { TestReportAcrossSwap, World };

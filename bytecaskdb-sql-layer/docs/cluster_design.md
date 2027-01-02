@@ -79,13 +79,9 @@ flusher, since every commit is synced on the leader and calling node
   node synced; 0 follower RTTs on the leader, 1 RTT / 2 durable copies from a
   follower when `here = true`) and DML reads pin `node.db()->snapshot()` so the
   local session immediately reads its own writes (until a failover undoes an
-  un-replicated write). On a 3-node cluster, a follower-originated commit with
-  `here = true` is on 2 of 3 nodes and survives a single-node crash when the
-  controller names the highest-ranked promising node, whereas a leader-originated
-  commit (1 copy) can be lost if the leader crashes before any follower pulls it;
-  on 5+ nodes, a follower-originated commit holds 2 durable copies and does not
-  guarantee surviving a leader crash if a majority of the other nodes promises
-  without the caller. **DDL always commits with `Ack::Majority`** regardless of this
+  un-replicated write). What such a commit survives when the leader is replaced
+  is in `bytecaskdb-cluster/docs/cluster_design.md`, *What an `Ack::Caller`
+  commit survives*. **DDL always commits with `Ack::Majority`** regardless of this
   setting so `LiveCatalog` never publishes an uncommitted or rolled-back
   schema. Startup (first read after restart) and post-`08007` (`Unknown`)
   recovery still run `catch_up()` (which confirms a majority), so `'local'`
@@ -438,10 +434,9 @@ Each is named in the pull request that builds it:
   (`Ack::Majority`, and all DDL): a commit that returned survives every
   minority failover and never rolls back. Narrowed under the default
   `bytecask.synchronous_commit = 'local'` (`Ack::Caller`): DML is synced on the
-  leader and calling node for immediate local visibility, and an un-replicated
-  leader-originated write — or a follower-originated write on 5+ nodes if a
-  majority of the other nodes promises without the caller — can be lost on
-  failover.
+  leader and calling node for immediate local visibility, and a failover can
+  lose it: see *What an `Ack::Caller` commit survives* in
+  `bytecaskdb-cluster/docs/cluster_design.md`.
 - **Unchanged:** a table without a primary key keeps every row and its inserts
   never conflict with each other.
 

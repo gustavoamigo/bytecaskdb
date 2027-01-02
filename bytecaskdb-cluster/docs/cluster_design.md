@@ -45,14 +45,8 @@ losing any minority without losing any majority-committed write.
   - `Ack::Caller` (default): synced on the leader and the calling node (2
     durable copies when called from a follower with `here = true`, 1 local sync
     when called on the leader or when `here = false`), immediately visible in
-    the calling node's local `db()->snapshot()`. On a 3-node cluster, a
-    follower-originated commit with `here = true` is on 2 of 3 nodes and
-    survives a single-node crash when the controller names the highest-ranked
-    promising node; a leader-originated commit (1 copy) can be lost if the
-    leader crashes before any follower pulls it. On a 5+ node cluster, a
-    follower-originated commit (`here = true`) holds 2 durable copies and does
-    not guarantee surviving a leader crash if a majority of the other nodes
-    promises without the caller.
+    the calling node's local `db()->snapshot()`. A failover may lose it: see
+    *What an `Ack::Caller` commit survives*.
   - `Ack::Majority`: acknowledged only once a majority of voting members holds
     the write and the leader's own marker. Every later leader has every
     majority-committed write, and any later `Ack::Majority` write automatically
@@ -149,8 +143,8 @@ Rules that keep the package generic:
   memory is safe to lose on restart. `TermStore` holds the cluster's term
   record externally; `Node` never writes sidecar or WAL files on local disk.
 - **It calls nothing back.** An application that must react to changes reads a
-  version key from `snapshot()`, or reads `changes_since` and checks `wait()`
-  for the snapshot's `Position`.
+  version key from `snapshot()`, or reads `changes_since` and checks
+  `wait(..., Ack::Majority)` for the snapshot's `Position`.
 - **It has no words for tables, rows, statements or isolation levels.** The
   first program built on it is a plain key-value one.
 
@@ -225,7 +219,8 @@ struct CommitReply {
   // leader assigned one before stepping down or timing out. Otherwise empty.
   std::optional<Position> at;
   // Committed(Majority) or Conflict/TooOld: node.snapshot() shows `at`.
-  // Committed(Caller): node.db()->snapshot() (local durable state) holds `at`.
+  // Committed(Caller): node.db()->snapshot() (local durable state) holds `at`,
+  // and the node was still in the term whose leader wrote it.
   bool here{false};
 };
 
@@ -361,7 +356,8 @@ public:
   Node(const Node&) = delete;
   Node& operator=(const Node&) = delete;
   // Cancels and completes all parked handle() callbacks, interrupts pending
-  // TermStore swap retries, stops background loops, and closes the engine.
+  // TermStore swap retries, cancels a running vacuum and waits for it, stops
+  // background loops, and closes the engine.
   void close();
 
   // Committed writes only: no failover loses what it shows, and it never goes
@@ -380,8 +376,9 @@ public:
   [[nodiscard]] auto commit(bytecask::WritePlan, std::chrono::milliseconds timeout,
                             Ack = Ack::Caller) -> CommitReply;
 
-  // Waits until this node holds `p` at the requested visibility level:
-  // - Ack::Caller (default): Reached when local db()->durable_sequence() holds
+  // Waits until this node holds `p` at the requested visibility level, which
+  // has no default: Reached at Ack::Caller does not mean committed.
+  // - Ack::Caller: Reached when local db()->durable_sequence() holds
   //   `p` (used by Ack::Caller sessions after here = false or when passing a
   //   Position).
   // - Ack::Majority: Reached when committed node.snapshot() shows `p`
@@ -392,12 +389,15 @@ public:
   // follower never falsely rejects a live commit before rewinding/copying).
   // Once node.snapshot() exists at S_c = node.snapshot().sequence(), `p = {seq, m}`
   // is OtherHistory as soon as m.since_sequence <= min(seq, S_c) and
-  // committed_marker_at(min(seq, S_c)) != m — catching abandoned Ack::Caller
-  // positions immediately on an idle cluster after failover without hanging.
+  // committed_marker_at(min(seq, S_c)) != m. If m.since_sequence > S_c, this
+  // node cannot tell, and wait() asks the leader as catch_up() does, so an
+  // abandoned position is answered on an idle cluster too. Reached is checked
+  // first and ends the wait at any time. Without a node.snapshot() no marker is
+  // compared, and S_c counts as 0 for the question to the leader.
   // A stop ends it as the timeout does.
   enum class Wait { Reached, TimedOut, OtherHistory };
   [[nodiscard]] auto wait(const Position& p, std::chrono::milliseconds timeout,
-                          Ack = Ack::Caller, std::stop_token = {}) const -> Wait;
+                          Ack, std::stop_token = {}) -> Wait;
 
   // Asks the leader for its current end of log, confirms the term on a majority,
   // waits until that position is committed and shown here, and ensures this
@@ -486,8 +486,16 @@ refusals, `TooOld` counts, uncommitted writes/bytes in flight, evicted session
 outcomes, parked handle count, and copies served).
 
 **`NodeOptions` validation:** `Node::open()` validates `max_session_outcomes >= 1`,
-`max_uncommitted_writes >= 1`, `max_uncommitted_bytes >= max_plan_bytes`, and
-`max_pending_handles >= 1` (throwing `std::invalid_argument` otherwise).
+`max_uncommitted_writes >= 1`, `max_uncommitted_bytes >= max_plan_bytes`,
+`max_pending_handles >= 1`, and `engine.fail_recovery_on_crc_errors == true`
+(throwing `std::invalid_argument` otherwise). With that last option off, the
+engine skips a data file it cannot read and opens without its keys. The node
+would report a position without all the entries below it, or, if the file was the
+newest, a position below what it has acknowledged. It could then be counted for
+commits or named leader without them. With the option on, `Node::open()` throws
+on such a directory. The operator empties it, and the node copies as after a
+lost disk. With either setting the engine cuts a damaged tail of the newest
+file: that a synced entry stays on its disk is an assumption.
 
 ## The term record
 
@@ -607,11 +615,18 @@ directly, watches `TermRecord`, and runs three loops:
      longer acknowledge anything to an old leader after reporting what it holds.
    - **Wait for promises from a majority of `TermRecord::members`** for this
      term (only nodes with data count; reports for lower terms are never used).
+     Once a majority has promised, wait up to `promise_wait` for the other
+     members to promise too. Committed writes do not need this wait;
+     `Ack::Caller` commits do (*What an `Ack::Caller` commit survives*).
+     `promise_wait` is a setting of the controller, 500 ms by default. The wait
+     ends early once every member has promised. A dead leader never does, so an
+     unplanned failover normally takes this much longer, also for a cluster that
+     uses only `Ack::Majority`. Such a cluster may set it to 0.
    - **Name one node that ranks at least as high as a majority** (*Which log is
      the best*): those that promised and do not rank higher than it (itself
-     counted) must form a majority of `members`. Among eligible candidates,
-     prefer a healthy node; apply local controller cooldowns if a candidate
-     repeatedly fails to register.
+     counted) must form a majority of `members`. Of those, name the one that
+     ranks highest. Take the next highest only if that one reports that it
+     cannot lead, or repeatedly fails to register (local controller cooldowns).
 2. **Graceful handover (`hand_over`).** To switch leadership without losing
    uncommitted writes or forking the old leader:
    - The controller polls the leader's `Node::status()` (`PeerStatus::reported_sequence`)
@@ -637,6 +652,8 @@ directly, watches `TermRecord`, and runs three loops:
      Because the old leader's full log is committed and on `target`, nothing is
      lost, no write becomes `Unknown`, and the old leader rejoins as a follower
      without needing a full DB copy.
+     If a promise ranks higher than `target`'s, the leader has gone on after its
+     drain ran out: the controller then chooses as in an election.
 3. **Membership changes and rolling upgrades.** The controller invokes
    `add_member` / `remove_member` on the leader and orchestrates sequential
    restarts (*Running on Kubernetes*).
@@ -666,6 +683,9 @@ sequence:
 - A log with no registered marker in `TermRecord::markers` ranks below all
   others (`(0, 0)`), and such logs rank the same.
 - Logs that rank the same are equally good, and any of them may be named.
+
+No committed write depends on naming the highest: any log that ranks at least
+as high as a majority has them all.
 
 This is Raft's comparison of two logs [8, §5.4.1], with a registered marker in
 the place of an entry's term.
@@ -774,12 +794,21 @@ consume the first write slot, waiting up to the deadline or returning
      for any other follower).
    - Under `Ack::Majority`, the leader waits until a majority holds it and the
      leader's own marker, then replies.
-3. The calling node waits until it holds `at` (`db()->durable_sequence()` for
-   `Ack::Caller`, `node.snapshot()` for `Ack::Majority`), then returns.
+3. The calling node waits until it holds `at`, its sequence and its marker, then
+   returns:
+   - Under `Ack::Majority`, `node.snapshot()` has to show it.
+   - Under `Ack::Caller`, it has to be synced here while the node is still in the
+     term whose leader wrote it. If the node has adopted a higher term, the
+     answer is `here = false`, even if it holds `at`. The check and the adoption
+     of a term exclude each other.
+
+The term matters because a slice may be inside `ingest()` when the node promises
+a higher term, and land afterwards. The promise did not report that write, so
+the new leader may lack it.
 
 | Outcome | When |
 |---|---|
-| `Committed` (`Ack::Caller`) | Synced on the leader and (when `here = true`) ingested and synced on the calling node (`db()->durable_sequence() >= at.sequence`), visible immediately in `db()->snapshot()`. From a follower with `here = true`, that is 2 durable copies (on 3 nodes, survives a single-node crash when the controller names the highest-ranked promising node; on 5+ nodes, does not guarantee surviving a leader crash if a majority of other nodes promises without the caller). From the leader itself (or when `here = false`), only the leader holds it (1 copy, lost if the leader crashes before a follower pulls). Any later `Ack::Majority` commit promotes `at` to majority-committed. If the wait on the calling node times out or the node forked, `here = false` — call `wait(at, timeout, Ack::Caller)` (or `wait(at, timeout, Ack::Majority)` only if majority durability is desired). |
+| `Committed` (`Ack::Caller`) | Synced on the leader and (when `here = true`) ingested and synced on the calling node before it adopted a higher term, visible immediately in `db()->snapshot()`. From a follower with `here = true`, that is 2 durable copies; from the leader itself (or when `here = false`), 1 copy. See *What an `Ack::Caller` commit survives*. Any later `Ack::Majority` commit promotes `at` to majority-committed. If the wait on the calling node times out, or the node forked or adopted a higher term, `here = false` — call `wait(at, timeout, Ack::Caller)`, which says whether this node holds it and not whether it survives (or `wait(at, timeout, Ack::Majority)` only if majority durability is desired). |
 | `Committed` (`Ack::Majority`) | A majority of voting members holds it and the leader's marker. No failover undoes it. `at` is the write's sequence and marker. `here = true` means `node.snapshot()` shows `at`. If the deadline passes before `node.snapshot()` shows `at`, or if this node detects it has forked (marker mismatch on its local `durable_sequence()`, before waiting on `shows`), `commit()` returns early with `Committed` and `here = false` — the commit is durable on a majority, and a subsequent `wait(at, timeout, Ack::Majority)` waits for local rewind/copy to catch up and show `at` (never returning `OtherHistory` under normal failover). A plan that wrote nothing is answered as `catch_up()` is (confirmed on a majority), and the call does not wait for `here`. |
 | `Conflict`, `TooOld` | Under both `Ack::Caller` and `Ack::Majority`, the leader refused the plan on a committed state and confirmed it still led (takes end of log after the check, confirms the term on a majority, waits until that position is committed), and the sending node waits until `node.snapshot()` shows `at`; `here = false` says the wait ran out. Confirming refusals on a majority keeps one refusal contract and prevents a partitioned stale leader from reporting bogus conflicts (or SQL `23505` duplicate keys) based on abandoned uncommitted writes. If confirmation or commit fails before the deadline, the answer is `NotApplied`. |
 | `NotApplied` | Nothing was written, and nothing will be: no leader took it, the leader was degraded or at `max_uncommitted_writes` / `max_uncommitted_bytes`, or a refusal could not be confirmed on a majority. Retrying is safe. |
@@ -790,6 +819,28 @@ consume the first write slot, waiting up to the deadline or returning
 leader answers `NotApplied` without calling `apply_batch`. Once `apply_batch`
 is called, `std::invalid_argument` means nothing was written (`NotApplied`),
 and anything else is `Unknown`, even if the engine is healthy again later.
+
+### What an `Ack::Caller` commit survives
+
+| Commit | Survives a failover |
+|---|---|
+| From a follower that is a member, `here = true`, three or four members | Yes, whichever node may be named, while the member list stays and no disk is lost. The leader and the caller either reported it with their promise or have not promised, and the others are no majority. |
+| From a follower that is a member, `here = true`, five or more members | If no leader without the write has been named, and the controller had the promise of a node that held the write when it promised, before it named the new leader, and the highest-ranked node can lead. |
+| On the leader, on a node that is still being added, or `here = false` | Only if the controller had such a promise in time, as above. A node that is being added is not asked for one. If no member has pulled the write, that leaves the old leader alone. |
+
+So with five members such a follower's commit survives a crash of the leader alone,
+as long as the caller's answer reaches the controller within `promise_wait`. It
+can be lost if:
+
+- the caller is down, cut off or slower than that;
+- the highest-ranked node cannot lead, and the next one lacks the write;
+- the caller was cut off together with the old leader, and `commit()` returned
+  after the others had named a new one.
+
+The first row holds while the member list stays as it is. After members are
+added or replaced, the two nodes may no longer be enough to block a majority.
+Once a later write is committed on a majority, every earlier write in the log
+is too, and no failover undoes it.
 
 ### Sessions and settling lost replies
 
@@ -839,8 +890,10 @@ of sending the plan again:
 
 ### Settling `Unknown` with `wait()` and `catch_up()`
 
-After an `Unknown` carrying `at`, `wait(at)` settles it: `Reached` means
-committed, `OtherHistory` means abandoned and never committed.
+After an `Unknown` carrying `at`, `wait(at, timeout, Ack::Majority)` settles
+it: `Reached` means committed, `OtherHistory` means abandoned and never
+committed. `Reached` at `Ack::Caller` says only that this node holds the write,
+which a failover can still drop. That is why `wait()` has no default level.
 
 After an `Unknown` without `at` — and **after a process restart**, which counts
 as an `Unknown` because a commit may have been in flight — **once a `catch_up()`
@@ -889,6 +942,60 @@ Each node other than the leader runs one pull loop over `Transport`:
   marker there) together and sends `PULL(term, position, max_bytes,
   last_committed, last_vacuum_bound, echo_token)`. A position read under one
   term is never sent under another.
+- **The position, the marker there and the marker list that a node reports are
+  of one directory at one moment.** That holds for `PULL`, `PROMISE` and
+  `REWIND_INFO`. One function reads all three: under the node's state lock, it
+  reads `durable_sequence()` and then `markers()` from the same open `DB`, and
+  ignores any marker above that sequence. With a position from before a swap and
+  a marker from after it, the leader would count entries that the node no longer
+  has. Whether this node holds a position, for `here = true` and for
+  `wait(..., Ack::Caller)`, is read by the same function.
+- **The state lock.** A rewind and the swap of a copy hold it exclusively.
+  Reports, adopting a term, `ingest()`, `resume()`, and promotion hold it
+  shared. The lock makes none of these wait for another; a promotion still waits
+  for plans and `ingest()` to end (*Becoming the leader*). A rewind or a swap
+  does not queue for the lock: if it is taken, it tries again later, so a slow
+  `fdatasync` in `ingest()` cannot hold up a `PROMISE` behind a waiting swap. A
+  request that needs the lock during a rewind or a swap is parked: `handle()`
+  never blocks the transport thread.
+- **Giving up a copy and marking it ready exclude each other.** `ingest()`,
+  `resume()`, and promotion give up a copy before they do anything else. The
+  check that a copy is not given up, its rename to `.copy-ready`, and the
+  `fsync` after it are one step for them. Otherwise a copy that was given up
+  could get the name afterwards, and a crash would swap it in.
+- **Vacuum uses one directory too.** `Node::vacuum()` takes the open `DB`, the
+  vacuum bound and the committed snapshot together under the shared lock, and
+  releases it before it works. It skips, and returns `false`, while the
+  committed snapshot is not of the open `DB`: after a restart, a rewind or a
+  swap, until a committed position reaches the new one. The engine would refuse
+  such a snapshot, and vacuum without one could break a later rewind.
+  Before it takes the exclusive lock, a rewind or a swap cancels every running
+  vacuum, waits until it has returned, and lets no new one start until it is
+  done itself: `DB::close()` would wait for the vacuum too, but with the lock
+  held. A vacuum runs from when it takes the `DB` until it returns. The engine
+  polls one flag, so each vacuum gets a flag of its own. The node sets it for a
+  rewind or a swap, and when the caller's flag is set, which the node polls
+  while the vacuum runs. A vacuum that either one stops returns `false`. So does
+  a call made during the rewind or the swap, at once and without waiting.
+  Checking for that, taking the `DB` and counting the vacuum as running are one
+  step. It stops counting however it ends, also when the engine throws, and
+  vacuums are allowed again however the rewind or the swap ends.
+- **If a step fails under the exclusive lock** once the old `DB` is closed (also
+  by a `DB::close()` that throws), the node releases the lock without an open `DB` and reports `Degraded`. Until a
+  restart, which finishes the swap or the rewind, it promises nothing, confirms
+  nothing, starts no copy and does not retry `resume()`. A refusal by
+  `DB::truncate_after` is no failure: under the same lock the node opens its old
+  `DB` again, and then copies. After a failure an operator has to restart the
+  process: the node does not recover by itself.
+- **The term lock.** The term has a lock of its own, held only to change it or
+  to compare it, and always taken after the state lock. A pull reads its
+  position first and then, still under the state lock, compares the term. If it
+  is no longer the term the pull is for, the position is dropped. The other
+  order would let an entry that lands after a promise be reported to the old
+  leader, which would acknowledge it. The check for `here = true` goes the same
+  way, under one hold of the state lock: first that the node holds `at`, then
+  that the term is still the same.
+  `PROMISE` adopts the term first and reads the position after.
 - The leader checks the sender's term, membership, configuration limits, and
   history first:
   - A node ahead of the leader, or with a different marker at its position, is
@@ -967,16 +1074,26 @@ Each node other than the leader runs one pull loop over `Transport`:
   **shown**; `wait(..., Ack::Caller)` checks `Reached` against local
   `durable_sequence()` and `OtherHistory` strictly against committed
   `node.snapshot()` (as soon as `m.since_sequence <= min(seq, S_c)` and
-  `committed_marker_at(min(seq, S_c)) != m`). The position in a `PULL`,
-  `PROMISE`, or report is the node's `durable_sequence()` and its marker there,
-  whether shown or not.
+  `committed_marker_at(min(seq, S_c)) != m`).
+- **`wait()` asks the leader when the node cannot tell.** If a position's marker
+  starts above what the node shows (`m.since_sequence > S_c`), the marker may
+  be one that the node has not received yet, or one that a failover abandoned.
+  On an idle cluster nothing more arrives to decide it. At either level
+  `wait()` then runs a `catch_up()` begun after the call; calls that wait
+  together may share one that began after all of them. If that
+  succeeds and the node does not show `p`, the answer is `OtherHistory`. The
+  position existed before the question, so a leader confirmed after it either
+  has `p` in its log or never will. The answer of a `catch_up()` that was
+  already running is not used. With no leader, `wait()` ends by its timeout.
+- The position in a `PULL`, `PROMISE`, or report is the node's
+  `durable_sequence()` and its marker there, whether shown or not.
 
 ### What `snapshot()` and `db()` guarantee
 
 | | Guarantee |
 |---|---|
 | `snapshot()` | Only committed writes: no failover loses what it shows, and it never goes back. Throws while the node has nothing to show (such as after a restart until committed catches up). |
-| `db()` | The node's latest state (`std::shared_ptr<const bytecask::DB>`), which may hold uncommitted writes (`Ack::Caller`) that a failover can lose. Replaced when the node is rewound or copied; the old `DB` then throws `DbClosed`. |
+| `db()` | The node's latest state (`std::shared_ptr<const bytecask::DB>`), which may hold uncommitted writes (`Ack::Caller`) that a failover can lose. Replaced when the node is rewound or copied, or a rewind is refused; the old `DB` then throws `DbClosed`. |
 
 - Use `snapshot()` for majority-committed reads that must never roll back; use
   `db()->snapshot()` for local-session reads that want immediate visibility of
@@ -1009,8 +1126,8 @@ the `Position` in `CaughtUp::at` and finishes with
 
 A leader that dies under load (or a follower that took `Ack::Caller` writes
 that were not elected into the new term — e.g. on 5+ nodes when a majority of
-other nodes promises without it, or after a leader+caller double fault on 3
-nodes) may hold uncommitted tail entries that the new leader does not have.
+other nodes promises without it, or when it ingested them after it had promised
+that term) may hold uncommitted tail entries that the new leader does not have.
 When it reconnects, the leader of its current term tells it that it has forked.
 
 ### Fast path: offline tail rewind (`DB::truncate_after`)
@@ -1038,7 +1155,8 @@ leader of its current term**:
    and nothing majority-committed is ever truncated. **A node never truncates
    against an unregistered leader or an older term.**
 2. **Serialized offline truncation on the closed `DB`.** If `can_serve_from_S`
-   is true and `S >= shows`, the node acquires its exclusive state/lifecycle
+   is true and `S >= shows`, and once no vacuum runs (*Following in a term*),
+   the node acquires its exclusive state/lifecycle
    lock so the `term == T` re-check, `DB::close()`, `DB::truncate_after()`, and
    `DB::open()` are strictly serialized against `PROMISE`, `Adopt`, `ingest()`,
    and promotion (if the term changed before the lock is acquired, the rewind
@@ -1119,13 +1237,16 @@ swap, the node keeps its old directory open, continuing to answer `PROMISE`,
    mount point (never the mount point itself, which would fail `rename()` with
    `EBUSY` or `EXDEV`). POSIX `rename()` cannot overwrite a non-empty directory
    (`ENOTEMPTY`), so swapping `.copy-ready` over `<dir>` uses two synced
-   renames:
+   renames. Once no vacuum runs (*Following in a term*), the node holds its
+   state lock exclusively from the check that the
+   copy has not been given up until the new `DB` is open:
    - Remove any pre-existing `<dir>.copy-old` (e.g. from a prior failed cleanup
      without a restart) and `fsync` the parent directory.
    - Close the live `DB`.
    - Rename `<dir>` to `<dir>.copy-old` (if `<dir>` exists) and `fsync` the
      parent directory.
    - Rename `<dir>.copy-ready` to `<dir>` and `fsync` the parent directory.
+   - Open the new `DB` and release the state lock.
    - Remove `<dir>.copy-old` and `fsync` the parent directory.
    On startup (`Node::open`), before opening `<dir>`: if `<dir>.copy-ready`
    exists, remove any leftover `<dir>.copy-old` (syncing parent) if `<dir>`
@@ -1136,10 +1257,10 @@ swap, the node keeps its old directory open, continuing to answer `PROMISE`,
    any point always completes the swap cleanly on restart; a crash before
    `.copy-ready` exists discards `.copy-staging` and reopens `<dir>`, never
    losing both directories.
-5. **Committed visibility after swap.** After swapping in the copy, the node
-   opens the new `DB` (the old `DB` handle throws `DbClosed`), resets its
-   vacuum bound to 0, and shows nothing newer until a committed position
-   reaches the copy. What it showed before stays readable.
+5. **Committed visibility after swap.** Before it releases the state lock, the
+   node drops the old `DB` (its handle throws `DbClosed`) and resets its vacuum
+   bound to 0. It shows nothing newer until a committed position reaches the
+   copy. What it showed before stays readable.
 
 This takes twice the disk for the duration of the copy.
 
@@ -1178,7 +1299,8 @@ So vacuum runs through `Node::vacuum` on every node with two bounds:
     0 before the first reply and 0 again after a rewind or directory swap.
 - **`committed_snap` (for safe tail rewind):** `Node::vacuum` passes its
   current majority-committed `node.snapshot()` (and skips compaction until a
-  committed snapshot exists after restart). Inside `DB::vacuum`,
+  committed snapshot of the open `DB` exists, after a restart, a rewind or a
+  swap). Inside `DB::vacuum`,
   `effective_retain_after` is clamped to
   `min(opts.retain_after, committed_snap.sequence())` so compaction **never**
   drops entries above `committed_snap.sequence()` even when `opts.retain_after`
@@ -1329,7 +1451,8 @@ a 1-member list (e.g. against an in-memory or file-backed `TermStore`), and
 
 Nodes are restarted one at a time: **followers first, then graceful handover,
 then the old leader last.** A node is ready when `state()` is `Following` or
-`Leading` and caught up.
+`Leading` and caught up: a follower once it shows the committed position its
+leader sent, a leader once its marker is committed.
 
 - **Key, value, and plan size limits can only grow.** A leader refuses a node
   whose limits are lower than its own, not one whose limits are higher. A plan
@@ -1354,7 +1477,13 @@ maps directly to a standard operator layout:
   (`/var/lib/bytecask/data`) so sibling swap renames never hit `EBUSY`/`EXDEV`;
   a headless `Service` for stable peer DNS names; a `PodDisruptionBudget`
   (`minAvailable: 2` for 3 nodes); and a `/health` endpoint backed by
-  `Node::status()`. Wire `readinessProbe` to `/health` for client routing, but
+  `Node::status()`. **Set `podManagementPolicy: Parallel` on the `StatefulSet`
+  and `publishNotReadyAddresses: true` on the headless `Service`.** By default
+  pods start one at a time, each only once the one before is ready, and DNS
+  leaves out pods that are not ready. A first pod needs a second one to commit
+  its marker and become ready, so a new or fully stopped cluster would wait
+  forever. Client traffic goes through a second `Service` that keeps the
+  default. Wire `readinessProbe` to `/health` for client routing, but
   **never wire `livenessProbe` to leader reachability or `NodeState::Following`**
   (doing so would crash-loop healthy minority pods during a network partition);
   keep `livenessProbe` strictly for local process deadlock checks.
@@ -1519,6 +1648,9 @@ majority of the members still has its data. Recovery requires the operator:
    leader that restarts after it has registered does not lead again in its
    term, so this can be needed though no disk is lost.
 
+The steps keep commits that were acknowledged with `Ack::Majority`: that is what
+*acknowledged* means in this section. One with `Ack::Caller` may be lost.
+
 **If there is a record and some log left has a marker that it holds**, take the
 best log of its members by *Which log is the best*. This holds too when the
 record is one that step 3 wrote: the chosen leader's new marker ranks highest,
@@ -1638,9 +1770,10 @@ covers, which rule each check is about, and how to run them:
 - **Checked in every order, for a small cluster** (`outcomes`, `failover`,
   `sql`): majority commits, committed-only snapshots (including 5-node
   slice-boundary snapshots), vacuum retention, directory copies and two-step
-  POSIX swaps, handover draining, member additions/removals, lost-record
-  recovery, SQL connection waits on orphaned commits, catalog publication, and
-  row-id seeding.
+  POSIX swaps, handover draining, `wait()` for an abandoned position, what an
+  `Ack::Caller` commit survives (three to five nodes), member
+  additions/removals, lost-record recovery, SQL connection waits on orphaned
+  commits, catalog publication, and row-id seeding.
 - **Mutation-tested:** rules are removed one at a time in each model and proof
   (`mutants/`) to verify that the corresponding check or invariant fails.
 
@@ -1691,13 +1824,10 @@ asymmetric links, lost replies, and `Swapped::Unknown`.
   a non-breaking v2 extension.
 - **Un-replicated `Ack::Caller` writes can be lost on failover.** Under the
   default `Ack::Caller`, a write from a follower with `here = true` is durable
-  on 2 nodes (leader + caller: on 3 nodes, survives a single-node crash when
-  the controller names the highest-ranked promising node; on 5+ nodes, a leader
-  crash can still lose it if a majority of the other nodes promises without the
-  caller), while a write on the leader (or with `here = false`) is durable on
-  1 node until a follower pulls it. If failover elects a leader that lacks the
-  write, failover drops it; callers that require zero RPO on any minority
-  failure pass `Ack::Majority`.
+  on 2 nodes, and one on the leader (or with `here = false`) on 1 node until a
+  follower pulls it. If failover elects a leader that lacks the write, it is
+  dropped (*What an `Ack::Caller` commit survives*); callers that require zero
+  RPO on any minority failure pass `Ack::Majority`.
 - **Full DB copy is still needed** when a disk is lost, a new member is added,
   or a forked node stayed offline past `retain_after` / `max_vacuum_floor` so
   `DB::truncate_after` cannot rewind it.

@@ -29,6 +29,8 @@ enum tDo {
   kAsk, kAskByPlan, kQuestionArrives, kReturns, kSendPlan, kPlanArrives, kPlanLands,
   // An application: a snapshot from db(), wait() for its position, and a plan on it.
   kTake, kWait, kCheckBase, kCommitBase,
+  // ... and commit() with Ack::Caller returns Committed.
+  kCallerReturns,
   // A plan hangs on a node that has stepped down, and ends there. 1: the one on the snapshot.
   kPlanEnds,
   // Crashes and failures.
@@ -51,7 +53,7 @@ enum tDo {
   // catch_up() return, and can a leader hand over?
   kGoOn, kGoOnUnheard, kGoIdle, kGoAlone, kGoHandOver,
   // What the text forbids. Variants only.
-  kForkedLearns, kResumeAndLead, kOldCopied, kOldMachine, kRestoreRecord, kReadLogs, kOldChooser, kChangeTwo, kCopyAnswered
+  kReadPosition, kForkedLearns, kResumeAndLead, kOldCopied, kOldMachine, kRestoreRecord, kReadLogs, kOldChooser, kChangeTwo, kCopyAnswered
 }
 
 type tStep = (what: tDo, node: int, arg: int);
@@ -95,6 +97,9 @@ enum tVariant {
   SickLeftOut,            // what a node that cannot lead holds is not compared
   NameSick,               // the best log is named, also if its node says that it cannot lead
   NeverNamesThem,         // a node that says so is never named
+  NameAnyEligible,        // any node that may be named is, though another that promised ranks higher
+  CallerAnyTerm,          // commit() returns with here = true on a node that has adopted a higher term
+  NameAtMajority,         // the chooser does not wait for the others once a majority has promised
   NoUnitBoundarySnapshots,// ingest() takes only one snapshot at slice end, not per commit unit above committed
   RewindUnregistered,     // a forked follower rewinds against a stale leader of another term
   RewindPastVacuum,       // vacuum drops values superseded by uncommitted writes and rewind skips the floor check
@@ -160,9 +165,18 @@ enum tVariant {
   WaitBySequence,         // wait() compares sequences only
   WaitBelow,              // it compares markers before the node has come to the position
 
+  WaitOtherOnHeld,        // it compares markers with what the node holds, not with what it shows
+  WaitOnlyAtEnd,          // it compares markers only once the node shows as much as the position has
+  WaitNeverAsks,          // it does not ask the leader about a position above what the node shows
+  WaitOnRunningAsk,       // ... or takes the answer of a catch_up() that was running before
+
   // Messages delivered twice.
   CopyAnswered,           // the answer to an earlier request for a copy is taken for the answer to this one
   LowerPullCounts,        // a pull below the same member's earlier report is one too
+
+  // A position, and the marker there.
+  PullAcrossSwap,         // a pull has the position of the directory before a swap, and the marker of the one after
+  PromiseAcrossSwap,      // ... a promise has, or the same across a rewind
 
   // Copies, lost disks, restarts.
   EmptyNodeCounts,        // a node that lost its data promises and is counted
@@ -316,12 +330,17 @@ enum tReach {
   RcBaseLater,         // a plan is Committed, and nothing of the last writes in its base was when it was taken
   RcBaseReached,       // wait() returns Reached for such a snapshot
   RcBaseOther,         // ... or OtherHistory
+  RcWaitBelow,         // ... or OtherHistory, before the node shows as much as the snapshot had
+  RcWaitAsked,         // ... or OtherHistory, which only the leader's answer could tell
   RcHandedOver,        // a leader hands over, and the chosen node leads next
   RcHandedToAnother,   // ... another node does
   RcHandedLater,       // ... it had given up before, and taken a plan since
   RcTakenBefore,       // ... a plan that it had taken before is written while it waits
   RcTakenAfter,        // ... it takes a plan again after it tried to raise the term
   RcHandedAway,        // a leader would raise the term for a node that is not a member any more
+  RcCallerLost,        // a write that commit() acknowledged with Ack::Caller is not in the next leader's log
+  RcCallerKept,        // ... it is, and only the caller had it of those that promised
+  RcCallerLate,        // ... because that leader had been named before commit() returned
   RcPullAgain,         // a pull that is delivered again raises a report
   RcSliceAgain,        // a slice that is delivered again brings entries
   RcRecoverLed,        // failover is started again, and a leader that the controllers chose acknowledges
@@ -360,6 +379,10 @@ type tCfg = (
   reads: bool,     // track what each node shows
   request: bool,   // one plan whose reply is lost
   base: bool,      // one snapshot from db() that an application keeps, and a plan on it
+  waits: bool,     // ... no plan on it, but wait() as the text has it, which may ask the leader
+  caller: bool,    // one write acknowledged with Ack::Caller, and the chooser names the best log
+  here: bool,      // ... on a follower, and nothing excuses its loss
+  heard: bool,     // ... and every node but the last leader answers the chooser, which waits for them
   refusals: bool,  // a question may also be a plan that is refused or writes nothing
   full: bool,      // they throw because the disk is full, for good: resume() never works
   names: bool,     // a copy is fetched under one name and complete under another

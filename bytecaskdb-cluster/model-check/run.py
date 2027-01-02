@@ -9,7 +9,7 @@ reason its row names. See README.md for what each backend can and cannot show.
   run.py outcomes                one model
   run.py outcomes tcFoo          one check of it, with its output
   run.py --validate-only         fast static validation (no P/Java needed)
-  run.py failover --tier pr      curated PR subset of failover (~10-15 min)
+  run.py failover --tier pr      curated PR subset of failover (~5-20 min per CI shard)
   run.py failover --shard 1/4    deterministic 1-indexed shard of checks.txt
 
 Each model is a directory with one .pproj and either
@@ -38,7 +38,7 @@ PROOF_JOBS = 2
 PROOF_TIMEOUT = 7200  # seconds; see README.md, Running the checks
 ENV = {**os.environ, "JAVA_OPTS": "-XX:+UseSerialGC -XX:TieredStopAtLevel=1 -Xss16m"}
 
-# Curated ~10-15 min PR subset for `failover`, covering core commits, reads,
+# Curated PR subset (~5-20 min per CI shard) for `failover`, covering core commits, reads,
 # refusals, catch_up, Unknown, vacuum, 5-node boundary snapshots, POSIX dir swaps,
 # offline tail rewind, db()/wait() applications, handover, membership, repeated
 # messages, and representative mutants for each area.
@@ -77,6 +77,19 @@ PR_TIER_TESTS = {
         # db() snapshots, wait() & plans on db() (PTst/Applications.p)
         "tcBaseTwoWrites",
         "tcBaseWait",
+        # wait() for an abandoned position, both Ack levels (PTst/Waits.p)
+        "tcWaitAsks",
+        "tcWaitIdleThreeTerms",
+        "tcWaitOnlyAtEnd",
+        "tcWaitNeverAsks",
+        "tcWaitOtherOnHeld",
+        # Ack::Caller when the leader is replaced (PTst/Callers.p)
+        "tcCallerThree",
+        "tcCallerOfFive",
+        "tcCallerLeaderLost",
+        "tcCallerAnyTerm",
+        "tcCallerAnyNamed",
+        "tcCallerNotHeard",
         # Handover (PTst/Handover.p)
         "tcHandover",
         "tcHandoverOfFive",
@@ -115,6 +128,10 @@ PR_TIER_TESTS = {
         "tcAnswerUnconfirmed",
         "tcCopyKeptOnLead",
         "tcCopyOfTwoDirectories",
+        "tcReportAcrossSwap",
+        "tcPullAcrossSwap",
+        "tcPromiseAcrossSwap",
+        "tcPromiseAcrossRewind",
         "tcRetainMajority",
         "tcBoundKept",
         "tcReportsKept",
@@ -270,7 +287,11 @@ def check(directory, testcase, expect, backend_spec, budget, sch_pex_override=No
         sch = sch_pex_override or strategy or "dfs"
         out, ended, _ = run(["p", "check", "--mode", "pex", "-tc", testcase, "-o", outdir,
                              "--timeout", budget, "--memout", "4", "--sch-pex", sch,
-                             "--checker-args", ":--schedules-per-task:1000000"],
+                             # By default PEx gives up once one choose has offered 250
+                             # options in a schedule. A long one may, depending on the
+                             # order of the search.
+                             "--checker-args", ":--schedules-per-task:1000000"
+                                               ":--max-choices-per-schedule:10000"],
                             directory, int(budget) + 60)
         found = re.search(r"Result: (.*?)\s*(?:\x1b|$)", out, re.M)
         verdict = found.group(1) if found else "no result"
