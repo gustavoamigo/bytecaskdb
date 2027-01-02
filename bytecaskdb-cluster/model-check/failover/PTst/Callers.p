@@ -85,7 +85,9 @@ machine TestReachCallerLost { start state S { entry { new World(CallerDeny(RcCal
 test tcReachCallerLost [main=TestReachCallerLost]: { TestReachCallerLost, World };
 machine TestReachCallerLate { start state S { entry { new World(CallerDeny(RcCallerLate, 5)); } } }
 test tcReachCallerLate [main=TestReachCallerLate]: { TestReachCallerLate, World };
-machine TestReachCallerKept { start state S { entry { var c: tCfg; c = CallerDeny(RcCallerKept, 5); c.here = true; new World(c); } } }
+// The chooser waits for the caller, as in tcCallerLeaderLost: a caller that is cut off may
+// return too late, and with c.here that loss is a C1, which the search may meet first.
+machine TestReachCallerKept { start state S { entry { var c: tCfg; c = CallerDeny(RcCallerKept, 5); c.here = true; c.heard = true; new World(c); } } }
 test tcReachCallerKept [main=TestReachCallerKept]: { TestReachCallerKept, World };
 machine TestReachCallerJoins { start state S { entry { var c: tCfg; c = CallerDeny(RcCallerLost, 4); c.members = 3; c.changes = 1; c.script = CalledByJoiner(); new World(c); } } }
 test tcReachCallerJoins [main=TestReachCallerJoins]: { TestReachCallerJoins, World };
