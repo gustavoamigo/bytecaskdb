@@ -1650,7 +1650,7 @@ majority of the members still has its data. Recovery requires the operator:
    the only other copy of a commit. One whose data `Node::open()` cannot read is a
    missing log: move it away, do not delete it, and start the node with an empty one,
    like a new machine.
-   - **One node may have to be held back.** With the record gone, step 2 goes by
+   - **A node may have to be held back.** With the record gone, step 2 goes by
      two lists. Write down which node this is, also if it is chosen now and
      another one may be chosen later: no record says it. A node that is on only
      one of those two lists, and is not the chosen leader, is not started yet.
@@ -1737,7 +1737,8 @@ alone:
     recovery that was not finished held back, or chose while it was on only one
     list, and did not empty yet. There can be several, each with its own
     `--held-back`, and the command says which to name if it has to be run again. A
-    lost one is not held back, since it starts with an empty directory;
+    lost one need not wait, since it is started with an empty directory. It is
+    still to be named until that is done: its old directory may come back;
   - if the record is gone and a list, `first_term` or `first_node_number` is not
     given. It cannot tell whether the values are high enough;
   - if the members that are not held back are no majority. The chosen leader's
@@ -1750,7 +1751,7 @@ alone:
 
   Else it says which node to start first, and which to hold back. It waits until
   the chosen leader's marker is committed, and only then says that the
-  controllers may be started, and the node that was held back, emptied. If it is
+  controllers may be started, and the nodes that were held back, emptied. If it is
   interrupted, or the leader fails, it is run again from `inspect`. A leader that
   cannot be opened is then given as `--lost <id>`, and one that cannot be started
   as leader as `--cannot-lead <id>`: it is not chosen, and its log counts only

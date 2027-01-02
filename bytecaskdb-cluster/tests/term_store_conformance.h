@@ -228,22 +228,25 @@ private:
 
   // Sends the swap until it has an answer.
   auto answer(TermStore& client, const std::string& version,
-              const TermRecord& next) -> Swapped {
+              const TermRecord& next, bool* repeated = nullptr) -> Swapped {
     for (auto i = 0; i < kAttempts; ++i) {
       const auto got = client.swap(version, next, kTimeout);
       if (got != Swapped::Unknown) return got;
+      if (repeated != nullptr) *repeated = true;
     }
     expect(false, "a swap has an answer within " + std::to_string(kAttempts) +
                       " attempts");
     return Swapped::Unknown;
   }
 
-  // What the swap has done, also if it was an attempt without an answer. None of
-  // the checks expects No for a record that is there already.
+  // What the swap has done, also if it was an attempt without an answer.
   auto swap(TermStore& client, const std::string& version, const TermRecord& next)
       -> Swapped {
-    const auto got = answer(client, version, next);
-    return got == Swapped::No && read(client).record == next ? Swapped::Yes : got;
+    bool repeated = false;
+    const auto got = answer(client, version, next, &repeated);
+    return repeated && got == Swapped::No && read(client).record == next
+               ? Swapped::Yes
+               : got;
   }
 
   void put(TermStore& client, const TermRecord& record) {

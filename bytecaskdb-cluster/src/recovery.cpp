@@ -288,9 +288,11 @@ auto decide(const RecoveryInput& input) -> RecoveryDecision {
       StartNodes out;
       for (const auto& held : *input.held_back) {
         const auto log = input.logs.find(held);
-        if (contains(lists.members, held) && log != input.logs.end() &&
-            std::ranges::find(log->second.markers, own->second) ==
-                log->second.markers.end()) {
+        const bool follows =
+            log != input.logs.end() &&
+            std::ranges::find(log->second.markers, own->second) !=
+                log->second.markers.end();
+        if (contains(lists.members, held) && !follows) {
           out.empty_first.push_back(held);
         }
       }
@@ -330,10 +332,13 @@ auto decide(const RecoveryInput& input) -> RecoveryDecision {
   auto held = *input.held_back;
   held.insert(out.on_one_list);
   for (const auto& node : held) {
-    // One that is lost starts with an empty directory anyway.
-    if (!is_member(out.next, node) || input.lost.contains(node)) continue;
+    if (!is_member(out.next, node)) continue;
     out.not_emptied.push_back(node);
-    if (node != leader) out.hold_back.push_back(node);
+    // One that is lost need not wait: it is started with an empty directory. Until
+    // that is done, its old one may come back.
+    if (node != leader && !input.lost.contains(node)) {
+      out.hold_back.push_back(node);
+    }
   }
   if (out.next.members.size() - out.hold_back.size() <
       majority(out.next.members)) {

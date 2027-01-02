@@ -65,8 +65,10 @@ struct StartNodes {
 struct StartFrom {
   TermRecord next;
   std::vector<std::string> hold_back;
-  // `hold_back`, and the leader if it was held back or is on only one list. To be
-  // logged: held_back, if recovery has to begin again before the controllers run.
+  // All that must not go on with the log they have in a later recovery: `hold_back`,
+  // a lost node that would be in it, and the leader if it was held back or is on
+  // only one list. To be logged. It is held_back if recovery has to begin again
+  // before the controllers run, without those that were emptied meanwhile.
   std::vector<std::string> not_emptied;
   // The node that is on only one of the two lists, to be logged. Empty if none.
   std::string on_one_list;

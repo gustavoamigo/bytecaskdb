@@ -109,6 +109,12 @@ TEST_CASE("Recovery writes no record if a majority holds the marker of its term"
   CHECK(empties() == Nodes{"a"});
   in.held_back = {"a", "c"};
   CHECK(empties() == Nodes{"a"});
+  in.logs.erase("a");  // its old directory may come back
+  in.lost = {"a"};
+  CHECK(empties() == Nodes{"a"});
+  in.lost.clear();
+  in.logs["a"] = {9, {kM1}};
+  in.held_back = {"c"};
   in.held_back = {"c"};
   CHECK(empties() == Nodes{});
   in.held_back.emplace();
@@ -254,6 +260,7 @@ TEST_CASE("Recovery without a record goes by the odd one of the two lists",
     CHECK(out.next.leader == "c");
     CHECK(out.on_one_list == "c");
     CHECK(out.hold_back.empty());
+    CHECK(out.not_emptied == Nodes{"c"});
   }
   auto in = without_record(logs, three(), {"a", "b"});
   in.logs["c"] = {5, {kM1}};
@@ -380,6 +387,21 @@ TEST_CASE("Recovery is refused if the nodes that may start cannot commit",
   in.logs.erase("c");
   in.lost = {"c"};
   CHECK(start_from(in).hold_back == Nodes{"b"});
+  CHECK(start_from(in).not_emptied == Nodes{"b", "c"});
+}
+
+TEST_CASE("Recovery empties several nodes that were held back",
+          "[cluster][recovery]") {
+  auto r = record();
+  r.members = {"a", "b", "c", "d", "e"};
+  const Log led{9, {kM1, kM2}};
+  auto in = with_record(
+      {{"a", led}, {"b", led}, {"c", led}, {"d", {5, {kM1}}}, {"e", {5, {kM1}}}});
+  in.record = r;
+  in.held_back = {"d", "e"};
+  const auto d = decide_recovery(in);
+  REQUIRE(std::holds_alternative<StartNodes>(d));
+  CHECK(std::get<StartNodes>(d).empty_first == Nodes{"d", "e"});
 }
 
 // ---------------------------------------------------------------------------
