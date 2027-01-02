@@ -114,6 +114,11 @@ private:
     if (chance(5)) control();
     if (chance(5)) vacuum();
     if (chance(5)) copy();
+    if (chance(faults_.lost) && chance(20)) cancel();
+    if (chance(faults_.engine) && chance(50)) {
+      const auto id = any();
+      act(id, nodes_.at(id).core->on_engine_failed(now_));
+    }
     if (events_.empty() || chance(3)) return pass_time();
     const auto i = rng_() % events_.size();
     const auto event = std::move(events_[i]);
@@ -130,7 +135,22 @@ private:
     now_ = std::max(now_, *next);
     for (auto& [id, n] : nodes_)
       if (const auto at = n.core->next_deadline(); at && *at <= now_)
-        act(id, n.core->on_time(now_));
+        act_on_time(id, n);
+  }
+
+  void act_on_time(const std::string& id, Node& n) {
+    act(id, n.core->on_time(now_));
+    const auto next = n.core->next_deadline();
+    require(!next || *next > now_, "a deadline that has come is dealt with");
+  }
+
+  void cancel() {
+    if (waiting_.empty()) return;
+    const auto it = std::next(
+        waiting_.begin(), static_cast<std::ptrdiff_t>(rng_() % waiting_.size()));
+    nodes_.at(it->second.node).core->on_cancel(it->first);
+    soon([done = std::move(it->second.done)] { done(std::nullopt); });
+    waiting_.erase(it);
   }
 
   auto any() -> const std::string& {
@@ -190,7 +210,10 @@ private:
     ++seen["write"];
     keep(n, n.db->snapshot());
     const auto id = id_of(n);
-    act(id, n.core->on_durable(now_, n.db->durable_sequence()));
+    // The writer may be slower to say so than others are to see it.
+    soon(alive(id, [this, id, at = n.db->durable_sequence()](Node& me) {
+      act(id, me.core->on_durable(now_, at));
+    }));
   }
 
   // As the shell does it: up to what every member holds and this node shows.
@@ -429,28 +452,40 @@ private:
     require(!n.shown || sequence >= *n.shown, "snapshot() never goes back");
     ++seen["show"];
     n.shown = sequence;
+    auto& highest = highest_shown_[id];
+    require(sequence >= highest, "nor over a restart");
+    highest = sequence;
     check_committed(sequence, snap);
     n.snapshots.erase(n.snapshots.begin(), at);
     n.core->on_shown(sequence);
   }
 
-  // All that is ever shown, on any node, is one history.
+  // All that is ever shown, on any node, is one history, and a majority holds it.
   void check_committed(std::uint64_t sequence, const Snapshot& snap) {
     const auto state = std::pair{snap.marker(), contents(snap)};
     const auto [known, added] = committed_.emplace(sequence, state);
     require(known->second.first == state.first &&
                 known->second.second == state.second,
             "two nodes show different states at one position");
+    const auto holders = std::ranges::count_if(nodes_, [&](const auto& e) {
+      return holds(*e.second.db, sequence, state.first);
+    });
+    require(static_cast<std::size_t>(holders) * 2 > nodes_.size(),
+            "a majority holds what is shown");
   }
 
-  // The newest position ever shown is in the log of every leader.
+  static auto holds(const DB& db, std::uint64_t sequence, ChangeMarker marker)
+      -> bool {
+    const auto held = report(db);
+    return held.durable_sequence >= sequence &&
+           marker_at(held.markers, sequence) == marker;
+  }
+
+  // All that was ever shown is in the log of every leader.
   void check_leader(const Node& n) {
-    if (committed_.empty()) return;
-    const auto& [sequence, state] = *committed_.rbegin();
-    const auto held = report(*n.db);
-    require(held.durable_sequence >= sequence &&
-                marker_at(held.markers, sequence) == state.first,
-            "a leader lacks a committed write");
+    for (const auto& [sequence, state] : committed_)
+      require(holds(*n.db, sequence, state.first),
+              "a leader lacks a committed write");
   }
 
   auto settled() -> bool {
@@ -537,6 +572,7 @@ private:
   Ticket tickets_{0};
   std::map<std::string, wire::PromiseReply> promises_;
   std::map<std::uint64_t, std::pair<ChangeMarker, std::string>> committed_;
+  std::map<std::string, std::uint64_t> highest_shown_;
   int writes_{0};
   int patience_{0};  // times in a row that the controller saw no leader
 };

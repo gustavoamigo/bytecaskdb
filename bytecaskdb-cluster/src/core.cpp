@@ -91,8 +91,17 @@ void Core::drop_earlier(Ticket ticket) {
 }
 
 // Two reports of one DB may arrive in either order.
-void Core::hold(const Report& held) {
+void Core::hold(Time now, const Report& held) {
+  if (leads()) return durable_to(now, held.durable_sequence);
   if (!held_ || held.durable_sequence >= held_->durable_sequence) held_ = held;
+}
+
+// A leader hears of its own writes from whatever sees them first.
+void Core::durable_to(Time now, std::uint64_t sequence) {
+  if (sequence <= held_->durable_sequence) return;
+  held_->durable_sequence = sequence;
+  recount();
+  answer_pulls(now);
 }
 
 // ---------------------------------------------------------------------------
@@ -158,7 +167,7 @@ auto Core::on_record(Time now, std::optional<TermStore::Entry> entry)
       role_ = Role::Leading;
       reported_.clear();
     } else {
-      step_down(wire::Refusal::NotLeading);
+      step_down();
     }
   }
 
@@ -168,7 +177,10 @@ auto Core::on_record(Time now, std::optional<TermStore::Entry> entry)
     if (parked.message.term > term_) unmet.push_back(ticket);
   for (const auto ticket : unmet) refuse(ticket, wire::Refusal::NotReady);
 
-  if (leads()) recount();
+  if (leads()) {
+    recount();
+    answer_pulls(now);
+  }
   if (record_again_) read_record();
   advance(now);
   return take();
@@ -177,13 +189,13 @@ auto Core::on_record(Time now, std::optional<TermStore::Entry> entry)
 // The record is of a higher term than this node was in.
 void Core::adopt() {
   term_ = record_.record.term;
-  step_down(wire::Refusal::HigherTerm);
   // Another leader may have what the last one did not.
   if (halt_ != Halt::NotMember) halt_ = Halt::None;
   std::vector<Ticket> old;
   for (const auto& [ticket, parked] : parked_)
     if (parked.message.term < term_) old.push_back(ticket);
   for (const auto ticket : old) refuse(ticket, wire::Refusal::HigherTerm);
+  step_down();
 
   // An ingest or a rewind under way ends by itself. Of the reply that brought
   // the slice nothing else is used.
@@ -195,17 +207,16 @@ void Core::adopt() {
   next_pull_.reset();
 }
 
-void Core::step_down(wire::Refusal why) {
+void Core::step_down() {
   wanted_ = Mode::Follower;
-  if (role_ == Role::Following) return;
   role_ = Role::Following;
   reported_.clear();
-  std::vector<Ticket> waiting;
+  std::vector<Ticket> pulls;
   for (const auto& [ticket, parked] : parked_)
-    if (std::holds_alternative<wire::PullRequest>(parked.message.body) ||
-        std::holds_alternative<wire::RewindInfoRequest>(parked.message.body))
-      waiting.push_back(ticket);
-  for (const auto ticket : waiting) refuse(ticket, why);
+    if (std::holds_alternative<wire::PullRequest>(parked.message.body) &&
+        parked.message.term == term_)
+      pulls.push_back(ticket);
+  for (const auto ticket : pulls) refuse(ticket, wire::Refusal::NotLeading);
 }
 
 // ---------------------------------------------------------------------------
@@ -298,7 +309,7 @@ auto Core::on_engine_failed(Time now) -> Actions {
 // It never leads again in this term: promoted_in_ says so.
 void Core::engine_failed() {
   degraded_ = true;
-  step_down(wire::Refusal::NotLeading);
+  step_down();
 }
 
 auto Core::on_resumed(Time now, std::optional<Report> held) -> Actions {
@@ -321,6 +332,10 @@ auto Core::on_resumed(Time now, std::optional<Report> held) -> Actions {
 
 auto Core::on_request(Time now, Ticket ticket, std::string from,
                       wire::RequestMessage message) -> Actions {
+  if (message.term == 0) {  // no node sends it
+    act(action::Answer{ticket, {}});
+    return take();
+  }
   parked_.emplace(ticket, Parked{std::move(from), std::move(message), {}});
   if (parked_.at(ticket).message.term > term_) {
     drop_earlier(ticket);
@@ -371,7 +386,7 @@ void Core::dispatch(Time now, Ticket ticket) {
 
 auto Core::on_report(Time now, std::uint64_t id, const Report& held)
     -> Actions {
-  hold(held);
+  hold(now, held);
   if (id == step_report_) {
     step_report_ = 0;
     if (step_ == Step::Reading) {
@@ -423,6 +438,8 @@ void Core::on_pull(Time now, Ticket ticket, const wire::PullRequest& pull) {
   if (pull.at.sequence > held_->durable_sequence ||
       marker_at(held_->markers, pull.at.sequence) != pull.at.marker)
     return deny(wire::PullDenied::Forked);
+  // Every member is at or above what vacuum may have dropped, as long as the
+  // members do not change. A node that is added has to be checked for it.
   auto& reported = reported_[parked.from];
   if (pull.at.sequence < reported) return deny(wire::PullDenied::CopyNeeded);
 
@@ -463,8 +480,11 @@ void Core::send_slice(Ticket ticket, wire::Slice slice) {
                   std::move(slice)}});
 }
 
-auto Core::on_slice(Time, Ticket ticket, std::optional<wire::Slice> slice)
+auto Core::on_slice(Time now, Ticket ticket, std::optional<wire::Slice> slice)
     -> Actions {
+  // A node that holds what it was sent has not forked.
+  if (slice && leads() && !slice->empty())
+    durable_to(now, slice->entries().back().sequence);
   const auto waiting = parked_.find(ticket);
   // Gone with the term, or with a later pull of the same node.
   if (waiting == parked_.end()) return take();
@@ -478,10 +498,7 @@ auto Core::on_slice(Time, Ticket ticket, std::optional<wire::Slice> slice)
 }
 
 auto Core::on_durable(Time now, std::uint64_t sequence) -> Actions {
-  if (!leads() || sequence <= held_->durable_sequence) return take();
-  held_->durable_sequence = sequence;
-  recount();
-  answer_pulls(now);
+  if (leads()) durable_to(now, sequence);
   return take();
 }
 
@@ -603,7 +620,16 @@ void Core::on_pull_reply(wire::PullReply reply) {
   next_pull_.reset();
   if (pulled_->slice.empty()) return apply_pulled();
   step_ = Step::Ingesting;
-  ingest_from_ = std::max(committed_, pulled_->leader_marker_sequence);
+  // This node shares its whole log with the leader.
+  const auto at = held_->durable_sequence;
+  committed_ = std::max(committed_, std::min(pulled_->committed, at));
+  show();
+  // Units that may come to be shown on their own. A new leader commits nothing
+  // below its marker, but it may know of a position there that is committed.
+  ingest_from_ = pulled_->leader_marker_sequence;
+  if (pulled_->committed > at)
+    ingest_from_ = std::min(ingest_from_, pulled_->committed);
+  ingest_from_ = std::max(ingest_from_, committed_);
   act(action::Ingest{std::exchange(pulled_->slice, {}), ingest_from_});
 }
 
@@ -620,19 +646,18 @@ void Core::apply_pulled() {
 
 auto Core::on_ingested(Time now, std::optional<Report> held) -> Actions {
   step_ = Step::Idle;
+  next_pull_.reset();
   if (held) {
-    hold(*held);
-    // Below ingest_from_ the units of the slice left no snapshot behind. What
-    // a new leader knows to be committed may be there: it is shown together
-    // with its marker.
+    hold(now, *held);
+    // Below ingest_from_ the units of the slice left no snapshot behind.
     show_from_ = std::max(
         show_from_, std::min(ingest_from_, held_->durable_sequence));
     apply_pulled();
   } else {
     pulled_.reset();
+    retry_follow(now);
     engine_failed();
   }
-  next_pull_.reset();
   advance(now);
   return take();
 }
@@ -647,6 +672,7 @@ void Core::on_rewind_reply(const wire::RewindInfoReply& reply) {
   }
   if (common == held_->position()) return;  // no fork: pull again
   step_ = Step::Rewinding;
+  rewind_in_ = term_;
   act(action::Rewind{common});
 }
 
@@ -657,7 +683,7 @@ auto Core::on_rewound(Time now, std::optional<Report> held) -> Actions {
     // The same position is shown again, from the DB that is open now.
     asked_to_show_ = 0;
     sent_bound_ = 0;
-  } else {
+  } else if (rewind_in_ == term_) {
     halt_ = Halt::CopyNeeded;
   }
   show_from_ = held_->durable_sequence;

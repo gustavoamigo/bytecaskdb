@@ -218,6 +218,25 @@ TEST_CASE("Cluster core: nothing is answered before the record is read") {
     CHECK(a.refusal<wire::PromiseRequest>(promise) == wire::Refusal::NotReady);
     CHECK(a.core.term() == 0);
   }
+  SECTION("nor if there is no record") {
+    (void)a.must<action::ReadRecord>();
+    a.add(a.core.on_record(a.now, TermStore::Entry{}));
+    CHECK(a.refusal<wire::PromiseRequest>(promise) == wire::Refusal::NotReady);
+    CHECK(a.core.term() == 0);
+    a.now += CoreOptions{}.poll_interval;
+    a.add(a.core.on_time(a.now));
+    CHECK(a.next<action::ReadRecord>());
+  }
+  SECTION("a request without a term is not answered") {
+    (void)a.ask("b", 0, wire::ConfirmRequest{1});
+    CHECK(a.must<action::Answer>().reply.empty());
+  }
+  SECTION("nor one that the peer has cancelled") {
+    a.core.on_cancel(promise);
+    a.gets(record(3, "", {{1, kM1}}));
+    CHECK(!a.next<action::ReadReport>());
+    CHECK(!a.next<action::Answer>());
+  }
   SECTION("a later request of the same node takes its place") {
     const auto again = a.ask("controller", 3, wire::PromiseRequest{});
     const auto dropped = a.must<action::Answer>();
@@ -283,6 +302,23 @@ TEST_CASE("Cluster core: a leader registers its marker before it leads") {
   }
 }
 
+TEST_CASE("Cluster core: a marker is registered after a read that is under way") {
+  Driven a{upto5()};
+  a.gets(record(2, "a", {{1, kM1}}));
+  (void)a.must<action::SetMode>();
+  a.now += CoreOptions{}.poll_interval;
+  a.add(a.core.on_time(a.now));
+  a.add(a.core.on_mode(a.now, upto6()));
+  CHECK(!a.next<action::SwapRecord>());
+  SECTION("that has an answer") { a.gets(record(2, "a", {{1, kM1}})); }
+  SECTION("that fails") {
+    (void)a.must<action::ReadRecord>();
+    a.add(a.core.on_record(a.now, std::nullopt));
+    a.gets(record(2, "a", {{1, kM1}}));
+  }
+  CHECK(a.must<action::SwapRecord>().next.markers.at(2) == kM6);
+}
+
 TEST_CASE("Cluster core: a leader keeps serving while the store is away") {
   Driven a{upto5()};
   a.leads();
@@ -345,6 +381,18 @@ TEST_CASE("Cluster core: a promise waits until the engine follows") {
   const auto reply = a.reply_to<wire::PromiseRequest>(promise);
   REQUIRE(reply);
   CHECK(std::get<wire::PromiseReply>(reply->body).durable_sequence == 7);
+}
+
+TEST_CASE("Cluster core: a pull of the next term is not refused for the last one") {
+  Driven a{upto5()};
+  a.leads();
+  auto informed = pull_at(6, kM6);
+  informed.last_committed = 6;
+  const auto old = a.ask("b", 2, informed);
+  const auto next = a.ask("c", 3, pull_at(6, kM6));
+  a.gets(record(3, "b", {{1, kM1}, {2, kM6}}));
+  CHECK(a.refusal<wire::PullRequest>(old) == wire::Refusal::HigherTerm);
+  CHECK(a.refusal<wire::PullRequest>(next) == wire::Refusal::NotLeading);
 }
 
 TEST_CASE("Cluster core: a position below the leader's marker is not committed") {
@@ -416,6 +464,50 @@ TEST_CASE("Cluster core: what a leader answers to a pull") {
   }
 }
 
+TEST_CASE("Cluster core: a leader hears of a write from whatever sees it first") {
+  Driven a{upto5()};
+  a.leads();
+  auto informed = pull_at(6, kM6);
+  informed.last_committed = 6;
+  const auto waiting = a.ask("b", 2, informed);
+  CHECK(!a.next<action::Answer>());
+  SECTION("the writer") { a.add(a.core.on_durable(a.now, 7)); }
+  SECTION("a report") {
+    (void)a.ask("controller", 2, wire::PromiseRequest{});
+    a.add(a.core.on_report(a.now, a.must<action::ReadReport>().id,
+                           {{7, {kM1, kM6}}, 0}));
+  }
+  CHECK(a.must<action::ReadSlice>().ticket == waiting);
+
+  // The slice has more than the leader has heard of. Who holds it has not forked.
+  a.add(a.core.on_slice(a.now, waiting, one_entry(8)));
+  while (a.next<action::Answer>()) {
+  }
+  (void)a.ask("b", 2, pull_at(8, kM6));
+  CHECK(a.core.committed() == 8);
+}
+
+TEST_CASE("Cluster core: a leader prunes the record once its marker is committed") {
+  Driven a{upto5()};
+  std::map<std::uint64_t, ChangeMarker> markers;
+  for (std::uint64_t term = 1; term <= kMarkersKept; ++term)
+    markers[term] = {1, term};
+  const auto term = kMarkersKept + 1;
+  a.gets(record(term, "a", markers));
+  (void)a.must<action::SetMode>();
+  a.add(a.core.on_mode(a.now, upto6()));
+  const auto registered = a.must<action::SwapRecord>().next;
+  a.add(a.core.on_swapped(a.now, Swapped::Yes));
+  a.gets(registered);
+  REQUIRE(a.core.leads());
+  (void)a.ask("b", term, pull_at(5, kM1));
+  CHECK(!a.next<action::SwapRecord>());
+  (void)a.ask("b", term, pull_at(6, kM6));
+  const auto pruned = a.must<action::SwapRecord>().next;
+  CHECK(pruned.markers.size() == kMarkersKept);
+  CHECK(pruned.markers.contains(term));
+}
+
 TEST_CASE("Cluster core: a leader says whether it can serve from the fork") {
   auto held = upto5();
   // Vacuum may have dropped entries up to 3 before this node was opened.
@@ -439,21 +531,47 @@ TEST_CASE("Cluster core: a leader says whether it can serve from the fork") {
 TEST_CASE("Cluster core: a follower takes in a slice and shows what is committed") {
   Driven a{upto5()};
   const auto call = a.pulls(2);
-  a.replies<wire::PullRequest>(call, 2, wire::PullReply{Accepted{5, 2, 6, 1, one_entry(6)}});
-  // Nothing that the leader says counts before its slice is in the log.
-  CHECK(!a.next<action::Show>());
-  CHECK(a.core.committed() == 0);
-  const auto ingest = a.must<action::Ingest>();
-  CHECK(ingest.min_snapshot_sequence == 6);
-  a.add(a.core.on_ingested(a.now, upto6()));
-  CHECK(a.core.committed() == 5);
-  CHECK(a.core.vacuum_bound() == 2);
-  // There is no snapshot at 5.
-  CHECK(!a.next<action::Show>());
+  const auto accepted = [&](std::uint64_t committed, std::uint64_t marker) {
+    a.replies<wire::PullRequest>(
+        call, 2, wire::PullReply{Accepted{committed, 2, marker, 1, one_entry(6)}});
+    return a.must<action::Ingest>().min_snapshot_sequence;
+  };
+  SECTION("what it holds already is shown at once") {
+    CHECK(accepted(6, 6) == 6);
+    CHECK(a.must<action::Show>().sequence == 5);
+    // The rest counts once it is in the log.
+    CHECK(a.core.committed() == 5);
+    CHECK(a.core.vacuum_bound() == 0);
+    a.add(a.core.on_ingested(a.now, upto6()));
+    CHECK(a.core.committed() == 6);
+    CHECK(a.core.vacuum_bound() == 2);
+    CHECK(a.must<action::Show>().sequence == 6);
+  }
+  SECTION("a new leader knows of a position below its marker") {
+    CHECK(accepted(7, 9) == 7);
+    CHECK(a.must<action::Show>().sequence == 5);
+    a.add(a.core.on_ingested(a.now, Report{{9, {kM1, {9, 99}}}, 0}));
+    CHECK(a.must<action::Show>().sequence == 7);
+  }
+  SECTION("a leader that knows of none asks for snapshots from its marker on") {
+    CHECK(accepted(0, 9) == 9);
+    CHECK(!a.next<action::Show>());
+  }
+}
 
-  a.replies<wire::PullRequest>(a.pull(upto6()), 2,
-                               wire::PullReply{Accepted{6, 2, 6, 2, {}}});
-  CHECK(a.must<action::Show>().sequence == 6);
+TEST_CASE("Cluster core: a slice that cannot be taken in is tried again later") {
+  Driven a{upto5()};
+  const auto call = a.pulls(2);
+  a.replies<wire::PullRequest>(call, 2,
+                               wire::PullReply{Accepted{5, 2, 6, 1, one_entry(6)}});
+  (void)a.must<action::Ingest>();
+  a.add(a.core.on_ingested(a.now, std::nullopt));
+  (void)a.must<action::Resume>();
+  a.add(a.core.on_resumed(a.now, upto5()));
+  CHECK(!a.next<action::ReadReport>());
+  CHECK(a.core.next_deadline().value() > a.now);
+  a.wait_for_deadline();
+  (void)a.pull();
 }
 
 TEST_CASE("Cluster core: a new term ends what the last leader has said") {
@@ -472,7 +590,7 @@ TEST_CASE("Cluster core: a new term ends what the last leader has said") {
     (void)a.ask("controller", 3, wire::PromiseRequest{});
     a.gets(record(3, "", {{1, kM1}}));
     a.add(a.core.on_ingested(a.now, upto6()));
-    CHECK(a.core.committed() == 0);
+    CHECK(a.core.committed() == 5);
     CHECK(a.core.vacuum_bound() == 0);
   }
   SECTION("the reply is of a term that this node has not read") {
@@ -512,6 +630,15 @@ TEST_CASE("Cluster core: a forked follower rewinds to the last common position")
                                  wire::PullReply{Accepted{5, 0, 5, 1, {}}});
     CHECK(a.must<action::Show>().sequence == 5);
   }
+  SECTION("and if that fails after the next term began, asks its leader") {
+    a.replies<wire::RewindInfoRequest>(call, 2, info);
+    (void)a.must<action::Rewind>();
+    (void)a.ask("b", 3, wire::ConfirmRequest{1});
+    a.gets(record(3, "b", {{1, kM1}}));
+    a.add(a.core.on_rewound(a.now, std::nullopt));
+    CHECK(a.core.halt() == Halt::None);
+    (void)a.pull(forked);
+  }
   SECTION("but not below what it shows") {
     a.core.on_shown(6);
     a.replies<wire::RewindInfoRequest>(call, 2, info);
@@ -540,14 +667,16 @@ TEST_CASE("Cluster core: the same position is shown again after a rewind") {
   const Report forked{{8, {kM1, {6, 67}}}, 0};
   Driven a{upto5()};
   a.replies<wire::PullRequest>(a.pulls(2), 2,
-                               wire::PullReply{Accepted{5, 0, 5, 1, {}}});
+                               wire::PullReply{Accepted{5, 4, 5, 1, {}}});
   CHECK(a.must<action::Show>().sequence == 5);
   a.core.on_shown(5);
+  CHECK(a.core.vacuum_bound() == 4);
   a.denied(a.pull(forked), 2, Denied::Forked);
   a.replies<wire::RewindInfoRequest>(a.asks_rewind(forked), 2,
                                      wire::RewindInfoReply{{5, kM1}, true});
   (void)a.must<action::Rewind>();
   a.add(a.core.on_rewound(a.now, upto5()));
+  CHECK(a.core.vacuum_bound() == 0);
   a.replies<wire::PullRequest>(a.pull(), 2,
                                wire::PullReply{Accepted{5, 0, 5, 2, {}}});
   CHECK(a.must<action::Show>().sequence == 5);

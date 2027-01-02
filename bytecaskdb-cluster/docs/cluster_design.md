@@ -1037,7 +1037,10 @@ Each node other than the leader runs one pull loop over `Transport`:
   `min_snapshot_seq` and output `std::vector<Snapshot>* boundary_snaps = nullptr`.
   The follower passes `min_snapshot_seq = max(m.committed, leader_marker_seq)`
   (where `leader_marker_seq` is carried in the `PULL` reply, because term `T`
-  can never commit any sequence below its own promotion marker). Internally
+  can never commit any sequence below its own promotion marker), or
+  `m.committed` of the same reply if that is above the node's position and below
+  the marker: a new leader may know of such a position from the term before.
+  Internally
   `ingest()` captures persistent-tree roots at each commit-unit boundary
   `>= min_snapshot_seq` (plus a single end-of-slice snapshot when the slice
   ends below `min_snapshot_seq`, so lagging catch-up slices right after a

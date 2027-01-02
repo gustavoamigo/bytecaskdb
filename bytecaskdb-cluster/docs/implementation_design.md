@@ -75,9 +75,10 @@ the time as an argument and returns the actions to take:
   The core is then a function of its events: a simulation that gives the same
   events gets the same run. A `reply_token` is a counter: a leader that has been
   restarted does not lead in the same term.
-- **A committed position below the leader's marker is not shown if it came with a
-  slice from below that marker**, as `ingest()` leaves no snapshot there. It is
-  shown together with the marker, which the leader has to commit first anyway.
+- **A reply to a pull is used in two steps.** That it is accepted shows that the
+  node's log is the start of the leader's, so what the reply says to be committed
+  is shown at once, as far as the log goes. The rest follows when its slice is in
+  the log.
 - **What vacuum may have dropped is known exactly only until the node is opened
   again.** From then on `vacuum_floor()` stands for it, which is the committed
   position of the last vacuum and so may be higher. A leader that was restarted
@@ -85,8 +86,10 @@ the time as an argument and returns the actions to take:
   below it, and that node is copied though a rewind would do.
 - **The simulation uses this core, not a copy.** It runs several cores and real
   databases on one thread, with a seed that chooses the order, the losses and the
-  crashes, and checks that what is shown anywhere is one history, never goes back
-  and is in every leader's log (`tests/core_simulation.h`). To run more seeds:
+  crashes, and checks that what is shown anywhere is one history, never goes back,
+  is held by a majority and is in every leader's log (`tests/core_simulation.h`).
+  A crash there closes the database cleanly: what a power cut leaves behind is for
+  the engine's own tests. To run more seeds:
   `CLUSTER_SEED=1 CLUSTER_SEEDS=1000 xmake run cluster_tests "Cluster simulation*"`.
 
 ## Locks and threads of a node

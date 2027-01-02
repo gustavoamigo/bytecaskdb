@@ -213,7 +213,7 @@ private:
 
   void read_record();
   void adopt();
-  void step_down(wire::Refusal why);
+  void step_down();
   void advance(Time now);  // starts whatever may start now
   void drive_engine(Time now);
   void maybe_promote();
@@ -239,7 +239,8 @@ private:
   void retry_follow(Time now);
   void show();
   void engine_failed();
-  void hold(const Report& held);
+  void hold(Time now, const Report& held);
+  void durable_to(Time now, std::uint64_t sequence);
   [[nodiscard]] auto retry_after() const -> Millis;
   [[nodiscard]] auto settled() const -> bool;
 
@@ -293,11 +294,12 @@ private:
   std::optional<Time> next_pull_;
   std::uint64_t echo_token_{0};
   Halt halt_{Halt::None};
+  std::uint64_t rewind_in_{0};  // the term of the last Rewind
 
   // What is committed, as far as this node knows, and shown.
   std::uint64_t committed_{0};
   // There are snapshots of the units from here on. Below it are those recovered
-  // when the DB was opened, and those a leader sent from before its marker.
+  // when the DB was opened, and those sent from before a new leader's marker.
   std::uint64_t show_from_{0};
   std::uint64_t ingest_from_{0};  // as in action::Ingest, of the last one
   std::uint64_t asked_to_show_{0};
