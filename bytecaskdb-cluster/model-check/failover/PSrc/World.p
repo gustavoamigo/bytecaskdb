@@ -1473,7 +1473,7 @@ machine World {
         || (reported[x][n] >= sizeof(log[n]) && !(Is(CountRefused) && k in pulls));
   }
 
-  // > [cluster] "A committed position is used only if the leader accepted the pull it answers, and only after the slice is ingested."
+  // > [cluster] "A committed position is used only if the leader accepted the pull it answers, and beyond the end of the log that the pull reported only after the slice is ingested."
   // Node fetches a copy into <dir>.copy-staging because it has no data or was told it forked.
   fun FetchCopy(n: int, x: int) {
     GiveCopy(n, x);
