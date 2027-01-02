@@ -1,9 +1,9 @@
 // SPDX-License-Identifier: MIT
 // Copyright (c) 2026 Gustavo Amigo
 //
-// The bytes of the messages between nodes (docs/implementation_design.md):
-// what is written is read back, each version-1 message keeps its bytes, and
-// bytes that no node writes are refused.
+// The messages between nodes (proto/cluster.proto): what is written is read
+// back, the bytes of a released message stay readable, a later release may add
+// fields, and what this one cannot read is refused.
 
 #include <bytecask_cluster.hpp>
 
@@ -51,9 +51,17 @@ auto hex(BytesView b) -> std::string {
   return out;
 }
 
-// The bytes before the checksum.
+auto unhex(std::string_view s) -> Bytes {
+  Bytes out;
+  for (std::size_t i = 0; i < s.size(); i += 2)
+    out.push_back(static_cast<std::byte>(
+        std::stoi(std::string{s.substr(i, 2)}, nullptr, 16)));
+  return out;
+}
+
+// The bytes before the checksum field.
 auto covered(const Bytes& message) -> BytesView {
-  return BytesView{message}.first(message.size() - 4);
+  return BytesView{message}.first(message.size() - 5);
 }
 
 // `body` with the checksum that belongs to it.
@@ -61,6 +69,7 @@ auto sealed(BytesView body) -> Bytes {
   Bytes out{body.begin(), body.end()};
   const auto crc =
       crc32c::Crc32c(reinterpret_cast<const char*>(out.data()), out.size());
+  out.push_back(std::byte{0x7d});
   for (unsigned i = 0; i < 4; ++i)
     out.push_back(static_cast<std::byte>((crc >> (8U * i)) & 0xFFU));
   return out;
@@ -76,51 +85,52 @@ auto rejected_as(F&& f) -> std::optional<RejectReason> {
   return std::nullopt;
 }
 
-// Reads `message` as whichever message it is and writes it again. nullopt if
-// it is refused.
-auto request_again(BytesView message) -> std::optional<Bytes> {
-  try {
-    return encode(decode_request(message));
-  } catch (const WireError&) {
-    return std::nullopt;
-  }
+// A field of bytes, as Protocol Buffers writes one: its number, its length, and
+// less than 128 bytes.
+auto field(unsigned number, BytesView content) -> Bytes {
+  Bytes out{static_cast<std::byte>((number << 3U) | 2U),
+            static_cast<std::byte>(content.size())};
+  out.insert(out.end(), content.begin(), content.end());
+  return out;
 }
-template <typename R>
-auto reply_again(BytesView message) -> std::optional<Bytes> {
-  try {
-    return std::visit([](const auto& m) { return encode(m); },
-                      decode_reply<R>(message));
-  } catch (const WireError&) {
-    return std::nullopt;
-  }
+auto operator+(Bytes a, BytesView b) -> Bytes {
+  a.insert(a.end(), b.begin(), b.end());
+  return a;
 }
 
-// Every way to cut `message` short, and random changes under a checksum that
-// fits them: each is refused, or is itself what a node would write.
-template <typename Again>
-void check_no_other_bytes(const Bytes& message, const Again& again,
-                          std::mt19937& rng) {
-  const auto body = covered(message);
+// Each way to cut `message` short or to change one of its bytes is refused.
+// Under a checksum that fits, a change is refused, or read as a message that
+// can be written and read again.
+template <typename Read>
+void check_damage(const Bytes& message, const Read& read, std::mt19937& rng) {
+  const auto refused = [&](BytesView b) {
+    return rejected_as([&] { (void)read(b); }).has_value();
+  };
   for (std::size_t n = 0; n < message.size(); ++n)
-    CHECK_FALSE(again(BytesView{message}.first(n)));
-  for (std::size_t n = 0; n < body.size(); ++n) {
-    const auto cut = sealed(body.first(n));
-    const auto out = again(cut);
-    CHECK((!out || *out == cut));
-  }
+    CHECK(refused(BytesView{message}.first(n)));
   for (std::size_t i = 0; i < message.size(); ++i) {
     auto flipped = message;
     flipped[i] ^= std::byte{1} << (rng() % 8);
-    CHECK_FALSE(again(flipped));
+    CHECK(refused(flipped));
   }
-  for (int round = 0; round < 500; ++round) {
+  const auto check_sealed = [&](BytesView body) {
+    try {
+      const auto got = read(sealed(body));
+      CHECK(read(encode(got)) == got);
+    } catch (const WireError&) {
+    }
+  };
+  const auto body = covered(message);
+  for (std::size_t n = 0; n < body.size(); ++n) check_sealed(body.first(n));
+  for (int round = 0; round < 500 && !body.empty(); ++round) {
     Bytes changed{body.begin(), body.end()};
     changed[rng() % changed.size()] = static_cast<std::byte>(rng() & 0xFFU);
-    if (rng() % 4 == 0) changed.push_back(static_cast<std::byte>(rng() % 3));
-    const auto candidate = sealed(changed);
-    const auto out = again(candidate);
-    if (out) CHECK(*out == candidate);
+    check_sealed(changed);
   }
+}
+template <typename R>
+auto read_reply(BytesView b) -> ReplyMessage<R> {
+  return std::get<ReplyMessage<R>>(decode_reply<R>(b));
 }
 
 auto same(const WritePlan& a, const WritePlan& b) -> bool {
@@ -171,123 +181,181 @@ auto contents(const DB& db) -> std::vector<std::pair<Bytes, Bytes>> {
 
 }  // namespace
 
-TEST_CASE("Cluster wire: every request is read back as it was written") {
+TEST_CASE("Cluster wire: every message is read back as it was written") {
   for (const auto& body : sample_requests()) {
-    const auto message = encode(RequestMessage{3, body});
-    const auto back = decode_request(message);
-    CHECK(back.term == 3);
-    CHECK(back.body.index() == body.index());
-    CHECK(encode(back) == message);
+    const RequestMessage message{3, body};
+    CHECK(decode_request(encode(message)) == message);
   }
-  // Writing again what was read would hide a field left out of both.
-  const auto pull = std::get<PullRequest>(
-      decode_request(encode(RequestMessage{3, PullRequest{kAt, 1, 2, 3, 4, 5, 6, 7}}))
-          .body);
-  CHECK(pull.at == kAt);
-  CHECK(pull.max_bytes == 1);
-  CHECK(pull.last_committed == 2);
-  CHECK(pull.last_vacuum_bound == 3);
-  CHECK(pull.echo_token == 4);
-  CHECK(pull.max_key_bytes == 5);
-  CHECK(pull.max_value_bytes == 6);
-  CHECK(pull.max_plan_bytes == 7);
+  for_each_reply([]<typename R>(const ReplyMessage<R>& reply) {
+    CHECK(read_reply<R>(encode(reply)) == reply);
+  });
+  for (const auto reason : {RejectReason::Unsupported, RejectReason::Malformed})
+    CHECK(std::get<Rejection>(decode_reply<PullRequest>(
+              encode(Rejection{reason}))) == Rejection{reason});
 }
 
-TEST_CASE("Cluster wire: version 1 keeps its bytes") {
-  // A change here is a new version of the protocol.
+TEST_CASE("Cluster wire: every refusal is read back as it was written") {
+  for (const auto refusal :
+       {Refusal::HigherTerm, Refusal::NotLeading, Refusal::NotMember,
+        Refusal::NoData, Refusal::NotReady, Refusal::NoSession,
+        Refusal::BadTarget}) {
+    const ReplyMessage<PullRequest> reply{3, refusal};
+    CHECK(read_reply<PullRequest>(encode(reply)) == reply);
+  }
+  for (const auto denied : {PullDenied::Forked, PullDenied::CopyNeeded,
+                            PullDenied::LimitsTooLow}) {
+    const ReplyMessage<PullRequest> reply{3, PullReply{denied}};
+    CHECK(read_reply<PullRequest>(encode(reply)) == reply);
+  }
+}
+
+TEST_CASE("Cluster wire: released bytes stay readable") {
+  // Written by the first release that has the message. A failure here means that
+  // a field of the schema was renumbered or changed its type: nodes of two
+  // releases would misread each other. Add a line for a new message; never
+  // change one.
   const std::vector<std::string> requests{
-      "01010300000000000000",
-      "01020300000000000000ab00000000000000",
-      "0103030000000000000009000000000000000700000000000000080706050403020101"
-      "00000000000000020000000000000003000000000000000400000000000000050000000"
-      "60000000700000000000000",
-      "010403000000000000000900000000000000020000000100000000000000020000000000"
-      "000007000000000000000807060504030201",
-      "01050300000000000000cd0000000000000000",
-      "01050300000000000000cd0000000000000001ef00000000000000",
-      "010603000000000000000100000000000000020000000000000001650000000105000000"
-      "000000000700000000000000080706050403020104000000000100000061010000003101"
-      "010000006202010000006301000000640000000000000000000300000001000000000001"
-      "0000006202010000007a01000000010000006d010000006e",
-      "0107030000000000000001000000000000000200000000000000",
-      "010803000000000000000100000000000000",
-      "01090300000000000000020000006e32",
+      "080312007d3d298d4c",
+      "08031a0909ab000000000000007d81e9aad7",
+      "080322260a0f0809120b08071108070605040302011001180220032904000000000000"
+      "003005380640077d6940fe30",
+      "08032a1c0809120b0801110200000000000000120b08071108070605040302017d84c4"
+      "6da5",
+      "0803320909cd000000000000007d1720d064",
+      "0803321209cd0000000000000011ef000000000000007d7e2e9a93",
+      "08033a570901000000000000001002180222480a0f0805120b08071108070605040302"
+      "0112080a060a0161120131120312016212081a060a016312016412020a001a0208021a"
+      "0508011201621a05080312017a22060a016d12016e7d5b5483fc",
+      "0803420b09010000000000000010027df89eab03",
+      "08034a090901000000000000007dd4dad610",
+      "080352040a026e327d0e2a0420",
   };
   const auto samples = sample_requests();
   REQUIRE(samples.size() == requests.size());
-  for (std::size_t i = 0; i < samples.size(); ++i)
-    CHECK(hex(covered(encode(RequestMessage{3, samples[i]}))) == requests[i]);
+  for (std::size_t i = 0; i < samples.size(); ++i) {
+    CAPTURE(hex(encode(RequestMessage{3, samples[i]})));
+    CHECK(decode_request(unhex(requests[i])) == RequestMessage{3, samples[i]});
+  }
 
-  std::vector<std::string> replies;
-  for_each_reply([&](const auto& reply) {
-    replies.push_back(hex(covered(encode(reply))));
+  const std::vector<std::string> replies{
+      "0803121e080110091a0b08011102000000000000001a0b08071108070605040302017d"
+      "b6e649d0",
+      "08031a0909ab000000000000007d81e9aad7",
+      "0803223c0a3a0801100218032104000000000000002a290a0f0809120b080711080706"
+      "0504030201120a080a10011a016b220176120a080b10051a01612201627dc6b53011",
+      "0803220210027d1030cc86",
+      "08032a130a0f0809120b080711080706050403020110017d68272b73",
+      "080332007d3fca0633",
+      "0803320909ef000000000000007dc0bfa8fb",
+      "08033a130801120f0809120b08071108070605040302017dcc2a7073",
+      "0803420208047dadae3f7e",
+      "08034a110a0f0809120b08071108070605040302017d311814f3",
+      "0803520308c4137d8756dd1a",
+      "080458017d05fb508f",
+      "080358067d87fb6a2f",
+      "080358077d847801dd",
+  };
+  std::size_t n = 0;
+  for_each_reply([&]<typename R>(const ReplyMessage<R>& reply) {
+    CAPTURE(hex(encode(reply)));
+    REQUIRE(n < replies.size());
+    CHECK(read_reply<R>(unhex(replies[n++])) == reply);
   });
-  CHECK(replies ==
-        std::vector<std::string>{
-            "0101030000000000000000010900000000000000020000000100000000000000020000"
-            "000000000007000000000000000807060504030201",
-            "0102030000000000000000ab00000000000000",
-            "0103030000000000000000000100000000000000020000000000000003000000000000"
-            "0004000000000000000900000000000000070000000000000008070605040302012600"
-            "00000a0000000000000001010000006b01000000760b00000000000000050100000061"
-            "0100000062",
-            "01030300000000000000000101",
-            "0104030000000000000000090000000000000007000000000000000807060504030201"
-            "01",
-            "010503000000000000000000",
-            "010503000000000000000001ef00000000000000",
-            "0106030000000000000000000109000000000000000700000000000000080706050403"
-            "0201",
-            "01070300000000000000000300",
-            "0108030000000000000000090000000000000007000000000000000807060504030201",
-            "0109030000000000000000c409000000000000",
-            "0106040000000000000001",
-            "0107030000000000000006",
-            "0109030000000000000007"});
-  CHECK(hex(encode(Rejection{RejectReason::Version, 1, 2})) == "000101023931bf1f");
+  CHECK(n == replies.size());
 }
 
-TEST_CASE("Cluster wire: every reply is read back as it was written") {
-  for_each_reply([]<typename R>(const ReplyMessage<R>& reply) {
-    const auto message = encode(reply);
-    const auto back = decode_reply<R>(message);
-    REQUIRE(std::holds_alternative<ReplyMessage<R>>(back));
-    const auto& read = std::get<ReplyMessage<R>>(back);
-    CHECK(read.term == reply.term);
-    CHECK(read.body.index() == reply.body.index());
-    CHECK(encode(read) == message);
-  });
-}
-
-TEST_CASE("Cluster wire: only what a node writes is read") {
+TEST_CASE("Cluster wire: a damaged message is refused") {
   std::mt19937 rng{20270102};
   for (const auto& body : sample_requests())
-    check_no_other_bytes(encode(RequestMessage{3, body}), request_again, rng);
+    check_damage(encode(RequestMessage{3, body}), decode_request, rng);
   for_each_reply([&]<typename R>(const ReplyMessage<R>& reply) {
-    check_no_other_bytes(encode(reply), reply_again<R>, rng);
+    check_damage(
+        encode(reply),
+        [](BytesView b) {
+          const auto got = decode_reply<R>(b);
+          // A change can turn a reply into a Rejection, which has its own test.
+          if (std::holds_alternative<Rejection>(got)) throw WireError{"rejected"};
+          return std::get<ReplyMessage<R>>(got);
+        },
+        rng);
   });
-  check_no_other_bytes(encode(Rejection{RejectReason::Version, 1, 2}),
-                       reply_again<PullRequest>, rng);
 }
 
-TEST_CASE("Cluster wire: a request of another version is answered with the versions spoken") {
-  auto message = encode(RequestMessage{3, ConfirmRequest{1}});
-  Bytes body{covered(message).begin(), covered(message).end()};
-  for (const auto version : {std::uint8_t{0}, std::uint8_t{kNewestVersion + 1}}) {
-    body[0] = std::byte{version};
-    CHECK(rejected_as([&] { (void)decode_request(sealed(body)); }) ==
-          RejectReason::Version);
-  }
-  // Bytes of a later version need not look like ours past the first.
-  CHECK(rejected_as([&] { (void)decode_request(sealed(view("\x02"))); }) ==
-        RejectReason::Version);
+TEST_CASE("Cluster wire: a field of a later release is passed over") {
+  const RequestMessage request{3, ConfirmRequest{7}};
+  const auto later = field(14, view("new"));
+  const auto message = encode(request);
+  CHECK(decode_request(sealed(
+            Bytes{covered(message).begin(), covered(message).end()} + later)) ==
+        request);
+  const ReplyMessage<DrainRequest> reply{3, DrainReply{2500}};
+  const auto answer = encode(reply);
+  CHECK(read_reply<DrainRequest>(sealed(
+            Bytes{covered(answer).begin(), covered(answer).end()} + later)) ==
+        reply);
+}
+
+TEST_CASE("Cluster wire: what a later release asks for is unsupported, not malformed") {
+  const auto reason = [](BytesView body) {
+    return rejected_as([&] { (void)decode_request(sealed(body)); });
+  };
+  // A kind of request that is not in the schema.
+  CHECK(reason(field(14, {})) == RejectReason::Unsupported);
+  CHECK(reason({}) == RejectReason::Unsupported);
+  // COMMIT with an Ack that is not.
+  CHECK(reason(field(7, view("\x18\x09"))) == RejectReason::Unsupported);
+  CHECK(reason(field(7, view("\x18\x01"))) == std::nullopt);
+  // Bytes that are in no schema.
+  CHECK(reason(view("\x07")) == RejectReason::Malformed);
   CHECK(rejected_as([&] { (void)decode_request({}); }) ==
         RejectReason::Malformed);
+  // A PULL that says no position.
+  CHECK(reason(field(4, {})) == RejectReason::Malformed);
+}
 
-  const Rejection rejection{RejectReason::Version, 1, 2};
-  const auto back = decode_reply<CommitRequest>(encode(rejection));
-  REQUIRE(std::holds_alternative<Rejection>(back));
-  CHECK(std::get<Rejection>(back) == rejection);
+TEST_CASE("Cluster wire: a plan or a slice with an unknown part is refused whole") {
+  const auto plan_reason = [](const Bytes& encoded) {
+    return rejected_as([&] { (void)decode_plan(encoded, {}); });
+  };
+  const auto later = field(9, view("new"));
+  const auto put = field(1, field(1, view("k")));
+  const auto guard = Bytes{std::byte{8}, std::byte{1}} + field(2, view("k"));
+  CHECK(plan_reason(field(2, put) + field(3, guard)) == std::nullopt);
+  // In the plan, in a write, in a put, in a range, in a guard, in the base.
+  CHECK(plan_reason(field(2, put) + later) == RejectReason::Unsupported);
+  CHECK(plan_reason(field(2, put + later)) == RejectReason::Unsupported);
+  CHECK(plan_reason(field(2, field(1, field(1, view("k")) + later))) ==
+        RejectReason::Unsupported);
+  CHECK(plan_reason(field(2, field(3, field(2, view("k")) + later))) ==
+        RejectReason::Unsupported);
+  CHECK(plan_reason(field(3, guard + later)) == RejectReason::Unsupported);
+  CHECK(plan_reason(field(1, field(2, {}) + later)) ==
+        RejectReason::Unsupported);
+  CHECK(plan_reason(field(1, field(2, {})) + field(4, field(2, view("k")) + later)) ==
+        RejectReason::Unsupported);
+  // A write or a guard of a kind that is not in the schema.
+  CHECK(plan_reason(field(2, later)) == RejectReason::Unsupported);
+  CHECK(plan_reason(field(2, {})) == RejectReason::Malformed);
+  CHECK(plan_reason(field(3, Bytes{std::byte{8}, std::byte{9}})) ==
+        RejectReason::Unsupported);
+
+  // The same for a slice, in the reply to a PULL.
+  const auto from = field(1, field(2, {}));
+  const auto entry = Bytes{std::byte{8}, std::byte{1}, std::byte{16}, std::byte{1}};
+  const auto slice_reason = [](const Bytes& slice) {
+    return rejected_as([&] {
+      (void)decode_reply<PullRequest>(
+          sealed(field(4, field(1, field(5, slice)))));
+    });
+  };
+  CHECK(slice_reason(from + field(2, entry)) == std::nullopt);
+  CHECK(slice_reason(from + field(2, entry) + later) ==
+        RejectReason::Unsupported);
+  CHECK(slice_reason(from + field(2, entry + later)) ==
+        RejectReason::Unsupported);
+  CHECK(slice_reason(from + field(2, Bytes{std::byte{16}, std::byte{9}})) ==
+        RejectReason::Unsupported);
+  CHECK(slice_reason(field(2, entry)) == RejectReason::Malformed);
 }
 
 TEST_CASE("Cluster wire: a reply is read only as the answer to its request") {
@@ -296,6 +364,18 @@ TEST_CASE("Cluster wire: a reply is read only as the answer to its request") {
   CHECK_NOTHROW(decode_reply<CommitRequest>(reply));
   CHECK_THROWS_AS(decode_reply<SettleRequest>(reply), WireError);
   CHECK_THROWS_AS(decode_reply<CommitRequest>({}), WireError);
+  // No reply is read as the answer to another kind of request.
+  for_each_reply([]<typename R>(const ReplyMessage<R>& r) {
+    if (std::holds_alternative<Refusal>(r.body)) return;
+    const auto message = encode(r);
+    const auto other = [&]<typename Q>(std::type_identity<Q>) {
+      if constexpr (!std::is_same_v<Q, R>)
+        CHECK_THROWS_AS(decode_reply<Q>(message), WireError);
+    };
+    [&]<typename... Qs>(std::type_identity<std::variant<Qs...>>) {
+      (other(std::type_identity<Qs>{}), ...);
+    }(std::type_identity<Request>{});
+  });
 }
 
 TEST_CASE("Cluster wire: an outcome has a position exactly where it means one") {
@@ -327,11 +407,13 @@ TEST_CASE("Cluster wire: a history ascends and ends at its position") {
   CHECK_THROWS_AS(encode(ReplyMessage<PromiseRequest>{
                       3, PromiseReply{true, 9, {{10, 5}}}}),
                   std::invalid_argument);
-  // The same to a reader: the sequence of the last marker raised above 9.
-  const auto good = message({{9, 4}});
-  Bytes body{covered(good).begin(), covered(good).end()};
-  body[body.size() - 16] = std::byte{10};
-  CHECK_THROWS_AS(decode_request(sealed(body)), WireError);
+  // The same to a reader: durable_sequence 9, and a marker at 10.
+  const auto history = [](std::uint8_t since) {
+    return field(5, Bytes{std::byte{8}, std::byte{9}} +
+                        field(2, Bytes{std::byte{8}, std::byte{since}}));
+  };
+  CHECK_NOTHROW(decode_request(sealed(history(9))));
+  CHECK_THROWS_AS(decode_request(sealed(history(10))), WireError);
 }
 
 TEST_CASE("Cluster wire: a plan is read back as it was built") {
@@ -380,7 +462,6 @@ TEST_CASE("Cluster wire: a plan is read back as it was built") {
     const auto back = decode_plan(encoded, {});
     CHECK(same(back, p));
     CHECK(encode_plan(back) == encoded);
-    CHECK(encoded_size(p) == encoded.size());
   }
 }
 
@@ -396,47 +477,46 @@ TEST_CASE("Cluster wire: a plan is rebuilt under the limits of the receiver") {
 }
 
 TEST_CASE("Cluster wire: bytes that are no plan are refused") {
-  const auto none = std::string(12, '\0');  // no writes, guards, range guards
-  const auto decode = [](const std::string& s) {
-    (void)decode_plan(view(s), {});
+  const auto decode = [](const Bytes& b) { (void)decode_plan(b, {}); };
+  const auto guard = [](std::uint8_t kind, std::string_view key) {
+    return field(3, Bytes{std::byte{8}, std::byte{kind}} + field(2, view(key)));
   };
-  using namespace std::string_literals;
-  const auto one = "\1\0\0\0"s;
-  const auto two = "\2\0\0\0"s;
-  const auto zero = "\0\0\0\0"s;
-  CHECK_NOTHROW(decode("\0"s + none));
-  CHECK_THROWS_AS(decode(""), WireError);
-  CHECK_THROWS_AS(decode("\2"s + none), WireError);
-  CHECK_THROWS_AS(decode("\0"s + none + "\0"s), WireError);
-  // Counts and lengths far past the end.
-  CHECK_THROWS_AS(decode("\0\xff\xff\xff\xff"s), WireError);
-  CHECK_THROWS_AS(decode("\0"s + one + "\1\xff\xff\xff\xff"s), WireError);
+  const auto base = field(1, field(2, {}));
+  const auto range = field(4, field(1, view("a")) + field(2, view("b")));
+  CHECK_NOTHROW(decode({}));
+  CHECK_THROWS_AS(decode(bytes("\x12\x7f")), WireError);  // cut short
   // Guards in order, in reverse, and twice.
-  const auto absent = [&](char key) { return "\1"s + one + key; };
-  CHECK_NOTHROW(
-      decode("\0"s + zero + two + absent('a') + absent('b') + zero));
+  CHECK_NOTHROW(decode(guard(2, "a") + guard(2, "b")));
+  CHECK_THROWS_AS(decode(guard(2, "b") + guard(2, "a")), WireError);
+  CHECK_THROWS_AS(decode(guard(2, "a") + guard(2, "a")), WireError);
+  // Guards that need a base, with and without one.
+  CHECK_NOTHROW(decode(base + guard(3, "a") + range));
+  CHECK_THROWS_AS(decode(guard(3, "a")), WireError);
+  CHECK_THROWS_AS(decode(range), WireError);
+  // A range that is empty is refused by WritePlan.
   CHECK_THROWS_AS(
-      decode("\0"s + zero + two + absent('b') + absent('a') + zero), WireError);
-  CHECK_THROWS_AS(
-      decode("\0"s + zero + two + absent('a') + absent('a') + zero), WireError);
-  // Guards that need a base, without one.
-  CHECK_THROWS_AS(decode("\0"s + zero + one + "\2"s + one + "a"s + zero),
-                  WireError);
-  CHECK_THROWS_AS(
-      decode("\0"s + zero + zero + one + one + "a"s + one + "b"s), WireError);
+      decode(base + field(4, field(1, view("a")) + field(2, view("a")))),
+      std::invalid_argument);
 }
 
-TEST_CASE("Cluster wire: a slice takes whole entries of the engine's types only") {
+TEST_CASE("Cluster wire: a slice takes the engine's entry types only") {
   Slice slice;
   CHECK_THROWS_AS(slice.add({1, static_cast<EntryType>(0), view("k"), {}}),
                   std::invalid_argument);
   CHECK_THROWS_AS(slice.add({1, static_cast<EntryType>(7), view("k"), {}}),
                   std::invalid_argument);
   CHECK(slice.empty());
-  auto cut = sample_slice().encoded();
-  CHECK_NOTHROW(Slice{{}, cut});
-  cut.pop_back();
-  CHECK_THROWS_AS((Slice{{}, cut}), WireError);
+  const auto all = {EntryType::Put,      EntryType::Delete,
+                    EntryType::BulkBegin, EntryType::BulkEnd,
+                    EntryType::RangeDel, EntryType::ChangeMarker};
+  std::uint64_t sequence = 0;
+  for (const auto type : all) slice.add({++sequence, type, view("k"), view("v")});
+  const ReplyMessage<PullRequest> reply{
+      1, PullReply{PullAccepted{0, 0, 0, 1, slice}}};
+  CHECK(read_reply<PullRequest>(encode(reply)) == reply);
+  const auto entries = slice.entries();
+  REQUIRE(entries.size() == all.size());
+  CHECK(std::ranges::equal(entries, all, {}, &DataEntryView::entry_type));
 }
 
 TEST_CASE("Cluster wire: a slice carries a leader's history to a follower") {

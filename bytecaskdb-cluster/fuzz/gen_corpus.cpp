@@ -31,7 +31,7 @@ void write_seed(const std::string& name, std::size_t which, BytesView input) {
 
 // The fuzzer adds the checksum itself.
 auto unsealed(const Bytes& message) -> BytesView {
-  return BytesView{message}.first(message.size() - 4);
+  return BytesView{message}.first(message.size() - 5);
 }
 
 }  // namespace

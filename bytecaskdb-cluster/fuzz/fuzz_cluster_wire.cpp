@@ -1,8 +1,8 @@
 // SPDX-License-Identifier: MIT
 // Copyright (c) 2026 Gustavo Amigo
 //
-// libFuzzer harness for the messages between nodes (src/wire.cppm). Bytes that
-// are read have to be what a node writes: written again, they are the same.
+// libFuzzer harness for the messages between nodes (src/wire.cppm). What is read
+// has to be the same message when it is written and read again.
 //
 // Input: one byte that says how to read the rest (fuzz_input.h), and then a
 // message without its checksum, which is added here, or a plan.
@@ -34,8 +34,8 @@ void require(bool ok) {
 template <typename R>
 void read_reply(const Bytes& message) {
   const auto reply = decode_reply<R>(message);
-  require(std::visit([](const auto& m) { return encode(m); }, reply) ==
-          message);
+  require(decode_reply<R>(std::visit([](const auto& m) { return encode(m); },
+                                     reply)) == reply);
 }
 
 template <typename... Rs>
@@ -55,7 +55,9 @@ extern "C" int LLVMFuzzerTestOneInput(const std::uint8_t* data,
   Bytes message{in.begin(), in.end()};
   if (which == fuzz::kAsPlan) {
     try {
-      require(encode_plan(decode_plan(message, {})) == message);
+      // Its bytes may differ from ours, but not from those of the same plan.
+      const auto plan = encode_plan(decode_plan(message, {}));
+      require(encode_plan(decode_plan(plan, {})) == plan);
     } catch (const WireError&) {
     } catch (const std::invalid_argument&) {
       // Over the limits, or an empty range.
@@ -64,11 +66,13 @@ extern "C" int LLVMFuzzerTestOneInput(const std::uint8_t* data,
   }
   const auto crc = crc32c::Crc32c(
       reinterpret_cast<const char*>(message.data()), message.size());
+  message.push_back(std::byte{0x7d});
   for (unsigned i = 0; i < 4; ++i)
     message.push_back(static_cast<std::byte>((crc >> (8U * i)) & 0xFFU));
   try {
     if (which == fuzz::kAsRequest) {
-      require(encode(decode_request(message)) == message);
+      const auto request = decode_request(message);
+      require(decode_request(encode(request)) == request);
     } else {
       read_as(which, message, std::type_identity<Request>{});
     }

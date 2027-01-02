@@ -1,0 +1,118 @@
+# SPDX-License-Identifier: MIT
+# The cluster package (bytecaskdb-cluster, #981): its tests, under the
+# sanitizers too. Its own workflow, as the SQL layer has: the engine's jobs do
+# not build it or its package, Protocol Buffers. Its contract is checked in
+# cluster-contract.yml and its models in cluster-models-nightly.yml.
+#
+# It runs on a pull request to any base, and on the push to main. It is
+# path-filtered to the package's code and to what it builds on: the engine, its
+# public header and the build.
+
+name: Cluster
+
+on:
+  push:
+    branches: [main]
+    paths: &paths
+      - "bytecaskdb-cluster/**"
+      - "!bytecaskdb-cluster/**/*.md"
+      - "!bytecaskdb-cluster/model-check/**"
+      - "bytecaskdb/**"
+      - "include/**"
+      - "xmake.lua"
+      - ".github/workflows/cluster.yml"
+      # Runs the sanitizer jobs.
+      - ".github/workflows/sanitizers.yml"
+  pull_request:
+    # No branches filter: any base.
+    paths: *paths
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+# Only a pull request's runs cancel each other: a commit on main keeps its
+# result.
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event_name }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  # ci.yml ignores a change confined to the package, so it runs here too.
+  thread-local-tags:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Every thread_local is tagged
+        run: python3 scripts/check_thread_local.py
+
+  cluster-tests:
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    container:
+      image: fedora:43
+    env:
+      BYTECASK_MARCH: x86-64-v3
+      XMAKE_ROOT: "y"
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install dependencies
+        run: |
+          # cmake: the builds of Abseil and Protocol Buffers. nanobind: xmake f
+          # loads every target, bytecaskdb_python's included.
+          dnf install -y \
+            clang llvm llvm-devel lld \
+            libcxx libcxx-devel libstdc++-static \
+            xmake cmake \
+            python3-pip python3-devel \
+            git ninja-build
+          pip3 install nanobind
+
+      # Abseil and Protocol Buffers take minutes to build. The key carries
+      # every pinned version.
+      - name: Cache xmake packages
+        uses: actions/cache@v4
+        with:
+          path: ~/.xmake/packages
+          key: xmake-packages-cluster-fedora43-${{ hashFiles('xmake.lua', 'bytecaskdb-cluster/xmake.lua') }}
+
+      - name: Configure xmake
+        run: |
+          RESOURCE_DIR=$(clang --print-resource-dir)
+          xmake f --toolchain=clang \
+            --cxflags="-resource-dir=${RESOURCE_DIR}" \
+            --cluster=y -y
+
+      - name: Build and run cluster_tests
+        run: |
+          mkdir -p test-results
+          xmake build -y cluster_tests
+          build/linux/x86_64/release/cluster_tests \
+            --reporter console::out=- \
+            --reporter junit::out=test-results/cluster_tests.xml
+
+      # Run nightly by fuzz-nightly.yml; here, that the seeds' generator and
+      # the messages still agree.
+      - name: The fuzzer's seeds are up to date
+        run: |
+          git config --global --add safe.directory "$PWD"
+          xmake build -y gen_cluster_fuzz_corpus
+          xmake run gen_cluster_fuzz_corpus
+          git diff --exit-code -- tests/fuzz/seed/cluster_wire
+
+      - name: Upload JUnit report artifact
+        if: ${{ always() && !cancelled() }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: cluster-junit-test-results
+          path: test-results/*.xml
+
+  # Debug builds, through the engine's sanitizers.yml. Not under MSan: Protocol
+  # Buffers and Abseil are built uninstrumented.
+  cluster-sanitizers:
+    uses: ./.github/workflows/sanitizers.yml
+    with:
+      target: cluster_tests
+      cluster: true
+      sanitizers: '["address", "thread", "undefined"]'

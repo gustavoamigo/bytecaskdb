@@ -1,11 +1,30 @@
 -- bytecaskdb-cluster: any node commits through one leader
 -- (docs/cluster_design.md). On the engine's public header alone, MIT.
 
+-- The same version gRPC is built with. A program can hold only one.
+add_requires("protobuf-cpp 36.2")
+
+-- What protoc generates from the schema of the messages. Not public: only
+-- src/wire.cppm includes it.
+target("cluster_proto")
+    set_kind("static")
+    set_default(false)
+    set_languages("c++23")
+    set_warnings("none")
+    set_policy("build.fence", true)
+    set_policy("build.c++.modules", false)
+    add_packages("protobuf-cpp", {public = true})
+    add_rules("protobuf.cpp")
+    add_files("proto/*.proto", {
+              proto_rootdir = "bytecaskdb-cluster/proto",
+              proto_autogendir = "$(builddir)/cluster_proto"})
+    add_sysincludedirs("$(builddir)/cluster_proto/bytecaskdb-cluster/proto", {public = true})
+
 target("bytecask_cluster")
     set_kind("static")
     set_default(false)
     add_rules("bytecask.native_flags")
-    add_deps("bytecask")
+    add_deps("bytecask", "cluster_proto")
     add_files("src/*.cppm", {public = true})
     add_includedirs("include", "../include", {public = true})
     add_packages("crc32c", "zstd", {public = true})

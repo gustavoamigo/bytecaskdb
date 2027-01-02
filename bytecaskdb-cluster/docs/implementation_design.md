@@ -1,24 +1,50 @@
 # How the cluster package is built
 
 `cluster_design.md` says what nodes do and why it is safe. This document says
-how the code is divided, which thread holds which lock, and what the bytes of a
-message are. Of the three layers below only the messages exist so far.
+how the code is divided, what it is built with, which thread holds which lock,
+and what a message means. Of the layers below only the messages exist so far. The
+owner approved this plan on 2027-01-02 (#981).
 
 ## Layers: messages, protocol core, and node shell
 
 | Layer | Files | Knows | Does not know |
 |---|---|---|---|
-| Messages | `src/wire.cppm` | The bytes of every request and reply | Terms, roles, the engine's state |
-| Protocol core | `src/core.h`, `src/core.cpp` | Everything in *What a node keeps in memory* | Clocks, threads, files, sockets, `DB` |
-| Node shell | `src/node.cpp` | The `DB`, `Transport`, `TermStore`, threads, locks | Why a step is allowed |
+| Messages | `proto/cluster.proto`, `src/wire.cppm` | Every request and reply, and their bytes | Terms, roles, the engine's state |
+| Protocol core | `src/core.cppm` | Everything in *What a node keeps in memory* | Clocks, threads, files, sockets, `DB` |
+| Node shell | `src/node.cppm` | The `DB`, `Transport`, `TermStore`, threads, locks | Why a step is allowed |
+| gRPC transport | a build target of its own | gRPC, TLS, addresses | What a message says |
+| Kubernetes store | a build target of its own | The Kubernetes API | What the record is for |
 
-The public header is `include/bytecask_cluster.hpp`. It is C++20 and includes
-`bytecask.hpp` and nothing else of the engine. So does the code behind it.
+The code is C++23 modules named `bytecask.cluster.<name>`, as the SQL layer's is.
+The public header, `include/bytecask_cluster.hpp`, is C++20 without modules, for
+applications that build that way. It includes `bytecask.hpp` and nothing else of
+the engine, and the code behind it uses the engine through that header alone.
 
 **Every decision is in the core.** The shell reads a position, runs a plan or
 sends a message because the core told it to, and hands the result back. If a rule
 of `cluster_design.md` can be broken by changing the shell's order of steps, the
 rule is one of those under *Locks*, and it is listed there.
+
+## Libraries: Protocol Buffers and gRPC
+
+| For | Used | Instead of | Because |
+|---|---|---|---|
+| Messages | Protocol Buffers | A format written by hand | A schema lets nodes of two releases talk to each other without code for both, and other languages can use it |
+| | | FlatBuffers | It is faster, but gRPC is built around Protocol Buffers and brings most of it along |
+| Calls between nodes | gRPC | libuv, which the SQL server uses because it speaks the PostgreSQL protocol | Connections, many calls at once on each, deadlines, and TLS that identifies both sides would be ours to write |
+| The term record | A Kubernetes object | etcd of our own | The Kubernetes API has the conditional write that the record needs. A store for etcd can be added for clusters outside Kubernetes |
+
+- **Neither library is in the public header.** But a program can hold only one
+  version of Protocol Buffers, so an application that uses it has to build with
+  ours.
+- **The protocol core and its tests build without gRPC**, which takes about 20
+  minutes to compile. They need Protocol Buffers.
+- gRPC's own retries are switched off: a request arrives at most once. Copies of a
+  directory go over a connection of their own, so that they do not hold up commits.
+  TLS is on unless the operator turns it off, for a network that does it already.
+- Measured on one machine, gRPC adds about 0.1 ms to a round trip. Slices of small
+  entries are its weak spot, at about 1.6 million entries a second with TLS. That is
+  measured again with the real follower, before the schema of a slice is final.
 
 ## The protocol core: events in, actions out
 
@@ -43,7 +69,7 @@ the time as an argument and returns the actions to take:
 | Apply a plan, ingest a slice, read a slice, set the mode, resume | The engine |
 | Read the position, its marker and the marker list | The engine, by rule 1 below |
 | Stop the vacuums, rewind, copy, swap the directory | The follower thread |
-| Show a position | Moves the committed snapshot |
+| Show a position | The newest kept snapshot at or below it, before the core lock is released |
 
 - **An action names the term it was given in**, and its result comes back with
   that term. A result of an older term changes no answer, but for what
@@ -64,7 +90,7 @@ the time as an argument and returns the actions to take:
 
 ## Locks and threads of a node
 
-Three locks, always taken in this order, and none twice by one thread. If the
+Two locks, always taken in this order, and none twice by one thread. If the
 core returns an action under a shared hold of the state lock, and the action
 needs that too, it is done under the same hold, or handed to the thread below
 whose work it is, which takes its own. One that needs the lock exclusively is
@@ -79,9 +105,15 @@ done after the hold is released. No lock is held during a call to `Transport`, t
    lock: if it is taken they come back later, so that nobody queues behind them.
    `close()` waits for it, once no new work is taken.
 2. **The core lock** guards the core, and so the term. It is the term lock of
-   `cluster_design.md`. It is held for one event, which does no I/O.
-3. **The snapshot lock** guards the committed snapshot. It is held to compare it
-   and replace or copy it, and never together with the core lock.
+   `cluster_design.md`. It is held for one event, which does no I/O. It also guards
+   the snapshots that are kept until they may be shown, and the one that is shown.
+
+**Readers take neither.** `snapshot()` reads a shared pointer to the snapshot that
+is shown, atomically, as the engine's readers read its state. To show a position is
+the one action that is done within the event that returned it, and the core is told
+at once which position is shown. So the pointer changes in the order in which the
+core decides. The snapshots that are no longer needed are released after the lock:
+to drop 1,000 at once took 29 ms.
 
 The rules that depend on the shell's order of steps:
 
@@ -92,14 +124,14 @@ The rules that depend on the shell's order of steps:
 3. An action that changes the engine's mode has returned before the core is
    told. A promise waits for that.
 4. A plan's position goes to the core before its reply is sent.
-5. The committed snapshot never goes back, whichever thread comes last, and a
-   snapshot of a directory that is no longer open never replaces one. It is
-   changed under a shared hold of the state lock and, within it, the snapshot
-   lock, after comparing both. At the same sequence, one of the open `DB`
-   replaces one of a closed `DB`: after a rewind or a swap the core asks for the
-   committed position to be shown, also if it is the one shown already. The core counts a
-   position as shown, and ends a `wait()` or answers `here = true` for it, only
-   after the shell has told it so.
+5. A snapshot goes to those that are kept within the shared hold of the state lock
+   under which it was taken. A rewind or a swap discards all of them, in its
+   exclusive hold and under the core lock, before it opens the new directory. So a
+   snapshot of a directory that is no longer open is never shown anew.
+6. The snapshot that is shown never goes back. The core asks for a position to be
+   shown only if it is above the one shown, or is the same after a rewind or a swap:
+   then a snapshot of the open `DB` replaces one of the closed `DB`. The core ends a
+   `wait()`, or answers `here = true`, for a position only once it is shown.
 
 Threads:
 
@@ -134,39 +166,36 @@ of its calls and has to be longer than a round trip. Its unanswered questions jo
 the next. So a later `CONFIRM` never ends one that is
 still of use, and one lost reply does not hold up the rest.
 
-## Message envelope: version, kind, term, checksum
+## Messages: the schema, refusals, and the checksum
 
-A message is the whole byte string that `Transport` carries, so it holds no
-length. Integers are little-endian, as in a data file.
+`proto/cluster.proto` is the schema. `src/wire.cppm` is the only code that uses what
+is generated from it. It gives the rest of the package types of its own, in which a
+reply is either the answer to its request or a refusal, and a plan is a `WritePlan`.
 
-```
-request   [version: u8 = 1][kind: u8][term: u64][body][crc32c: u32]
-reply     [version: u8 = 1][kind: u8][term: u64][status: u8][body][crc32c: u32]
-rejection [0: u8][reason: u8][oldest: u8][newest: u8][crc32c: u32]
-```
+`Transport` carries bytes: one `Request` there and one `Reply` back. With gRPC it is
+the one call of the service `Node`.
 
-- **Two things are the same in every version:** the first byte is the version,
-  and the last four are the CRC-32C of all bytes before them. So is the
-  rejection, which any node can read. It answers a request of a version the node
-  does not speak, and one that it cannot decode, and names the versions it does
-  speak.
-- **The checksum is for what `Transport` does not catch.** A follower writes the
+- **The last field is the CRC-32C of all bytes before it.** A follower writes the
   entries of a slice with checksums of its own, so a byte changed on the way
-  would look sound on its disk.
-- **A status is 0 and a body, or the reason of a refusal** and no body. **A
-  refusal says that nothing was done for this request, and nothing will be.** So
-  does a rejection. For a `COMMIT` that means `NotApplied`. A node that cannot say so sends no
-  bytes, which its peer treats as a lost reply, and settles.
+  would look sound on its disk. TLS catches that too, but it can be turned off. The
+  checksum is a field of the schema, so any Protocol Buffers library can read a
+  message. To write one, encode the message without the field, and append the field.
+- **A reply is an answer, a refusal, or a rejection.** A rejection answers a request
+  that the receiver cannot read: `UNSUPPORTED` if a later release may have written it,
+  and `MALFORMED` otherwise. **A refusal says that nothing was done for this request,
+  and nothing will be.** So does a rejection. For a `COMMIT` that means `NotApplied`. A
+  node that cannot say so sends no bytes, which its peer treats as a lost reply, and
+  settles.
 
 | Refusal | Meaning |
 |---|---|
-| 1 `HigherTerm` | The receiver has met a higher term: the one in the reply |
-| 2 `NotLeading` | The receiver does not lead this term, or its marker is not registered |
-| 3 `NotMember` | The sender of a `PULL`, `REWIND_INFO`, `OPEN`, `COMMIT` or `CATCH_UP` is not in `members`, and is not being added. The others are not checked: the controller is no member, and a node may not know yet that the leader is one |
-| 4 `NoData` | The receiver has no complete database |
-| 5 `NotReady` | It cannot answer now: too much waits, its engine is degraded, the record is away, or it is closing |
-| 6 `NoSession` | A `COMMIT`, `SETTLE` or `CATCH_UP` names a session that is unknown or has ended |
-| 7 `BadTarget` | `DRAIN_FOR_HANDOVER` names a node that is not in `members`, or was removed meanwhile. The leader takes plans again before it says so |
+| `HigherTerm` | The receiver has met a higher term: the one in the reply |
+| `NotLeading` | The receiver does not lead this term, or its marker is not registered |
+| `NotMember` | The sender of a `PULL`, `REWIND_INFO`, `OPEN`, `COMMIT` or `CATCH_UP` is not in `members`, and is not being added. The others are not checked: the controller is no member, and a node may not know yet that the leader is one |
+| `NoData` | The receiver has no complete database |
+| `NotReady` | It cannot answer now: too much waits, its engine is degraded, the record is away, or it is closing |
+| `NoSession` | A `COMMIT`, `SETTLE` or `CATCH_UP` names a session that is unknown or has ended |
+| `BadTarget` | `DRAIN_FOR_HANDOVER` names a node that is not in `members`, or was removed meanwhile. The leader takes plans again before it says so |
 
 **Only `NoSession` makes a node replace its session**, and only if that is still
 the session the request named. A `NotApplied` or `Unknown` in the body is an answer
@@ -183,73 +212,31 @@ request is settled, so that `catch_up()` may go on, is another matter:
   know the session and answers `NoSession`, which settles it. To go on would let it succeed, and a read then miss a
   write that comes later.
 
-The reasons of a rejection are 1, a version that is not spoken, and 2, bytes that
-cannot be decoded.
+## What the schema does not say
 
-## Message bodies
-
-`bytes` and lists start with a `u32`: the length, or the number of elements. A
-`bool` is one byte, 0 or 1. `x?` is a `bool`, and then `x` if it is 1. An
-enumeration is one byte. A choice is one byte, and then the fields of that case.
-A `Position` is `[sequence: u64][since_sequence: u64][id: u64]`, and a marker its
-last two.
-
-| Kind | Request | Reply |
-|---|---|---|
-| 1 `PROMISE` | | `can_lead: bool, durable_sequence: u64, markers` |
-| 2 `CONFIRM` | `nonce: u64` | `nonce: u64` |
-| 3 `PULL` | `at: Position, max_bytes: u64, last_committed: u64, last_vacuum_bound: u64, echo_token: u64, max_key_bytes: u32, max_value_bytes: u32, max_plan_bytes: u64` | accepted: `committed: u64, vacuum_bound: u64, leader_marker_sequence: u64, reply_token: u64, slice`; or not: 0 `Forked`, 1 `CopyNeeded`, 2 `LimitsTooLow` |
-| 4 `REWIND_INFO` | `durable_sequence: u64, markers` | `common: Position, can_serve: bool` |
-| 5 `OPEN` | `session: u64, replaces: u64?` | opened; or `current: u64`, the session to name |
-| 6 `COMMIT` | `session: u64, request: u64, ack, plan: bytes` | outcome |
-| 7 `SETTLE` | `session: u64, request: u64` | outcome |
-| 8 `CATCH_UP` | `session: u64` | `at: Position` |
-| 9 `DRAIN_FOR_HANDOVER` | `target: bytes` | `drain_ttl_ms: u64` |
-
-- Where a reply or a body has two cases, the one named first is 0.
-- `ack` is 0 `Caller` or 1 `Majority`.
-- An outcome is `Outcome` and `at: Position?`. `Outcome` is 0 `Committed`, 1
-  `Conflict`, 2 `TooOld`, 3 `NotApplied`, 4 `Unknown`. `Committed`, `Conflict` and
-  `TooOld` have an `at`, `NotApplied` has none, and `Unknown` may have one.
-  Anything else is malformed.
-- The term of `PROMISE` is the one in the envelope. A node with no data refuses.
+- **A new field is one that an old node may pass over.** It reads the message as if
+  the field were not there. What an old node must not pass over is a new kind of
+  request or a new value of an enumeration, which it rejects as `UNSUPPORTED`. Field
+  numbers are never used again. `wire_test.cpp` keeps the bytes of every released
+  message, and reads them.
+- **A plan and a slice are the exception: an unknown field in one is an error.** To
+  leave out part of a plan would commit something else than the application asked
+  for.
+- **What a decoder also refuses:** a message field that is missing where the schema
+  does not call it optional, an outcome whose position does not fit it, guards out of
+  order, a guard twice, a guard that needs a base in a plan without one, and a list
+  of markers that does not ascend or goes above the `durable_sequence` beside it.
+  `Committed`, `Conflict` and `TooOld` have a position, `NotApplied` has none, and
+  `Unknown` may have one.
+- **What decoding does not check** belongs to others: the leader rebuilds a plan
+  through `WritePlan` with its own limits, and `ingest` checks a slice.
+- **A plan is encoded on its own**, and a `COMMIT` carries the bytes.
+  `max_plan_bytes` and `max_uncommitted_bytes` count them, on the leader's own plans
+  too. The sender compares them before it sends, and the leader before it decodes.
+  Decoded, a plan takes more memory than that, many times as much if its keys are
+  very short.
+- **No message is over 2 GiB**, which is as much as Protocol Buffers writes.
+- The term of `PROMISE` is the one in the request. A node with no data refuses.
 - The messages of a directory copy are not here yet. They come with the copy.
 - `status()`, `add_member()` and `remove_member()` have no message. The
   application offers them to the controller, as it does `/health`.
-
-**A plan** is its base, its writes in order, its guards in key order, and its
-range guards in order:
-
-```
-[base: (read_sequence: u64, marker)?]
-[writes: u32]       [kind: u8][key: bytes][value: bytes]   Put 0
-                    [kind: u8][key: bytes]                 Del 1
-                    [kind: u8][from: bytes][to: bytes]     RangeDel 2
-[guards: u32]       [kind: u8][key: bytes]                 Present 0, Absent 1, Unchanged 2
-[range guards: u32] [from: bytes][to: bytes]
-```
-
-`max_plan_bytes` and `max_uncommitted_bytes` count these bytes, on the leader's
-own plans too. The sender compares them before it sends, and the leader before it
-decodes. `encoded_size` counts them without encoding. Decoded, a plan takes more:
-over 20 times as much for one made only of deletes of very short keys, and over
-30 for a moment while it is decoded.
-
-**A slice** is its header, `from_sequence: u64` and the marker there, and then
-`bytes`: the entries, one after another, as
-`[sequence: u64][type: u8][key: bytes][value: bytes]`. `type` is the engine's
-`EntryType`.
-
-**One byte string for each message.** A decoder refuses what an encoder would not
-write: bytes left over, a `bool` of 2, an unknown kind, guards out of order, a
-guard twice, a list of markers that does not ascend or goes above the
-`durable_sequence` beside it. So decoding and encoding again gives the same bytes, which the tests
-and the fuzzer check. A length is compared with the bytes that are left before
-anything is allocated.
-
-**What decoding does not check** belongs to others: the leader rebuilds a plan
-through `WritePlan` with its own limits, and `ingest` checks a slice.
-
-**A new version** is needed for any change to these bytes once a release has
-them. `wire.cppm` then decodes both, and a reply is written in the version of its
-request.

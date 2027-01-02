@@ -1,18 +1,20 @@
 // SPDX-License-Identifier: MIT
 // Copyright (c) 2026 Gustavo Amigo
 //
-// The bytes of every message between the nodes of a cluster and its
-// controller. docs/implementation_design.md has the format, and what a reply,
-// a refusal and a rejection each mean. Internal to the package.
+// The messages between the nodes of a cluster and its controller, and their
+// bytes. proto/cluster.proto is their schema; no other code sees what is
+// generated from it. docs/implementation_design.md says what a reply, a refusal
+// and a rejection each mean. Internal to the package.
 
 module;
 
 #include <bytecask_cluster.hpp>
+#include <cluster.pb.h>
 #include <crc32c/crc32c.h>
+#include <google/protobuf/arena.h>
 
 #include <algorithm>
 #include <array>
-#include <concepts>
 #include <cstddef>
 #include <cstdint>
 #include <limits>
@@ -20,7 +22,7 @@ module;
 #include <span>
 #include <stdexcept>
 #include <string>
-#include <tuple>
+#include <string_view>
 #include <type_traits>
 #include <utility>
 #include <variant>
@@ -30,49 +32,34 @@ export module bytecask.cluster.wire;
 
 export namespace bytecask::cluster::wire {
 
-// The versions this release speaks.
-inline constexpr std::uint8_t kOldestVersion = 1;
-inline constexpr std::uint8_t kNewestVersion = 1;
-
-enum class Kind : std::uint8_t {
-  Promise = 1,
-  Confirm = 2,
-  Pull = 3,
-  RewindInfo = 4,
-  Open = 5,
-  Commit = 6,
-  Settle = 7,
-  CatchUp = 8,
-  Drain = 9,
-};
-
 // Why a request was not taken. Whatever the reason, nothing was done for it,
 // and nothing will be: a node that cannot say so sends no bytes instead. A
 // refused SETTLE says nothing of the plan, and NotReady and NoData
 // do not settle it.
 enum class Refusal : std::uint8_t {
-  HigherTerm = 1,
-  NotLeading = 2,
-  NotMember = 3,
-  NoData = 4,
-  NotReady = 5,
-  NoSession = 6,
-  BadTarget = 7,
+  HigherTerm,
+  NotLeading,
+  NotMember,
+  NoData,
+  NotReady,
+  NoSession,
+  BadTarget,
 };
 
-enum class RejectReason : std::uint8_t { Version = 1, Malformed = 2 };
+enum class RejectReason : std::uint8_t {
+  Unsupported,  // a kind of request or a value that this release does not know
+  Malformed,
+};
 
-// The answer to a request the receiver could not read. Every version of a node
-// can read this one. Nothing was done, as for a Refusal.
+// The answer to a request the receiver could not read. Nothing was done, as for
+// a Refusal.
 struct Rejection {
   RejectReason reason{RejectReason::Malformed};
-  std::uint8_t oldest{kOldestVersion};
-  std::uint8_t newest{kNewestVersion};
   friend auto operator==(const Rejection&, const Rejection&) noexcept
       -> bool = default;
 };
 
-// Bytes that no encoder of this release writes. For a request, rejection() is
+// Bytes that are no message this release can read. For a request, rejection() is
 // what to answer; a reply that throws this counts as lost.
 class WireError : public std::runtime_error {
 public:
@@ -96,7 +83,6 @@ private:
 // The plan, with a Snapshot base as that snapshot's sequence and marker. The
 // size of the result is what NodeOptions::max_plan_bytes bounds.
 [[nodiscard]] auto encode_plan(const WritePlan& plan) -> Bytes;
-[[nodiscard]] auto encoded_size(const WritePlan& plan) -> std::size_t;
 
 // Rebuilds the plan through WritePlan's public calls, so they check it as they
 // check a local one: a key or value over `limits`, or a range that is empty,
@@ -108,32 +94,40 @@ private:
 // Slices
 // ---------------------------------------------------------------------------
 
-// The entries of one DB::changes_since, for one DB::ingest. Holds them
-// encoded: entries read from a ChangeBatch are valid only until the next one.
+// The entries of one DB::changes_since, for one DB::ingest. Holds a copy of
+// them: entries read from a ChangeBatch are valid only until the next one.
 class Slice {
 public:
   ChangeHeader header{};
 
   Slice() = default;
   explicit Slice(ChangeHeader h) : header{h} {}
-  // Throws WireError if `encoded` is not whole entries.
-  Slice(ChangeHeader h, Bytes encoded);
 
   void add(const DataEntryView& entry);
   // Spans borrow from the Slice; valid until it is changed or destroyed.
   [[nodiscard]] auto entries() const -> std::vector<DataEntryView>;
-  [[nodiscard]] auto encoded() const noexcept -> const Bytes& {
-    return encoded_;
+  [[nodiscard]] auto empty() const noexcept -> bool { return items_.empty(); }
+  [[nodiscard]] friend auto operator==(const Slice& a, const Slice& b) -> bool {
+    return a.header.from_sequence == b.header.from_sequence &&
+           a.header.marker == b.header.marker && a.items_ == b.items_ &&
+           a.bytes_ == b.bytes_;
   }
-  [[nodiscard]] auto empty() const noexcept -> bool { return encoded_.empty(); }
 
 private:
-  Bytes encoded_;
+  // Its key and then its value are in bytes_, after those of the item before.
+  struct Item {
+    std::uint64_t sequence;
+    EntryType type;
+    std::size_t key_size;
+    std::size_t value_size;
+    friend auto operator==(const Item&, const Item&) noexcept -> bool = default;
+  };
+  std::vector<Item> items_;
+  Bytes bytes_;
 };
 
 // ---------------------------------------------------------------------------
-// Messages. fields() names the members in the order they are written. Reading
-// and writing both go by it.
+// Messages. valid() says what the schema cannot.
 // ---------------------------------------------------------------------------
 
 // A node's own position and its history: ascending, none above
@@ -150,27 +144,27 @@ struct PromiseReply {
   [[nodiscard]] auto valid() const noexcept -> bool {
     return valid_history(durable_sequence, markers);
   }
-  static auto fields(auto& m) {
-    return std::tie(m.can_lead, m.durable_sequence, m.markers);
-  }
+  friend auto operator==(const PromiseReply&, const PromiseReply&)
+      -> bool = default;
 };
 
 struct PromiseRequest {
   using Reply = PromiseReply;
-  static constexpr Kind kKind = Kind::Promise;
-  static auto fields(auto&) { return std::tie(); }
+  friend auto operator==(const PromiseRequest&, const PromiseRequest&)
+      -> bool = default;
 };
 
 struct ConfirmReply {
   std::uint64_t nonce{0};
-  static auto fields(auto& m) { return std::tie(m.nonce); }
+  friend auto operator==(const ConfirmReply&, const ConfirmReply&)
+      -> bool = default;
 };
 
 struct ConfirmRequest {
   using Reply = ConfirmReply;
-  static constexpr Kind kKind = Kind::Confirm;
   std::uint64_t nonce{0};
-  static auto fields(auto& m) { return std::tie(m.nonce); }
+  friend auto operator==(const ConfirmRequest&, const ConfirmRequest&)
+      -> bool = default;
 };
 
 struct PullAccepted {
@@ -179,10 +173,8 @@ struct PullAccepted {
   std::uint64_t leader_marker_sequence{0};
   std::uint64_t reply_token{0};
   Slice slice;
-  static auto fields(auto& m) {
-    return std::tie(m.committed, m.vacuum_bound, m.leader_marker_sequence,
-                    m.reply_token, m.slice);
-  }
+  friend auto operator==(const PullAccepted&, const PullAccepted&)
+      -> bool = default;
 };
 
 // The leader took no report from this pull. What the node does next:
@@ -197,7 +189,6 @@ using PullReply = std::variant<PullAccepted, PullDenied>;
 
 struct PullRequest {
   using Reply = PullReply;
-  static constexpr Kind kKind = Kind::Pull;
   Position at;
   std::uint64_t max_bytes{0};
   std::uint64_t last_committed{0};
@@ -206,50 +197,48 @@ struct PullRequest {
   std::uint32_t max_key_bytes{0};
   std::uint32_t max_value_bytes{0};
   std::uint64_t max_plan_bytes{0};
-  static auto fields(auto& m) {
-    return std::tie(m.at, m.max_bytes, m.last_committed, m.last_vacuum_bound,
-                    m.echo_token, m.max_key_bytes, m.max_value_bytes,
-                    m.max_plan_bytes);
-  }
+  friend auto operator==(const PullRequest&, const PullRequest&)
+      -> bool = default;
 };
 
 struct RewindInfoReply {
   Position common;        // the last position both histories hold
   bool can_serve{false};  // the leader still has every entry above it
-  static auto fields(auto& m) { return std::tie(m.common, m.can_serve); }
+  friend auto operator==(const RewindInfoReply&, const RewindInfoReply&)
+      -> bool = default;
 };
 
 struct RewindInfoRequest {
   using Reply = RewindInfoReply;
-  static constexpr Kind kKind = Kind::RewindInfo;
   std::uint64_t durable_sequence{0};
   std::vector<ChangeMarker> markers;
   [[nodiscard]] auto valid() const noexcept -> bool {
     return valid_history(durable_sequence, markers);
   }
-  static auto fields(auto& m) {
-    return std::tie(m.durable_sequence, m.markers);
-  }
+  friend auto operator==(const RewindInfoRequest&, const RewindInfoRequest&)
+      -> bool = default;
 };
 
 struct Opened {
-  static auto fields(auto&) { return std::tie(); }
+  friend auto operator==(const Opened&, const Opened&)
+      -> bool = default;
 };
 
 // The node has another session open, which its next OPEN has to name.
 struct OtherSession {
   std::uint64_t current{0};
-  static auto fields(auto& m) { return std::tie(m.current); }
+  friend auto operator==(const OtherSession&, const OtherSession&)
+      -> bool = default;
 };
 
 using OpenReply = std::variant<Opened, OtherSession>;
 
 struct OpenRequest {
   using Reply = OpenReply;
-  static constexpr Kind kKind = Kind::Open;
   std::uint64_t session{0};
   std::optional<std::uint64_t> replaces;
-  static auto fields(auto& m) { return std::tie(m.session, m.replaces); }
+  friend auto operator==(const OpenRequest&, const OpenRequest&)
+      -> bool = default;
 };
 
 // What became of a plan. CommitReply without `here`, which only the calling
@@ -259,51 +248,52 @@ struct PlanOutcome {
   std::optional<Position> at;
   // Committed, Conflict and TooOld have a position, NotApplied has none.
   [[nodiscard]] auto valid() const noexcept -> bool;
-  static auto fields(auto& m) { return std::tie(m.outcome, m.at); }
+  friend auto operator==(const PlanOutcome&, const PlanOutcome&)
+      -> bool = default;
 };
 
 struct CommitRequest {
   using Reply = PlanOutcome;
-  static constexpr Kind kKind = Kind::Commit;
   std::uint64_t session{0};
   std::uint64_t request{0};
   Ack ack{Ack::Caller};
   Bytes plan;  // encode_plan's
-  static auto fields(auto& m) {
-    return std::tie(m.session, m.request, m.ack, m.plan);
-  }
+  friend auto operator==(const CommitRequest&, const CommitRequest&)
+      -> bool = default;
 };
 
 struct SettleRequest {
   using Reply = PlanOutcome;
-  static constexpr Kind kKind = Kind::Settle;
   std::uint64_t session{0};
   std::uint64_t request{0};
-  static auto fields(auto& m) { return std::tie(m.session, m.request); }
+  friend auto operator==(const SettleRequest&, const SettleRequest&)
+      -> bool = default;
 };
 
 struct CatchUpReply {
   Position at;
-  static auto fields(auto& m) { return std::tie(m.at); }
+  friend auto operator==(const CatchUpReply&, const CatchUpReply&)
+      -> bool = default;
 };
 
 struct CatchUpRequest {
   using Reply = CatchUpReply;
-  static constexpr Kind kKind = Kind::CatchUp;
   std::uint64_t session{0};
-  static auto fields(auto& m) { return std::tie(m.session); }
+  friend auto operator==(const CatchUpRequest&, const CatchUpRequest&)
+      -> bool = default;
 };
 
 struct DrainReply {
   std::uint64_t drain_ttl_ms{0};
-  static auto fields(auto& m) { return std::tie(m.drain_ttl_ms); }
+  friend auto operator==(const DrainReply&, const DrainReply&)
+      -> bool = default;
 };
 
 struct DrainRequest {
   using Reply = DrainReply;
-  static constexpr Kind kKind = Kind::Drain;
   std::string target;
-  static auto fields(auto& m) { return std::tie(m.target); }
+  friend auto operator==(const DrainRequest&, const DrainRequest&)
+      -> bool = default;
 };
 
 using Request =
@@ -318,6 +308,8 @@ using Request =
 struct RequestMessage {
   std::uint64_t term{0};
   Request body;
+  friend auto operator==(const RequestMessage&, const RequestMessage&)
+      -> bool = default;
 };
 
 // The reply to a request of type R. `term` is the receiver's.
@@ -325,6 +317,8 @@ template <typename R>
 struct ReplyMessage {
   std::uint64_t term{0};
   std::variant<typename R::Reply, Refusal> body;
+  friend auto operator==(const ReplyMessage&, const ReplyMessage&)
+      -> bool = default;
 };
 
 // Encoding throws std::invalid_argument for a message that no decoder would
@@ -344,304 +338,460 @@ template <typename R>
 
 }  // namespace bytecask::cluster::wire
 
+
 namespace bytecask::cluster::wire {
 
 namespace {
 
-// Enumerations are written as their values, so the values are part of the
-// format. The engine's EntryType is part of its data files already.
-static_assert(static_cast<int>(Ack::Caller) == 0);
-static_assert(static_cast<int>(Ack::Majority) == 1);
-static_assert(static_cast<int>(Outcome::Committed) == 0);
-static_assert(static_cast<int>(Outcome::Conflict) == 1);
-static_assert(static_cast<int>(Outcome::TooOld) == 2);
-static_assert(static_cast<int>(Outcome::NotApplied) == 3);
-static_assert(static_cast<int>(Outcome::Unknown) == 4);
-static_assert(static_cast<int>(WriteOpKind::Put) == 0);
-static_assert(static_cast<int>(WriteOpKind::Del) == 1);
-static_assert(static_cast<int>(WriteOpKind::RangeDel) == 2);
-static_assert(static_cast<int>(GuardKind::Present) == 0);
-static_assert(static_cast<int>(GuardKind::Absent) == 1);
-static_assert(static_cast<int>(GuardKind::Unchanged) == 2);
+namespace pb = ::bytecask::cluster::v1;
 
-// The byte that starts a Rejection, where other messages have their version.
-constexpr std::uint8_t kRejectionVersion = 0;
-constexpr std::uint8_t kAnswered = 0;  // the status that is no Refusal
-constexpr std::size_t kCrcSize = sizeof(std::uint32_t);
-
-template <typename E>
-struct EnumRange;
-template <>
-struct EnumRange<Ack> {
-  static constexpr Ack first = Ack::Caller, last = Ack::Majority;
-};
-template <>
-struct EnumRange<Outcome> {
-  static constexpr Outcome first = Outcome::Committed, last = Outcome::Unknown;
-};
-template <>
-struct EnumRange<Refusal> {
-  static constexpr Refusal first = Refusal::HigherTerm,
-                           last = Refusal::BadTarget;
-};
-template <>
-struct EnumRange<RejectReason> {
-  static constexpr RejectReason first = RejectReason::Version,
-                                last = RejectReason::Malformed;
-};
-template <>
-struct EnumRange<PullDenied> {
-  static constexpr PullDenied first = PullDenied::Forked,
-                              last = PullDenied::LimitsTooLow;
-};
-template <>
-struct EnumRange<WriteOpKind> {
-  static constexpr WriteOpKind first = WriteOpKind::Put,
-                               last = WriteOpKind::RangeDel;
-};
-template <>
-struct EnumRange<GuardKind> {
-  static constexpr GuardKind first = GuardKind::Present,
-                             last = GuardKind::Unchanged;
-};
-template <>
-struct EnumRange<EntryType> {
-  static constexpr EntryType first = EntryType::Put,
-                             last = EntryType::ChangeMarker;
-};
-
-template <typename E>
-auto in_range_of(E e) noexcept -> bool {
-  return e >= EnumRange<E>::first && e <= EnumRange<E>::last;
+auto as_chars(BytesView b) -> std::string_view {
+  return {reinterpret_cast<const char*>(b.data()), b.size()};
 }
-
-// A std::tie of the members to write, in order.
-template <typename T>
-concept HasFields = requires(T& m) { T::fields(m); };
-auto fields_of(auto& m)
-  requires HasFields<std::remove_const_t<std::remove_reference_t<decltype(m)>>>
-{
-  return std::remove_const_t<std::remove_reference_t<decltype(m)>>::fields(m);
-}
-template <typename M>
-  requires std::same_as<std::remove_const_t<M>, ChangeMarker>
-auto fields_of(M& m) {
-  return std::tie(m.since_sequence, m.id);
-}
-template <typename P>
-  requires std::same_as<std::remove_const_t<P>, Position>
-auto fields_of(P& p) {
-  return std::tie(p.sequence, p.marker);
-}
-
-auto as_chars(BytesView b) -> const char* {
-  return reinterpret_cast<const char*>(b.data());
-}
-auto as_bytes_view(const std::string& s) -> BytesView {
+auto as_bytes_view(std::string_view s) -> BytesView {
   return std::as_bytes(std::span{s.data(), s.size()});
 }
 
-// Appends to `out`.
-class Writer {
-public:
-  explicit Writer(Bytes& out) : out_{out} {}
+// ---------------------------------------------------------------------------
+// Enumerations: each of ours beside the schema's.
+// ---------------------------------------------------------------------------
 
-  template <std::unsigned_integral T>
-    requires(!std::same_as<T, bool>)
-  void put(T v) {
-    std::array<std::byte, sizeof(T)> le{};
-    for (std::size_t i = 0; i < sizeof(T); ++i)
-      le[i] = static_cast<std::byte>((v >> (8U * i)) & 0xFFU);
-    raw(le);
-  }
-  void put(bool v) { put(static_cast<std::uint8_t>(v ? 1 : 0)); }
-  template <typename E>
-    requires std::is_enum_v<E>
-  void put(E e) {
-    if (!in_range_of(e))
-      throw std::invalid_argument{"cluster message: no such enumerator"};
-    put(static_cast<std::uint8_t>(e));
-  }
-  void put(BytesView b) {
-    count(b.size());
-    raw(b);
-  }
-  void put(const Bytes& b) { put(BytesView{b}); }
-  void put(const std::string& s) { put(as_bytes_view(s)); }
-  void put(const std::vector<ChangeMarker>& list) {
-    count(list.size());
-    for (const auto& m : list) put(m);
-  }
-  template <typename T>
-  void put(const std::optional<T>& v) {
-    put(v.has_value());
-    if (v) put(*v);
-  }
-  template <typename... Ts>
-  void put(const std::variant<Ts...>& v) {
-    static_assert(sizeof...(Ts) <= std::numeric_limits<std::uint8_t>::max());
-    put(static_cast<std::uint8_t>(v.index()));
-    std::visit([&](const auto& alternative) { put(alternative); }, v);
-  }
-  void put(const Slice& s) {
-    put(s.header.from_sequence);
-    put(s.header.marker);
-    put(s.encoded());
-  }
-  template <typename T>
-    requires requires(const T& m) { fields_of(m); }
-  void put(const T& m) {
-    if constexpr (requires { m.valid(); }) {
-      if (!m.valid())
-        throw std::invalid_argument{"cluster message: fields disagree"};
-    }
-    std::apply([&](const auto&... field) { (put(field), ...); },
-               fields_of(m));
-  }
-
-  // The number of elements that follow, or of bytes.
-  void count(std::size_t n) {
-    if (!std::in_range<std::uint32_t>(n))
-      throw std::invalid_argument{"cluster message: over 4 GiB"};
-    put(static_cast<std::uint32_t>(n));
-  }
-
-  void seal() {
-    put(crc32c::Crc32c(as_chars(out_), out_.size()));
-  }
-
-private:
-  void raw(BytesView b) { out_.insert(out_.end(), b.begin(), b.end()); }
-  Bytes& out_;
+constexpr std::array kRefusals{
+    std::pair{Refusal::HigherTerm, pb::REFUSAL_HIGHER_TERM},
+    std::pair{Refusal::NotLeading, pb::REFUSAL_NOT_LEADING},
+    std::pair{Refusal::NotMember, pb::REFUSAL_NOT_MEMBER},
+    std::pair{Refusal::NoData, pb::REFUSAL_NO_DATA},
+    std::pair{Refusal::NotReady, pb::REFUSAL_NOT_READY},
+    std::pair{Refusal::NoSession, pb::REFUSAL_NO_SESSION},
+    std::pair{Refusal::BadTarget, pb::REFUSAL_BAD_TARGET},
+};
+constexpr std::array kRejections{
+    std::pair{RejectReason::Unsupported, pb::REJECTION_UNSUPPORTED},
+    std::pair{RejectReason::Malformed, pb::REJECTION_MALFORMED},
+};
+constexpr std::array kPullDenials{
+    std::pair{PullDenied::Forked, pb::PULL_DENIED_FORKED},
+    std::pair{PullDenied::CopyNeeded, pb::PULL_DENIED_COPY_NEEDED},
+    std::pair{PullDenied::LimitsTooLow, pb::PULL_DENIED_LIMITS_TOO_LOW},
+};
+constexpr std::array kAcks{
+    std::pair{Ack::Caller, pb::ACK_CALLER},
+    std::pair{Ack::Majority, pb::ACK_MAJORITY},
+};
+constexpr std::array kOutcomes{
+    std::pair{Outcome::Committed, pb::OUTCOME_COMMITTED},
+    std::pair{Outcome::Conflict, pb::OUTCOME_CONFLICT},
+    std::pair{Outcome::TooOld, pb::OUTCOME_TOO_OLD},
+    std::pair{Outcome::NotApplied, pb::OUTCOME_NOT_APPLIED},
+    std::pair{Outcome::Unknown, pb::OUTCOME_UNKNOWN},
+};
+constexpr std::array kGuardKinds{
+    std::pair{GuardKind::Present, pb::GUARD_KIND_PRESENT},
+    std::pair{GuardKind::Absent, pb::GUARD_KIND_ABSENT},
+    std::pair{GuardKind::Unchanged, pb::GUARD_KIND_UNCHANGED},
+};
+constexpr std::array kEntryTypes{
+    std::pair{EntryType::Put, pb::ENTRY_TYPE_PUT},
+    std::pair{EntryType::Delete, pb::ENTRY_TYPE_DELETE},
+    std::pair{EntryType::BulkBegin, pb::ENTRY_TYPE_BULK_BEGIN},
+    std::pair{EntryType::BulkEnd, pb::ENTRY_TYPE_BULK_END},
+    std::pair{EntryType::RangeDel, pb::ENTRY_TYPE_RANGE_DEL},
+    std::pair{EntryType::ChangeMarker, pb::ENTRY_TYPE_CHANGE_MARKER},
 };
 
-class Reader {
-public:
-  explicit Reader(BytesView in) : in_{in} {}
+template <typename Ours, typename Theirs, std::size_t N>
+auto to_wire(const std::array<std::pair<Ours, Theirs>, N>& names, Ours v)
+    -> Theirs {
+  for (const auto& [ours, theirs] : names)
+    if (ours == v) return theirs;
+  throw std::invalid_argument{"cluster message: no such enumerator"};
+}
+template <typename Ours, typename Theirs, std::size_t N>
+auto from_wire(const std::array<std::pair<Ours, Theirs>, N>& names, Theirs v)
+    -> Ours {
+  for (const auto& [ours, theirs] : names)
+    if (theirs == v) return ours;
+  throw WireError{"cluster message: unknown value", RejectReason::Unsupported};
+}
 
-  template <typename T>
-    requires(std::unsigned_integral<T> && !std::same_as<T, bool>)
-  auto get() -> T {
-    const auto b = raw(sizeof(T));
-    T v{0};
-    for (std::size_t i = 0; i < sizeof(T); ++i)
-      v = static_cast<T>(v | static_cast<T>(std::to_integer<T>(b[i])
-                                            << (8U * i)));
-    return v;
-  }
-  template <typename E>
-    requires std::is_enum_v<E>
-  auto get() -> E {
-    const auto e = static_cast<E>(get<std::uint8_t>());
-    if (!in_range_of(e)) throw WireError{"cluster message: unknown value"};
-    return e;
-  }
-  // Borrows from the input.
-  auto bytes() -> BytesView { return raw(get<std::uint32_t>()); }
+// ---------------------------------------------------------------------------
+// What decoding checks besides the schema
+// ---------------------------------------------------------------------------
 
-  template <typename T>
-    requires(std::unsigned_integral<T> || std::is_enum_v<T>)
-  void read(T& v) {
-    v = get<T>();
-  }
-  void read(bool& v) {
-    const auto b = get<std::uint8_t>();
-    if (b > 1) throw WireError{"cluster message: a bool above 1"};
-    v = b == 1;
-  }
-  void read(Bytes& v) {
-    const auto b = bytes();
-    v.assign(b.begin(), b.end());
-  }
-  void read(std::string& v) {
-    const auto b = bytes();
-    v.assign(as_chars(b), b.size());
-  }
-  // Grows with what is there: the count alone allocates nothing.
-  void read(std::vector<ChangeMarker>& list) {
-    for (auto n = get<std::uint32_t>(); n > 0; --n) read(list.emplace_back());
-  }
-  template <typename T>
-  void read(std::optional<T>& v) {
-    bool there{false};
-    read(there);
-    if (there) read(v.emplace());
-  }
-  template <typename... Ts>
-  void read(std::variant<Ts...>& v) {
-    const auto index = get<std::uint8_t>();
-    if (index >= sizeof...(Ts)) throw WireError{"cluster message: unknown case"};
-    [&]<std::size_t... I>(std::index_sequence<I...>) {
-      ((index == I ? read(v.template emplace<I>()) : void()), ...);
-    }(std::index_sequence_for<Ts...>{});
-  }
-  void read(Slice& s) {
-    ChangeHeader header;
-    read(header.from_sequence);
-    read(header.marker);
-    Bytes encoded;
-    read(encoded);
-    s = Slice{header, std::move(encoded)};
-  }
-  template <typename T>
-    requires requires(T& m) { fields_of(m); }
-  void read(T& m) {
-    std::apply([&](auto&... field) { (read(field), ...); }, fields_of(m));
-    if constexpr (requires { m.valid(); }) {
-      if (!m.valid()) throw WireError{"cluster message: fields disagree"};
-    }
-  }
+// Our encoder writes every message field that is not optional, also when all
+// of it is zero.
+void require_field(bool there) {
+  if (!there) throw WireError{"cluster message: a field is missing"};
+}
 
-  [[nodiscard]] auto at_end() const noexcept -> bool { return in_.empty(); }
-  void expect_end() const {
-    if (!at_end()) throw WireError{"cluster message: bytes left over"};
-  }
+template <typename T>
+void check_to_write(const T& m) {
+  if (!m.valid())
+    throw std::invalid_argument{"cluster message: fields disagree"};
+}
+template <typename T>
+auto checked(T m) -> T {
+  if (!m.valid()) throw WireError{"cluster message: fields disagree"};
+  return m;
+}
 
-private:
-  auto raw(std::size_t n) -> BytesView {
-    if (n > in_.size()) throw WireError{"cluster message: cut short"};
-    const auto b = in_.first(n);
-    in_ = in_.subspan(n);
-    return b;
-  }
-  BytesView in_;
-};
+// Plans and slices are taken whole or not at all: to leave out a field that a
+// later release added could write something else than what was asked for.
+void refuse_unknown_fields(const auto& m) {
+  if (!m.unknown_fields().empty())
+    throw WireError{"cluster message: unknown field",
+                    RejectReason::Unsupported};
+}
 
-// Checks the checksum, and returns what it covers.
-auto unsealed(BytesView bytes) -> BytesView {
-  if (bytes.size() <= kCrcSize) throw WireError{"cluster message: cut short"};
-  const auto covered = bytes.first(bytes.size() - kCrcSize);
-  if (Reader{bytes.last(kCrcSize)}.get<std::uint32_t>() !=
-      crc32c::Crc32c(as_chars(covered), covered.size()))
+// ---------------------------------------------------------------------------
+// Positions and histories
+// ---------------------------------------------------------------------------
+
+void write(const ChangeMarker& m, pb::Marker& out) {
+  out.set_since_sequence(m.since_sequence);
+  out.set_id(m.id);
+}
+auto read(const pb::Marker& m) -> ChangeMarker {
+  return {m.since_sequence(), m.id()};
+}
+
+void write(const Position& p, pb::Position& out) {
+  out.set_sequence(p.sequence);
+  write(p.marker, *out.mutable_marker());
+}
+auto read(const pb::Position& p) -> Position {
+  require_field(p.has_marker());
+  return {p.sequence(), read(p.marker())};
+}
+
+void write(const std::vector<ChangeMarker>& markers, auto& out) {
+  for (const auto& m : markers) write(m, *out.add_markers());
+}
+auto read_markers(const auto& m) -> std::vector<ChangeMarker> {
+  std::vector<ChangeMarker> out;
+  for (const auto& marker : m.markers()) out.push_back(read(marker));
+  return out;
+}
+
+// ---------------------------------------------------------------------------
+// Slices
+// ---------------------------------------------------------------------------
+
+void write(const Slice& s, pb::Slice& out) {
+  write(Position{s.header.from_sequence, s.header.marker}, *out.mutable_from());
+  const auto entries = s.entries();
+  for (const auto& e : entries) {
+    auto& entry = *out.add_entries();
+    entry.set_sequence(e.sequence);
+    entry.set_type(to_wire(kEntryTypes, e.entry_type));
+    entry.set_key(as_chars(e.key));
+    entry.set_value(as_chars(e.value));
+  }
+}
+auto read(const pb::Slice& s) -> Slice {
+  refuse_unknown_fields(s);
+  require_field(s.has_from());
+  const auto from = read(s.from());
+  Slice out{ChangeHeader{from.marker, from.sequence}};
+  for (const auto& e : s.entries()) {
+    refuse_unknown_fields(e);
+    out.add({e.sequence(), from_wire(kEntryTypes, e.type()),
+             as_bytes_view(e.key()), as_bytes_view(e.value())});
+  }
+  return out;
+}
+
+// ---------------------------------------------------------------------------
+// Requests: one write() and one read() for each, and the same for its reply,
+// whose place in pb::Reply goes by the type of the request.
+// ---------------------------------------------------------------------------
+
+template <typename R>
+using As = std::type_identity<R>;
+
+void write(const PromiseRequest&, pb::Request& out) { out.mutable_promise(); }
+auto read(const pb::PromiseRequest&) -> PromiseRequest { return {}; }
+void write(As<PromiseRequest>, const PromiseReply& r, pb::Reply& out) {
+  check_to_write(r);
+  auto& m = *out.mutable_promise();
+  m.set_can_lead(r.can_lead);
+  m.set_durable_sequence(r.durable_sequence);
+  write(r.markers, m);
+}
+auto read(As<PromiseRequest>, const pb::Reply& in) -> PromiseReply {
+  require_field(in.has_promise());
+  const auto& m = in.promise();
+  return checked(
+      PromiseReply{m.can_lead(), m.durable_sequence(), read_markers(m)});
+}
+
+void write(const ConfirmRequest& r, pb::Request& out) {
+  out.mutable_confirm()->set_nonce(r.nonce);
+}
+auto read(const pb::ConfirmRequest& m) -> ConfirmRequest {
+  return {m.nonce()};
+}
+void write(As<ConfirmRequest>, const ConfirmReply& r, pb::Reply& out) {
+  out.mutable_confirm()->set_nonce(r.nonce);
+}
+auto read(As<ConfirmRequest>, const pb::Reply& in) -> ConfirmReply {
+  require_field(in.has_confirm());
+  return {in.confirm().nonce()};
+}
+
+void write(const PullRequest& r, pb::Request& out) {
+  auto& m = *out.mutable_pull();
+  write(r.at, *m.mutable_at());
+  m.set_max_bytes(r.max_bytes);
+  m.set_last_committed(r.last_committed);
+  m.set_last_vacuum_bound(r.last_vacuum_bound);
+  m.set_echo_token(r.echo_token);
+  m.set_max_key_bytes(r.max_key_bytes);
+  m.set_max_value_bytes(r.max_value_bytes);
+  m.set_max_plan_bytes(r.max_plan_bytes);
+}
+auto read(const pb::PullRequest& m) -> PullRequest {
+  require_field(m.has_at());
+  return {.at = read(m.at()),
+          .max_bytes = m.max_bytes(),
+          .last_committed = m.last_committed(),
+          .last_vacuum_bound = m.last_vacuum_bound(),
+          .echo_token = m.echo_token(),
+          .max_key_bytes = m.max_key_bytes(),
+          .max_value_bytes = m.max_value_bytes(),
+          .max_plan_bytes = m.max_plan_bytes()};
+}
+void write(As<PullRequest>, const PullReply& r, pb::Reply& out) {
+  auto& m = *out.mutable_pull();
+  if (const auto* denied = std::get_if<PullDenied>(&r)) {
+    m.set_denied(to_wire(kPullDenials, *denied));
+    return;
+  }
+  const auto& accepted = std::get<PullAccepted>(r);
+  auto& a = *m.mutable_accepted();
+  a.set_committed(accepted.committed);
+  a.set_vacuum_bound(accepted.vacuum_bound);
+  a.set_leader_marker_sequence(accepted.leader_marker_sequence);
+  a.set_reply_token(accepted.reply_token);
+  write(accepted.slice, *a.mutable_slice());
+}
+auto read(As<PullRequest>, const pb::Reply& in) -> PullReply {
+  require_field(in.has_pull());
+  const auto& m = in.pull();
+  if (m.has_denied()) return from_wire(kPullDenials, m.denied());
+  require_field(m.has_accepted());
+  const auto& a = m.accepted();
+  require_field(a.has_slice());
+  return PullAccepted{.committed = a.committed(),
+                      .vacuum_bound = a.vacuum_bound(),
+                      .leader_marker_sequence = a.leader_marker_sequence(),
+                      .reply_token = a.reply_token(),
+                      .slice = read(a.slice())};
+}
+
+void write(const RewindInfoRequest& r, pb::Request& out) {
+  check_to_write(r);
+  auto& m = *out.mutable_rewind_info();
+  m.set_durable_sequence(r.durable_sequence);
+  write(r.markers, m);
+}
+auto read(const pb::RewindInfoRequest& m) -> RewindInfoRequest {
+  return checked(RewindInfoRequest{m.durable_sequence(), read_markers(m)});
+}
+void write(As<RewindInfoRequest>, const RewindInfoReply& r, pb::Reply& out) {
+  auto& m = *out.mutable_rewind_info();
+  write(r.common, *m.mutable_common());
+  m.set_can_serve(r.can_serve);
+}
+auto read(As<RewindInfoRequest>, const pb::Reply& in) -> RewindInfoReply {
+  require_field(in.has_rewind_info() && in.rewind_info().has_common());
+  return {read(in.rewind_info().common()), in.rewind_info().can_serve()};
+}
+
+void write(const OpenRequest& r, pb::Request& out) {
+  auto& m = *out.mutable_open();
+  m.set_session(r.session);
+  if (r.replaces) m.set_replaces(*r.replaces);
+}
+auto read(const pb::OpenRequest& m) -> OpenRequest {
+  return {m.session(),
+          m.has_replaces() ? std::optional{m.replaces()} : std::nullopt};
+}
+void write(As<OpenRequest>, const OpenReply& r, pb::Reply& out) {
+  auto& m = *out.mutable_open();
+  if (const auto* other = std::get_if<OtherSession>(&r))
+    m.set_other_session(other->current);
+}
+auto read(As<OpenRequest>, const pb::Reply& in) -> OpenReply {
+  require_field(in.has_open());
+  if (in.open().has_other_session())
+    return OtherSession{in.open().other_session()};
+  return Opened{};
+}
+
+void write(const PlanOutcome& r, pb::PlanOutcome& out) {
+  check_to_write(r);
+  out.set_outcome(to_wire(kOutcomes, r.outcome));
+  if (r.at) write(*r.at, *out.mutable_at());
+}
+auto read(const pb::PlanOutcome& m) -> PlanOutcome {
+  return checked(
+      PlanOutcome{from_wire(kOutcomes, m.outcome()),
+                  m.has_at() ? std::optional{read(m.at())} : std::nullopt});
+}
+
+void write(const CommitRequest& r, pb::Request& out) {
+  auto& m = *out.mutable_commit();
+  m.set_session(r.session);
+  m.set_request(r.request);
+  m.set_ack(to_wire(kAcks, r.ack));
+  m.set_plan(as_chars(r.plan));
+}
+auto read(const pb::CommitRequest& m) -> CommitRequest {
+  const auto plan = as_bytes_view(m.plan());
+  return {m.session(), m.request(), from_wire(kAcks, m.ack()),
+          Bytes{plan.begin(), plan.end()}};
+}
+void write(As<CommitRequest>, const PlanOutcome& r, pb::Reply& out) {
+  write(r, *out.mutable_commit());
+}
+auto read(As<CommitRequest>, const pb::Reply& in) -> PlanOutcome {
+  require_field(in.has_commit());
+  return read(in.commit());
+}
+
+void write(const SettleRequest& r, pb::Request& out) {
+  auto& m = *out.mutable_settle();
+  m.set_session(r.session);
+  m.set_request(r.request);
+}
+auto read(const pb::SettleRequest& m) -> SettleRequest {
+  return {m.session(), m.request()};
+}
+void write(As<SettleRequest>, const PlanOutcome& r, pb::Reply& out) {
+  write(r, *out.mutable_settle());
+}
+auto read(As<SettleRequest>, const pb::Reply& in) -> PlanOutcome {
+  require_field(in.has_settle());
+  return read(in.settle());
+}
+
+void write(const CatchUpRequest& r, pb::Request& out) {
+  out.mutable_catch_up()->set_session(r.session);
+}
+auto read(const pb::CatchUpRequest& m) -> CatchUpRequest {
+  return {m.session()};
+}
+void write(As<CatchUpRequest>, const CatchUpReply& r, pb::Reply& out) {
+  write(r.at, *out.mutable_catch_up()->mutable_at());
+}
+auto read(As<CatchUpRequest>, const pb::Reply& in) -> CatchUpReply {
+  require_field(in.has_catch_up() && in.catch_up().has_at());
+  return {read(in.catch_up().at())};
+}
+
+void write(const DrainRequest& r, pb::Request& out) {
+  out.mutable_drain()->set_target(r.target);
+}
+auto read(const pb::DrainRequest& m) -> DrainRequest {
+  return {std::string{m.target()}};
+}
+void write(As<DrainRequest>, const DrainReply& r, pb::Reply& out) {
+  out.mutable_drain()->set_drain_ttl_ms(r.drain_ttl_ms);
+}
+auto read(As<DrainRequest>, const pb::Reply& in) -> DrainReply {
+  require_field(in.has_drain());
+  return {in.drain().drain_ttl_ms()};
+}
+
+// ---------------------------------------------------------------------------
+// Bytes
+// ---------------------------------------------------------------------------
+
+// Protocol Buffers reads and writes no more than 2 GiB at once.
+constexpr std::size_t kMostBytes = std::numeric_limits<int>::max();
+
+// Room for `extra` more bytes after the message.
+auto serialize(const google::protobuf::MessageLite& m, std::size_t extra = 0)
+    -> Bytes {
+  const auto size = m.ByteSizeLong();
+  if (size + extra > kMostBytes)
+    throw std::invalid_argument{"cluster message: over 2 GiB"};
+  Bytes out(size + extra);
+  if (!m.SerializeToArray(out.data(), static_cast<int>(size)))
+    throw std::invalid_argument{"cluster message: cannot be encoded"};
+  return out;
+}
+
+void parse(BytesView bytes, google::protobuf::MessageLite& out) {
+  if (bytes.size() > kMostBytes ||
+      !out.ParseFromArray(bytes.data(), static_cast<int>(bytes.size())))
+    throw WireError{"cluster message: not in the schema"};
+}
+
+// The checksum is a field of the schema, so that any Protocol Buffers library
+// can read the message. It covers the bytes before it, so it is written by hand
+// at the end: its number with its wire type, and four bytes.
+static_assert(pb::Request::kChecksumFieldNumber == 15);
+static_assert(pb::Reply::kChecksumFieldNumber == 15);
+constexpr std::byte kChecksumTag{(15U << 3U) | 5U};
+constexpr std::size_t kSealSize = 1 + sizeof(std::uint32_t);
+
+auto checksum_of(BytesView bytes) -> std::array<std::byte, 4> {
+  const auto chars = as_chars(bytes);
+  const auto crc = crc32c::Crc32c(chars.data(), chars.size());
+  std::array<std::byte, 4> le{};
+  for (std::size_t i = 0; i < le.size(); ++i)
+    le[i] = static_cast<std::byte>((crc >> (8U * i)) & 0xFFU);
+  return le;
+}
+
+auto seal(const google::protobuf::MessageLite& m) -> Bytes {
+  auto out = serialize(m, kSealSize);
+  const auto body = BytesView{out}.first(out.size() - kSealSize);
+  out[body.size()] = kChecksumTag;
+  std::ranges::copy(checksum_of(body), out.end() - sizeof(std::uint32_t));
+  return out;
+}
+
+void unseal(BytesView bytes, google::protobuf::MessageLite& out) {
+  if (bytes.size() < kSealSize) throw WireError{"cluster message: cut short"};
+  const auto body = bytes.first(bytes.size() - kSealSize);
+  const auto end = bytes.last(kSealSize);
+  if (end.front() != kChecksumTag ||
+      !std::ranges::equal(end.subspan(1), checksum_of(body)))
     throw WireError{"cluster message: wrong checksum"};
-  return covered;
+  parse(body, out);
 }
 
-void check_version(std::uint8_t version) {
-  if (version < kOldestVersion || version > kNewestVersion)
-    throw WireError{"cluster message: version " + std::to_string(version),
-                    RejectReason::Version};
+[[noreturn]] void unknown_kind() {
+  throw WireError{"cluster message: unknown kind", RejectReason::Unsupported};
 }
 
-// Reads the body of the request type whose kKind is `kind`.
-template <typename... Rs>
-auto read_body(Kind kind, Reader& r, std::type_identity<std::variant<Rs...>>)
-    -> std::variant<Rs...> {
-  std::optional<std::variant<Rs...>> body;
-  const auto try_as = [&]<typename R>(std::type_identity<R>) {
-    if (kind == R::kKind) r.read(std::get<R>(body.emplace(R{})));
-  };
-  (try_as(std::type_identity<Rs>{}), ...);
-  if (!body) throw WireError{"cluster message: unknown kind"};
-  return std::move(*body);
-}
-
-auto read_entry(Reader& r) -> DataEntryView {
-  const auto sequence = r.get<std::uint64_t>();
-  const auto type = r.get<EntryType>();
-  const auto key = r.bytes();
-  const auto value = r.bytes();
-  return {sequence, type, key, value};
+auto read_body(const pb::Request& m) -> Request {
+  switch (m.body_case()) {
+    case pb::Request::kPromise:
+      return read(m.promise());
+    case pb::Request::kConfirm:
+      return read(m.confirm());
+    case pb::Request::kPull:
+      return read(m.pull());
+    case pb::Request::kRewindInfo:
+      return read(m.rewind_info());
+    case pb::Request::kOpen:
+      return read(m.open());
+    case pb::Request::kCommit:
+      return read(m.commit());
+    case pb::Request::kSettle:
+      return read(m.settle());
+    case pb::Request::kCatchUp:
+      return read(m.catch_up());
+    case pb::Request::kDrain:
+      return read(m.drain());
+    case pb::Request::BODY_NOT_SET:
+      break;
+  }
+  unknown_kind();
 }
 
 }  // namespace
@@ -679,89 +829,82 @@ auto PlanOutcome::valid() const noexcept -> bool {
 // Plans
 // ---------------------------------------------------------------------------
 
-auto encoded_size(const WritePlan& plan) -> std::size_t {
-  constexpr std::size_t kKind = 1, kCount = sizeof(std::uint32_t);
-  constexpr std::size_t kBase = 3 * sizeof(std::uint64_t);
-  std::size_t n = 1 + (plan.read_sequence() ? kBase : 0) + 3 * kCount;
-  for (const auto& op : plan.writes()) {
-    n += kKind + kCount + op.key.size();
-    if (op.kind != WriteOpKind::Del) n += kCount + op.value.size();
-  }
-  for (const auto& guard : plan.guards())
-    n += kKind + kCount + guard.key.size();
-  for (const auto& range : plan.range_guards())
-    n += 2 * kCount + range.from.size() + range.to.size();
-  return n;
-}
-
 auto encode_plan(const WritePlan& plan) -> Bytes {
-  Bytes out;
-  out.reserve(encoded_size(plan));
-  Writer w{out};
-  const auto sequence = plan.read_sequence();
-  w.put(sequence.has_value());
-  if (sequence) {
-    w.put(*sequence);
-    w.put(plan.read_marker().value());
+  google::protobuf::Arena arena;
+  auto& out = *google::protobuf::Arena::Create<pb::Plan>(&arena);
+  if (const auto sequence = plan.read_sequence())
+    write(Position{*sequence, plan.read_marker().value()}, *out.mutable_base());
+  for (const auto& op : plan.writes()) {
+    auto& w = *out.add_writes();
+    switch (op.kind) {
+      case WriteOpKind::Put:
+        w.mutable_put()->set_key(as_chars(op.key));
+        w.mutable_put()->set_value(as_chars(op.value));
+        break;
+      case WriteOpKind::Del:
+        w.set_del(as_chars(op.key));
+        break;
+      case WriteOpKind::RangeDel:
+        w.mutable_del_range()->set_from(as_chars(op.key));
+        w.mutable_del_range()->set_to(as_chars(op.value));
+        break;
+    }
   }
-  const auto writes = plan.writes();
-  w.count(writes.size());
-  for (const auto& op : writes) {
-    w.put(op.kind);
-    w.put(op.key);
-    if (op.kind != WriteOpKind::Del) w.put(op.value);
+  for (const auto& guard : plan.guards()) {
+    auto& g = *out.add_guards();
+    g.set_kind(to_wire(kGuardKinds, guard.kind));
+    g.set_key(as_chars(guard.key));
   }
-  const auto guards = plan.guards();
-  w.count(guards.size());
-  for (const auto& guard : guards) {
-    w.put(guard.kind);
-    w.put(guard.key);
+  for (const auto& range : plan.range_guards()) {
+    auto& r = *out.add_range_guards();
+    r.set_from(as_chars(range.from));
+    r.set_to(as_chars(range.to));
   }
-  const auto ranges = plan.range_guards();
-  w.count(ranges.size());
-  for (const auto& range : ranges) {
-    w.put(range.from);
-    w.put(range.to);
-  }
-  return out;
+  return serialize(out);
 }
 
 auto decode_plan(BytesView encoded, SizeLimits limits) -> WritePlan {
-  Reader r{encoded};
-  bool has_base{false};
-  r.read(has_base);
+  google::protobuf::Arena arena;
+  auto& in = *google::protobuf::Arena::Create<pb::Plan>(&arena);
+  parse(encoded, in);
+  refuse_unknown_fields(in);
+
+  const bool has_base = in.has_base();
   auto plan = [&] {
     if (!has_base) return WritePlan{limits};
-    const auto sequence = r.get<std::uint64_t>();
-    ChangeMarker marker;
-    r.read(marker);
-    return WritePlan{sequence, marker, limits};
+    refuse_unknown_fields(in.base());
+    const auto base = read(in.base());
+    return WritePlan{base.sequence, base.marker, limits};
   }();
 
-  for (auto n = r.get<std::uint32_t>(); n > 0; --n) {
-    const auto kind = r.get<WriteOpKind>();
-    const auto key = r.bytes();
-    switch (kind) {
-      case WriteOpKind::Put:
-        plan.put(key, r.bytes());
+  for (const auto& w : in.writes()) {
+    refuse_unknown_fields(w);
+    switch (w.kind_case()) {
+      case pb::Write::kPut:
+        refuse_unknown_fields(w.put());
+        plan.put(as_bytes_view(w.put().key()), as_bytes_view(w.put().value()));
         break;
-      case WriteOpKind::Del:
-        plan.del(key);
+      case pb::Write::kDel:
+        plan.del(as_bytes_view(w.del()));
         break;
-      case WriteOpKind::RangeDel:
-        plan.del_range(key, r.bytes());
+      case pb::Write::kDelRange:
+        refuse_unknown_fields(w.del_range());
+        plan.del_range(as_bytes_view(w.del_range().from()),
+                       as_bytes_view(w.del_range().to()));
         break;
+      case pb::Write::KIND_NOT_SET:
+        throw WireError{"cluster plan: a write of no kind"};
     }
   }
 
   std::optional<BytesView> last;
-  for (auto n = r.get<std::uint32_t>(); n > 0; --n) {
-    const auto kind = r.get<GuardKind>();
-    const auto key = r.bytes();
+  for (const auto& guard : in.guards()) {
+    refuse_unknown_fields(guard);
+    const auto key = as_bytes_view(guard.key());
     if (last && !std::ranges::lexicographical_compare(*last, key))
       throw WireError{"cluster plan: guards out of order"};
     last = key;
-    switch (kind) {
+    switch (from_wire(kGuardKinds, guard.kind())) {
       case GuardKind::Present:
         plan.ensure_present(key);
         break;
@@ -775,12 +918,12 @@ auto decode_plan(BytesView encoded, SizeLimits limits) -> WritePlan {
     }
   }
 
-  for (auto n = r.get<std::uint32_t>(); n > 0; --n) {
+  for (const auto& range : in.range_guards()) {
+    refuse_unknown_fields(range);
     if (!has_base) throw WireError{"cluster plan: a range guard needs a base"};
-    const auto from = r.bytes();
-    plan.ensure_range_unchanged(from, r.bytes());
+    plan.ensure_range_unchanged(as_bytes_view(range.from()),
+                                as_bytes_view(range.to()));
   }
-  r.expect_end();
   return plan;
 }
 
@@ -788,28 +931,30 @@ auto decode_plan(BytesView encoded, SizeLimits limits) -> WritePlan {
 // Slices
 // ---------------------------------------------------------------------------
 
-Slice::Slice(ChangeHeader h, Bytes encoded)
-    : header{h}, encoded_{std::move(encoded)} {
-  for (Reader r{encoded_}; !r.at_end();) (void)read_entry(r);
-}
-
 void Slice::add(const DataEntryView& entry) {
-  const auto whole = encoded_.size();
+  (void)to_wire(kEntryTypes, entry.entry_type);  // throws if it has no name
+  const auto whole = bytes_.size();
   try {
-    Writer w{encoded_};
-    w.put(entry.sequence);
-    w.put(entry.entry_type);
-    w.put(entry.key);
-    w.put(entry.value);
+    bytes_.insert(bytes_.end(), entry.key.begin(), entry.key.end());
+    bytes_.insert(bytes_.end(), entry.value.begin(), entry.value.end());
+    items_.push_back({entry.sequence, entry.entry_type, entry.key.size(),
+                      entry.value.size()});
   } catch (...) {
-    encoded_.resize(whole);
+    bytes_.resize(whole);
     throw;
   }
 }
 
 auto Slice::entries() const -> std::vector<DataEntryView> {
   std::vector<DataEntryView> out;
-  for (Reader r{encoded_}; !r.at_end();) out.push_back(read_entry(r));
+  out.reserve(items_.size());
+  BytesView rest{bytes_};
+  for (const auto& item : items_) {
+    const auto key = rest.first(item.key_size);
+    const auto value = rest.subspan(item.key_size, item.value_size);
+    rest = rest.subspan(item.key_size + item.value_size);
+    out.push_back({item.sequence, item.type, key, value});
+  }
   return out;
 }
 
@@ -818,86 +963,50 @@ auto Slice::entries() const -> std::vector<DataEntryView> {
 // ---------------------------------------------------------------------------
 
 auto encode(const RequestMessage& message) -> Bytes {
-  Bytes out;
-  Writer w{out};
-  w.put(kNewestVersion);
-  std::visit(
-      [&]<typename R>(const R& body) {
-        w.put(static_cast<std::uint8_t>(R::kKind));
-        w.put(message.term);
-        w.put(body);
-      },
-      message.body);
-  w.seal();
-  return out;
+  google::protobuf::Arena arena;
+  auto& out = *google::protobuf::Arena::Create<pb::Request>(&arena);
+  out.set_term(message.term);
+  std::visit([&](const auto& body) { write(body, out); }, message.body);
+  return seal(out);
 }
 
 auto decode_request(BytesView bytes) -> RequestMessage {
-  Reader r{unsealed(bytes)};
-  check_version(r.get<std::uint8_t>());
-  const auto kind = static_cast<Kind>(r.get<std::uint8_t>());
-  const auto term = r.get<std::uint64_t>();
-  RequestMessage message{term, read_body(kind, r, std::type_identity<Request>{})};
-  r.expect_end();
-  return message;
+  google::protobuf::Arena arena;
+  auto& in = *google::protobuf::Arena::Create<pb::Request>(&arena);
+  unseal(bytes, in);
+  return {in.term(), read_body(in)};
 }
 
 template <typename R>
 auto encode(const ReplyMessage<R>& message) -> Bytes {
-  Bytes out;
-  Writer w{out};
-  w.put(kNewestVersion);
-  w.put(static_cast<std::uint8_t>(R::kKind));
-  w.put(message.term);
+  google::protobuf::Arena arena;
+  auto& out = *google::protobuf::Arena::Create<pb::Reply>(&arena);
+  out.set_term(message.term);
   if (const auto* refusal = std::get_if<Refusal>(&message.body)) {
-    w.put(*refusal);
+    out.set_refusal(to_wire(kRefusals, *refusal));
   } else {
-    w.put(kAnswered);
-    w.put(std::get<typename R::Reply>(message.body));
+    write(As<R>{}, std::get<typename R::Reply>(message.body), out);
   }
-  w.seal();
-  return out;
+  return seal(out);
 }
 
 auto encode(const Rejection& rejection) -> Bytes {
-  Bytes out;
-  Writer w{out};
-  w.put(kRejectionVersion);
-  w.put(rejection.reason);
-  w.put(rejection.oldest);
-  w.put(rejection.newest);
-  w.seal();
-  return out;
+  pb::Reply out;
+  out.set_rejection(to_wire(kRejections, rejection.reason));
+  return seal(out);
 }
 
 template <typename R>
 auto decode_reply(BytesView bytes)
     -> std::variant<ReplyMessage<R>, Rejection> {
-  Reader r{unsealed(bytes)};
-  const auto version = r.get<std::uint8_t>();
-  if (version == kRejectionVersion) {
-    Rejection rejection;
-    r.read(rejection.reason);
-    r.read(rejection.oldest);
-    r.read(rejection.newest);
-    r.expect_end();
-    return rejection;
-  }
-  check_version(version);
-  if (static_cast<Kind>(r.get<std::uint8_t>()) != R::kKind)
-    throw WireError{"cluster message: the reply to another kind of request"};
-  ReplyMessage<R> message;
-  r.read(message.term);
-  const auto status = r.get<std::uint8_t>();
-  if (status == kAnswered) {
-    r.read(message.body.template emplace<typename R::Reply>());
-  } else {
-    const auto refusal = static_cast<Refusal>(status);
-    if (!in_range_of(refusal)) throw WireError{"cluster message: unknown status"};
-    message.body = refusal;
-  }
-  r.expect_end();
-  return message;
+  google::protobuf::Arena arena;
+  auto& in = *google::protobuf::Arena::Create<pb::Reply>(&arena);
+  unseal(bytes, in);
+  if (in.has_rejection())
+    return Rejection{from_wire(kRejections, in.rejection())};
+  if (in.has_refusal())
+    return ReplyMessage<R>{in.term(), from_wire(kRefusals, in.refusal())};
+  return ReplyMessage<R>{in.term(), read(As<R>{}, in)};
 }
 
 // For every type in Request, so that no importer instantiates them.

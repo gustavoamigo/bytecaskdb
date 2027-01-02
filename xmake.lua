@@ -1038,7 +1038,17 @@ target("wasm_tests")
     end)
 
 end -- if os.getenv("EMSDK")
-includes("bytecaskdb-cluster")
+-- Cluster package (#981): `xmake f --cluster=y` includes its targets and its
+-- package, Protocol Buffers, which is built from source with its dependency
+-- Abseil. Off by default, as the SQL layer is; cluster.yml turns it on.
+option("cluster")
+    set_default(false)
+    set_showmenu(true)
+    set_description("Include the cluster package (bytecaskdb-cluster) and its Protocol Buffers package")
+option_end()
+if has_config("cluster") then
+    includes("bytecaskdb-cluster")
+end
 
 -- SQL layer (#487): `xmake f --sql_layer=y` includes its targets and its
 -- packages, libpg_query and TinyCC, which are cloned and built from source.

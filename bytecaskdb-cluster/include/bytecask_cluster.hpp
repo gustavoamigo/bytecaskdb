@@ -5,7 +5,7 @@
 // docs/cluster_design.md, *The public interface*. C++20, on bytecask.hpp alone.
 //
 // Node, TermStore and Transport are not here yet: these are the types that the
-// messages between nodes (src/wire.h) share with them.
+// messages between nodes (src/wire.cppm) share with them.
 
 #pragma once
 
