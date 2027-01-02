@@ -95,6 +95,8 @@ request.
 | A copy is given up before the node leads or ingests, is of one directory, clears leftover `.copy-old`, and uses two synced POSIX renames (`.copy-staging` -> `.copy-ready` -> live / `.copy-old`) | *A node on an abandoned history* | `World.p` GiveUpCopy, CopiesFrom, PutInPlace; `Dirs.p` | `tcCopyKeptOnLead`, `tcCopyKeptOnIngest`, `tcCopyKeptOnThrow`, `tcCopyOfTwoDirectories`, `tcDirsOldNotCleared`, `tcDirsSyncedAtRemoval`; proof: `copy_over_an_ingest`, `copy_kept_when_ingest_throws` | An old copy overwrites a newer commit, hits `ENOTEMPTY`, or mixes two histories. |
 | Vacuum bound resets to 0 after swap; leader uses only reports of this term | *Vacuum under failover* | `World.p` PutInPlace, StepDown, RetainAfter | `tcBoundKept`, `tcReportsKept` | On five nodes, a node vacuums past a slower member, which silently misses a delete. |
 | Membership changes one at a time by CAS after a majority holds the leader's marker and committed position | *Adding and removing members* | `World.p` MayChange, ChangeList, HoldsNext | `tcChangeBeforeMarker`, `tcChangeBeforeAcked`, `tcCommittedGoesBack`, `tcTwoAtOnce`, `tcChangeUnfenced`, `tcLeaderRemovesItself`, `tcWithoutNext`; proof: `change_below_the_marker`, `change_forgets_committed`, `changed_by_more_than_one`, `changed_without_comparing`, `changed_in_an_old_term` | Two lists have disjoint majorities, losing a commit or wedging the cluster. |
+| `commit()` with `Ack::Caller` answers `here = true` only while the node is in the term whose leader wrote the write | *Commit outcomes and lost replies* | `World.p` CallerSteps | `tcCallerAnyTerm` | A slice lands after the caller promised a new term, and a commit on two of three nodes is lost. |
+| The controller waits up to `promise_wait` for every member, and names the highest-ranked log | *Choosing a leader and externalized liveness* | `World.p` HasHeard, IsBest | `tcCallerNotHeard`, `tcCallerAnyNamed` | On five nodes only the leader crashes, and an `Ack::Caller` commit is lost though the caller has it. Committed writes do not need this rule. |
 | Before handover, a leader refuses plans and commits its whole log to the chosen node | *Choosing a leader and externalized liveness* | `World.p` RaiseToHandOver, HasQuit | `tcHandoverEarly`, `tcHandoverUncommitted`, `tcHandoverTakesPlans`, `tcHandoverTakenLate`, `tcHandoverLeadsAgain` | A planned switch loses a write, forks the old leader, or cannot elect the target. |
 | Lost-record recovery takes the majority agreeing furthest (on the odd-sized list of the last two) | *If the record or a majority of the disks is lost* | `World.p` BestMajorities, CannotLead, ListsToTry | `tcLostAnyMajority`, `tcLostByList`, `tcLostLastList`, `tcLostListBefore`, `tcLostOlderList` | The operator promotes a log lacking an acknowledged commit. |
 
@@ -119,8 +121,10 @@ request.
 / connection-wait / row-id safety. `World.p`'s `HandoverSteps()` still models
 leader-driven `hand_over()` (verifying the core drain-before-raise and
 commit-to-target safety invariants; in the doc, pre-drain catch-up and
-`Raise -> PROMISE -> Name` are driven by the external controller). `Ack::Caller`
-fast-path durability, `max_uncommitted_writes` / `max_uncommitted_bytes`
+`Raise -> PROMISE -> Name` are driven by the external controller). What an
+`Ack::Caller` commit survives is modelled for three, four and five nodes
+(`failover/PTst/Callers.p`), not proven for any size, and without lost disks or
+membership changes. `max_uncommitted_writes` / `max_uncommitted_bytes`
 backpressure caps, and `EntryType::VacuumFloor` on-disk persistence are
 verified in engine and cluster integration/crash tests when those components
 are implemented.
@@ -128,8 +132,8 @@ are implemented.
 ```
 bytecaskdb-cluster/model-check/run.py                         # everything
 bytecaskdb-cluster/model-check/run.py --validate-only         # fast static validation (no P/Java)
-bytecaskdb-cluster/model-check/run.py failover                # one model (all 389 rows)
-bytecaskdb-cluster/model-check/run.py failover --tier pr      # curated PR subset (~10-12 min)
+bytecaskdb-cluster/model-check/run.py failover                # one model (all 403 rows)
+bytecaskdb-cluster/model-check/run.py failover --tier pr      # curated PR subset (~5-20 min per CI shard)
 bytecaskdb-cluster/model-check/run.py failover --shard 1/4    # 1-indexed shard for parallel runs
 bytecaskdb-cluster/model-check/run.py failover tcCommits      # one check, with its output
 bytecaskdb-cluster/model-check/run.py sql --sch-pex random    # override PEx scheduler strategy (dfs or random)
