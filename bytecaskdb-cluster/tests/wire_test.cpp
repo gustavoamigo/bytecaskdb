@@ -6,6 +6,7 @@
 // bytes that no node writes are refused.
 
 #include "wire.h"
+#include "wire_samples.h"
 
 #include <catch2/catch_test_macros.hpp>
 #include <crc32c/crc32c.h>
@@ -27,12 +28,10 @@
 using namespace bytecask;
 using namespace bytecask::cluster;
 using namespace bytecask::cluster::wire;
+using namespace bytecask::cluster::wire::samples;
 
 namespace {
 
-auto view(std::string_view s) -> BytesView {
-  return std::as_bytes(std::span{s.data(), s.size()});
-}
 auto bytes(std::string_view s) -> Bytes {
   const auto v = view(s);
   return {v.begin(), v.end()};
@@ -71,62 +70,6 @@ auto rejected_as(F&& f) -> std::optional<RejectReason> {
     return e.rejection().reason;
   }
   return std::nullopt;
-}
-
-constexpr ChangeMarker kMarker{7, 0x0102030405060708};
-constexpr Position kAt{9, kMarker};
-
-auto sample_plan() -> WritePlan {
-  WritePlan plan{5, kMarker};
-  plan.put(view("a"), view("1"));
-  plan.del(view("b"));
-  plan.del_range(view("c"), view("d"));
-  plan.put(view(""), view(""));
-  plan.ensure_unchanged(view("z"));
-  plan.ensure_present(view("b"));
-  plan.ensure_absent(view(""));
-  plan.ensure_range_unchanged(view("m"), view("n"));
-  return plan;
-}
-
-auto sample_slice() -> Slice {
-  Slice slice{ChangeHeader{kMarker, 9}};
-  slice.add({10, EntryType::Put, view("k"), view("v")});
-  slice.add({11, EntryType::RangeDel, view("a"), view("b")});
-  return slice;
-}
-
-// One of each, with the term 3.
-auto sample_requests() -> std::vector<Request> {
-  return {PromiseRequest{},
-          ConfirmRequest{0xAB},
-          PullRequest{kAt, 1, 2, 3, 4, 5, 6, 7},
-          RewindInfoRequest{9, {{1, 2}, kMarker}},
-          OpenRequest{0xCD, std::nullopt},
-          OpenRequest{0xCD, 0xEF},
-          CommitRequest{1, 2, Ack::Majority, encode_plan(sample_plan())},
-          SettleRequest{1, 2},
-          CatchUpRequest{1},
-          DrainRequest{"n2"}};
-}
-
-// Calls f with one reply of each shape, and with a refusal.
-template <typename F>
-void for_each_reply(F&& f) {
-  f(ReplyMessage<PromiseRequest>{3, PromiseReply{true, 9, {{1, 2}, kMarker}}});
-  f(ReplyMessage<ConfirmRequest>{3, ConfirmReply{0xAB}});
-  f(ReplyMessage<PullRequest>{
-      3, PullReply{PullAccepted{1, 2, 3, 4, sample_slice()}}});
-  f(ReplyMessage<PullRequest>{3, PullReply{PullDenied::CopyNeeded}});
-  f(ReplyMessage<RewindInfoRequest>{3, RewindInfoReply{kAt, true}});
-  f(ReplyMessage<OpenRequest>{3, OpenReply{Opened{}}});
-  f(ReplyMessage<OpenRequest>{3, OpenReply{OtherSession{0xEF}}});
-  f(ReplyMessage<CommitRequest>{3, PlanOutcome{Outcome::Committed, kAt}});
-  f(ReplyMessage<SettleRequest>{3,
-                                PlanOutcome{Outcome::NotApplied, std::nullopt}});
-  f(ReplyMessage<CatchUpRequest>{3, CatchUpReply{kAt}});
-  f(ReplyMessage<DrainRequest>{3, DrainReply{2500}});
-  f(ReplyMessage<CommitRequest>{4, Refusal::HigherTerm});
 }
 
 // Reads `message` as whichever message it is and writes it again. nullopt if
@@ -294,7 +237,9 @@ TEST_CASE("Cluster wire: version 1 keeps its bytes") {
             "01070300000000000000000300",
             "0108030000000000000000090000000000000007000000000000000807060504030201",
             "0109030000000000000000c409000000000000",
-            "0106040000000000000001"});
+            "0106040000000000000001",
+            "0107030000000000000006",
+            "0109030000000000000007"});
   CHECK(hex(encode(Rejection{RejectReason::Version, 1, 2})) == "000101023931bf1f");
 }
 
@@ -455,6 +400,19 @@ TEST_CASE("Cluster wire: bytes that are no plan are refused") {
                   WireError);
   CHECK_THROWS_AS(
       decode("\0"s + zero + zero + one + one + "a"s + one + "b"s), WireError);
+}
+
+TEST_CASE("Cluster wire: a slice takes whole entries of the engine's types only") {
+  Slice slice;
+  CHECK_THROWS_AS(slice.add({1, static_cast<EntryType>(0), view("k"), {}}),
+                  std::invalid_argument);
+  CHECK_THROWS_AS(slice.add({1, static_cast<EntryType>(7), view("k"), {}}),
+                  std::invalid_argument);
+  CHECK(slice.empty());
+  auto cut = sample_slice().encoded();
+  CHECK_NOTHROW(Slice{{}, cut});
+  cut.pop_back();
+  CHECK_THROWS_AS((Slice{{}, cut}), WireError);
 }
 
 TEST_CASE("Cluster wire: a slice carries a leader's history to a follower") {

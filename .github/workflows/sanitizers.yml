@@ -132,13 +132,6 @@ jobs:
             xmake build btree_tests
           fi
 
-      # The messages between cluster nodes: bytes from the network, decoded.
-      - name: Run cluster_tests under address and undefined sanitizer
-        if: (inputs.target || 'bytecask_tests') == 'bytecask_tests' && (matrix.sanitizer == 'address' || matrix.sanitizer == 'undefined')
-        run: |
-          xmake build cluster_tests
-          xmake run cluster_tests
-
       # The key directory tree's own tests, where the bit arithmetic is
       # exercised most directly.
       - name: Run tree tests under undefined sanitizer
@@ -172,3 +165,10 @@ jobs:
           else
             xmake run "$target" --durations yes
           fi
+
+      # The messages between cluster nodes: bytes from the network, decoded.
+      - name: Run cluster_tests under address and undefined sanitizer
+        if: (inputs.target || 'bytecask_tests') == 'bytecask_tests' && (matrix.sanitizer == 'address' || matrix.sanitizer == 'undefined')
+        run: |
+          xmake build cluster_tests
+          xmake run cluster_tests

@@ -37,13 +37,16 @@ enum class Kind : std::uint8_t {
 };
 
 // Why a request was not taken. Whatever the reason, nothing was done for it,
-// and nothing will be: a node that cannot say so sends no bytes instead.
+// and nothing will be: a node that cannot say so sends no bytes instead. For a
+// SETTLE that says nothing of the plan.
 enum class Refusal : std::uint8_t {
   HigherTerm = 1,
   NotLeading = 2,
   NotMember = 3,
   NoData = 4,
   NotReady = 5,
+  NoSession = 6,
+  BadTarget = 7,
 };
 
 enum class RejectReason : std::uint8_t { Version = 1, Malformed = 2 };
@@ -164,6 +167,7 @@ struct PullAccepted {
 enum class PullDenied : std::uint8_t {
   Forked,        // rewind, or copy
   CopyNeeded,    // copy: it is being added, or it is below what it reported
+                 // or what the leader still has
   LimitsTooLow,  // stop: its size limits are below the leader's
 };
 

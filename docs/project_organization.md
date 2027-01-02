@@ -154,7 +154,7 @@ bytecask/
 ├── bytecaskdb-cluster/   # MIT — any node commits through one leader (being built)
 │   ├── include/          # bytecask_cluster.hpp, the public header (C++20)
 │   ├── src/              # wire.h: the messages between nodes
-│   ├── tests/ fuzz/      # cluster_tests, fuzz_cluster_wire
+│   ├── tests/ fuzz/      # cluster_tests; fuzz_cluster_wire and its seeds' generator
 │   ├── docs/
 │   ├── model-check/      # P models of the design, and proofs; run.py runs them all
 │   ├── CONTRACT.md       # What the package guarantees, with what proves it

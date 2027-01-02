@@ -2,7 +2,7 @@
 
 `cluster_design.md` says what nodes do and why it is safe. This document says
 how the code is divided, which thread holds which lock, and what the bytes of a
-message are.
+message are. Of the three layers below only the messages exist so far.
 
 ## Layers: messages, protocol core, and node shell
 
@@ -18,7 +18,7 @@ The public header is `include/bytecask_cluster.hpp`. It is C++20 and includes
 **Every decision is in the core.** The shell reads a position, runs a plan or
 sends a message because the core told it to, and hands the result back. If a rule
 of `cluster_design.md` can be broken by changing the shell's order of steps, the
-rule is one of the four under *Locks*, and it is listed there.
+rule is one of those under *Locks*, and it is listed there.
 
 ## The protocol core: events in, actions out
 
@@ -31,6 +31,7 @@ the time as an argument and returns the actions to take:
 | A reply, or that there will be none | `Transport` |
 | The record as read, or the answer of a swap | `TermStore` |
 | What the engine did: a plan applied or refused, a slice ingested, the mode set, a failure | The shell |
+| A position is shown | The shell |
 | A call of the application, and its timeout or stop | `commit()`, `wait()`, `catch_up()`, … |
 | The time, when the core's next deadline is reached | The timer |
 
@@ -58,8 +59,11 @@ Two locks, always taken in this order. No lock is held during a call to
 `Transport`, to `TermStore`, or to the application's `reply`.
 
 1. **The state lock** is the one of *Following in a term*. It guards which `DB`
-   is open. Everything that uses the `DB` for the cluster holds it shared; only a
-   rewind and a directory swap hold it exclusively.
+   is open. What uses the `DB` for the cluster holds it shared, but for vacuum,
+   which takes the `DB` under it and lets go before it works. Only a rewind and a
+   directory swap hold it exclusively. They stop the vacuums first, and then only
+   try for the lock: if it is taken they come back later, so that nobody queues
+   behind them.
 2. **The core lock** guards the core, and so the term. It is the term lock of
    `cluster_design.md`. It is held for one event, which does no I/O.
 
@@ -72,6 +76,9 @@ The rules that depend on the shell's order of steps:
 3. An action that changes the engine's mode has returned before the core is told.
    A promise waits for that.
 4. A plan's position goes to the core before its reply is sent.
+5. The committed snapshot only moves forward within one directory, whichever
+   thread comes last. The core counts a position as shown, and ends a `wait()` or
+   answers `here = true` for it, only after the shell has told it so.
 
 Threads:
 
@@ -80,15 +87,21 @@ Threads:
   without a cluster. On another node the caller sends its plan and waits.
 - **Workers** run what a request needs from the engine: the plans of other nodes,
   and the slices that answer pulls. Several run at once, so plans of other nodes
-  share an `fdatasync` too. `handle()` decodes the request, gives it to the core
-  and returns.
-- **One follower thread** pulls, ingests, and rewinds or copies.
+  share an `fdatasync` too. They also set the mode, for a promotion or a step
+  down, and call every `reply`. `handle()` decodes the request, gives it to the
+  core and returns, and a stop of the request is handed to a worker too. **No
+  worker waits for another node**: what waits for one is parked in the core.
+- **One follower thread** pulls, ingests, resumes a failed engine, and rewinds or
+  copies. It sends its pulls with `call_async` and waits for the reply or a new
+  term, whichever is first. A pull to a dead leader then does not keep the new
+  one waiting.
 - **One record thread** makes all calls to the `TermStore`.
 - **One timer thread** waits for the core's next deadline.
 
-**A waiting pull does not count towards `max_pending_handles`.** Commits that
-wait for a majority may fill it, and only pulls can end that wait. One pull for
-each node may wait: a second one from the same node ends the first, which is
+**`PULL`, `PROMISE` and `CONFIRM` do not count towards `max_pending_handles`.**
+Commits that wait for a majority may fill it. Pulls are what completes them, and
+without promises no other leader could be chosen. One request of each of these
+kinds may wait for each sender: a later one ends the one before, which is
 answered with no bytes.
 
 ## Message envelope: version, kind, term, checksum
@@ -111,17 +124,27 @@ rejection [0: u8][reason: u8][oldest: u8][newest: u8][crc32c: u32]
   entries of a slice with checksums of its own, so a byte changed on the way
   would look sound on its disk.
 - **A status is 0 and a body, or the reason of a refusal** and no body. **A
-  refusal says that nothing was done for the request, and nothing will be.** For
-  a plan that means `NotApplied`. A node that cannot say so sends no bytes, which
-  its peer treats as a lost reply, and settles.
+  refusal says that nothing was done for this request, and nothing will be.** So
+  does a rejection. For a `COMMIT` that means `NotApplied`. For a `SETTLE` it says
+  nothing of the plan, which stays `Unknown`. A node that cannot say so sends no
+  bytes, which its peer treats as a lost reply, and settles.
 
 | Refusal | Meaning |
 |---|---|
-| `HigherTerm` | The receiver has met a higher term: the one in the reply |
-| `NotLeading` | The receiver does not lead this term, or its marker is not registered |
-| `NotMember` | The sender is not in `members`, and is not being added |
-| `NoData` | The receiver has no complete database |
-| `NotReady` | It cannot answer now: too much waits, the record is away, or it is closing |
+| 1 `HigherTerm` | The receiver has met a higher term: the one in the reply |
+| 2 `NotLeading` | The receiver does not lead this term, or its marker is not registered |
+| 3 `NotMember` | The sender of a `PULL`, `REWIND_INFO`, `OPEN`, `COMMIT` or `CATCH_UP` is not in `members`, and is not being added. The others are not checked: the controller is no member, and a node may not know yet that the leader is one |
+| 4 `NoData` | The receiver has no complete database |
+| 5 `NotReady` | It cannot answer now: too much waits, the record is away, or it is closing |
+| 6 `NoSession` | A `COMMIT`, `SETTLE` or `CATCH_UP` names a session that is unknown or has ended |
+| 7 `BadTarget` | `DRAIN_FOR_HANDOVER` names a node that is not in `members`, or was removed meanwhile. The leader takes plans again before it says so |
+
+**Only `NoSession` makes a node replace its session**, and only if that is still
+the session the request named. A `NotApplied` or `Unknown` in the body is an answer
+of a session that goes on: to replace it would end the requests of other threads.
+
+The reasons of a rejection are 1, a version that is not spoken, and 2, bytes that
+cannot be decoded.
 
 ## Message bodies
 
@@ -135,7 +158,7 @@ last two.
 |---|---|---|
 | 1 `PROMISE` | | `can_lead: bool, durable_sequence: u64, markers` |
 | 2 `CONFIRM` | `nonce: u64` | `nonce: u64` |
-| 3 `PULL` | `at: Position, max_bytes: u64, last_committed: u64, last_vacuum_bound: u64, echo_token: u64, max_key_bytes: u32, max_value_bytes: u32, max_plan_bytes: u64` | accepted: `committed: u64, vacuum_bound: u64, leader_marker_sequence: u64, reply_token: u64, slice`; or not: `Forked`, `CopyNeeded`, `LimitsTooLow` |
+| 3 `PULL` | `at: Position, max_bytes: u64, last_committed: u64, last_vacuum_bound: u64, echo_token: u64, max_key_bytes: u32, max_value_bytes: u32, max_plan_bytes: u64` | accepted: `committed: u64, vacuum_bound: u64, leader_marker_sequence: u64, reply_token: u64, slice`; or not: 0 `Forked`, 1 `CopyNeeded`, 2 `LimitsTooLow` |
 | 4 `REWIND_INFO` | `durable_sequence: u64, markers` | `common: Position, can_serve: bool` |
 | 5 `OPEN` | `session: u64, replaces: u64?` | opened; or `current: u64`, the session to name |
 | 6 `COMMIT` | `session: u64, request: u64, ack, plan: bytes` | outcome |
@@ -143,11 +166,16 @@ last two.
 | 8 `CATCH_UP` | `session: u64` | `at: Position` |
 | 9 `DRAIN_FOR_HANDOVER` | `target: bytes` | `drain_ttl_ms: u64` |
 
-- An outcome is `Outcome` and `at: Position?`. `Committed`, `Conflict` and
+- Where a reply or a body has two cases, the one named first is 0.
+- `ack` is 0 `Caller` or 1 `Majority`.
+- An outcome is `Outcome` and `at: Position?`. `Outcome` is 0 `Committed`, 1
+  `Conflict`, 2 `TooOld`, 3 `NotApplied`, 4 `Unknown`. `Committed`, `Conflict` and
   `TooOld` have an `at`, `NotApplied` has none, and `Unknown` may have one.
   Anything else is malformed.
 - The term of `PROMISE` is the one in the envelope. A node with no data refuses.
 - The messages of a directory copy are not here yet. They come with the copy.
+- `status()`, `add_member()` and `remove_member()` have no message. The
+  application offers them to the controller, as it does `/health`.
 
 **A plan** is its base, its writes in order, its guards in key order, and its
 range guards in order:
@@ -161,7 +189,9 @@ range guards in order:
 [range guards: u32] [from: bytes][to: bytes]
 ```
 
-`max_plan_bytes` and `max_uncommitted_bytes` count these bytes.
+`max_plan_bytes` and `max_uncommitted_bytes` count these bytes, on the leader's
+own plans too. The sender compares them before it sends, and the leader before it
+decodes.
 
 **A slice** is its header, `from_sequence: u64` and the marker there, and then
 `bytes`: the entries, one after another, as

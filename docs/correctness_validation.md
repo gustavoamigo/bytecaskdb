@@ -2514,10 +2514,16 @@ everywhere else. With the engine's chunk every input fits in one read, and
 the refill at a chunk boundary and the growth for an entry larger than a
 chunk would go unexercised.
 
-All three build with `-fsanitize=fuzzer,address` and run nightly
+**`fuzz_cluster_wire`** (`bytecaskdb-cluster/fuzz/`) — the messages between the
+nodes of a cluster, and a plan on its own. Its control byte picks which message
+to read the input as, and the input gets a checksum that fits. What is read has
+to be the same bytes when it is written again.
+
+All four build with `-fsanitize=fuzzer,address` and run nightly
 (`fuzz-nightly.yml`), 30 minutes per target; PR CI does not build them, so
 a harness broken by an engine change fails the next night. Seeds
-(`tests/fuzz/seed/`, written by `gen_fuzz_corpus`) are committed. The
+(`tests/fuzz/seed/`, written by `gen_fuzz_corpus`, and by
+`gen_cluster_fuzz_corpus` for `fuzz_cluster_wire`) are committed. The
 evolving corpus (`tests/fuzz/corpus/`) is gitignored locally and, in CI,
 cached from one night to the next and minimised with `-merge=1`, so each
 run continues from what the last one found.

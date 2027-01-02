@@ -416,7 +416,8 @@ public:
   // `handle()` returns, so `BytesView` need not outlive the call.
   // Never blocks the transport thread: long-lived RPCs (PULL, COMMIT, OPEN,
   // SETTLE, DRAIN_FOR_HANDOVER) park `reply` (bounded by max_pending_handles,
-  // but for one PULL of each node: parked commits wait for pulls).
+  // but for one PULL, PROMISE and CONFIRM of each sender: parked commits must not
+  // keep out what completes them, or what chooses the next leader).
   // `reply` is invoked exactly once (from an internal Node thread, with an
   // error/empty response on `deadline`, `stop`, or `Node::close()`) and must be
   // thread-safe and non-blocking.

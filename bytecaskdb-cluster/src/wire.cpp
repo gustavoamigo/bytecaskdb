@@ -51,7 +51,7 @@ struct EnumRange<Outcome> {
 template <>
 struct EnumRange<Refusal> {
   static constexpr Refusal first = Refusal::HigherTerm,
-                           last = Refusal::NotReady;
+                           last = Refusal::BadTarget;
 };
 template <>
 struct EnumRange<RejectReason> {
