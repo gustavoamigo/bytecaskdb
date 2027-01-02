@@ -52,6 +52,7 @@ inline auto sample_requests() -> std::vector<Request> {
           OpenRequest{0xCD, std::nullopt},
           OpenRequest{0xCD, 0xEF},
           CommitRequest{1, 2, Ack::Majority, encode_plan(sample_plan())},
+          CommitRequest{1, 2, Ack::Caller, {}},
           SettleRequest{1, 2},
           CatchUpRequest{1},
           DrainRequest{"n2"}};
@@ -71,6 +72,7 @@ void for_each_reply(F&& f) {
   f(ReplyMessage<CommitRequest>{3, PlanOutcome{Outcome::Committed, kAt}});
   f(ReplyMessage<SettleRequest>{3,
                                 PlanOutcome{Outcome::NotApplied, std::nullopt}});
+  f(ReplyMessage<SettleRequest>{3, PlanOutcome{Outcome::Unknown, kAt}});
   f(ReplyMessage<CatchUpRequest>{3, CatchUpReply{kAt}});
   f(ReplyMessage<DrainRequest>{3, DrainReply{2500}});
   f(ReplyMessage<CommitRequest>{4, Refusal::HigherTerm});

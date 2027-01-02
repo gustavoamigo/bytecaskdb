@@ -34,7 +34,7 @@ message Request {
 }
 
 message Reply {
-  uint64 term = 1;  // the receiver's
+  uint64 term = 1;  // the receiver's; 0 with a rejection
   oneof body {
     PromiseReply promise = 2;
     ConfirmReply confirm = 3;
@@ -170,10 +170,14 @@ message OpenRequest {
 }
 
 message OpenReply {
-  // The session the node has open, which its next OPEN has to name. Absent: the
-  // new one is open.
-  optional fixed64 other_session = 1;
+  oneof result {
+    Opened opened = 1;
+    // The session the node has open, which its next OPEN has to name.
+    fixed64 other_session = 2;
+  }
 }
+
+message Opened {}
 
 message CommitRequest {
   fixed64 session = 1;
