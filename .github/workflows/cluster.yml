@@ -19,6 +19,7 @@ on:
       - "!bytecaskdb-cluster/model-check/**"
       - "bytecaskdb/**"
       - "include/**"
+      - "tests/fuzz/seed/cluster_wire/**"
       - "xmake.lua"
       - ".github/workflows/cluster.yml"
       # Runs the sanitizer jobs.
@@ -66,7 +67,7 @@ jobs:
             libcxx libcxx-devel libstdc++-static \
             xmake cmake \
             python3-pip python3-devel \
-            git ninja-build
+            git ninja-build diffutils
           pip3 install nanobind
 
       # Abseil and Protocol Buffers take minutes to build. The key carries

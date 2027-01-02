@@ -255,7 +255,7 @@ public:
 
 struct NodeOptions {
   std::string id;
-  std::size_t max_plan_bytes{std::size_t{64} << 20};
+  std::size_t max_plan_bytes{std::size_t{64} << 20};  // at most 256 MiB
   // Bounds uncommitted writes in flight above max(committed, leader_marker_seq)
   // on the leader by both count and total encoded bytes, capping pinned snapshots
   // and file IDs during partitions or slow followers without stalling right after
@@ -490,7 +490,8 @@ refusals, `TooOld` counts, uncommitted writes/bytes in flight, evicted session
 outcomes, parked handle count, and copies served).
 
 **`NodeOptions` validation:** `Node::open()` validates `max_session_outcomes >= 1`,
-`max_uncommitted_writes >= 1`, `max_uncommitted_bytes >= max_plan_bytes`,
+`max_uncommitted_writes >= 1`, `max_plan_bytes <= 256 MiB`,
+`max_uncommitted_bytes >= max_plan_bytes`,
 `max_pending_handles >= 1`, and `engine.fail_recovery_on_crc_errors == true`
 (throwing `std::invalid_argument` otherwise). With that last option off, the
 engine skips a data file it cannot read and opens without its keys. The node

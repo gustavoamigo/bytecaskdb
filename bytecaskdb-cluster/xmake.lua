@@ -2,7 +2,21 @@
 -- (docs/cluster_design.md). On the engine's public header alone, MIT.
 
 -- The same version gRPC is built with. A program can hold only one.
-add_requires("protobuf-cpp 36.2")
+--
+-- Under ASan and TSan it is built with the sanitizer, and Abseil with it. Their
+-- headers lay out classes differently there, so code that is instrumented and a
+-- library that is not disagree on the size of a message. The fuzzer's own flag
+-- changes no layout.
+local protobuf_configs = {}
+local sanitizer = get_config("sanitizer") or ""
+for _, name in ipairs({"address", "thread"}) do
+    if sanitizer:find(name, 1, true) then
+        local flag = "-fsanitize=" .. name
+        protobuf_configs = {cflags = flag, cxflags = flag, ldflags = flag}
+    end
+end
+add_requires("protobuf-cpp 36.2", {configs = protobuf_configs})
+add_requireconfs("protobuf-cpp.abseil", {configs = protobuf_configs})
 
 -- What protoc generates from the schema of the messages. Not public: only
 -- src/wire.cppm includes it.
@@ -14,7 +28,7 @@ target("cluster_proto")
     set_policy("build.fence", true)
     set_policy("build.c++.modules", false)
     add_packages("protobuf-cpp", {public = true})
-    add_rules("protobuf.cpp")
+    add_rules("bytecask.native_flags", "protobuf.cpp")
     add_files("proto/*.proto", {
               proto_rootdir = "bytecaskdb-cluster/proto",
               proto_autogendir = "$(builddir)/cluster_proto"})
