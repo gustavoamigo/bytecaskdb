@@ -225,7 +225,9 @@ auto name(const TermRecord& record, std::uint64_t term, std::string_view leader)
 
 auto register_marker(const TermRecord& record, std::uint64_t term,
                      std::string_view self, ChangeMarker marker) -> NextRecord {
-  if (const auto no = not_leading(record, term, self)) return std::unexpected{*no};
+  if (const auto no = not_leading(record, term, self)) {
+    return std::unexpected{*no};
+  }
   if (const auto it = record.markers.find(term); it != record.markers.end()) {
     return std::unexpected{it->second == marker ? NoChange::Done
                                                 : NoChange::OtherMarker};
@@ -240,12 +242,16 @@ auto add_member(const TermRecord& record, std::uint64_t term,
   if (node.empty()) {
     throw std::invalid_argument{"term record: a member id is empty"};
   }
-  if (const auto no = not_registered(record, term, self)) return std::unexpected{*no};
+  if (const auto no = not_registered(record, term, self)) {
+    return std::unexpected{*no};
+  }
   if (is_member(record, node)) return std::unexpected{NoChange::Done};
   auto next = record;
   std::string id{node};
   if (!next.node_numbers.contains(id)) {
-    if (next.next_node_number > kMaxNodeNumber) return std::unexpected{NoChange::Exhausted};
+    if (next.next_node_number > kMaxNodeNumber) {
+      return std::unexpected{NoChange::Exhausted};
+    }
     next.node_numbers.emplace(id, next.next_node_number++);
   }
   next.previous = record.members;
@@ -258,7 +264,9 @@ auto remove_member(const TermRecord& record, std::uint64_t term,
   if (node == self) {
     throw std::invalid_argument{"term record: a leader cannot remove itself"};
   }
-  if (const auto no = not_registered(record, term, self)) return std::unexpected{*no};
+  if (const auto no = not_registered(record, term, self)) {
+    return std::unexpected{*no};
+  }
   if (!is_member(record, node)) return std::unexpected{NoChange::Done};
   auto next = record;
   next.previous = record.members;
@@ -268,8 +276,12 @@ auto remove_member(const TermRecord& record, std::uint64_t term,
 
 auto prune(const TermRecord& record, std::uint64_t term, std::string_view self)
     -> NextRecord {
-  if (const auto no = not_registered(record, term, self)) return std::unexpected{*no};
-  if (record.markers.size() <= kMarkersKept) return std::unexpected{NoChange::Done};
+  if (const auto no = not_registered(record, term, self)) {
+    return std::unexpected{*no};
+  }
+  if (record.markers.size() <= kMarkersKept) {
+    return std::unexpected{NoChange::Done};
+  }
   // `term` is the record's term and no marker has a higher one, so its own stays.
   auto next = record;
   while (next.markers.size() > kMarkersKept) {
