@@ -43,18 +43,21 @@ using NextRecord = std::variant<TermRecord, NoChange>;
 
 // The first record of a cluster. Throws std::invalid_argument unless there are 1
 // to 32,767 members, all different and none empty, `leader` is one of them, and
-// both values of `start` are at least 1 and leave a number for each member.
+// both values of `start` are at least 1 and leave a number for each member and a
+// next term.
 [[nodiscard]] auto first_record(std::string leader,
                                 std::vector<std::string> members,
                                 RecordStart start) -> TermRecord;
 
 // Recovery: raise and name in one change. Safe only while every node and every
-// controller is stopped. Throws std::invalid_argument if `leader` is no member.
+// controller is stopped. Throws std::invalid_argument if `leader` is no member,
+// and what raise() throws.
 [[nodiscard]] auto recovered(const TermRecord& record, std::string leader)
     -> TermRecord;
 
 // --- The controller -------------------------------------------------------
 
+// Throws std::overflow_error if no term is left.
 [[nodiscard]] auto raise(const TermRecord& record) -> TermRecord;
 
 // `term` is the one the promises were made for. The caller has checked that they

@@ -58,8 +58,10 @@ auto first_record(std::string leader, std::vector<std::string> members,
       members.size()) {
     throw std::invalid_argument{"term record: a member is listed twice"};
   }
-  if (start.first_term < 1) {
-    throw std::invalid_argument{"term record: first_term must be at least 1"};
+  if (start.first_term < 1 ||
+      start.first_term == std::numeric_limits<std::uint64_t>::max()) {
+    throw std::invalid_argument{
+        "term record: first_term must be at least 1, and leave a next one"};
   }
   if (start.first_node_number < 1 ||
       start.first_node_number + members.size() - 1 > kMaxNodeNumber) {

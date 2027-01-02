@@ -4,7 +4,8 @@
 // What `recover start` decides. First case by case, then on random clusters: a
 // small model runs terms, forks, membership changes and recoveries on the record
 // functions, loses disks and records, and looks for acknowledged commits in the
-// log that is taken.
+// log that is taken and in those of later leaders. It has no deletes and no vacuum:
+// which nodes are held back and emptied is for the single cases.
 
 #include "recovery.h"
 #include "term_record.h"
@@ -14,6 +15,7 @@
 #include <algorithm>
 #include <cstddef>
 #include <cstdint>
+#include <limits>
 #include <map>
 #include <optional>
 #include <random>
@@ -281,6 +283,12 @@ TEST_CASE("Recovery is refused while an input is missing or wrong",
         Why::Missing);
 
   CHECK(why([](auto& in, auto&) { in.logs.erase("b"); }) == Why::NoReport);
+  // Nor of a member that is not on the odd list.
+  CHECK(why([](auto& in, auto& gone) {
+          gone.members = {"a", "b", "c", "d"};
+          gone.other = three();
+          in.lost = {"e"};
+        }) == Why::NoReport);
   // Nor does accepting a loss stand in for a report.
   CHECK(why([](auto& in, auto&) {
           in.logs.erase("b");
@@ -310,6 +318,39 @@ TEST_CASE("Recovery is refused while an input is missing or wrong",
   auto in = with_record(logs);
   in.held_back.reset();
   CHECK(refused(in) == Why::Missing);
+  auto last = record();
+  last.term = std::numeric_limits<std::uint64_t>::max();
+  in.held_back = "";
+  in.record = last;
+  CHECK(refused(in) == Why::Invalid);
+}
+
+TEST_CASE("Recovery takes an equal log of a node that would be held back",
+          "[cluster][recovery]") {
+  auto r = record();
+  r.members = {"a", "b"};
+  auto in = with_record({{"a", {9, {kM1}}}, {"b", {9, {kM1}}}});
+  in.record = r;
+  in.held_back = "b";
+  CHECK(leader(in) == "b");
+  CHECK(start_from(in).hold_back.empty());
+
+  const Log same{9, {kM1}};
+  in = without_record({{"a", same}, {"b", same}, {"c", same}}, three(), {"a", "b"});
+  CHECK(leader(in) == "c");
+  in.held_back = "b";
+  CHECK(start_from(in).hold_back.size() == 1);
+}
+
+TEST_CASE("Recovery compares the logs also if no majority has data without the best",
+          "[cluster][recovery]") {
+  auto r = record();
+  r.members = {"a", "b"};
+  r.markers = {{2, kM2}};
+  auto in = with_record({{"a", {9, {kM1, kM2}}}, {"b", {8, {kM1}}}});
+  in.record = r;
+  in.cannot_lead = {"a"};
+  CHECK(leader(in) == "b");
 }
 
 TEST_CASE("Recovery is refused if the nodes that may start cannot commit",
@@ -377,8 +418,11 @@ public:
         if (logs_.contains(node)) in.cannot_lead.insert(node);
       }
       if (gone_) {
-        in.record = GoneRecord{.members = lists_.first,
-                               .other = lists_.second,
+        // The last change may be in the record though nobody saw that it is done.
+        auto lists = lists_;
+        if (!lists.second.empty() && pick(2) == 0) std::swap(lists.first, lists.second);
+        in.record = GoneRecord{.members = lists.first,
+                               .other = lists.second,
                                .first_term = highest_term_ + 1 + pick(3),
                                .first_node_number = record_.next_node_number};
       } else {
@@ -389,8 +433,10 @@ public:
       if (const auto* no = std::get_if<RecoveryRefused>(&decision)) {
         INFO(no->text);
         CHECK((no->why == Why::Undecided || no->why == Why::CannotCommit));
-        // Everything is there, so something must be safe to take.
-        if (in.lost.empty() && in.cannot_lead.empty()) {
+        // If everything is there, the rules decide, but for a longest log outside
+        // the members.
+        if (in.lost.empty() && in.cannot_lead.empty() &&
+            (gone_ || record_.previous.size() <= record_.members.size())) {
           CHECK(no->why == Why::CannotCommit);
         }
         return false;
@@ -429,7 +475,7 @@ public:
     }
   }
 
-  // All that a recovery may not lose. Checked against each later leader.
+  // All that a recovery may not lose.
   [[nodiscard]] auto acked() const -> std::size_t { return acked_.size(); }
 
 private:
@@ -499,6 +545,8 @@ private:
     if (!marker_committed()) return;
     const auto at = majority_at(record_.members);
     const auto& log = logs_.at(record_.leader);
+    REQUIRE(log.size() >= acked_.size());
+    REQUIRE(std::equal(acked_.begin(), acked_.end(), log.begin()));
     if (at > acked_.size()) acked_.assign(log.begin(), log.begin() + offset(at));
     if (const auto next = prune(record_, record_.term, record_.leader);
         std::holds_alternative<TermRecord>(next)) {
@@ -591,7 +639,7 @@ private:
 
 }  // namespace
 
-TEST_CASE("Recovery loses no acknowledged commit unless the loss is accepted",
+TEST_CASE("Recovery loses no acknowledged commit when the rules decide",
           "[cluster][recovery]") {
   auto recovered_some = 0;
   auto undecided = 0;

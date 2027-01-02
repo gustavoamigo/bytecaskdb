@@ -61,8 +61,8 @@ struct TermRecord {
 };
 
 // Keeps the one TermRecord of a cluster. Reads and swaps are linearizable. May be
-// called from several threads at once. tests/term_store_conformance.h checks an
-// implementation.
+// called from several threads at once. A failure is an answer, nullopt or Unknown,
+// and not an exception. tests/term_store_conformance.h checks an implementation.
 class TermStore {
 public:
   struct Entry {

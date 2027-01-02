@@ -1677,7 +1677,8 @@ record is one that step 3 wrote: the chosen leader's new marker ranks highest,
 wherever it has reached. If the best one cannot be opened, its log is missing:
 choose again without it. If it opens but cannot lead, take the best of the
 others if a majority has data without it. If none of those has a marker that the
-record holds, they all rank the same: choose in the second way. The best log has
+record holds, they all rank the same: choose in the second way. That way has
+conditions of its own, and needs no majority without the best one. The best log has
 every commit acknowledged before the term of its newest registered marker,
 unless an earlier recovery accepted a loss. Commits may be lost if no majority
 has data, or if the log taken is not the best.
@@ -1690,7 +1691,9 @@ says how the logs rank. What a majority has in common decides instead:
   find how far all its logs agree, and take the majority where that is the
   furthest.
 - Choose the longest log of that majority. Any acknowledged commit is on a
-  majority, which shares a node with this one.
+  majority, which shares a node with this one. Of equal logs take that of a node
+  that would be held back otherwise. If several majorities agree as far, `recover`
+  takes the longest log of them all.
 - **If a member's log is missing**, this decides only if a majority has data and
   all logs that are left are on one history: take the longest. If they differ,
   the missing log may have been the one that a commit shared with the shorter

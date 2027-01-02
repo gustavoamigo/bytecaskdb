@@ -9,7 +9,7 @@ message are. Of the layers below the messages and the record exist so far.
 | Layer | Files | Knows | Does not know |
 |---|---|---|---|
 | Messages | `src/wire.h`, `src/wire.cpp` | The bytes of every request and reply | Terms, roles, the engine's state |
-| Record | `src/term_record.h`, `src/recovery.h` | The changes of `TermRecord`, how logs rank by it, and which log a recovery takes | What a majority has reached, the store, the engine |
+| Record | `src/term_record.h`, `src/recovery.h`; `src/store_record.h` writes it for a stopped cluster | The changes of `TermRecord`, how logs rank by it, and which log a recovery takes | What a majority has reached, the engine |
 | Protocol core | `src/core.h`, `src/core.cpp` | Everything in *What a node keeps in memory* | Clocks, threads, files, sockets, `DB` |
 | Node shell | `src/node.cpp` | The `DB`, `Transport`, `TermStore`, threads, locks | Why a step is allowed |
 
@@ -26,12 +26,13 @@ in, or to why there is none. It checks what the record shows: the term, the
 leader, and its marker. What a majority holds is for the caller to check, which is
 the core for the leader and the controller for an election. After a swap is
 settled, the same function on the record read again says `Done` if the change is
-in it.
+in it, as long as the record is in that term. Raise has no such answer: it is
+recognised by the term.
 
 **Recovery is decided without I/O too.** `decide_recovery()` takes the reports of
 `recover inspect` and the operator's answers, and returns what to write and whom to
-start, or why not. Writing the record of a stopped cluster is `src/store_record.h`,
-the one place outside the shell that calls `TermStore`.
+start, or why not. Writing the record of a stopped cluster is `src/store_record.h`.
+Besides it only the shell and the controller call `TermStore`.
 
 ## The protocol core: events in, actions out
 

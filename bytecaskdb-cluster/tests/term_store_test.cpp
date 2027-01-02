@@ -12,7 +12,9 @@
 #include <catch2/catch_test_macros.hpp>
 
 #include <algorithm>
+#include <atomic>
 #include <chrono>
+#include <cstdint>
 #include <memory>
 #include <mutex>
 #include <optional>
@@ -33,6 +35,10 @@ template <typename Store>
 class InMemory : public StoreUnderTest {
 public:
   auto client() -> std::shared_ptr<TermStore> override { return store_; }
+  auto delete_record() -> bool override {
+    store_->lose_record();
+    return true;
+  }
   auto lose_next_answer() -> bool override {
     store_->fail_next({Fault::AnswerLost});
     return true;
@@ -48,8 +54,35 @@ private:
 
 template <typename Store>
 auto failures_of() -> std::vector<std::string> {
-  return term_store_failures([] { return std::make_unique<InMemory<Store>>(); });
+  return check_term_store([] { return std::make_unique<InMemory<Store>>(); })
+      .failures;
 }
+
+// Has an answer to every other call only. Breaks no rule.
+class OftenAway : public MemoryTermStore {
+public:
+  auto read(std::chrono::milliseconds timeout) -> std::optional<Entry> override {
+    if (++calls_ % 2 == 0) return std::nullopt;
+    return MemoryTermStore::read(timeout);
+  }
+  auto swap(const std::string& version, const TermRecord& next,
+            std::chrono::milliseconds timeout) -> Swapped override {
+    const auto answer = MemoryTermStore::swap(version, next, timeout);
+    return ++swaps_ % 3 == 0 ? Swapped::Unknown : answer;
+  }
+
+private:
+  std::atomic<int> calls_{0};
+  std::atomic<int> swaps_{0};
+};
+
+class OftenAwayUnderTest : public StoreUnderTest {
+public:
+  auto client() -> std::shared_ptr<TermStore> override { return store_; }
+
+private:
+  std::shared_ptr<OftenAway> store_ = std::make_shared<OftenAway>();
+};
 
 template <typename Store>
 auto breaks(const std::string& rule) -> bool {
@@ -111,6 +144,32 @@ private:
   std::mutex mutex_;
 };
 
+// Counts the swaps of a record, and begins again with a new one: what etcd calls
+// the version of a key.
+class VersionOfKey : public MemoryTermStore {
+public:
+  auto read(std::chrono::milliseconds timeout) -> std::optional<Entry> override {
+    auto entry = MemoryTermStore::read(timeout);
+    if (entry && !entry->version.empty()) {
+      entry->version = std::to_string(std::stoull(entry->version) - before_);
+    }
+    return entry;
+  }
+  auto swap(const std::string& version, const TermRecord& next,
+            std::chrono::milliseconds timeout) -> Swapped override {
+    if (version.empty()) return MemoryTermStore::swap(version, next, timeout);
+    return MemoryTermStore::swap(std::to_string(std::stoull(version) + before_),
+                                 next, timeout);
+  }
+  void lose_record() {
+    before_ = std::stoull(MemoryTermStore::read(1ms)->version);
+    MemoryTermStore::lose_record();
+  }
+
+private:
+  std::atomic<std::uint64_t> before_{0};
+};
+
 // Keeps a marker's id as a JSON number, that is a double.
 class RoundsNumbers : public MemoryTermStore {
 public:
@@ -144,7 +203,18 @@ auto three() -> std::vector<std::string> { return {"a", "b", "c"}; }
 
 TEST_CASE("The TermStore in memory passes the conformance checks",
           "[cluster][term_store]") {
-  CHECK(failures_of<MemoryTermStore>() == std::vector<std::string>{});
+  const auto report =
+      check_term_store([] { return std::make_unique<InMemory<MemoryTermStore>>(); });
+  CHECK(report.failures == std::vector<std::string>{});
+  CHECK(report.skipped.empty());
+}
+
+TEST_CASE("A TermStore that is often without an answer passes the conformance checks",
+          "[cluster][term_store]") {
+  const auto report =
+      check_term_store([] { return std::make_unique<OftenAwayUnderTest>(); });
+  CHECK(report.failures == std::vector<std::string>{});
+  CHECK(report.skipped.size() == 3);
 }
 
 TEST_CASE("The TermStore conformance checks find a store that breaks a rule",
@@ -154,6 +224,8 @@ TEST_CASE("The TermStore conformance checks find a store that breaks a rule",
   CHECK(breaks<StaleRead>("a read shows every swap that has returned Yes"));
   CHECK(breaks<VersionFromContent>(
       "the version of an earlier record with the same content is refused"));
+  CHECK(breaks<VersionOfKey>(
+      "a new record: a swap at the version of a deleted one is refused"));
   CHECK(breaks<RoundsNumbers>("a record is read as it was stored"));
   CHECK(breaks<UnknownIsNo>("a swap without an answer returns Unknown"));
 }
@@ -177,8 +249,8 @@ TEST_CASE("make_record writes the first record once", "[cluster][term_store]") {
                     std::runtime_error);
     CHECK(record_in(store) == first);
   }
-  SECTION("though answers and requests are lost") {
-    store.fail_next({Fault::RequestLost, Fault::RequestLost});  // the reads
+  SECTION("though the first reads have no answer") {
+    store.fail_next({Fault::RequestLost, Fault::RequestLost});
     make_record(store, "b", three(), {.first_term = 7, .first_node_number = 4});
     CHECK(record_in(store) == first);
   }
@@ -242,6 +314,14 @@ TEST_CASE("A record is written once though the store loses calls",
   }
   CHECK(record_in(store) == next);
   CHECK(store.read(1ms)->version == "2");
+}
+
+TEST_CASE("The longest timeout is one that can be waited for",
+          "[cluster][term_store]") {
+  MemoryTermStore store;
+  store.fail_next({Fault::RequestLost});
+  make_record(store, "a", three(), {}, std::chrono::milliseconds::max());
+  CHECK(record_in(store) == first_record("a", three(), {}));
 }
 
 TEST_CASE("Writing the record fails loudly", "[cluster][term_store]") {

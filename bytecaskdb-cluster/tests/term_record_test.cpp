@@ -10,6 +10,7 @@
 
 #include <cstdint>
 #include <limits>
+#include <map>
 #include <stdexcept>
 #include <string>
 #include <variant>
@@ -72,6 +73,7 @@ TEST_CASE("The first record refuses invalid members and starts",
   refused("a", {"a", "b", "a"});
   refused("a", {"a", ""});
   refused("a", three(), {.first_term = 0});
+  refused("a", three(), {.first_term = std::numeric_limits<std::uint64_t>::max()});
   refused("a", three(), {.first_node_number = 0});
   refused("a", three(), {.first_node_number = 32'766});
 

@@ -20,7 +20,8 @@ using std::chrono::steady_clock;
 class Attempts {
 public:
   explicit Attempts(milliseconds timeout)
-      : deadline_{steady_clock::now() + timeout} {}
+      : deadline_{steady_clock::now() +
+                  std::clamp(timeout, milliseconds{0}, kLongest)} {}
 
   // The timeout of the next call. At least one is made.
   [[nodiscard]] auto left() const -> milliseconds {
@@ -37,6 +38,8 @@ public:
   }
 
 private:
+  // Longer than anybody waits, and short enough to be added to a time.
+  static constexpr milliseconds kLongest{std::chrono::hours{24}};
   static constexpr milliseconds kLongestCall{5000};
   static constexpr milliseconds kLongestPause{1000};
   steady_clock::time_point deadline_;

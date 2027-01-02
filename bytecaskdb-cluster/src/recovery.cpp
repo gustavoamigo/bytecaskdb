@@ -123,7 +123,10 @@ void check_names(const RecoveryInput& input, const Lists& lists) {
 class Choice {
 public:
   // `may_lead`: the list that the record will have. A leader has to be on it.
-  Choice(const RecoveryInput& input, const Nodes& list, const Nodes& may_lead)
+  // `first`: those to take of equally good logs, as nobody has to wait for a node
+  // to be held back that is chosen.
+  Choice(const RecoveryInput& input, const Nodes& list, const Nodes& may_lead,
+         const Nodes& first = {})
       : input_{input}, list_{list}, may_lead_{may_lead} {
     for (const auto& node : list) {
       if (const auto it = input.logs.find(node); it != input.logs.end()) {
@@ -133,6 +136,8 @@ public:
                                   ", and it is not said to be lost");
       }
     }
+    std::ranges::stable_partition(
+        logs_, [&](const Entry& e) { return contains(first, e.node); });
   }
 
   // Whether a majority holds this marker.
@@ -256,12 +261,17 @@ private:
 };
 
 auto choose(const RecoveryInput& input, const Lists& lists) -> std::string {
+  Nodes first{*input.held_back};
   if (const auto* record = std::get_if<TermRecord>(&input.record)) {
-    const Choice members{input, lists.members, lists.members};
+    const Choice members{input, lists.members, lists.members, first};
     if (const auto best = members.by_rank(*record)) return *best;
-    return Choice{input, lists.odd(), lists.members}.by_agreement();
+    return Choice{input, lists.odd(), lists.members, first}.by_agreement();
   }
-  return Choice{input, lists.odd(), lists.odd()}.by_agreement();
+  if (!lists.other.empty()) {
+    std::ranges::copy(difference(lists.members, lists.other),
+                      std::back_inserter(first));
+  }
+  return Choice{input, lists.odd(), lists.odd(), first}.by_agreement();
 }
 
 auto decide(const RecoveryInput& input) -> RecoveryDecision {
@@ -270,8 +280,9 @@ auto decide(const RecoveryInput& input) -> RecoveryDecision {
   const auto* record = std::get_if<TermRecord>(&input.record);
   const auto& held = *input.held_back;
 
+  // Also if the record is gone, and the log of one of them is not needed.
+  const Choice members{input, lists.members, lists.members};
   if (record != nullptr) {
-    const Choice members{input, lists.members, lists.members};
     const auto own = record->markers.find(record->term);
     if (own != record->markers.end() && members.committed(own->second)) {
       const auto log = input.logs.find(held);
@@ -344,6 +355,8 @@ auto decide_recovery(const RecoveryInput& input) -> RecoveryDecision {
   } catch (const Refuse& r) {
     return r.refusal;
   } catch (const std::invalid_argument& e) {
+    return RecoveryRefused{Why::Invalid, e.what()};
+  } catch (const std::overflow_error& e) {
     return RecoveryRefused{Why::Invalid, e.what()};
   }
 }
