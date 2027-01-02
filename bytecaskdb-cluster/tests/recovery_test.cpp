@@ -115,7 +115,6 @@ TEST_CASE("Recovery writes no record if a majority holds the marker of its term"
   in.lost.clear();
   in.logs["a"] = {9, {kM1}};
   in.held_back = {"c"};
-  in.held_back = {"c"};
   CHECK(empties() == Nodes{});
   in.held_back.emplace();
   // Not a member any more: it is not started.
