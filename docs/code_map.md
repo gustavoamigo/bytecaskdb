@@ -79,7 +79,7 @@ test: `tests/CLAUDE.md`.
 | MariaDB plugin (GPL-2.0) | `bytecaskdb-mariadb-plugin/` (`bytecaskdb-mariadb-plugin/ha_bytecaskdb.cc`) |
 | SQL layer (own `CONTRACT.md` and `docs/`) | `bytecaskdb-sql-layer/`; modules listed in `docs/project_organization.md` |
 | Cluster messages: the bytes of every request and reply | `bytecaskdb-cluster/src/wire.h`, format in `bytecaskdb-cluster/docs/implementation_design.md`, tests in `bytecaskdb-cluster/tests/wire_test.cpp`, fuzzer in `bytecaskdb-cluster/fuzz/` |
-| Cluster term record: its changes, how logs rank, writing it for a stopped cluster | `bytecaskdb-cluster/src/term_record.h`, `bytecaskdb-cluster/src/store_record.h`, tests in `bytecaskdb-cluster/tests/term_record_test.cpp` and `term_store_test.cpp`; checks for any `TermStore` in `bytecaskdb-cluster/tests/term_store_conformance.h` |
+| Cluster term record: its changes, how logs rank, writing it for a stopped cluster | `bytecaskdb-cluster/src/term_record.h`, `bytecaskdb-cluster/src/store_record.h`, tests in `bytecaskdb-cluster/tests/term_record_test.cpp` and `bytecaskdb-cluster/tests/term_store_test.cpp`; checks for any `TermStore` in `bytecaskdb-cluster/tests/term_store_conformance.h` |
 | Cluster recovery: which log to take after a lost record or lost disks | `bytecaskdb-cluster/src/recovery.h`, tests in `bytecaskdb-cluster/tests/recovery_test.cpp` |
 | Cluster design, contract, and P models | `bytecaskdb-cluster/CONTRACT.md`, `bytecaskdb-cluster/docs/cluster_design.md`, `bytecaskdb-cluster/model-check/run.py`; validators `scripts/check_cluster_contract.py`, `scripts/check_cluster_quotes.py` |
 | Benchmarks | `benchmarks/engine_bench.cpp`, `scripts/run_engine_bench.py` |
