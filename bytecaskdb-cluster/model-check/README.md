@@ -82,7 +82,7 @@ request.
 | Those that promised and do not rank higher than it are a majority of the members | *Choosing a leader and externalized liveness* | `World.p` CanWin | `tcAnyPromised`; proof: `higher_rank_counted` | One that lacks a commit is named, though most of the members rank higher. |
 | Logs rank by the term of their last registered marker, then by sequence | *Which log is the best* | `World.p` Rank | `tcLongestLogWins`; proof: `longest_log_wins`, `any_marker_ranks` | An old leader with a long tail that nobody else has beats the log with the commit. |
 | Registering a marker is a compare-and-swap | *The term record* | `World.p` Register | `tcRegisterUnfenced`; proof: `registered_in_an_old_term`, `registered_twice` | A replaced leader registers its marker, and the next controller trusts a history that nobody followed. |
-| Markers `< term` are pruned only after `markers[term]` is committed on a majority (never pruning `term` itself) | *The term record* | `World.p` PruneMarkers; `proof-failover/System.p` ePrune | `tcMarkersPruned`; proof: `prune_before_committed`, `prune_own_marker` | Old markers are dropped before a majority outranks them, letting a stale log win. |
+| Markers `< term` are pruned, all or some, only after `markers[term]` is committed on a majority (never pruning `term` itself) | *The term record* | `World.p` PruneMarkers; `proof-failover/System.p` ePrune | `tcMarkersPruned`; proof: `prune_before_committed`, `prune_own_marker` | Old markers are dropped before a majority outranks them, letting a stale log win. |
 | A leader has one call to the record at a time, and does not use the answer of one that it gave up | *The term record* | `World.p` UseList | `tcOldAnswerUsed`, `tcOldListForEver`; proof: `old_list_taken` | It is two changes of the members behind, and its majority has no node in common with the next leader's. |
 | A leader never writes after `resume()`: it steps down | *Becoming the leader* | `World.p` WriteThrows and Resume | `tcResumeAndLead` | Its next commits follow a marker of no term, rank for nothing, and are lost. |
 | Every plan of an earlier term has ended before a node is promoted | *Becoming the leader* | `World.p` MayPromote | `tcPlanOutlivesTerm`, `tcNameHung` | A write that hung is made after a read has shown that it never was. |
@@ -102,6 +102,12 @@ request.
 | The controller waits up to `promise_wait` for every member, and names the highest-ranked log | *Choosing a leader and externalized liveness* | `World.p` HasHeard, IsBest | `tcCallerNotHeard`, `tcCallerAnyNamed` | On five nodes only the leader crashes, and an `Ack::Caller` commit is lost though the caller has it. Committed writes do not need this rule. |
 | Before handover, a leader refuses plans and commits its whole log to the chosen node | *Choosing a leader and externalized liveness* | `World.p` RaiseToHandOver, HasQuit | `tcHandoverEarly`, `tcHandoverUncommitted`, `tcHandoverTakesPlans`, `tcHandoverTakenLate`, `tcHandoverLeadsAgain` | A planned switch loses a write, forks the old leader, or cannot elect the target. |
 | Lost-record recovery takes the majority agreeing furthest (on the odd-sized list of the last two) | *If the record or a majority of the disks is lost* | `World.p` BestMajorities, CannotLead, ListsToTry | `tcLostAnyMajority`, `tcLostByList`, `tcLostLastList`, `tcLostListBefore`, `tcLostOlderList` | The operator promotes a log lacking an acknowledged commit. |
+| After a lost record the controllers start only once the chosen leader's marker is committed | *If the record or a majority of the disks is lost* | `World.p` ChooserSteps, Acknowledge (`gated`); `PTst/Recovery.p` | `tcLostControllerAtOnce` | The other logs all rank the same, and one that lacks a commit is named. |
+| The new record begins at a term above every earlier one | *If the record or a majority of the disks is lost* | `World.p` TermBefore | `tcLostFirstTermOne`, `tcLostFirstTermWaits` | An old leader that was not stopped acknowledges commits in a term of the new record, or a node in a higher term answers nobody. |
+| A recovery that is begun again goes by the record there is, and that keeps its markers | *If the record or a majority of the disks is lost* | `World.p` BeginByRank, NewRecord | `tcLostRedoAsGone`, `tcLostMarkersDropped` | An abandoned tail is taken, though another log has the chosen leader's marker or a later term's. In both variants the operator also takes a log where the text says that nothing tells: with that rule alone he could only refuse. |
+| A node that is on only one of the two lists is held back until the chosen leader's marker is committed, and then starts empty | *If the record or a majority of the disks is lost* | `World.p` ListOfRecord, StartControllers | `tcLostOneListStarts`, `tcLostOneListEmptied` | It misses a delete that vacuum dropped while it was out, or one more lost disk leaves no majority with data. |
+| If the chosen leader cannot lead and no other log has a marker that the record holds, its log still counts to find the majority | *If the record or a majority of the disks is lost* | `World.p` NextBest | `tcLostNextByRank` | The others all rank the same, and one that lacks a commit is taken. |
+| Pruning leaves the newest markers of earlier terms | *The term record* | `World.p` PruneMarkers, RankWhatIsLeft | `tcPruneAllOlder` | With a majority of the disks lost, an abandoned tail ranks the same as a log with later commits. |
 
 ### The SQL layer on a node: `sql`
 
@@ -135,7 +141,7 @@ are implemented.
 ```
 bytecaskdb-cluster/model-check/run.py                         # everything
 bytecaskdb-cluster/model-check/run.py --validate-only         # fast static validation (no P/Java)
-bytecaskdb-cluster/model-check/run.py failover                # one model (all 421 rows)
+bytecaskdb-cluster/model-check/run.py failover                # one model (all 451 rows)
 bytecaskdb-cluster/model-check/run.py failover --tier pr      # curated PR subset (~5-20 min per CI shard)
 bytecaskdb-cluster/model-check/run.py failover --shard 1/4    # 1-indexed shard for parallel runs
 bytecaskdb-cluster/model-check/run.py failover tcCommits      # one check, with its output

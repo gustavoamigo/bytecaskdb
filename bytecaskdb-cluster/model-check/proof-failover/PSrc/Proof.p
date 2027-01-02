@@ -151,7 +151,7 @@ init-condition origin().term == 0 && origin().since == 0 && origin().num == 0;
 init-condition store().term == 1
   && (forall (t: int) :: t in store().leaders == (t == 1)) && store().leaders[1] == first()
   && (forall (t: int) :: t in store().markers == (t == 0)) && store().markers[0] == origin()
-  && store().prunedBefore == 0
+  && store().prunedBefore == 0 && store().floor == 0
   && store().ver == 0 && (forall (t: int) :: !(t in store().lost));
 init-condition forall (n: Node) :: n.len == 0 && n.log[0] == origin()
   && n.term == 1 && n.role == FOLLOWER && !n.own && n.copying == 0;
@@ -270,6 +270,7 @@ Lemma record {
   invariant marker_0: 0 in store().markers && store().markers[0] == origin();
   invariant pruned_le: 0 <= store().prunedBefore && store().prunedBefore <= store().term
     && (store().prunedBefore > 0 ==> store().prunedBefore in store().markers);
+  invariant floor_le: 0 <= store().floor && store().floor <= store().prunedBefore;
 }
 Lemma clock {
   invariant node_term: forall (n: Node) :: 1 <= n.term && n.term <= store().term;
@@ -614,11 +615,11 @@ Lemma registries {
   invariant open_registry: forall (e: eOpenTerm, t: int) :: sent e && !e.named ==>
     (t in e.registry) == (t in store().markers && t < e.term && (t == 0 || t >= e.pruned))
     && (t in e.registry ==> e.registry[t] == store().markers[t])
-    && 0 <= e.pruned && e.pruned <= store().prunedBefore && e.pruned < e.term;
+    && 0 <= e.pruned && e.pruned <= store().floor && e.pruned < e.term;
   invariant chooser_registry: forall (c: Chooser, t: int) ::
     (t in c.registry) == (t in store().markers && t < c.term && (t == 0 || t >= c.pruned))
     && (t in c.registry ==> c.registry[t] == store().markers[t])
-    && 0 <= c.pruned && c.pruned <= store().prunedBefore && (c.term > 0 ==> c.pruned < c.term);
+    && 0 <= c.pruned && c.pruned <= store().floor && (c.term > 0 ==> c.pruned < c.term);
 }
 
 // Second, a leader is chosen by a majority, none of which outranks it. The winner has, and
@@ -653,7 +654,7 @@ Lemma chooser_voters {
 }
 Lemma name_voters {
   invariant name_pruned_le: forall (e: eName) :: sent e ==>
-    0 <= e.pruned && e.pruned <= store().prunedBefore && e.pruned < e.term;
+    0 <= e.pruned && e.pruned <= store().floor && e.pruned < e.term;
   invariant name_promised: forall (e: eName, n: Node) :: sent e && isIn(e.majority, n) ==> n.term >= e.term;
   invariant name_votes_above: forall (e: eName, n: Node, s: int) :: sent e && isIn(e.majority, n)
     && e.pruned <= s ==> outranks(n, e.term, e.best.term, e.at, s);

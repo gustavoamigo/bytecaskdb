@@ -1,19 +1,19 @@
-Breaks: record_pruned_le
+Breaks: record_floor_le
 
 The leader prunes its own term's marker as well as earlier terms.
 Only the line of the Proof that breaks is kept.
 
 --- a/PSrc/System.p
 +++ b/PSrc/System.p
-@@ -262,7 +262,7 @@
+@@ -263,7 +263,7 @@
+     on ePrune do (m: (term: int, leader: Node, marker: tMarker, ver: int, at: int, majority: int, floor: int)) {
        if ($) { send this, ePrune, m; }
        if (m.term == term && term in leaders && leaders[term] == m.leader && term in markers
-           && m.ver == ver && prunedBefore < term) {
--        prunedBefore = term;
-+        prunedBefore = term + 1;
+-          && m.ver == ver && prunedBefore < term && floor <= m.floor && m.floor <= term) {
++          && m.ver == ver && prunedBefore < term && floor <= m.floor && m.floor <= term + 1) {
+         floor = m.floor;
+         prunedBefore = term;
          pruneAt = m.at;
-         pruneBy = m.majority;
-         pruneVer = ver;
 --- a/PSrc/Proof.p
 +++ b/PSrc/Proof.p
 @@ -798,47 +798,3 @@
