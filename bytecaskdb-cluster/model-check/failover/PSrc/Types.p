@@ -53,7 +53,7 @@ enum tDo {
   // catch_up() return, and can a leader hand over?
   kGoOn, kGoOnUnheard, kGoIdle, kGoAlone, kGoHandOver,
   // What the text forbids. Variants only.
-  kForkedLearns, kResumeAndLead, kOldCopied, kOldMachine, kRestoreRecord, kReadLogs, kOldChooser, kChangeTwo, kCopyAnswered
+  kReadPosition, kForkedLearns, kResumeAndLead, kOldCopied, kOldMachine, kRestoreRecord, kReadLogs, kOldChooser, kChangeTwo, kCopyAnswered
 }
 
 type tStep = (what: tDo, node: int, arg: int);
@@ -172,6 +172,10 @@ enum tVariant {
   // Messages delivered twice.
   CopyAnswered,           // the answer to an earlier request for a copy is taken for the answer to this one
   LowerPullCounts,        // a pull below the same member's earlier report is one too
+
+  // A position, and the marker there.
+  PullAcrossSwap,         // a pull has the position of the directory before a swap, and the marker of the one after
+  PromiseAcrossSwap,      // ... a promise has, or the same across a rewind
 
   // Copies, lost disks, restarts.
   EmptyNodeCounts,        // a node that lost its data promises and is counted

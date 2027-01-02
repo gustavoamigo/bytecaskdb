@@ -342,7 +342,8 @@ public:
   Node(const Node&) = delete;
   Node& operator=(const Node&) = delete;
   // Cancels and completes all parked handle() callbacks, interrupts pending
-  // TermStore swap retries, stops background loops, and closes the engine.
+  // TermStore swap retries, cancels a running vacuum and waits for it, stops
+  // background loops, and closes the engine.
   void close();
 
   // Committed writes only: no failover loses what it shows, and it never goes
@@ -471,8 +472,16 @@ refusals, `TooOld` counts, uncommitted writes/bytes in flight, evicted session
 outcomes, parked handle count, and copies served).
 
 **`NodeOptions` validation:** `Node::open()` validates `max_session_outcomes >= 1`,
-`max_uncommitted_writes >= 1`, `max_uncommitted_bytes >= max_plan_bytes`, and
-`max_pending_handles >= 1` (throwing `std::invalid_argument` otherwise).
+`max_uncommitted_writes >= 1`, `max_uncommitted_bytes >= max_plan_bytes`,
+`max_pending_handles >= 1`, and `engine.fail_recovery_on_crc_errors == true`
+(throwing `std::invalid_argument` otherwise). With that last option off, the
+engine skips a data file it cannot read and opens without its keys. The node
+would report a position without all the entries below it, or, if the file was the
+newest, a position below what it has acknowledged. It could then be counted for
+commits or named leader without them. With the option on, `Node::open()` throws
+on such a directory. The operator empties it, and the node copies as after a
+lost disk. With either setting the engine cuts a damaged tail of the newest
+file: that a synced entry stays on its disk is an assumption.
 
 ## The term record
 
@@ -912,6 +921,60 @@ Each node other than the leader runs one pull loop over `Transport`:
   marker there) together and sends `PULL(term, position, max_bytes,
   last_committed, last_vacuum_bound, echo_token)`. A position read under one
   term is never sent under another.
+- **The position, the marker there and the marker list that a node reports are
+  of one directory at one moment.** That holds for `PULL`, `PROMISE` and
+  `REWIND_INFO`. One function reads all three: under the node's state lock, it
+  reads `durable_sequence()` and then `markers()` from the same open `DB`, and
+  ignores any marker above that sequence. With a position from before a swap and
+  a marker from after it, the leader would count entries that the node no longer
+  has. Whether this node holds a position, for `here = true` and for
+  `wait(..., Ack::Caller)`, is read by the same function.
+- **The state lock.** A rewind and the swap of a copy hold it exclusively.
+  Reports, adopting a term, `ingest()`, `resume()`, and promotion hold it
+  shared. The lock makes none of these wait for another; a promotion still waits
+  for plans and `ingest()` to end (*Becoming the leader*). A rewind or a swap
+  does not queue for the lock: if it is taken, it tries again later, so a slow
+  `fdatasync` in `ingest()` cannot hold up a `PROMISE` behind a waiting swap. A
+  request that needs the lock during a rewind or a swap is parked: `handle()`
+  never blocks the transport thread.
+- **Giving up a copy and marking it ready exclude each other.** `ingest()`,
+  `resume()`, and promotion give up a copy before they do anything else. The
+  check that a copy is not given up, its rename to `.copy-ready`, and the
+  `fsync` after it are one step for them. Otherwise a copy that was given up
+  could get the name afterwards, and a crash would swap it in.
+- **Vacuum uses one directory too.** `Node::vacuum()` takes the open `DB`, the
+  vacuum bound and the committed snapshot together under the shared lock, and
+  releases it before it works. It skips, and returns `false`, while the
+  committed snapshot is not of the open `DB`: after a restart, a rewind or a
+  swap, until a committed position reaches the new one. The engine would refuse
+  such a snapshot, and vacuum without one could break a later rewind.
+  Before it takes the exclusive lock, a rewind or a swap cancels every running
+  vacuum, waits until it has returned, and lets no new one start until it is
+  done itself: `DB::close()` would wait for the vacuum too, but with the lock
+  held. A vacuum runs from when it takes the `DB` until it returns. The engine
+  polls one flag, so each vacuum gets a flag of its own. The node sets it for a
+  rewind or a swap, and when the caller's flag is set, which the node polls
+  while the vacuum runs. A vacuum that either one stops returns `false`. So does
+  a call made during the rewind or the swap, at once and without waiting.
+  Checking for that, taking the `DB` and counting the vacuum as running are one
+  step. It stops counting however it ends, also when the engine throws, and
+  vacuums are allowed again however the rewind or the swap ends.
+- **If a step fails under the exclusive lock** once the old `DB` is closed (also
+  by a `DB::close()` that throws), the node releases the lock without an open `DB` and reports `Degraded`. Until a
+  restart, which finishes the swap or the rewind, it promises nothing, confirms
+  nothing, starts no copy and does not retry `resume()`. A refusal by
+  `DB::truncate_after` is no failure: under the same lock the node opens its old
+  `DB` again, and then copies. After a failure an operator has to restart the
+  process: the node does not recover by itself.
+- **The term lock.** The term has a lock of its own, held only to change it or
+  to compare it, and always taken after the state lock. A pull reads its
+  position first and then, still under the state lock, compares the term. If it
+  is no longer the term the pull is for, the position is dropped. The other
+  order would let an entry that lands after a promise be reported to the old
+  leader, which would acknowledge it. The check for `here = true` goes the same
+  way, under one hold of the state lock: first that the node holds `at`, then
+  that the term is still the same.
+  `PROMISE` adopts the term first and reads the position after.
 - The leader checks the sender's term, membership, configuration limits, and
   history first:
   - A node ahead of the leader, or with a different marker at its position, is
@@ -1009,7 +1072,7 @@ Each node other than the leader runs one pull loop over `Transport`:
 | | Guarantee |
 |---|---|
 | `snapshot()` | Only committed writes: no failover loses what it shows, and it never goes back. Throws while the node has nothing to show (such as after a restart until committed catches up). |
-| `db()` | The node's latest state (`std::shared_ptr<const bytecask::DB>`), which may hold uncommitted writes (`Ack::Caller`) that a failover can lose. Replaced when the node is rewound or copied; the old `DB` then throws `DbClosed`. |
+| `db()` | The node's latest state (`std::shared_ptr<const bytecask::DB>`), which may hold uncommitted writes (`Ack::Caller`) that a failover can lose. Replaced when the node is rewound or copied, or a rewind is refused; the old `DB` then throws `DbClosed`. |
 
 - Use `snapshot()` for majority-committed reads that must never roll back; use
   `db()->snapshot()` for local-session reads that want immediate visibility of
@@ -1071,7 +1134,8 @@ leader of its current term**:
    and nothing majority-committed is ever truncated. **A node never truncates
    against an unregistered leader or an older term.**
 2. **Serialized offline truncation on the closed `DB`.** If `can_serve_from_S`
-   is true and `S >= shows`, the node acquires its exclusive state/lifecycle
+   is true and `S >= shows`, and once no vacuum runs (*Following in a term*),
+   the node acquires its exclusive state/lifecycle
    lock so the `term == T` re-check, `DB::close()`, `DB::truncate_after()`, and
    `DB::open()` are strictly serialized against `PROMISE`, `Adopt`, `ingest()`,
    and promotion (if the term changed before the lock is acquired, the rewind
@@ -1152,13 +1216,16 @@ swap, the node keeps its old directory open, continuing to answer `PROMISE`,
    mount point (never the mount point itself, which would fail `rename()` with
    `EBUSY` or `EXDEV`). POSIX `rename()` cannot overwrite a non-empty directory
    (`ENOTEMPTY`), so swapping `.copy-ready` over `<dir>` uses two synced
-   renames:
+   renames. Once no vacuum runs (*Following in a term*), the node holds its
+   state lock exclusively from the check that the
+   copy has not been given up until the new `DB` is open:
    - Remove any pre-existing `<dir>.copy-old` (e.g. from a prior failed cleanup
      without a restart) and `fsync` the parent directory.
    - Close the live `DB`.
    - Rename `<dir>` to `<dir>.copy-old` (if `<dir>` exists) and `fsync` the
      parent directory.
    - Rename `<dir>.copy-ready` to `<dir>` and `fsync` the parent directory.
+   - Open the new `DB` and release the state lock.
    - Remove `<dir>.copy-old` and `fsync` the parent directory.
    On startup (`Node::open`), before opening `<dir>`: if `<dir>.copy-ready`
    exists, remove any leftover `<dir>.copy-old` (syncing parent) if `<dir>`
@@ -1169,10 +1236,10 @@ swap, the node keeps its old directory open, continuing to answer `PROMISE`,
    any point always completes the swap cleanly on restart; a crash before
    `.copy-ready` exists discards `.copy-staging` and reopens `<dir>`, never
    losing both directories.
-5. **Committed visibility after swap.** After swapping in the copy, the node
-   opens the new `DB` (the old `DB` handle throws `DbClosed`), resets its
-   vacuum bound to 0, and shows nothing newer until a committed position
-   reaches the copy. What it showed before stays readable.
+5. **Committed visibility after swap.** Before it releases the state lock, the
+   node drops the old `DB` (its handle throws `DbClosed`) and resets its vacuum
+   bound to 0. It shows nothing newer until a committed position reaches the
+   copy. What it showed before stays readable.
 
 This takes twice the disk for the duration of the copy.
 
@@ -1211,7 +1278,8 @@ So vacuum runs through `Node::vacuum` on every node with two bounds:
     0 before the first reply and 0 again after a rewind or directory swap.
 - **`committed_snap` (for safe tail rewind):** `Node::vacuum` passes its
   current majority-committed `node.snapshot()` (and skips compaction until a
-  committed snapshot exists after restart). Inside `DB::vacuum`,
+  committed snapshot of the open `DB` exists, after a restart, a rewind or a
+  swap). Inside `DB::vacuum`,
   `effective_retain_after` is clamped to
   `min(opts.retain_after, committed_snap.sequence())` so compaction **never**
   drops entries above `committed_snap.sequence()` even when `opts.retain_after`
@@ -1362,7 +1430,8 @@ a 1-member list (e.g. against an in-memory or file-backed `TermStore`), and
 
 Nodes are restarted one at a time: **followers first, then graceful handover,
 then the old leader last.** A node is ready when `state()` is `Following` or
-`Leading` and caught up.
+`Leading` and caught up: a follower once it shows the committed position its
+leader sent, a leader once its marker is committed.
 
 - **Key, value, and plan size limits can only grow.** A leader refuses a node
   whose limits are lower than its own, not one whose limits are higher. A plan
@@ -1387,7 +1456,13 @@ maps directly to a standard operator layout:
   (`/var/lib/bytecask/data`) so sibling swap renames never hit `EBUSY`/`EXDEV`;
   a headless `Service` for stable peer DNS names; a `PodDisruptionBudget`
   (`minAvailable: 2` for 3 nodes); and a `/health` endpoint backed by
-  `Node::status()`. Wire `readinessProbe` to `/health` for client routing, but
+  `Node::status()`. **Set `podManagementPolicy: Parallel` on the `StatefulSet`
+  and `publishNotReadyAddresses: true` on the headless `Service`.** By default
+  pods start one at a time, each only once the one before is ready, and DNS
+  leaves out pods that are not ready. A first pod needs a second one to commit
+  its marker and become ready, so a new or fully stopped cluster would wait
+  forever. Client traffic goes through a second `Service` that keeps the
+  default. Wire `readinessProbe` to `/health` for client routing, but
   **never wire `livenessProbe` to leader reachability or `NodeState::Following`**
   (doing so would crash-loop healthy minority pods during a network partition);
   keep `livenessProbe` strictly for local process deadlock checks.

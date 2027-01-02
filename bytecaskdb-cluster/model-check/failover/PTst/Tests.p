@@ -234,6 +234,14 @@ fun CopiedInTermTwo(): seq[tStep] {
   return s;
 }
 
+// Node 1 leads term 2. Node 0 has forked, its log is longer than that of node 1, and it has a
+// copy that is not swapped in.
+fun CopyingOverLonger(): seq[tStep] { return Then(ForkedLonger(), kCopy, 0, 1); }
+
+fun ForkedLonger(): seq[tStep] {
+  return Then(Then(NamedInTermTwo(2), kPromote, 1, 2), kAdopt, 0, 2);
+}
+
 // Node 1 leads term 2, and nobody else has heard of it.
 fun LedInTermTwo(): seq[tStep] {
   var s: seq[tStep];
@@ -782,3 +790,13 @@ machine TestVacuumUnclamped { start state S { entry { var c: tCfg; c = Var(Vacuu
 test tcVacuumUnclamped [main=TestVacuumUnclamped]: { TestVacuumUnclamped, World };
 machine TestReachRewound { start state S { entry { var c: tCfg; c = Deny(RcRewound, 2, 1); c.rewind = true; new World(c); } } }
 test tcReachRewound [main=TestReachRewound]: { TestReachRewound, World };
+
+// A position and a marker that are not of one directory.
+machine TestPullAcrossSwap { start state S { entry { var c: tCfg; c = Var(PullAcrossSwap, 3, 3); c.script = CopyingOverLonger(); new World(c); } } }
+test tcPullAcrossSwap [main=TestPullAcrossSwap]: { TestPullAcrossSwap, World };
+machine TestPromiseAcrossSwap { start state S { entry { var c: tCfg; c = Var(PromiseAcrossSwap, 3, 3); c.script = CopyingOverLonger(); new World(c); } } }
+test tcPromiseAcrossSwap [main=TestPromiseAcrossSwap]: { TestPromiseAcrossSwap, World };
+machine TestPromiseAcrossRewind { start state S { entry { var c: tCfg; c = Var(PromiseAcrossSwap, 3, 3); c.rewind = true; c.script = ForkedLonger(); new World(c); } } }
+test tcPromiseAcrossRewind [main=TestPromiseAcrossRewind]: { TestPromiseAcrossRewind, World };
+machine TestReportAcrossSwap { start state S { entry { var c: tCfg; c = Cfg(3, 3); c.script = CopyingOverLonger(); new World(c); } } }
+test tcReportAcrossSwap [main=TestReportAcrossSwap]: { TestReportAcrossSwap, World };

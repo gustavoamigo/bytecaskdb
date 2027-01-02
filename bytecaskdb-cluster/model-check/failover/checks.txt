@@ -643,3 +643,9 @@ tcWaitOnRunningAsk | bug:B3 | pex | 300 | wait() takes the answer of a catch_up(
 tcWaitOtherOnHeld | bug:B3 | pex | 300 | markers are compared with what the node holds: one that has forked calls a live commit abandoned
 tcReachWaitBelow | bug:happened | pex | 300 | OtherHistory is returned before the node shows as much as the position
 tcReachWaitAsked | bug:happened | pex | 300 | only the leader's answer could tell that the position is abandoned
+
+# The position and the marker that a node reports, while it swaps its directory: PTst/Tests.p.
+tcReportAcrossSwap | ok | pex | 300 | a node with a longer log of an old history is copied, and then reports and promises: position and marker are of one directory
+tcPullAcrossSwap | bug:A1 | pex | 300 | a pull has the position from before the swap and the marker from after it, and counts for a commit that the node does not have
+tcPromiseAcrossSwap | bug:A1 | pex | 300 | a promise has, and the node is named though another has the commit
+tcPromiseAcrossRewind | bug:A1 | pex | 300 | the same across a rewind
