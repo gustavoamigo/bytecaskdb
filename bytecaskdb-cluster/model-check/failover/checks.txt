@@ -7,8 +7,8 @@
 # changes have four nodes, or three: PTst/Members.p. PTst/Handover.p has the handover, with
 # five nodes for one rule, PTst/Applications.p what cluster_design.md says of db(), of a plan
 # on it and of wait(), PTst/Waits.p what wait() answers for an abandoned position,
-# PTst/Callers.p what an Ack::Caller commit survives, and PTst/Repeated.p messages that are
-# delivered twice.
+# PTst/Callers.p what an Ack::Caller commit survives, PTst/Repeated.p messages that are
+# delivered twice, and PTst/Recovery.p a lost record with the old directories in place.
 #
 # The first rows are the text and must hold. Every later row removes one rule, and
 # says what then goes wrong: it must fail with the property it names. `correct for
@@ -74,8 +74,9 @@
 #   keeps it from being named when no other can. In these rows the chooser hears every node that
 #   is up.
 # - Which log is taken when a majority of the disks is lost and no majority has data once
-#   the copies are counted. Of three nodes one log is left then. With five there are two,
-#   and "another one may have an acknowledged commit" that the chosen one lacks. That the
+#   the copies are counted, but for what follows one run-up of five (tcRestOfFive). Of three nodes
+#   one log is left then. With five there are two, and another one may have an acknowledged
+#   commit that the best one lacks, if no log left has the marker of the term it was made in. That the
 #   operator opens the nodes without the store, which matters for the same choice.
 # - wait() that asks the leader, together with a restart, a lost disk or a change of the list. A
 #   wait() that does not ask has all three.
@@ -120,9 +121,13 @@
 #   for the bound that a node uses and the one that its pull carries. If the second one
 #   outlived the swap, the node might vacuum nothing until the next write.
 # - What happens between the promotion of a node and the start of failover, when the
-#   nodes follow it after starting. Here they are copied one
+#   nodes follow it after starting, but in PTst/Recovery.p. In the other rows they are copied one
 #   after another in one step, the operator makes no mistake but those of the rows,
 #   and nothing is vacuumed.
+# - In PTst/Recovery.p: a list that changes, but for one change before the record is lost
+#   (tcRecoverList and the rows after it), more than one node that was not stopped, and the
+#   operator beginning again more than once. The list stays, as the text says. Nor what is left
+#   of an Ack::Caller commit: the text promises nothing for it.
 # - With the record lost and a list that has changed: a chosen node that cannot be promoted or
 #   started, and an operator who goes by what his calls answered and starts failover again. The
 #   first is modelled without a change, and the second up to his choice.
@@ -649,3 +654,37 @@ tcReportAcrossSwap | ok | pex | 300 | a node with a longer log of an old history
 tcPullAcrossSwap | bug:A1 | pex | 300 | a pull has the position from before the swap and the marker from after it, and counts for a commit that the node does not have
 tcPromiseAcrossSwap | bug:A1 | pex | 300 | a promise has, and the node is named though another has the commit
 tcPromiseAcrossRewind | bug:A1 | pex | 300 | the same across a rewind
+
+# == The record is lost, and the other nodes start with the directories they have (PTst/Recovery.p). ==
+tcRecover | ok | pex | 900 | the record is lost at any point. The chosen node leads a new record, in a first term above the old ones, the others pull or copy from it, and the controllers start once its marker is committed: nothing acknowledged is lost, before or after
+tcRecoverTail | ok | pex | 300 | the same with a commit, and an old leader's write that nobody else has
+tcRecoverForked | ok | pex | 900 | the same from three histories with a commit on all of them
+tcRecoverRestart | ok | pex | 900 | the same with a restart, before or after. If the chosen leader restarts after it registered and before its marker is committed, the operator begins again
+tcRecoverLoss | ok | pex | 900 | as tcRecoverTail, with a lost disk before or after. A chosen leader that loses its disk before its marker is committed is replaced: the operator begins again. If one log is missing and the others differ, he may lose commits, and the run ends
+tcRecoverReads | ok | pex | 900 | what was shown before is in the new record's history, and no node goes back
+tcRecoverRewind | ok | pex | 300 | as tcRecoverTail, and a node that has forked rewinds
+tcRecoverMissed | ok | pex | 900 | the operator has no log of one node, which still runs in its old term, leading or not. It does no harm
+tcRecoverAfterCommit | ok | pex | 300 | the chosen leader's marker is committed, and the operator does not know. He may begin again, also after its disk is lost, and goes by the record that he made: the other node with that marker ranks highest
+tcRecoverProceeds | ok | pex | 300 | and commits go on, with that node too
+tcLostControllerAtOnce | bug:A1 | pex | 300 | the controllers start with the nodes. A majority without the chosen leader promises, no log on it has a registered marker, and one that lacks a commit is named
+tcLostFirstTermOne | bug:A1 | pex | 300 | the new record begins at term 1 again. An old leader that was not stopped leads in that term too, counts what a new follower reports, and acknowledges what the new leader lacks
+tcLostFirstTermWaits | bug:A5 | pex | 300 | the same, and a node that was not stopped is in a higher term. It answers nobody, and with one more node away no commit is made
+tcLostRedoAsGone | bug:A1 | pex | 300 | he begins again as if that record were gone, and takes the longest log: an old leader's tail
+tcRecoverList | ok | pex | 900 | one member may be removed at any point before the record is lost. The list with an odd number of nodes is the new one, and a node that is on only one of the two is not started before the controllers
+tcRecoverRemoved | ok | pex | 600 | the same where a node was removed and the leader has vacuumed since. That node is emptied before it starts, and misses no delete
+tcRecoverAdded | ok | pex | 600 | the same where a node was added, and it and the leader alone have a commit. The leader loses its disk before its marker is committed, and the operator begins again with the log of that node
+tcRecoverNext | ok | pex | 600 | as tcRecoverTail, and the chosen leader may register and then not be able to lead. The operator begins again with the next best, or if no other log has a marker that the record holds, with the other node of the majority that agrees the furthest
+tcLostNextByRank | bug:A1 | pex | 300 | no other log has such a marker, and he takes any of them as equals
+tcLostOneListStarts | bug:V1 | pex | 300 | the removed node is in the new list and starts with its directory: it pulls from a position that the vacuum did not wait for, and misses a delete
+tcLostOneListEmptied | bug:A1 | pex | 300 | the added node is emptied at once. The chosen leader loses its disk, and with one disk lost no majority has data
+tcReachHeldBack | bug:happened | pex | 300 | a node is held back
+tcReachRecoverLed | bug:happened | pex | 300 | a leader that the controllers chose after the recovery commits
+tcReachRedone | bug:happened | pex | 300 | the operator begins again
+
+# == What the record keeps of earlier terms (PTst/Recovery.p). ==
+tcRecentMarkers | ok | pex | 900 | four terms, and a marker of an earlier term is left in the record
+tcRestOfFive | ok | pex | 600 | five nodes, and three disks are lost. The log that ranks highest of those left has every acknowledged commit that is left
+tcRecoverRestOfFive | ok | pex | 1200 | the operator takes that log and goes on with the same record. The chosen leader may restart or lose its disk before its marker is committed, and he begins again: nothing acknowledged that a disk still has is lost. The run ends when the controllers may start
+tcLostMarkersDropped | bug:A1 | pex | 300 | he makes a new record though there is one, without its markers. The chosen leader crashes before it has registered, and the abandoned tail ranks the same
+tcPruneAllOlder | bug:A1 | pex | 300 | pruning leaves no earlier marker. An abandoned tail of term 1 ranks the same as the log with the commit of term 2
+tcReachRankedRest | bug:happened | pex | 300 | three of five disks are lost, and the logs left are ranked
