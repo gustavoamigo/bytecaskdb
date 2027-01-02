@@ -106,4 +106,15 @@ struct Rank {
 [[nodiscard]] auto rank(const TermRecord& record, std::uint64_t durable_sequence,
                         std::span<const ChangeMarker> markers) -> Rank;
 
+// --- Comparing two logs ---------------------------------------------------
+
+// What a database holds. Markers ascend, and none is above `durable_sequence`.
+struct Log {
+  std::uint64_t durable_sequence{0};
+  std::vector<ChangeMarker> markers;
+};
+
+// How far two logs are the same.
+[[nodiscard]] auto agreement(const Log& a, const Log& b) -> std::uint64_t;
+
 }  // namespace bytecask::cluster

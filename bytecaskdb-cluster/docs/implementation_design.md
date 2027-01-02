@@ -2,7 +2,9 @@
 
 `cluster_design.md` says what nodes do and why it is safe. This document says
 how the code is divided, which thread holds which lock, and what the bytes of a
-message are. Of the layers below the messages and the record exist so far.
+message are. Of the layers below the messages and the record exist so far, and of
+the protocol core terms, promises, promotion, pulls, the committed position and
+the rewind of a fork.
 
 ## Layers: messages, record, protocol core, and node shell
 
@@ -59,22 +61,33 @@ the time as an argument and returns the actions to take:
 | Stop the vacuums, rewind, copy, swap the directory | The follower thread |
 | Show a position | Moves the committed snapshot |
 
-- **An action names the term it was given in**, and its result comes back with
-  that term. A result of an older term changes no answer, but for what
-  `cluster_design.md` says of a write that was applied. **It always counts as
-  ended**, whatever it was: a promotion waits until every plan and `ingest()` of
-  an earlier term has come back, also one that was refused or threw.
+- **The core knows in which term it asked for an action.** A result of an older
+  term changes no answer, but for what `cluster_design.md` says of a write that
+  was applied. **It always counts as ended**, whatever it was: a promotion waits
+  until every plan and `ingest()` of an earlier term has come back, also one that
+  was refused or threw.
 - **One change of the engine's mode at a time.** The core asks for the next one
   only when the last has come back, also one of an older term, and keeps the mode
   that it left. Two workers could otherwise run `Leader` of an old term after
   `Follower` of the new one. A `Follower` that waits is never left out because a
   `Leader` follows: the engine would go on without a new marker.
-- **Random numbers come from the shell** (session ids, nonces, tokens), as the
-  time does. The core is then a function of its events: a simulation that gives
-  the same events gets the same run.
+- **Random numbers come from the shell** (session ids, nonces), as the time does.
+  The core is then a function of its events: a simulation that gives the same
+  events gets the same run. A `reply_token` is a counter: a leader that has been
+  restarted does not lead in the same term.
+- **A committed position below the leader's marker is not shown if it came with a
+  slice from below that marker**, as `ingest()` leaves no snapshot there. It is
+  shown together with the marker, which the leader has to commit first anyway.
+- **What vacuum may have dropped is known exactly only until the node is opened
+  again.** From then on `vacuum_floor()` stands for it, which is the committed
+  position of the last vacuum and so may be higher. A leader that was restarted
+  since can for that reason answer `can_serve = false` to a node whose fork began
+  below it, and that node is copied though a rewind would do.
 - **The simulation uses this core, not a copy.** It runs several cores and real
   databases on one thread, with a seed that chooses the order, the losses and the
-  crashes, and checks the rows of `CONTRACT.md` that the models prove.
+  crashes, and checks that what is shown anywhere is one history, never goes back
+  and is in every leader's log (`tests/core_simulation.h`). To run more seeds:
+  `CLUSTER_SEED=1 CLUSTER_SEEDS=1000 xmake run cluster_tests "Cluster simulation*"`.
 
 ## Locks and threads of a node
 

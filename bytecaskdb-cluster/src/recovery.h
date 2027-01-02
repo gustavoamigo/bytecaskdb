@@ -8,6 +8,8 @@
 
 #pragma once
 
+#include "term_record.h"
+
 #include <bytecask_cluster.hpp>
 
 #include <cstdint>
@@ -19,16 +21,6 @@
 #include <vector>
 
 namespace bytecask::cluster {
-
-// What `recover inspect` reports of a directory that holds a complete database,
-// after a pending swap. Markers ascend, and none is above `durable_sequence`.
-struct Log {
-  std::uint64_t durable_sequence{0};
-  std::vector<ChangeMarker> markers;
-};
-
-// How far two logs are the same.
-[[nodiscard]] auto agreement(const Log& a, const Log& b) -> std::uint64_t;
 
 // What the operator gives if the record is gone. Left empty, recovery is refused.
 struct GoneRecord {

@@ -91,8 +91,8 @@ what it guarantees is in `bytecaskdb-sql-layer/CONTRACT.md`, whose vocabulary
 A library that lets any node of a cluster commit through one leader, for any
 application of the engine. The design is in `bytecaskdb-cluster/docs/cluster_design.md`,
 and the models it was checked with in `bytecaskdb-cluster/model-check/` (`README.md` there
-says how to run them). Of the code, only the encoding of messages exists, in
-`bytecaskdb-cluster/src/`; `bytecaskdb-cluster/docs/implementation_design.md` says how the
+says how to run them). Of the code, the encoding of messages, the term record and
+the first part of the protocol core exist, in `bytecaskdb-cluster/src/`; `bytecaskdb-cluster/docs/implementation_design.md` says how the
 rest is divided. The library includes `include/bytecask.hpp` and nothing from the SQL layer
 or the plugin; both may depend on it.
 

@@ -178,4 +178,13 @@ auto rank(const TermRecord& record, std::uint64_t durable_sequence,
   return {};
 }
 
+auto agreement(const Log& a, const Log& b) -> std::uint64_t {
+  auto same = std::min(a.durable_sequence, b.durable_sequence);
+  const auto [x, y] = std::ranges::mismatch(a.markers, b.markers);
+  // The first marker that only one of them has.
+  if (x != a.markers.end()) same = std::min(same, last_before(*x));
+  if (y != b.markers.end()) same = std::min(same, last_before(*y));
+  return same;
+}
+
 }  // namespace bytecask::cluster

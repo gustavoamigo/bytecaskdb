@@ -1,0 +1,597 @@
+// SPDX-License-Identifier: MIT
+// Copyright (c) 2026 Gustavo Amigo
+//
+// Single rules of the protocol core (src/core.h). core_simulation_test.cpp runs
+// whole clusters.
+
+#include "core.h"
+#include "term_record.h"
+#include "wire.h"
+
+#include <catch2/catch_test_macros.hpp>
+
+#include <chrono>
+#include <cstdint>
+#include <optional>
+#include <string>
+#include <utility>
+#include <variant>
+#include <vector>
+
+using namespace bytecask::cluster;
+using namespace std::chrono_literals;
+using bytecask::ChangeHeader;
+using bytecask::ChangeMarker;
+using bytecask::DataEntryView;
+using bytecask::EntryType;
+using bytecask::Mode;
+using Swapped = TermStore::Swapped;
+
+namespace {
+
+constexpr ChangeMarker kM1{1, 11};
+constexpr ChangeMarker kM6{6, 66};
+constexpr Time kStart{};
+
+auto record(std::uint64_t term, std::string leader,
+            std::map<std::uint64_t, ChangeMarker> markers) -> TermRecord {
+  auto r = first_record("a", {"a", "b", "c"}, {});
+  r.term = term;
+  r.leader = std::move(leader);
+  r.markers = std::move(markers);
+  return r;
+}
+
+// Positions 1 to 5 under the marker of term 1.
+auto upto5() -> Report { return {{5, {kM1}}, 0}; }
+// And the marker of term 2 at 6.
+auto upto6() -> Report { return {{6, {kM1, kM6}}, 0}; }
+
+// Node "a", and the actions it has asked for and that nobody has taken yet.
+struct Driven {
+  Core core;
+  Actions out;
+  Time now{kStart};
+  Ticket last{0};
+
+  explicit Driven(std::optional<Report> held) : core{{.self = "a"}, held} {
+    add(core.start(now));
+  }
+  void add(Actions more) {
+    for (auto& a : more) out.push_back(std::move(a));
+  }
+  // Takes the oldest action of this kind.
+  template <typename A>
+  auto next() -> std::optional<A> {
+    for (auto it = out.begin(); it != out.end(); ++it) {
+      if (!std::holds_alternative<A>(*it)) continue;
+      auto found = std::get<A>(std::move(*it));
+      out.erase(it);
+      return found;
+    }
+    return std::nullopt;
+  }
+  template <typename A>
+  auto must() -> A {
+    auto found = next<A>();
+    REQUIRE(found.has_value());
+    return std::move(*found);
+  }
+
+  void gets(TermRecord r) {
+    (void)must<action::ReadRecord>();
+    add(core.on_record(now, TermStore::Entry{std::move(r), "v"}));
+  }
+  void poll(TermRecord r) {
+    now += CoreOptions{}.poll_interval;
+    add(core.on_time(now));
+    gets(std::move(r));
+  }
+  void wait_for_deadline() {
+    now = core.next_deadline().value();
+    add(core.on_time(now));
+  }
+  template <typename R>
+  auto ask(std::string from, std::uint64_t term, R request) -> Ticket {
+    add(core.on_request(now, ++last, std::move(from), {term, request}));
+    return last;
+  }
+  template <typename R>
+  auto reply_to(Ticket ticket) -> std::optional<wire::ReplyMessage<R>> {
+    auto answer = next<action::Answer>();
+    if (!answer) return std::nullopt;
+    CHECK(answer->ticket == ticket);
+    return std::get<wire::ReplyMessage<R>>(wire::decode_reply<R>(answer->reply));
+  }
+  template <typename R>
+  auto refusal(Ticket ticket) -> std::optional<wire::Refusal> {
+    const auto reply = reply_to<R>(ticket);
+    if (!reply || !std::holds_alternative<wire::Refusal>(reply->body))
+      return std::nullopt;
+    return std::get<wire::Refusal>(reply->body);
+  }
+
+  // Leads term 2 with its marker at 6, and holds up to 6.
+  void leads() {
+    gets(record(2, "a", {{1, kM1}}));
+    CHECK(must<action::SetMode>().mode == Mode::Leader);
+    add(core.on_mode(now, upto6()));
+    const auto swap = must<action::SwapRecord>();
+    CHECK(swap.next == record(2, "a", {{1, kM1}, {2, kM6}}));
+    add(core.on_swapped(now, Swapped::Yes));
+    gets(swap.next);
+    REQUIRE(core.leads());
+  }
+
+  // Follows b in `term`: the PULL under way.
+  auto pulls(std::uint64_t term, const Report& held = upto5()) -> CallId {
+    gets(record(term, "b", {{1, kM1}}));
+    return pull(held);
+  }
+  auto pull(const Report& held = upto5()) -> CallId {
+    add(core.on_report(now, must<action::ReadReport>().id, held));
+    const auto sent = must<action::Send>();
+    CHECK(sent.to == "b");
+    CHECK(std::holds_alternative<wire::PullRequest>(
+        wire::decode_request(sent.request).body));
+    return sent.call;
+  }
+  template <typename R>
+  void replies(CallId call, std::uint64_t term,
+               std::variant<typename R::Reply, wire::Refusal> body) {
+    const auto bytes = wire::encode(wire::ReplyMessage<R>{term, std::move(body)});
+    add(core.on_reply(now, call, bytes));
+  }
+  void denied(CallId call, std::uint64_t term, wire::PullDenied why) {
+    replies<wire::PullRequest>(call, term, wire::PullReply{why});
+  }
+  // After Forked: the REWIND_INFO under way.
+  auto asks_rewind(const Report& held) -> CallId {
+    add(core.on_report(now, must<action::ReadReport>().id, held));
+    return must<action::Send>().call;
+  }
+};
+
+auto pull_at(std::uint64_t sequence, ChangeMarker marker) -> wire::PullRequest {
+  wire::PullRequest pull;
+  pull.at = {sequence, marker};
+  pull.max_bytes = 1000;
+  const CoreOptions defaults;
+  pull.max_key_bytes = defaults.limits.max_key_bytes;
+  pull.max_value_bytes = defaults.limits.max_value_bytes;
+  pull.max_plan_bytes = defaults.max_plan_bytes;
+  return pull;
+}
+
+auto one_entry(std::uint64_t sequence) -> wire::Slice {
+  wire::Slice slice{ChangeHeader{kM1, sequence - 1}};
+  DataEntryView entry{};
+  entry.sequence = sequence;
+  entry.entry_type = EntryType::Put;
+  slice.add(entry);
+  return slice;
+}
+
+using Accepted = wire::PullAccepted;
+using Denied = wire::PullDenied;
+
+}  // namespace
+
+TEST_CASE("Cluster core: the last position that two logs share") {
+  const auto common = [](const Log& a, const Log& b) {
+    CHECK(last_common(a, b) == last_common(b, a));
+    return last_common(a, b);
+  };
+  CHECK(common(upto5(), upto5()) == Position{5, kM1});
+  CHECK(common(upto5(), {3, {kM1}}) == Position{3, kM1});
+  // One of them has a marker that the other lacks.
+  CHECK(common(upto6(), {9, {kM1}}) == Position{5, kM1});
+  CHECK(common({9, {kM1, {4, 44}}}, {9, {kM1, {7, 77}}}) ==
+        Position{3, kM1});
+  CHECK(common({3, {{1, 12}}}, {3, {kM1}}) == Position{0, {}});
+  CHECK(common({0, {}}, upto5()) == Position{0, {}});
+}
+
+TEST_CASE("Cluster core: nothing is answered before the record is read") {
+  Driven a{upto5()};
+  const auto promise = a.ask("controller", 3, wire::PromiseRequest{});
+  CHECK(!a.next<action::Answer>());
+  SECTION("then the request meets the term it asked for") {
+    a.gets(record(3, "", {{1, kM1}}));
+    a.add(a.core.on_report(a.now, a.must<action::ReadReport>().id, upto5()));
+    const auto reply = a.reply_to<wire::PromiseRequest>(promise);
+    REQUIRE(reply);
+    const auto& body = std::get<wire::PromiseReply>(reply->body);
+    CHECK(reply->term == 3);
+    CHECK(body.can_lead);
+    CHECK(body.durable_sequence == 5);
+    CHECK(body.markers == std::vector{kM1});
+  }
+  SECTION("a term that the record does not have yet is not adopted") {
+    a.gets(record(2, "", {{1, kM1}}));
+    CHECK(a.refusal<wire::PromiseRequest>(promise) == wire::Refusal::NotReady);
+    CHECK(a.core.term() == 2);
+  }
+  SECTION("nor while the store is away") {
+    (void)a.must<action::ReadRecord>();
+    a.add(a.core.on_record(a.now, std::nullopt));
+    CHECK(a.refusal<wire::PromiseRequest>(promise) == wire::Refusal::NotReady);
+    CHECK(a.core.term() == 0);
+  }
+  SECTION("a later request of the same node takes its place") {
+    const auto again = a.ask("controller", 3, wire::PromiseRequest{});
+    const auto dropped = a.must<action::Answer>();
+    CHECK(dropped.ticket == promise);
+    CHECK(dropped.reply.empty());
+    a.gets(record(4, "", {{1, kM1}}));
+    CHECK(a.refusal<wire::PromiseRequest>(again) == wire::Refusal::HigherTerm);
+  }
+}
+
+TEST_CASE("Cluster core: a record of a lower term is a store that is away") {
+  Driven a{upto5()};
+  a.gets(record(3, "b", {{1, kM1}}));
+  a.poll(record(2, "a", {{1, kM1}}));
+  CHECK(a.core.term() == 3);
+  CHECK(a.core.leader() == "b");
+  CHECK(!a.next<action::SetMode>());
+}
+
+TEST_CASE("Cluster core: requests of an earlier term are refused") {
+  Driven a{upto6()};
+  a.leads();
+  CHECK(a.refusal<wire::PullRequest>(a.ask("b", 1, pull_at(6, kM6))) ==
+        wire::Refusal::HigherTerm);
+  CHECK(a.refusal<wire::ConfirmRequest>(
+            a.ask("b", 1, wire::ConfirmRequest{7})) ==
+        wire::Refusal::HigherTerm);
+  const auto now = a.ask("b", 2, wire::ConfirmRequest{7});
+  const auto reply = a.reply_to<wire::ConfirmRequest>(now);
+  REQUIRE(reply);
+  CHECK(std::get<wire::ConfirmReply>(reply->body).nonce == 7);
+}
+
+TEST_CASE("Cluster core: a leader registers its marker before it leads") {
+  Driven a{upto5()};
+  a.gets(record(2, "a", {{1, kM1}}));
+  CHECK(a.must<action::SetMode>().mode == Mode::Leader);
+  a.add(a.core.on_mode(a.now, upto6()));
+  const auto swap = a.must<action::SwapRecord>();
+  CHECK(a.core.role() == Role::Promoting);
+  CHECK(a.refusal<wire::PullRequest>(a.ask("b", 2, pull_at(5, kM1))) ==
+        wire::Refusal::NotLeading);
+
+  SECTION("the same swap is sent again until its answer is known") {
+    a.add(a.core.on_swapped(a.now, Swapped::Unknown));
+    CHECK(!a.next<action::ReadRecord>());
+    a.wait_for_deadline();
+    const auto again = a.must<action::SwapRecord>();
+    CHECK(again.version == swap.version);
+    CHECK(again.next == swap.next);
+    a.add(a.core.on_swapped(a.now, Swapped::No));
+    a.gets(swap.next);
+    CHECK(a.core.leads());
+  }
+  SECTION("another marker of this term ends it, and it never leads in it again") {
+    a.add(a.core.on_swapped(a.now, Swapped::No));
+    a.gets(record(2, "a", {{1, kM1}, {2, {6, 67}}}));
+    CHECK(a.core.role() == Role::Following);
+    CHECK(a.must<action::SetMode>().mode == Mode::Follower);
+    a.add(a.core.on_mode(a.now, upto6()));
+    a.poll(record(2, "a", {{1, kM1}}));
+    CHECK(!a.next<action::SetMode>());
+  }
+}
+
+TEST_CASE("Cluster core: a leader keeps serving while the store is away") {
+  Driven a{upto5()};
+  a.leads();
+  a.now += CoreOptions{}.poll_interval;
+  a.add(a.core.on_time(a.now));
+  (void)a.must<action::ReadRecord>();
+  a.add(a.core.on_record(a.now, std::nullopt));
+  CHECK(a.core.leads());
+  (void)a.ask("b", 2, pull_at(6, kM6));
+  CHECK(a.core.committed() == 6);
+}
+
+TEST_CASE("Cluster core: a leader that fails does not lead again in its term") {
+  Driven a{upto5()};
+  a.leads();
+  a.add(a.core.on_engine_failed(a.now));
+  CHECK(!a.core.leads());
+  CHECK(a.must<action::SetMode>().mode == Mode::Follower);
+  a.add(a.core.on_mode(a.now, upto6()));
+  // It is not asked to lead while the engine is degraded.
+  (void)a.must<action::Resume>();
+  a.add(a.core.on_resumed(a.now, std::nullopt));
+  const auto promise = a.ask("controller", 2, wire::PromiseRequest{});
+  a.add(a.core.on_report(a.now, a.must<action::ReadReport>().id, upto6()));
+  const auto reply = a.reply_to<wire::PromiseRequest>(promise);
+  REQUIRE(reply);
+  CHECK(!std::get<wire::PromiseReply>(reply->body).can_lead);
+
+  const auto resume = [&] {
+    a.wait_for_deadline();
+    (void)a.must<action::Resume>();
+    a.add(a.core.on_resumed(a.now, upto6()));
+  };
+  SECTION("in the next one it does, once the engine is well") {
+    (void)a.ask("b", 3, wire::ConfirmRequest{1});
+    a.gets(record(3, "a", {{1, kM1}, {2, kM6}}));
+    CHECK(!a.next<action::SetMode>());
+    resume();
+    CHECK(a.must<action::SetMode>().mode == Mode::Leader);
+  }
+  SECTION("in the same one it does not") {
+    resume();
+    a.poll(record(2, "a", {{1, kM1}, {2, kM6}}));
+    CHECK(!a.next<action::SetMode>());
+  }
+}
+
+TEST_CASE("Cluster core: a promise waits until the engine follows") {
+  Driven a{upto5()};
+  a.leads();
+  const auto promise = a.ask("controller", 3, wire::PromiseRequest{});
+  a.gets(record(3, "", {{1, kM1}, {2, kM6}}));
+  CHECK(a.must<action::SetMode>().mode == Mode::Follower);
+  CHECK(!a.next<action::ReadReport>());
+  CHECK(!a.next<action::Answer>());
+  // A write that was under way is in the log by then.
+  const Report after{{7, {kM1, kM6}}, 0};
+  a.add(a.core.on_mode(a.now, after));
+  a.add(a.core.on_report(a.now, a.must<action::ReadReport>().id, after));
+  const auto reply = a.reply_to<wire::PromiseRequest>(promise);
+  REQUIRE(reply);
+  CHECK(std::get<wire::PromiseReply>(reply->body).durable_sequence == 7);
+}
+
+TEST_CASE("Cluster core: a position below the leader's marker is not committed") {
+  Driven a{upto5()};
+  a.leads();
+  // b holds all of the last term, which is a majority.
+  const auto behind = a.ask("b", 2, pull_at(5, kM1));
+  CHECK(a.core.committed() == 0);
+  const auto read = a.must<action::ReadSlice>();
+  CHECK(read.ticket == behind);
+  CHECK(read.from == 5);
+  a.add(a.core.on_slice(a.now, behind, one_entry(6)));
+  CHECK(a.reply_to<wire::PullRequest>(behind));
+
+  (void)a.ask("b", 2, pull_at(6, kM6));
+  CHECK(a.core.committed() == 6);
+  CHECK(a.must<action::Show>().sequence == 6);
+}
+
+TEST_CASE("Cluster core: what a leader answers to a pull") {
+  Driven a{upto5()};
+  a.leads();
+  const auto denied = [&](const std::string& from, const wire::PullRequest& pull) {
+    const auto reply = a.reply_to<wire::PullRequest>(a.ask(from, 2, pull));
+    REQUIRE(reply);
+    return std::get<Denied>(std::get<wire::PullReply>(reply->body));
+  };
+  SECTION("with nothing to send it waits, for poll_interval at most") {
+    const auto pull = a.ask("b", 2, pull_at(6, kM6));
+    // It does not know yet that 6 is committed.
+    const auto first = a.reply_to<wire::PullRequest>(pull);
+    REQUIRE(first);
+    CHECK(std::get<Accepted>(std::get<wire::PullReply>(first->body)).committed == 6);
+
+    auto informed = pull_at(6, kM6);
+    informed.last_committed = 6;
+    const auto waiting = a.ask("b", 2, informed);
+    CHECK(!a.next<action::Answer>());
+    a.now += CoreOptions{}.poll_interval;
+    a.add(a.core.on_time(a.now));
+    const auto empty = a.reply_to<wire::PullRequest>(waiting);
+    REQUIRE(empty);
+    CHECK(std::get<Accepted>(std::get<wire::PullReply>(empty->body)).slice.empty());
+  }
+  SECTION("the vacuum bound is the lowest position of the members") {
+    CHECK(a.core.vacuum_bound() == 0);
+    (void)a.ask("b", 2, pull_at(6, kM6));
+    CHECK(a.core.vacuum_bound() == 0);
+    (void)a.ask("c", 2, pull_at(4, kM1));
+    CHECK(a.core.vacuum_bound() == 4);
+  }
+  SECTION("another history, or more than the leader has") {
+    CHECK(denied("b", pull_at(6, {6, 67})) == Denied::Forked);
+    CHECK(denied("b", pull_at(6, kM1)) == Denied::Forked);
+    CHECK(denied("b", pull_at(7, kM6)) == Denied::Forked);
+  }
+  SECTION("below what the same node has reported") {
+    (void)a.ask("b", 2, pull_at(5, kM1));
+    CHECK(denied("b", pull_at(4, kM1)) == Denied::CopyNeeded);
+  }
+  SECTION("lower size limits") {
+    auto low = pull_at(5, kM1);
+    --low.max_value_bytes;
+    CHECK(denied("b", low) == Denied::LimitsTooLow);
+  }
+  SECTION("a node that is no member") {
+    CHECK(a.refusal<wire::PullRequest>(a.ask("d", 2, pull_at(5, kM1))) ==
+          wire::Refusal::NotMember);
+  }
+}
+
+TEST_CASE("Cluster core: a leader says whether it can serve from the fork") {
+  auto held = upto5();
+  // Vacuum may have dropped entries up to 3 before this node was opened.
+  held.vacuum_floor = 3;
+  Driven a{held};
+  a.leads();
+  const auto ask = [&](const Log& other) {
+    const auto reply = a.reply_to<wire::RewindInfoRequest>(
+        a.ask("b", 2, wire::RewindInfoRequest{other.durable_sequence, other.markers}));
+    REQUIRE(reply);
+    return std::get<wire::RewindInfoReply>(reply->body);
+  };
+  const auto high = ask({9, {kM1, {4, 44}}});
+  CHECK(high.common == Position{3, kM1});
+  CHECK(high.can_serve);
+  const auto low = ask({9, {kM1, {3, 33}}});
+  CHECK(low.common == Position{2, kM1});
+  CHECK(!low.can_serve);
+}
+
+TEST_CASE("Cluster core: a follower takes in a slice and shows what is committed") {
+  Driven a{upto5()};
+  const auto call = a.pulls(2);
+  a.replies<wire::PullRequest>(call, 2, wire::PullReply{Accepted{5, 2, 6, 1, one_entry(6)}});
+  // Nothing that the leader says counts before its slice is in the log.
+  CHECK(!a.next<action::Show>());
+  CHECK(a.core.committed() == 0);
+  const auto ingest = a.must<action::Ingest>();
+  CHECK(ingest.min_snapshot_sequence == 6);
+  a.add(a.core.on_ingested(a.now, upto6()));
+  CHECK(a.core.committed() == 5);
+  CHECK(a.core.vacuum_bound() == 2);
+  // There is no snapshot at 5.
+  CHECK(!a.next<action::Show>());
+
+  a.replies<wire::PullRequest>(a.pull(upto6()), 2,
+                               wire::PullReply{Accepted{6, 2, 6, 2, {}}});
+  CHECK(a.must<action::Show>().sequence == 6);
+}
+
+TEST_CASE("Cluster core: a new term ends what the last leader has said") {
+  Driven a{upto5()};
+  const auto call = a.pulls(2);
+  const wire::PullReply accepted{Accepted{6, 6, 6, 1, one_entry(6)}};
+  SECTION("its reply arrives late") {
+    (void)a.ask("controller", 3, wire::PromiseRequest{});
+    a.gets(record(3, "", {{1, kM1}}));
+    a.replies<wire::PullRequest>(call, 2, accepted);
+    CHECK(!a.next<action::Ingest>());
+  }
+  SECTION("its slice is being taken in") {
+    a.replies<wire::PullRequest>(call, 2, accepted);
+    (void)a.must<action::Ingest>();
+    (void)a.ask("controller", 3, wire::PromiseRequest{});
+    a.gets(record(3, "", {{1, kM1}}));
+    a.add(a.core.on_ingested(a.now, upto6()));
+    CHECK(a.core.committed() == 0);
+    CHECK(a.core.vacuum_bound() == 0);
+  }
+  SECTION("the reply is of a term that this node has not read") {
+    a.replies<wire::PullRequest>(call, 3, accepted);
+    CHECK(!a.next<action::Ingest>());
+  }
+  SECTION("this node leads it, once the slice is in") {
+    a.replies<wire::PullRequest>(call, 2, accepted);
+    (void)a.must<action::Ingest>();
+    (void)a.ask("controller", 3, wire::PromiseRequest{});
+    a.gets(record(3, "a", {{1, kM1}}));
+    CHECK(!a.next<action::SetMode>());
+    a.add(a.core.on_ingested(a.now, upto6()));
+    CHECK(a.must<action::SetMode>().mode == Mode::Leader);
+  }
+}
+
+TEST_CASE("Cluster core: a forked follower rewinds to the last common position") {
+  const Report forked{{8, {kM1, {6, 67}}}, 0};
+  Driven a{forked};
+  a.denied(a.pulls(2, forked), 2, Denied::Forked);
+  const auto call = a.asks_rewind(forked);
+  const wire::RewindInfoReply info{{5, kM1}, true};
+
+  SECTION("and shows from the database that it has opened again") {
+    a.replies<wire::RewindInfoRequest>(call, 2, info);
+    CHECK(a.must<action::Rewind>().common == info.common);
+    // No promise is made while the log is cut.
+    const auto promise = a.ask("controller", 2, wire::PromiseRequest{});
+    CHECK(!a.next<action::ReadReport>());
+    a.add(a.core.on_rewound(a.now, upto5()));
+    a.add(a.core.on_report(a.now, a.must<action::ReadReport>().id, upto5()));
+    const auto reply = a.reply_to<wire::PromiseRequest>(promise);
+    REQUIRE(reply);
+    CHECK(std::get<wire::PromiseReply>(reply->body).durable_sequence == 5);
+    a.replies<wire::PullRequest>(a.pull(), 2,
+                                 wire::PullReply{Accepted{5, 0, 5, 1, {}}});
+    CHECK(a.must<action::Show>().sequence == 5);
+  }
+  SECTION("but not below what it shows") {
+    a.core.on_shown(6);
+    a.replies<wire::RewindInfoRequest>(call, 2, info);
+    CHECK(!a.next<action::Rewind>());
+    CHECK(a.core.halt() == Halt::CopyNeeded);
+  }
+  SECTION("nor if the leader cannot send what follows, until another one can") {
+    a.replies<wire::RewindInfoRequest>(call, 2, wire::RewindInfoReply{{5, kM1}, false});
+    CHECK(!a.next<action::Rewind>());
+    CHECK(a.core.halt() == Halt::CopyNeeded);
+    CHECK(!a.next<action::ReadReport>());
+    a.poll(record(3, "b", {{1, kM1}}));
+    CHECK(a.core.halt() == Halt::None);
+    CHECK(a.next<action::ReadReport>());
+  }
+  SECTION("nor if its own database refuses") {
+    a.replies<wire::RewindInfoRequest>(call, 2, info);
+    (void)a.must<action::Rewind>();
+    a.add(a.core.on_rewound(a.now, std::nullopt));
+    CHECK(a.core.halt() == Halt::CopyNeeded);
+    CHECK(!a.next<action::ReadReport>());
+  }
+}
+
+TEST_CASE("Cluster core: the same position is shown again after a rewind") {
+  const Report forked{{8, {kM1, {6, 67}}}, 0};
+  Driven a{upto5()};
+  a.replies<wire::PullRequest>(a.pulls(2), 2,
+                               wire::PullReply{Accepted{5, 0, 5, 1, {}}});
+  CHECK(a.must<action::Show>().sequence == 5);
+  a.core.on_shown(5);
+  a.denied(a.pull(forked), 2, Denied::Forked);
+  a.replies<wire::RewindInfoRequest>(a.asks_rewind(forked), 2,
+                                     wire::RewindInfoReply{{5, kM1}, true});
+  (void)a.must<action::Rewind>();
+  a.add(a.core.on_rewound(a.now, upto5()));
+  a.replies<wire::PullRequest>(a.pull(), 2,
+                               wire::PullReply{Accepted{5, 0, 5, 2, {}}});
+  CHECK(a.must<action::Show>().sequence == 5);
+}
+
+TEST_CASE("Cluster core: a node stops pulling once it has no place in the cluster") {
+  Driven a{upto5()};
+  const auto call = a.pulls(2);
+  SECTION("its limits are too low") {
+    a.denied(call, 2, Denied::LimitsTooLow);
+    CHECK(a.core.halt() == Halt::LimitsTooLow);
+  }
+  SECTION("it is no member, until the record lists it") {
+    a.replies<wire::PullRequest>(call, 2, wire::Refusal::NotMember);
+    CHECK(a.core.halt() == Halt::NotMember);
+    auto without = record(2, "b", {{1, kM1}});
+    without.members = {"b", "c"};
+    a.gets(without);
+    CHECK(a.core.halt() == Halt::NotMember);
+    a.poll(record(2, "b", {{1, kM1}}));
+    CHECK(a.core.halt() == Halt::None);
+    CHECK(a.next<action::ReadReport>());
+    return;
+  }
+  CHECK(!a.next<action::ReadReport>());
+}
+
+TEST_CASE("Cluster core: a lost pull is sent again") {
+  Driven a{upto5()};
+  const auto call = a.pulls(2);
+  a.add(a.core.on_reply(a.now, call, std::nullopt));
+  CHECK(!a.next<action::ReadReport>());
+  a.gets(record(2, "b", {{1, kM1}}));
+  a.wait_for_deadline();
+  CHECK(a.pull() != call);
+}
+
+TEST_CASE("Cluster core: a node without a database makes no promise") {
+  Driven a{std::nullopt};
+  a.gets(record(2, "a", {{1, kM1}}));
+  CHECK(!a.next<action::SetMode>());
+  CHECK(a.refusal<wire::PromiseRequest>(
+            a.ask("controller", 2, wire::PromiseRequest{})) ==
+        wire::Refusal::NoData);
+  CHECK(a.refusal<wire::ConfirmRequest>(
+            a.ask("b", 2, wire::ConfirmRequest{1})) == wire::Refusal::NoData);
+}
