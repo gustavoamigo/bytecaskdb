@@ -1,6 +1,7 @@
 # Cluster Design: Any Node Writes, One Leader Commits
 
-Status: **design, approved by the owner on 2026-12-30** (#981). No code yet.
+Status: **design, approved by the owner on 2026-12-30** (#981). Being built:
+`implementation_design.md` says how the code is divided, and how much of it exists.
 
 `bytecaskdb-cluster` is a library around the engine. Every node holds a full
 copy of the database. Any node can build a `WritePlan` from its own snapshot
@@ -254,7 +255,7 @@ public:
 
 struct NodeOptions {
   std::string id;
-  std::size_t max_plan_bytes{std::size_t{64} << 20};
+  std::size_t max_plan_bytes{std::size_t{64} << 20};  // at most 256 MiB
   // Bounds uncommitted writes in flight above max(committed, leader_marker_seq)
   // on the leader by both count and total encoded bytes, capping pinned snapshots
   // and file IDs during partitions or slow followers without stalling right after
@@ -264,7 +265,8 @@ struct NodeOptions {
   // Maximum completed outcomes cached per peer session on the leader (>= 1;
   // should exceed peak concurrent commits per peer node).
   std::size_t max_session_outcomes{4096};
-  // Maximum concurrently parked async handle() callbacks before immediate refusal.
+  // Maximum concurrently parked OPEN, COMMIT, SETTLE and CATCH_UP requests before
+  // immediate refusal.
   std::size_t max_pending_handles{4096};
   // Lease timeout for an active follower copy's FileManifest on the leader; if a
   // copying follower crashes, the lease expires and releases the pinned Snapshot
@@ -429,7 +431,9 @@ public:
   // trusted from inside `request`). `Node` copies/parses `request` before
   // `handle()` returns, so `BytesView` need not outlive the call.
   // Never blocks the transport thread: long-lived RPCs (PULL, COMMIT, OPEN,
-  // SETTLE, DRAIN_FOR_HANDOVER) park `reply` (bounded by max_pending_handles).
+  // SETTLE, DRAIN_FOR_HANDOVER) park `reply` (bounded by max_pending_handles,
+  // which counts OPEN, COMMIT, SETTLE and CATCH_UP alone: parked commits must not
+  // keep out what completes them, or what chooses the next leader).
   // `reply` is invoked exactly once (from an internal Node thread, with an
   // error/empty response on `deadline`, `stop`, or `Node::close()`) and must be
   // thread-safe and non-blocking.
@@ -486,7 +490,8 @@ refusals, `TooOld` counts, uncommitted writes/bytes in flight, evicted session
 outcomes, parked handle count, and copies served).
 
 **`NodeOptions` validation:** `Node::open()` validates `max_session_outcomes >= 1`,
-`max_uncommitted_writes >= 1`, `max_uncommitted_bytes >= max_plan_bytes`,
+`max_uncommitted_writes >= 1`, `max_plan_bytes <= 256 MiB`,
+`max_uncommitted_bytes >= max_plan_bytes`,
 `max_pending_handles >= 1`, and `engine.fail_recovery_on_crc_errors == true`
 (throwing `std::invalid_argument` otherwise). With that last option off, the
 engine skips a data file it cannot read and opens without its keys. The node
@@ -581,7 +586,8 @@ safe.
 A node **has data** when its directory holds a complete database. One without
 data promises nothing, confirms nothing, and cannot be named.
 
-**Every request and reply carries the sender's term.** A receiver in a higher
+**Every request and reply carries the sender's term**, but for the answer to a
+request that the receiver could not read. A receiver in a higher
 term refuses it and says so. A node that meets a higher term reads the record
 and adopts it before doing anything else. Nothing of another term is acted on,
 with two exceptions: a slice already inside `ingest()` may finish, and a copy
@@ -726,6 +732,7 @@ writes in order and its guards, as views into the plan, and the marker of its
 base. The encoding stays in the package, as it does for slices. The leader
 rebuilds the plan through `WritePlan`'s public calls with its own size limits,
 so what arrives from the network passes the checks a local plan passes.
+`proto/cluster.proto` is the schema of a plan and of every message.
 
 **The leader checks the sizes of its own plans too.** `apply_batch` checks only
 the total size: a key or value is checked as the plan is built, against the
@@ -1003,8 +1010,8 @@ Each node other than the leader runs one pull loop over `Transport`:
     history*).
   - A pull below what the same member has already reported in this term is
     refused, and the node copies again.
-  - A node whose size limits are lower than the leader's, or whose protocol
-    version is incompatible, is refused (`NodeState::Refused`).
+  - A node whose size limits are lower than the leader's is refused
+    (`NodeState::Refused`).
   - A refused pull is never counted as a report for commits or vacuum.
 - **Bulk slicing preserves group commit, and unit-boundary snapshots eliminate
   the 5+ node snapshot gap.** When answering an accepted `PULL`:
@@ -1422,8 +1429,10 @@ for the leader itself):
 - **Only when no swap is open and a subsequent read shows the node is not a
   member** does the leader forget its position and copy state. Forgetting
   earlier could let a late add swap bring in a node past a vacuum.
-- In-flight plans from the removed node finish normally; new plans return
-  `NotApplied`, and `SETTLE` returns `Unknown`.
+- In-flight plans from the removed node finish normally, and a `SETTLE` waits for
+  them. Its session then ends. New plans return `NotApplied` from the removal on,
+  and `SETTLE` returns `Unknown` once the session has ended. Added again, the node
+  opens a new session.
 - Once refused (with `"not a member / refused"`, not `"joiner: copy needed"`),
   the removed node reads the record, sees it is not in `members`, closes its
   `DB` (`db()` and `snapshot()` throw), and enters `NodeState::Refused`,
@@ -1458,10 +1467,11 @@ leader sent, a leader once its marker is committed.
   whose limits are lower than its own, not one whose limits are higher. A plan
   from a higher-limit node exceeding the leader's limits returns `NotApplied`.
   Followers are therefore upgraded before the leader.
-- **Protocol versions.** Every release speaks its own version and the one
-  before. Requests are answered in the version they arrived in; an unknown
-  version is refused with the versions spoken. Clusters move one version at a
-  time.
+- **Nodes of two releases talk to each other.** The messages are a schema,
+  `proto/cluster.proto`, and have no version: a node passes over a field that it
+  does not know, and rejects a kind of request or a value that it does not know.
+  A release that adds one of those has to say how a node learns that the others
+  know it. Clusters move one release at a time.
 
 ## Running on Kubernetes
 
@@ -1551,7 +1561,7 @@ follower (or via an explicit `CONFIRM` round-trip).
   and never blocks transport threads on waiting pulls, quorum commits, draining
   opens, or settles.
 - **Plan size:** a plan is held whole on both sides. `max_plan_bytes` bounds
-  it, the same on every node.
+  its encoded bytes, the same on every node.
 
 ## What the design rests on
 
@@ -1848,8 +1858,8 @@ asymmetric links, lost replies, and `Swapped::Unknown`.
    sans-I/O protocol core + shell, `commit()`, `PULL` loop, in-memory
    `TermStore` and controller, key-value test program, and Elle run. Benchmark
    read-point `apply_batch` and `changes_since` + `ingest`.
-2. **The network and real `TermStore`.** Async TCP `Transport`, directory copy
-   with two-step swap, etcd / Kubernetes `TermStore` and controller.
+2. **The network and real `TermStore`.** gRPC `Transport`, directory copy
+   with two-step swap, Kubernetes `TermStore` and controller.
 3. **The SQL layer.**
 
 ## References

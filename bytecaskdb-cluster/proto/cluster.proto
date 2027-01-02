@@ -1,0 +1,269 @@
+// SPDX-License-Identifier: MIT
+// Copyright (c) 2026 Gustavo Amigo
+//
+// The messages between the nodes of a cluster and its controller.
+// docs/implementation_design.md says what each refusal means and how this file
+// may change. src/wire.cppm is the only code that uses what is generated.
+
+syntax = "proto3";
+
+package bytecask.cluster.v1;
+
+service Node {
+  // One request, answered once. It may wait for long: a PULL until there are
+  // entries, a COMMIT until a majority holds it. Never retried: a request
+  // arrives at most once.
+  rpc Call(Request) returns (Reply);
+}
+
+message Request {
+  uint64 term = 1;
+  oneof body {
+    PromiseRequest promise = 2;
+    ConfirmRequest confirm = 3;
+    PullRequest pull = 4;
+    RewindInfoRequest rewind_info = 5;
+    OpenRequest open = 6;
+    CommitRequest commit = 7;
+    SettleRequest settle = 8;
+    CatchUpRequest catch_up = 9;
+    DrainRequest drain = 10;
+  }
+  // The CRC-32C of all bytes before this field, which is written last.
+  fixed32 checksum = 15;
+}
+
+message Reply {
+  uint64 term = 1;  // the receiver's; 0 with a rejection
+  oneof body {
+    PromiseReply promise = 2;
+    ConfirmReply confirm = 3;
+    PullReply pull = 4;
+    RewindInfoReply rewind_info = 5;
+    OpenReply open = 6;
+    PlanOutcome commit = 7;
+    PlanOutcome settle = 8;
+    CatchUpReply catch_up = 9;
+    DrainReply drain = 10;
+    Refusal refusal = 11;
+    Rejection rejection = 12;
+  }
+  fixed32 checksum = 15;  // as in Request
+}
+
+// Why a request was not taken. Nothing was done for it, and nothing will be.
+enum Refusal {
+  REFUSAL_UNSPECIFIED = 0;
+  REFUSAL_HIGHER_TERM = 1;
+  REFUSAL_NOT_LEADING = 2;
+  REFUSAL_NOT_MEMBER = 3;
+  REFUSAL_NO_DATA = 4;
+  REFUSAL_NOT_READY = 5;
+  REFUSAL_NO_SESSION = 6;
+  REFUSAL_BAD_TARGET = 7;
+}
+
+// The answer to a request that the receiver could not read. Nothing was done.
+enum Rejection {
+  REJECTION_UNSPECIFIED = 0;
+  // A kind of request, or a value, that this release does not know.
+  REJECTION_UNSUPPORTED = 1;
+  REJECTION_MALFORMED = 2;
+}
+
+message Marker {
+  uint64 since_sequence = 1;
+  fixed64 id = 2;
+}
+
+message Position {
+  uint64 sequence = 1;
+  Marker marker = 2;
+}
+
+message PromiseRequest {}
+
+message PromiseReply {
+  bool can_lead = 1;
+  uint64 durable_sequence = 2;
+  repeated Marker markers = 3;
+}
+
+message ConfirmRequest {
+  fixed64 nonce = 1;
+}
+
+message ConfirmReply {
+  fixed64 nonce = 1;
+}
+
+message PullRequest {
+  Position at = 1;
+  uint64 max_bytes = 2;
+  uint64 last_committed = 3;
+  uint64 last_vacuum_bound = 4;
+  fixed64 echo_token = 5;
+  uint32 max_key_bytes = 6;
+  uint32 max_value_bytes = 7;
+  uint64 max_plan_bytes = 8;
+}
+
+message PullReply {
+  oneof result {
+    PullAccepted accepted = 1;
+    PullDenied denied = 2;
+  }
+}
+
+message PullAccepted {
+  uint64 committed = 1;
+  uint64 vacuum_bound = 2;
+  uint64 leader_marker_sequence = 3;
+  fixed64 reply_token = 4;
+  Slice slice = 5;
+}
+
+enum PullDenied {
+  PULL_DENIED_UNSPECIFIED = 0;
+  PULL_DENIED_FORKED = 1;
+  PULL_DENIED_COPY_NEEDED = 2;
+  PULL_DENIED_LIMITS_TOO_LOW = 3;
+}
+
+// The entries of the log after `from`.
+message Slice {
+  Position from = 1;
+  repeated Entry entries = 2;
+}
+
+message Entry {
+  uint64 sequence = 1;
+  EntryType type = 2;
+  bytes key = 3;
+  bytes value = 4;
+}
+
+// The engine's types, by the numbers they have in a data file.
+enum EntryType {
+  ENTRY_TYPE_UNSPECIFIED = 0;
+  ENTRY_TYPE_PUT = 1;
+  ENTRY_TYPE_DELETE = 2;
+  ENTRY_TYPE_BULK_BEGIN = 3;
+  ENTRY_TYPE_BULK_END = 4;
+  ENTRY_TYPE_RANGE_DEL = 5;
+  ENTRY_TYPE_CHANGE_MARKER = 6;
+}
+
+message RewindInfoRequest {
+  uint64 durable_sequence = 1;
+  repeated Marker markers = 2;
+}
+
+message RewindInfoReply {
+  Position common = 1;
+  bool can_serve = 2;
+}
+
+message OpenRequest {
+  fixed64 session = 1;
+  optional fixed64 replaces = 2;
+}
+
+message OpenReply {
+  oneof result {
+    Opened opened = 1;
+    // The session the node has open, which its next OPEN has to name.
+    fixed64 other_session = 2;
+  }
+}
+
+message Opened {}
+
+message CommitRequest {
+  fixed64 session = 1;
+  uint64 request = 2;
+  Ack ack = 3;
+  // A Plan, encoded on its own: the sender measures it against max_plan_bytes
+  // before it sends, and the leader before it decodes.
+  bytes plan = 4;
+}
+
+enum Ack {
+  ACK_UNSPECIFIED = 0;
+  ACK_CALLER = 1;
+  ACK_MAJORITY = 2;
+}
+
+message Plan {
+  Position base = 1;  // absent: the plan was not built from a snapshot
+  repeated Write writes = 2;
+  repeated Guard guards = 3;  // in key order, one for a key
+  repeated Range range_guards = 4;
+}
+
+message Write {
+  oneof kind {
+    Put put = 1;
+    bytes del = 2;  // the key
+    Range del_range = 3;
+  }
+}
+
+message Put {
+  bytes key = 1;
+  bytes value = 2;
+}
+
+// From `from`, up to and without `to`.
+message Range {
+  bytes from = 1;
+  bytes to = 2;
+}
+
+message Guard {
+  GuardKind kind = 1;
+  bytes key = 2;
+}
+
+enum GuardKind {
+  GUARD_KIND_UNSPECIFIED = 0;
+  GUARD_KIND_PRESENT = 1;
+  GUARD_KIND_ABSENT = 2;
+  GUARD_KIND_UNCHANGED = 3;
+}
+
+
+message SettleRequest {
+  fixed64 session = 1;
+  uint64 request = 2;
+}
+
+message PlanOutcome {
+  Outcome outcome = 1;
+  Position at = 2;
+}
+
+enum Outcome {
+  OUTCOME_UNSPECIFIED = 0;
+  OUTCOME_COMMITTED = 1;
+  OUTCOME_CONFLICT = 2;
+  OUTCOME_TOO_OLD = 3;
+  OUTCOME_NOT_APPLIED = 4;
+  OUTCOME_UNKNOWN = 5;
+}
+
+message CatchUpRequest {
+  fixed64 session = 1;
+}
+
+message CatchUpReply {
+  Position at = 1;
+}
+
+message DrainRequest {
+  bytes target = 1;  // the id of a node
+}
+
+message DrainReply {
+  uint64 drain_ttl_ms = 1;
+}
