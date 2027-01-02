@@ -85,6 +85,7 @@ machine World {
   var baseAt: tKept;                // Placed: the plan on it is in some leader's log
   var baseBy: int;                  // the node that has checked the plan while it led, and not applied it yet
   var waited: tWaited;              // what wait() said of it
+  var asksForWait: bool;            // the question in progress was asked by wait(), or after it was called
 
   // The log of the caller when its commit() returned Committed with Ack::Caller: the write is the
   // last entry. Empty before, and once a failover was allowed to lose it.
@@ -1612,6 +1613,7 @@ machine World {
     q.byPlan = byPlan;
     q.node = n;
     q.before = sizeof(acked);
+    asksForWait = c.waits && (baseAt != NotTaken || Is(WaitOnRunningAsk));
     q.settles = plan.at != NotSent && plan.node == n && !byPlan;
   }
 
@@ -1701,6 +1703,8 @@ machine World {
       if (verdict == 1 && plan.at == Hanging) { Reach(RcHung); }
     }
     if (q.settles && term[n] > plan.term) { Reach(RcAnsweredLater); }
+    if (asksForWait && baseAt != NotTaken && waited == NoAnswer) { WaitAsked(n); }
+    asksForWait = false;
     q = NobodyAsks();
   }
 
@@ -1751,13 +1755,13 @@ machine World {
     if (!c.base) { return; }
     while (n < c.nodes) {
       if (baseAt == NotTaken && has[n] && Runs(n)) { Can(kTake, n, 0); }
-      if (baseAt == Taken && role[n] == Leading && TakesPlans(n) && !(n in hidden)) {
+      if (baseAt == Taken && !c.waits && role[n] == Leading && TakesPlans(n) && !(n in hidden)) {
         if (OnThisHistory(n)) { Can(kCheckBase, n, 0); }
         else if (sizeof(base) <= sizeof(log[n])) { Reach(RcBaseRefused); }
       }
       if (baseAt == Checked && baseBy == n && role[n] == Leading && !(n in hidden)) { Can(kCommitBase, n, 0); }
       if (baseAt != NotTaken && waited == NoAnswer && c.reads && has[n] && Runs(n)
-          && (HasPosition(n, sizeof(base)) || IsBelowElsewhere(n))) {
+          && (HasPosition(n, sizeof(base)) || IsBelowElsewhere(n) || (c.waits && IsAbandoned(n)))) {
         Can(kWait, n, 0);
       }
       n = n + 1;
@@ -1811,11 +1815,54 @@ machine World {
   // > [cluster] "its snapshot's sequence() and marker() form a Position."
   // A client asks a node to wait() for it.
   fun WaitForBase(n: int) {
-    var p: int; var had: seq[int];
+    var p: int;
     p = sizeof(base);
     if (HasPosition(n, p) && (MarkerAt(log[n], p) == MarkerAt(base, p) || Is(WaitBySequence))) { waited = ReachedIt; }
-    else { waited = IsOther; }
-    had = Commits(base, p);
+    else { waited = IsOther; if (shows[n] < p) { Reach(RcWaitBelow); } }
+    CheckReached();
+  }
+
+  // For both levels: a marker that the committed history should have by now, and does not.
+  // > [cluster] "m.since_sequence <= min(seq, S_c)"
+  // > [cluster] "committed_marker_at(min(seq, S_c)) != m"
+  fun IsAbandoned(n: int): bool {
+    var k: int;
+    k = shows[n];
+    if (Is(WaitOtherOnHeld)) { k = sizeof(log[n]); }
+    if (Is(WaitOnlyAtEnd) && k < sizeof(base)) { return false; }
+    k = Min(k, sizeof(base));
+    return k >= LastMarkerPosition(base) && MarkerAt(log[n], k) != MarkerAt(base, sizeof(base));
+  }
+
+  // > [cluster] "If that succeeds and the node does not show p, the answer is OtherHistory."
+  // The node shows all that the leader had after wait() was called.
+  fun WaitAsked(n: int) {
+    if (Shows(n)) { waited = ReachedIt; }
+    else {
+      if (LastMarkerPosition(base) > shows[n]) { Reach(RcWaitAsked); }
+      waited = IsOther;
+      assert !IsPrefix(base, acked), format("B3 wait() returned OtherHistory for {0}, acknowledged {1}", base, acked);
+    }
+    CheckReached();
+  }
+
+  fun Shows(n: int): bool {
+    return shows[n] >= sizeof(base) && MarkerAt(log[n], sizeof(base)) == MarkerAt(base, sizeof(base));
+  }
+
+  // No write comes any more, and node n shows all that the leader x has.
+  // That the leader's answer arrives is A6 and tcCatchUpIdle; what it then decides is WaitAsked.
+  fun WaitIdle(n: int, x: int) {
+    if (!c.waits || baseAt == NotTaken || waited != NoAnswer || !has[n]) { return; }
+    assert Shows(n) || IsAbandoned(n) || (LastMarkerPosition(base) > shows[n] && !Is(WaitNeverAsks)),
+      format("B4 wait() for {0} never ends on node {1}, which shows {2} of {3}", base, n, shows[n], log[n]);
+    assert Shows(n) == OnHistory(base, log[x]),
+      format("B4 wait() for {0} on node {1}, the leader has {2}", base, n, log[x]);
+  }
+
+  fun CheckReached() {
+    var had: seq[int];
+    had = Commits(base, sizeof(base));
     assert waited != ReachedIt || IsPrefix(had, acked) || IsPrefix(had, shown),
       format("B2 wait() returns Reached for {0}, acknowledged {1}, shown {2}", base, acked, shown);
     if (ghost == 1 && waited == ReachedIt) { Reach(RcBaseReached); }
@@ -2674,7 +2721,7 @@ machine World {
     assert OneLine(l, acked), format("A2 node {0} shows {1}, acknowledged {2}", n, l, acked);
     LookAtBase(l, false);
     if (sizeof(l) > Max(sizeof(acked), sizeof(shown))) { shown = l; }
-    // > [cluster] "After an Unknown carrying at, wait(at) settles it: Reached means committed, OtherHistory means abandoned and never committed."
+    // > [cluster] "After an Unknown carrying at, wait(at, timeout, Ack::Majority) settles it: Reached means committed, OtherHistory means abandoned and never committed."
     if (plan.at == Applied && p >= plan.position) {
       if (MarkerAt(s, plan.position) == plan.marker) {
         assert s[plan.position - 1] == 100, "A4 Reached, and the write is not there";
@@ -3019,6 +3066,7 @@ machine World {
           format("A6 catch_up() needs {0}, node {1} shows {2} and hears nothing more", p, n, shows[n]);
         assert n == x || bound[n] >= RetainAfter(x),
           format("V2 the bound is {0}, node {1} has {2} and hears nothing more", RetainAfter(x), n, bound[n]);
+        WaitIdle(n, x);
       }
       n = n + 1;
     }

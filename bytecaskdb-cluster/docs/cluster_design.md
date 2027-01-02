@@ -143,8 +143,8 @@ Rules that keep the package generic:
   memory is safe to lose on restart. `TermStore` holds the cluster's term
   record externally; `Node` never writes sidecar or WAL files on local disk.
 - **It calls nothing back.** An application that must react to changes reads a
-  version key from `snapshot()`, or reads `changes_since` and checks `wait()`
-  for the snapshot's `Position`.
+  version key from `snapshot()`, or reads `changes_since` and checks
+  `wait(..., Ack::Majority)` for the snapshot's `Position`.
 - **It has no words for tables, rows, statements or isolation levels.** The
   first program built on it is a plain key-value one.
 
@@ -361,8 +361,9 @@ public:
   [[nodiscard]] auto commit(bytecask::WritePlan, std::chrono::milliseconds timeout,
                             Ack = Ack::Caller) -> CommitReply;
 
-  // Waits until this node holds `p` at the requested visibility level:
-  // - Ack::Caller (default): Reached when local db()->durable_sequence() holds
+  // Waits until this node holds `p` at the requested visibility level, which
+  // has no default: Reached at Ack::Caller does not mean committed.
+  // - Ack::Caller: Reached when local db()->durable_sequence() holds
   //   `p` (used by Ack::Caller sessions after here = false or when passing a
   //   Position).
   // - Ack::Majority: Reached when committed node.snapshot() shows `p`
@@ -373,12 +374,15 @@ public:
   // follower never falsely rejects a live commit before rewinding/copying).
   // Once node.snapshot() exists at S_c = node.snapshot().sequence(), `p = {seq, m}`
   // is OtherHistory as soon as m.since_sequence <= min(seq, S_c) and
-  // committed_marker_at(min(seq, S_c)) != m — catching abandoned Ack::Caller
-  // positions immediately on an idle cluster after failover without hanging.
+  // committed_marker_at(min(seq, S_c)) != m. If m.since_sequence > S_c, this
+  // node cannot tell, and wait() asks the leader as catch_up() does, so an
+  // abandoned position is answered on an idle cluster too. Reached is checked
+  // first and ends the wait at any time. Without a node.snapshot() no marker is
+  // compared, and S_c counts as 0 for the question to the leader.
   // A stop ends it as the timeout does.
   enum class Wait { Reached, TimedOut, OtherHistory };
   [[nodiscard]] auto wait(const Position& p, std::chrono::milliseconds timeout,
-                          Ack = Ack::Caller, std::stop_token = {}) const -> Wait;
+                          Ack, std::stop_token = {}) -> Wait;
 
   // Asks the leader for its current end of log, confirms the term on a majority,
   // waits until that position is committed and shown here, and ensures this
@@ -856,8 +860,10 @@ of sending the plan again:
 
 ### Settling `Unknown` with `wait()` and `catch_up()`
 
-After an `Unknown` carrying `at`, `wait(at)` settles it: `Reached` means
-committed, `OtherHistory` means abandoned and never committed.
+After an `Unknown` carrying `at`, `wait(at, timeout, Ack::Majority)` settles
+it: `Reached` means committed, `OtherHistory` means abandoned and never
+committed. `Reached` at `Ack::Caller` says only that this node holds the write,
+which a failover can still drop. That is why `wait()` has no default level.
 
 After an `Unknown` without `at` — and **after a process restart**, which counts
 as an `Unknown` because a commit may have been in flight — **once a `catch_up()`
@@ -984,9 +990,19 @@ Each node other than the leader runs one pull loop over `Transport`:
   **shown**; `wait(..., Ack::Caller)` checks `Reached` against local
   `durable_sequence()` and `OtherHistory` strictly against committed
   `node.snapshot()` (as soon as `m.since_sequence <= min(seq, S_c)` and
-  `committed_marker_at(min(seq, S_c)) != m`). The position in a `PULL`,
-  `PROMISE`, or report is the node's `durable_sequence()` and its marker there,
-  whether shown or not.
+  `committed_marker_at(min(seq, S_c)) != m`).
+- **`wait()` asks the leader when the node cannot tell.** If a position's marker
+  starts above what the node shows (`m.since_sequence > S_c`), the marker may
+  be one that the node has not received yet, or one that a failover abandoned.
+  On an idle cluster nothing more arrives to decide it. At either level
+  `wait()` then runs a `catch_up()` begun after the call; calls that wait
+  together may share one that began after all of them. If that
+  succeeds and the node does not show `p`, the answer is `OtherHistory`. The
+  position existed before the question, so a leader confirmed after it either
+  has `p` in its log or never will. The answer of a `catch_up()` that was
+  already running is not used. With no leader, `wait()` ends by its timeout.
+- The position in a `PULL`, `PROMISE`, or report is the node's
+  `durable_sequence()` and its marker there, whether shown or not.
 
 ### What `snapshot()` and `db()` guarantee
 
@@ -1553,9 +1569,10 @@ covers, which rule each check is about, and how to run them:
 - **Checked in every order, for a small cluster** (`outcomes`, `failover`,
   `sql`): majority commits, committed-only snapshots (including 5-node
   slice-boundary snapshots), vacuum retention, directory copies and two-step
-  POSIX swaps, handover draining, what an `Ack::Caller` commit survives (three
-  to five nodes), member additions/removals, lost-record recovery, SQL
-  connection waits on orphaned commits, catalog publication, and row-id seeding.
+  POSIX swaps, handover draining, `wait()` for an abandoned position, what an
+  `Ack::Caller` commit survives (three to five nodes), member
+  additions/removals, lost-record recovery, SQL connection waits on orphaned
+  commits, catalog publication, and row-id seeding.
 - **Mutation-tested:** rules are removed one at a time in each model and proof
   (`mutants/`) to verify that the corresponding check or invariant fails.
 

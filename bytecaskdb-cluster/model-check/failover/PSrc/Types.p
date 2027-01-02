@@ -164,6 +164,11 @@ enum tVariant {
   WaitBySequence,         // wait() compares sequences only
   WaitBelow,              // it compares markers before the node has come to the position
 
+  WaitOtherOnHeld,        // it compares markers with what the node holds, not with what it shows
+  WaitOnlyAtEnd,          // it compares markers only once the node shows as much as the position has
+  WaitNeverAsks,          // it does not ask the leader about a position above what the node shows
+  WaitOnRunningAsk,       // ... or takes the answer of a catch_up() that was running before
+
   // Messages delivered twice.
   CopyAnswered,           // the answer to an earlier request for a copy is taken for the answer to this one
   LowerPullCounts,        // a pull below the same member's earlier report is one too
@@ -313,6 +318,8 @@ enum tReach {
   RcBaseLater,         // a plan is Committed, and nothing of the last writes in its base was when it was taken
   RcBaseReached,       // wait() returns Reached for such a snapshot
   RcBaseOther,         // ... or OtherHistory
+  RcWaitBelow,         // ... or OtherHistory, before the node shows as much as the snapshot had
+  RcWaitAsked,         // ... or OtherHistory, which only the leader's answer could tell
   RcHandedOver,        // a leader hands over, and the chosen node leads next
   RcHandedToAnother,   // ... another node does
   RcHandedLater,       // ... it had given up before, and taken a plan since
@@ -356,6 +363,7 @@ type tCfg = (
   reads: bool,     // track what each node shows
   request: bool,   // one plan whose reply is lost
   base: bool,      // one snapshot from db() that an application keeps, and a plan on it
+  waits: bool,     // ... no plan on it, but wait() as the text has it, which may ask the leader
   caller: bool,    // one write acknowledged with Ack::Caller, and the chooser names the best log
   here: bool,      // ... on a follower, and nothing excuses its loss
   heard: bool,     // ... and every node but the last leader answers the chooser, which waits for them
