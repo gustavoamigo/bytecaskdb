@@ -283,7 +283,12 @@ request is settled, so that `catch_up()` may go on, is another matter:
   to a `PULL` has no such limit: a single commit can be larger than `max_bytes`, and
   the leader is trusted with everything the follower writes. gRPC's own default,
   4 MiB, would be below `max_plan_bytes`, so the transport has to set it.
-- No message is over 2 GiB, which is as much as Protocol Buffers writes.
+- **No message is over 2 GiB**, which is as much as Protocol Buffers writes. A
+  commit takes up to four times the bytes of its plan in a slice, where each entry
+  has its sequence: a delete of an empty key is 4 bytes in a plan and up to 15 in
+  a slice. `max_plan_bytes` is therefore at most 256 MiB, and `Node::open()`
+  refuses more: a larger plan could commit on the leader and never reach a
+  follower.
 - The term of `PROMISE` is the one in the request. A node with no data refuses.
 - The messages of a directory copy are not here yet. They come with the copy.
 - `status()`, `add_member()` and `remove_member()` have no message. The
