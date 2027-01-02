@@ -52,7 +52,8 @@ the time as an argument and returns the actions to take:
   an earlier term has come back, also one that was refused or threw.
 - **One change of the engine's mode at a time.** The core asks for the next one
   only when the last has come back, also one of an older term, and keeps the mode
-  that it left. Two workers could otherwise run `Leader` of an old term after
+  that it left. A `Follower` that waits is never left out because a `Leader`
+  follows: the engine would go on without a new marker. Two workers could otherwise run `Leader` of an old term after
   `Follower` of the new one.
 - **Random numbers come from the shell** (session ids, nonces, tokens), as the
   time does. The core is then a function of its events: a simulation that gives
@@ -63,33 +64,38 @@ the time as an argument and returns the actions to take:
 
 ## Locks and threads of a node
 
-Two locks, always taken in this order. No lock is held during a call to
-`Transport`, to `TermStore`, or to the application's `reply`.
+Three locks, always taken in this order, and none twice by one thread. An action
+that the core returns under a hold of the state lock is done under that hold, if
+it needs the lock. No lock is held during a call to `Transport`, to `TermStore`,
+or to the application's `reply`.
 
 1. **The state lock** is the one of *Following in a term*. It guards which `DB`
    is open. What uses the `DB` for the cluster holds it shared, but for vacuum,
    which takes the `DB` under it and lets go before it works. Only a rewind, a
-   directory swap, the first open and `close()` hold it exclusively. A rewind and a swap
-   stop the vacuums first, and then only try for the lock: if it is taken they
-   come back later, so that nobody queues behind them. `close()` waits for it, once
-   no new work is taken.
+   directory swap, the first open and `close()` hold it exclusively. All but the
+   first open stop the vacuums before. A rewind and a swap then only try for the
+   lock: if it is taken they come back later, so that nobody queues behind them.
+   `close()` waits for it, once no new work is taken.
 2. **The core lock** guards the core, and so the term. It is the term lock of
    `cluster_design.md`. It is held for one event, which does no I/O.
+3. **The snapshot lock** guards the committed snapshot. It is held to compare it
+   and replace or copy it, and never together with the core lock.
 
 The rules that depend on the shell's order of steps:
 
-1. A position, its marker and the marker list are read under one shared hold of
-   the state lock, and go to the core within that hold. The core compares the
-   term there.
+1. A position, its marker and the marker list, without markers above the
+   position, are read under one shared hold of the state lock, and go to the
+   core within that hold. The core compares the term there.
 2. The position of a promise is read after the core has adopted the term.
-3. An action that changes the engine's mode has returned before the core is told.
-   A promise waits for that.
+3. An action that changes the engine's mode has returned before the core is
+   told. A promise waits for that.
 4. A plan's position goes to the core before its reply is sent.
 5. The committed snapshot never goes back, whichever thread comes last, and a
    snapshot of a directory that is no longer open never replaces one. It is
-   changed under a shared hold of the state lock and then a small lock of its own,
-   after comparing both. The core counts a position as shown, and ends a `wait()`
-   or answers `here = true` for it, only after the shell has told it so.
+   changed under the snapshot lock, after comparing both. At the same sequence,
+   one of the open `DB` replaces one of a closed `DB`. The core counts a
+   position as shown, and ends a `wait()` or answers `here = true` for it, only
+   after the shell has told it so.
 
 Threads:
 
@@ -117,8 +123,11 @@ of each kind may wait for each sender. A later one that is taken ends the one
 before, which is answered with no bytes. One that is refused at once ends nothing.
 
 **A leader runs one round of `CONFIRM` at a time.** All questions that came before
-it began share it, and those that come meanwhile share the next. So a later
-`CONFIRM` never ends one that is still of use.
+it began share it, and those that come meanwhile share the next. A question takes
+its end of the log before its round begins. A round ends with a majority, with the
+term, or after a bound of its own that no question's deadline stretches, and its
+unanswered questions join the next. So a later `CONFIRM` never ends one that is
+still of use, and one lost reply does not hold up the rest.
 
 ## Message envelope: version, kind, term, checksum
 
@@ -163,9 +172,10 @@ request is settled, so that `catch_up()` may go on, is another matter:
 
 - It is settled by an outcome in the body, also `Unknown`, and by `NoSession`,
   `NotLeading` and `HigherTerm`: the session has ended, or refuses a late copy.
-- It is not settled by `NotReady`, a rejection or a lost reply. The session may
+- It is not settled by `NotReady`, `NoData`, a rejection or a lost reply. The session may
   still be open, and the plan may still arrive and be applied. `catch_up()` asks
-  again until its timeout. To go on would let it succeed, and a read then miss a
+  the leader of the present term again until its timeout: a new one answers
+  `NoSession`. To go on would let it succeed, and a read then miss a
   write that comes later.
 
 The reasons of a rejection are 1, a version that is not spoken, and 2, bytes that
@@ -217,7 +227,8 @@ range guards in order:
 `max_plan_bytes` and `max_uncommitted_bytes` count these bytes, on the leader's
 own plans too. The sender compares them before it sends, and the leader before it
 decodes. `encoded_size` counts them without encoding. Decoded, a plan takes more:
-about 15 times as much at worst, for one made only of deletes of very short keys.
+over 20 times as much for one made only of deletes of very short keys, and over
+30 for a moment while it is decoded.
 
 **A slice** is its header, `from_sequence: u64` and the marker there, and then
 `bytes`: the entries, one after another, as

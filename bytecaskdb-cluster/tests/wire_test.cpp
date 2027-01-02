@@ -320,6 +320,9 @@ TEST_CASE("Cluster wire: a history ascends and ends at its position") {
   CHECK_THROWS_AS(message({{10, 5}}), std::invalid_argument);
   CHECK_THROWS_AS(message({{2, 5}, {1, 6}}), std::invalid_argument);
   CHECK_THROWS_AS(message({{2, 5}, {2, 6}}), std::invalid_argument);
+  CHECK_THROWS_AS(encode(ReplyMessage<PromiseRequest>{
+                      3, PromiseReply{true, 9, {{10, 5}}}}),
+                  std::invalid_argument);
   // The same to a reader: the sequence of the last marker raised above 9.
   const auto good = message({{9, 4}});
   Bytes body{covered(good).begin(), covered(good).end()};

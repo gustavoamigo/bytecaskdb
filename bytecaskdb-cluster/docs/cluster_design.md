@@ -264,7 +264,8 @@ struct NodeOptions {
   // Maximum completed outcomes cached per peer session on the leader (>= 1;
   // should exceed peak concurrent commits per peer node).
   std::size_t max_session_outcomes{4096};
-  // Maximum concurrently parked async handle() callbacks before immediate refusal.
+  // Maximum concurrently parked OPEN, COMMIT, SETTLE and CATCH_UP requests before
+  // immediate refusal.
   std::size_t max_pending_handles{4096};
   // Lease timeout for an active follower copy's FileManifest on the leader; if a
   // copying follower crashes, the lease expires and releases the pinned Snapshot
@@ -1405,8 +1406,10 @@ for the leader itself):
 - **Only when no swap is open and a subsequent read shows the node is not a
   member** does the leader forget its position and copy state. Forgetting
   earlier could let a late add swap bring in a node past a vacuum.
-- In-flight plans from the removed node finish normally; new plans return
-  `NotApplied`, and `SETTLE` returns `Unknown`.
+- In-flight plans from the removed node finish normally, and a `SETTLE` waits for
+  them. Its session then ends. New plans return `NotApplied` from the removal on,
+  and `SETTLE` returns `Unknown` once the session has ended. Added again, the node
+  opens a new session.
 - Once refused (with `"not a member / refused"`, not `"joiner: copy needed"`),
   the removed node reads the record, sees it is not in `members`, closes its
   `DB` (`db()` and `snapshot()` throw), and enters `NodeState::Refused`,

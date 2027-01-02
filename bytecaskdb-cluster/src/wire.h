@@ -125,8 +125,8 @@ private:
 // and writing both go by it.
 // ---------------------------------------------------------------------------
 
-// A node's own position and its history, as DB::markers() lists it: ascending,
-// with none above `durable_sequence`.
+// A node's own position and its history: DB::markers() without any above
+// `durable_sequence`, which the list may hold.
 [[nodiscard]] auto valid_history(std::uint64_t durable_sequence,
                                  const std::vector<ChangeMarker>& markers) noexcept
     -> bool;
