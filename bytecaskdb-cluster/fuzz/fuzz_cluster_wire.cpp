@@ -1,15 +1,13 @@
 // SPDX-License-Identifier: MIT
 // Copyright (c) 2026 Gustavo Amigo
 //
-// libFuzzer harness for the messages between nodes (src/wire.h). Bytes that
+// libFuzzer harness for the messages between nodes (src/wire.cppm). Bytes that
 // are read have to be what a node writes: written again, they are the same.
 //
 // Input: one byte that says how to read the rest (fuzz_input.h), and then a
 // message without its checksum, which is added here, or a plan.
 //
 // Run: scripts/run_fuzz.sh fuzz_cluster_wire 300
-
-#include "fuzz_input.h"
 
 #include <crc32c/crc32c.h>
 
@@ -20,6 +18,9 @@
 #include <stdexcept>
 #include <type_traits>
 #include <variant>
+
+// Imports a module, so after the standard headers.
+#include "fuzz_input.h"
 
 using namespace bytecask;
 using namespace bytecask::cluster::wire;

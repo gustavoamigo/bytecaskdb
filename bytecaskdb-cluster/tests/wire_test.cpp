@@ -5,8 +5,7 @@
 // what is written is read back, each version-1 message keeps its bytes, and
 // bytes that no node writes are refused.
 
-#include "wire.h"
-#include "wire_samples.h"
+#include <bytecask_cluster.hpp>
 
 #include <catch2/catch_test_macros.hpp>
 #include <crc32c/crc32c.h>
@@ -24,6 +23,11 @@
 #include <string_view>
 #include <utility>
 #include <vector>
+
+// Imports a module, so after the standard headers.
+#include "wire_samples.h"
+
+import bytecask.cluster.wire;
 
 using namespace bytecask;
 using namespace bytecask::cluster;

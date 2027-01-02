@@ -96,6 +96,11 @@ says how to run them). Of the code, only the encoding of messages exists, in
 rest is divided. The library includes `include/bytecask.hpp` and nothing from the SQL layer
 or the plugin; both may depend on it.
 
+Its code is C++23 modules named `bytecask.cluster.<name>`, one interface unit each,
+as the SQL layer's is. Only the public header is for C++20 and without modules,
+because an application such as the plugin may build that way; the target
+`cluster_header_cxx20` checks it.
+
 ### GPL-2.0 — MariaDB Integration (`bytecaskdb-mariadb-plugin/`)
 
 Files under `bytecaskdb-mariadb-plugin/` `#include` MariaDB server headers (`handler.h`,
@@ -153,7 +158,7 @@ bytecask/
 │
 ├── bytecaskdb-cluster/   # MIT — any node commits through one leader (being built)
 │   ├── include/          # bytecask_cluster.hpp, the public header (C++20)
-│   ├── src/              # wire.h: the messages between nodes
+│   ├── src/              # wire.cppm: the messages between nodes
 │   ├── tests/ fuzz/      # cluster_tests; fuzz_cluster_wire and its seeds' generator
 │   ├── docs/
 │   ├── model-check/      # P models of the design, and proofs; run.py runs them all

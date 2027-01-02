@@ -8,7 +8,7 @@ message are. Of the three layers below only the messages exist so far.
 
 | Layer | Files | Knows | Does not know |
 |---|---|---|---|
-| Messages | `src/wire.h`, `src/wire.cpp` | The bytes of every request and reply | Terms, roles, the engine's state |
+| Messages | `src/wire.cppm` | The bytes of every request and reply | Terms, roles, the engine's state |
 | Protocol core | `src/core.h`, `src/core.cpp` | Everything in *What a node keeps in memory* | Clocks, threads, files, sockets, `DB` |
 | Node shell | `src/node.cpp` | The `DB`, `Transport`, `TermStore`, threads, locks | Why a step is allowed |
 
@@ -251,5 +251,5 @@ anything is allocated.
 through `WritePlan` with its own limits, and `ingest` checks a slice.
 
 **A new version** is needed for any change to these bytes once a release has
-them. `wire.cpp` then decodes both, and a reply is written in the version of its
+them. `wire.cppm` then decodes both, and a reply is written in the version of its
 request.

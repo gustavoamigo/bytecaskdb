@@ -6,14 +6,15 @@
 //
 // Run, from the repository root: xmake run gen_cluster_fuzz_corpus
 
-#include "fuzz_input.h"
-#include "wire_samples.h"
-
 #include <algorithm>
 #include <filesystem>
 #include <fstream>
 #include <string>
 #include <variant>
+
+// Imports a module, so after the standard headers.
+#include "fuzz_input.h"
+#include "wire_samples.h"
 
 using namespace bytecask;
 using namespace bytecask::cluster::wire;

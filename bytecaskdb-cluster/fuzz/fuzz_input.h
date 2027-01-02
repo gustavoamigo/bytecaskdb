@@ -6,10 +6,12 @@
 
 #pragma once
 
-#include "wire.h"
+#include <bytecask_cluster.hpp>
 
 #include <cstddef>
 #include <variant>
+
+import bytecask.cluster.wire;
 
 namespace bytecask::cluster::wire::fuzz {
 
