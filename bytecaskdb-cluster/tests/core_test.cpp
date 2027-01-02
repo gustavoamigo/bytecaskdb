@@ -1,12 +1,10 @@
 // SPDX-License-Identifier: MIT
 // Copyright (c) 2026 Gustavo Amigo
 //
-// Single rules of the protocol core (src/core.h). core_simulation_test.cpp runs
+// Single rules of the protocol core (src/core.cppm). core_simulation_test.cpp runs
 // whole clusters.
 
-#include "core.h"
-#include "term_record.h"
-#include "wire.h"
+#include <bytecask_cluster.hpp>
 
 #include <catch2/catch_test_macros.hpp>
 
@@ -17,6 +15,10 @@
 #include <utility>
 #include <variant>
 #include <vector>
+
+import bytecask.cluster.core;
+import bytecask.cluster.term_record;
+import bytecask.cluster.wire;
 
 using namespace bytecask::cluster;
 using namespace std::chrono_literals;

@@ -5,8 +5,6 @@
 // each break a rule; and the two calls that write the record of a stopped cluster.
 
 #include "memory_term_store.h"
-#include "store_record.h"
-#include "term_record.h"
 #include "term_store_conformance.h"
 
 #include <catch2/catch_test_macros.hpp>
@@ -22,6 +20,9 @@
 #include <string>
 #include <thread>
 #include <vector>
+
+import bytecask.cluster.store_record;
+import bytecask.cluster.term_record;
 
 using namespace bytecask;
 using namespace bytecask::cluster;

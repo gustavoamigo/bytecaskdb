@@ -7,8 +7,7 @@
 // log that is taken and in those of later leaders. It has no deletes and no vacuum:
 // which nodes are held back and emptied is for the single cases.
 
-#include "recovery.h"
-#include "term_record.h"
+#include <bytecask_cluster.hpp>
 
 #include <catch2/catch_test_macros.hpp>
 
@@ -23,6 +22,9 @@
 #include <string>
 #include <variant>
 #include <vector>
+
+import bytecask.cluster.recovery;
+import bytecask.cluster.term_record;
 
 using namespace bytecask;
 using namespace bytecask::cluster;
@@ -410,7 +412,7 @@ TEST_CASE("Recovery empties several nodes that were held back",
 namespace {
 
 // Nodes with logs of entries, and a record that only the functions of
-// term_record.h change. Steps are whole: what can go wrong between them is for the
+// term_record.cppm change. Steps are whole: what can go wrong between them is for the
 // models in model-check/.
 class Cluster {
 public:
@@ -554,8 +556,8 @@ private:
     log.push_back({marker, true});
     reached_.clear();
     if (pick(4) == 0) return;  // it crashes before it registers
-    record_ = std::get<TermRecord>(
-        register_marker(record_, record_.term, record_.leader, {log.size(), marker}));
+    record_ = register_marker(record_, record_.term, record_.leader,
+                              {log.size(), marker}).value();
     reached_[record_.leader] = log.size();
   }
 
@@ -586,8 +588,8 @@ private:
     REQUIRE(std::equal(acked_.begin(), acked_.end(), log.begin()));
     if (at > acked_.size()) acked_.assign(log.begin(), log.begin() + offset(at));
     if (const auto next = prune(record_, record_.term, record_.leader);
-        std::holds_alternative<TermRecord>(next)) {
-      record_ = std::get<TermRecord>(next);
+        next) {
+      record_ = *next;
     }
   }
 
@@ -633,7 +635,7 @@ private:
       const auto log = report(logs_.at(node));
       return rank(record_, log.durable_sequence, log.markers);
     });
-    record_ = std::get<TermRecord>(name(record_, record_.term, *best));
+    record_ = name(record_, record_.term, *best).value();
     promote();
   }
 
@@ -646,7 +648,7 @@ private:
     const auto next =
         remove ? remove_member(record_, record_.term, record_.leader, node)
                : add_member(record_, record_.term, record_.leader, node);
-    const auto& changed = std::get<TermRecord>(next);
+    const auto& changed = next.value();
     if (majority_at(changed.members) < acked_.size()) return;
     record_ = changed;
     lists_ = {record_.members, record_.previous};

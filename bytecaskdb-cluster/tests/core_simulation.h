@@ -7,10 +7,9 @@
 
 #pragma once
 
-#include "core.h"
 #include "memory_term_store.h"
-#include "term_record.h"
-#include "wire.h"
+
+#include <bytecask_cluster.hpp>
 
 #include <algorithm>
 #include <cstdint>
@@ -26,6 +25,10 @@
 #include <vector>
 
 #include <unistd.h>
+
+import bytecask.cluster.core;
+import bytecask.cluster.term_record;
+import bytecask.cluster.wire;
 
 namespace bytecask::cluster::simulation {
 
@@ -552,8 +555,7 @@ private:
     }
     if (!promises_.at(best->second).can_lead) return promises_.clear();
     const auto next = name(record, term, best->second);
-    if (const auto* named = std::get_if<TermRecord>(&next))
-      (void)store_.swap(entry->version, *named, {});
+    if (next) (void)store_.swap(entry->version, *next, {});
   }
 
   struct Waiting {

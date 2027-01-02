@@ -19,8 +19,7 @@ on:
       - "**.md"
       - "docs/**"
       - "bytecaskdb-sql-layer/**"
-      - "bytecaskdb-cluster/model-check/**"
-      - "bytecaskdb-cluster/CONTRACT.md"
+      - "bytecaskdb-cluster/**"
       - "scripts/check_cluster_contract.py"
       - "scripts/check_cluster_quotes.py"
       - "scripts/test_check_cluster_validators.py"
@@ -28,7 +27,7 @@ on:
       - "scripts/test_check_contract_vocabulary.py"
       - ".github/workflows/build-wheels.yml"
       - ".github/workflows/chaos-nightly.yml"
-      - ".github/workflows/cluster-*.yml"
+      - ".github/workflows/cluster*.yml"
       - ".github/workflows/contract.yml"
       - ".github/workflows/crash-nightly.yml"
       - ".github/workflows/fuzz-nightly.yml"
@@ -45,8 +44,7 @@ on:
       - "**.md"
       - "docs/**"
       - "bytecaskdb-sql-layer/**"
-      - "bytecaskdb-cluster/model-check/**"
-      - "bytecaskdb-cluster/CONTRACT.md"
+      - "bytecaskdb-cluster/**"
       - "scripts/check_cluster_contract.py"
       - "scripts/check_cluster_quotes.py"
       - "scripts/test_check_cluster_validators.py"
@@ -54,7 +52,7 @@ on:
       - "scripts/test_check_contract_vocabulary.py"
       - ".github/workflows/build-wheels.yml"
       - ".github/workflows/chaos-nightly.yml"
-      - ".github/workflows/cluster-*.yml"
+      - ".github/workflows/cluster*.yml"
       - ".github/workflows/contract.yml"
       - ".github/workflows/crash-nightly.yml"
       - ".github/workflows/fuzz-nightly.yml"
@@ -126,7 +124,6 @@ jobs:
         run: |
           xmake build bytecask_tests
           xmake build btree_tests
-          xmake build cluster_tests
           # Built here so a break shows up on the PR; they run in
           # crash-nightly.yml, isolation-nightly.yml and chaos-nightly.yml.
           xmake build crash_consistency
@@ -147,7 +144,6 @@ jobs:
           status=0
           build/linux/x86_64/release/bytecask_tests --reporter junit --out test-results/bytecask_tests.xml || status=1
           build/linux/x86_64/release/btree_tests --reporter junit --out test-results/btree_tests.xml || status=1
-          build/linux/x86_64/release/cluster_tests --reporter junit --out test-results/cluster_tests.xml || status=1
           exit "$status"
 
       - name: Every mutation's Guarded-by spec selects a test

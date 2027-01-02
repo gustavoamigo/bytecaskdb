@@ -11,8 +11,12 @@ NAME="${TARGET#fuzz_}"
 export CLANG_TARGET_TRIPLE
 CLANG_TARGET_TRIPLE="$(clang --print-target-triple)"
 
+# The cluster package is off by default (option cluster in xmake.lua).
+CLUSTER=n
+[[ "$TARGET" == fuzz_cluster_* ]] && CLUSTER=y
+
 echo "==> Configuring with -fsanitize=fuzzer,address..."
-xmake f --sanitizer="fuzzer,address" -m debug -y
+xmake f --sanitizer="fuzzer,address" --cluster="$CLUSTER" -m debug -y
 
 echo "==> Building $TARGET..."
 xmake build "$TARGET"

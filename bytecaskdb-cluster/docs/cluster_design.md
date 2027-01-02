@@ -737,7 +737,7 @@ writes in order and its guards, as views into the plan, and the marker of its
 base. The encoding stays in the package, as it does for slices. The leader
 rebuilds the plan through `WritePlan`'s public calls with its own size limits,
 so what arrives from the network passes the checks a local plan passes.
-`implementation_design.md` has the bytes of a plan and of every message.
+`proto/cluster.proto` is the schema of a plan and of every message.
 
 **The leader checks the sizes of its own plans too.** `apply_batch` checks only
 the total size: a key or value is checked as the plan is built, against the

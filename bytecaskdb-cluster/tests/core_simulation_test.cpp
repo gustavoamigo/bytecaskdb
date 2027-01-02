@@ -3,14 +3,15 @@
 //
 // The protocol core in simulation, on real databases (core_simulation.h).
 
-#include "core_simulation.h"
-
 #include <catch2/catch_test_macros.hpp>
 
 #include <cstdint>
 #include <cstdlib>
 #include <map>
 #include <string>
+
+// Imports modules, so after the standard headers.
+#include "core_simulation.h"
 
 using namespace bytecask::cluster::simulation;
 
