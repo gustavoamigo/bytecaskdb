@@ -311,6 +311,22 @@ TEST_CASE("Cluster wire: an outcome has a position exactly where it means one") 
   CHECK_NOTHROW(encode(message(Outcome::Unknown, false)));
 }
 
+TEST_CASE("Cluster wire: a history ascends and ends at its position") {
+  const auto message = [](std::vector<ChangeMarker> markers) {
+    return encode(RequestMessage{3, RewindInfoRequest{9, std::move(markers)}});
+  };
+  CHECK_NOTHROW(message({}));
+  CHECK_NOTHROW(message({{1, 5}, {9, 4}}));
+  CHECK_THROWS_AS(message({{10, 5}}), std::invalid_argument);
+  CHECK_THROWS_AS(message({{2, 5}, {1, 6}}), std::invalid_argument);
+  CHECK_THROWS_AS(message({{2, 5}, {2, 6}}), std::invalid_argument);
+  // The same to a reader: the sequence of the last marker raised above 9.
+  const auto good = message({{9, 4}});
+  Bytes body{covered(good).begin(), covered(good).end()};
+  body[body.size() - 16] = std::byte{10};
+  CHECK_THROWS_AS(decode_request(sealed(body)), WireError);
+}
+
 TEST_CASE("Cluster wire: a plan is read back as it was built") {
   const auto plan = sample_plan();
   CHECK(same(decode_plan(encode_plan(plan), {}), plan));
@@ -357,6 +373,7 @@ TEST_CASE("Cluster wire: a plan is read back as it was built") {
     const auto back = decode_plan(encoded, {});
     CHECK(same(back, p));
     CHECK(encode_plan(back) == encoded);
+    CHECK(encoded_size(p) == encoded.size());
   }
 }
 

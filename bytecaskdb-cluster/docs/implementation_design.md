@@ -41,11 +41,19 @@ the time as an argument and returns the actions to take:
 | Answer the request, or the application's call, with this number | The parked `reply`, or the waiting thread |
 | Read or swap the record | `TermStore`, one call at a time |
 | Apply a plan, ingest a slice, read a slice, set the mode, resume | The engine |
+| Read the position, its marker and the marker list | The engine, by rule 1 below |
+| Stop the vacuums, rewind, copy, swap the directory | The follower thread |
 | Show a position | Moves the committed snapshot |
 
 - **An action names the term it was given in**, and its result comes back with
-  that term. The core drops the result of an older term, but for what
-  `cluster_design.md` says of a write that was applied.
+  that term. A result of an older term changes no answer, but for what
+  `cluster_design.md` says of a write that was applied. **It always counts as
+  ended**, whatever it was: a promotion waits until every plan and `ingest()` of
+  an earlier term has come back, also one that was refused or threw.
+- **One change of the engine's mode at a time.** The core asks for the next one
+  only when the last has come back, also one of an older term, and keeps the mode
+  that it left. Two workers could otherwise run `Leader` of an old term after
+  `Follower` of the new one.
 - **Random numbers come from the shell** (session ids, nonces, tokens), as the
   time does. The core is then a function of its events: a simulation that gives
   the same events gets the same run.
@@ -60,10 +68,11 @@ Two locks, always taken in this order. No lock is held during a call to
 
 1. **The state lock** is the one of *Following in a term*. It guards which `DB`
    is open. What uses the `DB` for the cluster holds it shared, but for vacuum,
-   which takes the `DB` under it and lets go before it works. Only a rewind and a
-   directory swap hold it exclusively. They stop the vacuums first, and then only
-   try for the lock: if it is taken they come back later, so that nobody queues
-   behind them.
+   which takes the `DB` under it and lets go before it works. Only a rewind, a
+   directory swap, the first open and `close()` hold it exclusively. A rewind and a swap
+   stop the vacuums first, and then only try for the lock: if it is taken they
+   come back later, so that nobody queues behind them. `close()` waits for it, once
+   no new work is taken.
 2. **The core lock** guards the core, and so the term. It is the term lock of
    `cluster_design.md`. It is held for one event, which does no I/O.
 
@@ -76,9 +85,11 @@ The rules that depend on the shell's order of steps:
 3. An action that changes the engine's mode has returned before the core is told.
    A promise waits for that.
 4. A plan's position goes to the core before its reply is sent.
-5. The committed snapshot only moves forward within one directory, whichever
-   thread comes last. The core counts a position as shown, and ends a `wait()` or
-   answers `here = true` for it, only after the shell has told it so.
+5. The committed snapshot never goes back, whichever thread comes last, and a
+   snapshot of a directory that is no longer open never replaces one. It is
+   changed under a shared hold of the state lock and then a small lock of its own,
+   after comparing both. The core counts a position as shown, and ends a `wait()`
+   or answers `here = true` for it, only after the shell has told it so.
 
 Threads:
 
@@ -98,11 +109,16 @@ Threads:
 - **One record thread** makes all calls to the `TermStore`.
 - **One timer thread** waits for the core's next deadline.
 
-**`PULL`, `PROMISE` and `CONFIRM` do not count towards `max_pending_handles`.**
-Commits that wait for a majority may fill it. Pulls are what completes them, and
-without promises no other leader could be chosen. One request of each of these
-kinds may wait for each sender: a later one ends the one before, which is
-answered with no bytes.
+**Only `OPEN`, `COMMIT`, `SETTLE` and `CATCH_UP` count towards
+`max_pending_handles`.** Commits that wait for a majority may fill it, and the
+other requests are what completes them or chooses the next leader: a forked node,
+for one, completes nothing until its `REWIND_INFO` is answered. Of the others, one
+of each kind may wait for each sender. A later one that is taken ends the one
+before, which is answered with no bytes. One that is refused at once ends nothing.
+
+**A leader runs one round of `CONFIRM` at a time.** All questions that came before
+it began share it, and those that come meanwhile share the next. So a later
+`CONFIRM` never ends one that is still of use.
 
 ## Message envelope: version, kind, term, checksum
 
@@ -125,8 +141,7 @@ rejection [0: u8][reason: u8][oldest: u8][newest: u8][crc32c: u32]
   would look sound on its disk.
 - **A status is 0 and a body, or the reason of a refusal** and no body. **A
   refusal says that nothing was done for this request, and nothing will be.** So
-  does a rejection. For a `COMMIT` that means `NotApplied`. For a `SETTLE` it says
-  nothing of the plan, which stays `Unknown`. A node that cannot say so sends no
+  does a rejection. For a `COMMIT` that means `NotApplied`. A node that cannot say so sends no
   bytes, which its peer treats as a lost reply, and settles.
 
 | Refusal | Meaning |
@@ -135,13 +150,23 @@ rejection [0: u8][reason: u8][oldest: u8][newest: u8][crc32c: u32]
 | 2 `NotLeading` | The receiver does not lead this term, or its marker is not registered |
 | 3 `NotMember` | The sender of a `PULL`, `REWIND_INFO`, `OPEN`, `COMMIT` or `CATCH_UP` is not in `members`, and is not being added. The others are not checked: the controller is no member, and a node may not know yet that the leader is one |
 | 4 `NoData` | The receiver has no complete database |
-| 5 `NotReady` | It cannot answer now: too much waits, the record is away, or it is closing |
+| 5 `NotReady` | It cannot answer now: too much waits, its engine is degraded, the record is away, or it is closing |
 | 6 `NoSession` | A `COMMIT`, `SETTLE` or `CATCH_UP` names a session that is unknown or has ended |
 | 7 `BadTarget` | `DRAIN_FOR_HANDOVER` names a node that is not in `members`, or was removed meanwhile. The leader takes plans again before it says so |
 
 **Only `NoSession` makes a node replace its session**, and only if that is still
 the session the request named. A `NotApplied` or `Unknown` in the body is an answer
 of a session that goes on: to replace it would end the requests of other threads.
+
+**A refused `SETTLE` says nothing of the plan**, which stays `Unknown`. Whether the
+request is settled, so that `catch_up()` may go on, is another matter:
+
+- It is settled by an outcome in the body, also `Unknown`, and by `NoSession`,
+  `NotLeading` and `HigherTerm`: the session has ended, or refuses a late copy.
+- It is not settled by `NotReady`, a rejection or a lost reply. The session may
+  still be open, and the plan may still arrive and be applied. `catch_up()` asks
+  again until its timeout. To go on would let it succeed, and a read then miss a
+  write that comes later.
 
 The reasons of a rejection are 1, a version that is not spoken, and 2, bytes that
 cannot be decoded.
@@ -191,7 +216,8 @@ range guards in order:
 
 `max_plan_bytes` and `max_uncommitted_bytes` count these bytes, on the leader's
 own plans too. The sender compares them before it sends, and the leader before it
-decodes.
+decodes. `encoded_size` counts them without encoding. Decoded, a plan takes more:
+about 15 times as much at worst, for one made only of deletes of very short keys.
 
 **A slice** is its header, `from_sequence: u64` and the marker there, and then
 `bytes`: the entries, one after another, as
@@ -200,7 +226,8 @@ decodes.
 
 **One byte string for each message.** A decoder refuses what an encoder would not
 write: bytes left over, a `bool` of 2, an unknown kind, guards out of order, a
-guard twice. So decoding and encoding again gives the same bytes, which the tests
+guard twice, a list of markers that does not ascend or goes above the
+`durable_sequence` beside it. So decoding and encoding again gives the same bytes, which the tests
 and the fuzzer check. A length is compared with the bytes that are left before
 anything is allocated.
 

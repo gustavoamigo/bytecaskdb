@@ -37,8 +37,8 @@ enum class Kind : std::uint8_t {
 };
 
 // Why a request was not taken. Whatever the reason, nothing was done for it,
-// and nothing will be: a node that cannot say so sends no bytes instead. For a
-// SETTLE that says nothing of the plan.
+// and nothing will be: a node that cannot say so sends no bytes instead. A
+// refused SETTLE says nothing of the plan, and NotReady does not settle it.
 enum class Refusal : std::uint8_t {
   HigherTerm = 1,
   NotLeading = 2,
@@ -85,6 +85,7 @@ private:
 // The plan, with a Snapshot base as that snapshot's sequence and marker. The
 // size of the result is what NodeOptions::max_plan_bytes bounds.
 [[nodiscard]] auto encode_plan(const WritePlan& plan) -> Bytes;
+[[nodiscard]] auto encoded_size(const WritePlan& plan) -> std::size_t;
 
 // Rebuilds the plan through WritePlan's public calls, so they check it as they
 // check a local one: a key or value over `limits`, or a range that is empty,
@@ -124,10 +125,19 @@ private:
 // and writing both go by it.
 // ---------------------------------------------------------------------------
 
+// A node's own position and its history, as DB::markers() lists it: ascending,
+// with none above `durable_sequence`.
+[[nodiscard]] auto valid_history(std::uint64_t durable_sequence,
+                                 const std::vector<ChangeMarker>& markers) noexcept
+    -> bool;
+
 struct PromiseReply {
   bool can_lead{false};
   std::uint64_t durable_sequence{0};
-  std::vector<ChangeMarker> markers;  // none above durable_sequence
+  std::vector<ChangeMarker> markers;
+  [[nodiscard]] auto valid() const noexcept -> bool {
+    return valid_history(durable_sequence, markers);
+  }
   static auto fields(auto& m) {
     return std::tie(m.can_lead, m.durable_sequence, m.markers);
   }
@@ -201,7 +211,10 @@ struct RewindInfoRequest {
   using Reply = RewindInfoReply;
   static constexpr Kind kKind = Kind::RewindInfo;
   std::uint64_t durable_sequence{0};
-  std::vector<ChangeMarker> markers;  // none above durable_sequence
+  std::vector<ChangeMarker> markers;
+  [[nodiscard]] auto valid() const noexcept -> bool {
+    return valid_history(durable_sequence, markers);
+  }
   static auto fields(auto& m) {
     return std::tie(m.durable_sequence, m.markers);
   }

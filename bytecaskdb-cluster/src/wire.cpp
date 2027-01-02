@@ -110,8 +110,11 @@ auto as_bytes_view(const std::string& s) -> BytesView {
   return std::as_bytes(std::span{s.data(), s.size()});
 }
 
+// Appends to `out`.
 class Writer {
 public:
+  explicit Writer(Bytes& out) : out_{out} {}
+
   template <std::unsigned_integral T>
     requires(!std::same_as<T, bool>)
   void put(T v) {
@@ -175,11 +178,10 @@ public:
   void seal() {
     put(crc32c::Crc32c(as_chars(out_), out_.size()));
   }
-  [[nodiscard]] auto take() -> Bytes { return std::move(out_); }
 
 private:
   void raw(BytesView b) { out_.insert(out_.end(), b.begin(), b.end()); }
-  Bytes out_;
+  Bytes& out_;
 };
 
 class Reader {
@@ -317,6 +319,17 @@ WireError::WireError(const std::string& what, RejectReason reason)
     : std::runtime_error{what}, reason_{reason} {}
 WireError::~WireError() = default;
 
+auto valid_history(std::uint64_t durable_sequence,
+                   const std::vector<ChangeMarker>& markers) noexcept -> bool {
+  std::optional<std::uint64_t> last;
+  for (const auto& m : markers) {
+    if (m.since_sequence > durable_sequence) return false;
+    if (last && m.since_sequence <= *last) return false;
+    last = m.since_sequence;
+  }
+  return true;
+}
+
 auto PlanOutcome::valid() const noexcept -> bool {
   switch (outcome) {
     case Outcome::Committed:
@@ -335,8 +348,25 @@ auto PlanOutcome::valid() const noexcept -> bool {
 // Plans
 // ---------------------------------------------------------------------------
 
+auto encoded_size(const WritePlan& plan) -> std::size_t {
+  constexpr std::size_t kKind = 1, kCount = sizeof(std::uint32_t);
+  constexpr std::size_t kBase = 3 * sizeof(std::uint64_t);
+  std::size_t n = 1 + (plan.read_sequence() ? kBase : 0) + 3 * kCount;
+  for (const auto& op : plan.writes()) {
+    n += kKind + kCount + op.key.size();
+    if (op.kind != WriteOpKind::Del) n += kCount + op.value.size();
+  }
+  for (const auto& guard : plan.guards())
+    n += kKind + kCount + guard.key.size();
+  for (const auto& range : plan.range_guards())
+    n += 2 * kCount + range.from.size() + range.to.size();
+  return n;
+}
+
 auto encode_plan(const WritePlan& plan) -> Bytes {
-  Writer w;
+  Bytes out;
+  out.reserve(encoded_size(plan));
+  Writer w{out};
   const auto sequence = plan.read_sequence();
   w.put(sequence.has_value());
   if (sequence) {
@@ -362,7 +392,7 @@ auto encode_plan(const WritePlan& plan) -> Bytes {
     w.put(range.from);
     w.put(range.to);
   }
-  return w.take();
+  return out;
 }
 
 auto decode_plan(BytesView encoded, SizeLimits limits) -> WritePlan {
@@ -433,13 +463,17 @@ Slice::Slice(ChangeHeader h, Bytes encoded)
 }
 
 void Slice::add(const DataEntryView& entry) {
-  Writer w;
-  w.put(entry.sequence);
-  w.put(entry.entry_type);
-  w.put(entry.key);
-  w.put(entry.value);
-  const auto bytes = w.take();
-  encoded_.insert(encoded_.end(), bytes.begin(), bytes.end());
+  const auto whole = encoded_.size();
+  try {
+    Writer w{encoded_};
+    w.put(entry.sequence);
+    w.put(entry.entry_type);
+    w.put(entry.key);
+    w.put(entry.value);
+  } catch (...) {
+    encoded_.resize(whole);
+    throw;
+  }
 }
 
 auto Slice::entries() const -> std::vector<DataEntryView> {
@@ -453,7 +487,8 @@ auto Slice::entries() const -> std::vector<DataEntryView> {
 // ---------------------------------------------------------------------------
 
 auto encode(const RequestMessage& message) -> Bytes {
-  Writer w;
+  Bytes out;
+  Writer w{out};
   w.put(kNewestVersion);
   std::visit(
       [&]<typename R>(const R& body) {
@@ -463,7 +498,7 @@ auto encode(const RequestMessage& message) -> Bytes {
       },
       message.body);
   w.seal();
-  return w.take();
+  return out;
 }
 
 auto decode_request(BytesView bytes) -> RequestMessage {
@@ -478,7 +513,8 @@ auto decode_request(BytesView bytes) -> RequestMessage {
 
 template <typename R>
 auto encode(const ReplyMessage<R>& message) -> Bytes {
-  Writer w;
+  Bytes out;
+  Writer w{out};
   w.put(kNewestVersion);
   w.put(static_cast<std::uint8_t>(R::kKind));
   w.put(message.term);
@@ -489,17 +525,18 @@ auto encode(const ReplyMessage<R>& message) -> Bytes {
     w.put(std::get<typename R::Reply>(message.body));
   }
   w.seal();
-  return w.take();
+  return out;
 }
 
 auto encode(const Rejection& rejection) -> Bytes {
-  Writer w;
+  Bytes out;
+  Writer w{out};
   w.put(kRejectionVersion);
   w.put(rejection.reason);
   w.put(rejection.oldest);
   w.put(rejection.newest);
   w.seal();
-  return w.take();
+  return out;
 }
 
 template <typename R>

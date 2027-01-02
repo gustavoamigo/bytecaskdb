@@ -1,6 +1,7 @@
 # Cluster Design: Any Node Writes, One Leader Commits
 
-Status: **design, approved by the owner on 2026-12-30** (#981). No code yet.
+Status: **design, approved by the owner on 2026-12-30** (#981). Being built:
+`implementation_design.md` says how the code is divided, and how much of it exists.
 
 `bytecaskdb-cluster` is a library around the engine. Every node holds a full
 copy of the database. Any node can build a `WritePlan` from its own snapshot
@@ -416,7 +417,7 @@ public:
   // `handle()` returns, so `BytesView` need not outlive the call.
   // Never blocks the transport thread: long-lived RPCs (PULL, COMMIT, OPEN,
   // SETTLE, DRAIN_FOR_HANDOVER) park `reply` (bounded by max_pending_handles,
-  // but for one PULL, PROMISE and CONFIRM of each sender: parked commits must not
+  // which counts OPEN, COMMIT, SETTLE and CATCH_UP alone: parked commits must not
   // keep out what completes them, or what chooses the next leader).
   // `reply` is invoked exactly once (from an internal Node thread, with an
   // error/empty response on `deadline`, `stop`, or `Node::close()`) and must be
