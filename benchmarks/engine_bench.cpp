@@ -895,6 +895,77 @@ void BM_CountRange(benchmark::State &state) {
   attach_jitter(state, samples);
 }
 
+// ──────────────────────────── Plan bases ─────────────────────────────────────
+
+// What a plan is checked against: the snapshot itself, or its sequence and
+// marker, which is what a plan sent to another node carries.
+enum class PlanBase { Snapshot, ReadPoint };
+
+template <PlanBase Base>
+auto plan_from(bytecask::Snapshot snap) -> bytecask::WritePlan {
+  if constexpr (Base == PlanBase::ReadPoint)
+    return bytecask::WritePlan{snap.sequence(), snap.marker()};
+  else
+    return bytecask::WritePlan{std::move(snap)};
+}
+
+// Visits the key set out of order, so that neighbouring writes do not share a
+// leaf. A prime, so every key comes up before one repeats.
+constexpr std::size_t kKeyStride = 7919;
+
+// apply_batch of a plan that puts Count keys, after one unrelated write since
+// its base. Insert puts keys absent from the database, which a read point can
+// check only against the delete log; each iteration deletes them again,
+// untimed, so the log holds recent deletes and the key count stays put. Only
+// apply_batch is timed.
+template <typename A, PlanBase Base, int Count, bool Insert>
+void BM_PlanBase(benchmark::State &state) {
+  static auto keys = A::generate_keys(kDatasetSize);
+  static auto val = make_value();
+  static auto db = A::open_populated("planbase", keys, val);
+  bytecask::WriteOptions wo;
+  wo.sync = false;
+
+  std::size_t idx = 0;
+  std::vector<double> samples;
+  samples.reserve(kMaxSamples);
+  std::vector<std::string> written(Count);
+
+  for (auto _ : state) {
+    for (auto &k : written) {
+      k = keys[idx++ * kKeyStride % keys.size()];
+      if constexpr (Insert) k += '\x01';
+    }
+    auto plan = plan_from<Base>(db.engine.snapshot());
+    for (const auto &k : written) plan.put(bc_key(k), bc_val(val));
+    db.engine.put(wo, bc_key("~unrelated"), bc_val(val));
+
+    const auto t0 = std::chrono::high_resolution_clock::now();
+    const auto result = db.engine.apply_batch(wo, std::move(plan));
+    const auto t1 = std::chrono::high_resolution_clock::now();
+    if (!result) {
+      state.SkipWithError("the plan was refused");
+      break;
+    }
+    const auto ns = static_cast<double>(
+        std::chrono::duration_cast<std::chrono::nanoseconds>(t1 - t0).count());
+    state.SetIterationTime(ns / 1e9);
+    if (samples.size() < kMaxSamples) samples.push_back(ns);
+
+    if constexpr (Insert) {
+      bytecask::WritePlan undo;
+      for (const auto &k : written) undo.del(bc_key(k));
+      (void)db.engine.apply_batch(wo, std::move(undo));
+    }
+  }
+
+  state.SetItemsProcessed(static_cast<int64_t>(state.iterations()) * Count);
+  state.counters["ops_per_us"] =
+      benchmark::Counter(static_cast<double>(state.iterations()) * Count,
+                         benchmark::Counter::kIsRate);
+  attach_jitter(state, samples);
+}
+
 // ──────────────────────────── RangeGuard ─────────────────────────────────────
 //
 // apply_batch of a plan that guards [k_i, k_{i+Len}) of the sorted key set
@@ -903,7 +974,8 @@ void BM_CountRange(benchmark::State &state) {
 // to the range's last key (Conflict true: it is refused). Only apply_batch is
 // timed.
 
-template <typename A, int RangeLen, bool Conflict>
+template <typename A, int RangeLen, bool Conflict,
+          PlanBase Base = PlanBase::Snapshot>
 void BM_RangeGuard(benchmark::State &state) {
   static auto keys = [] {
     auto k = A::generate_keys(kDatasetSize);
@@ -922,7 +994,7 @@ void BM_RangeGuard(benchmark::State &state) {
   for (auto _ : state) {
     const auto i = idx * 7 % (keys.size() - RangeLen - 1);
     const auto &to = keys[i + RangeLen];
-    bytecask::WritePlan plan{db.engine.snapshot()};
+    auto plan = plan_from<Base>(db.engine.snapshot());
     plan.ensure_range_unchanged(bc_key(keys[i]), bc_key(to));
     plan.put(bc_key("~guarded"), bc_val(val));
     db.engine.put(wo, bc_key(Conflict ? keys[i + RangeLen - 1] : to),
@@ -944,6 +1016,136 @@ void BM_RangeGuard(benchmark::State &state) {
   state.SetItemsProcessed(static_cast<int64_t>(state.iterations()));
   state.counters["ops_per_us"] = benchmark::Counter(
       static_cast<double>(state.iterations()), benchmark::Counter::kIsRate);
+  attach_jitter(state, samples);
+}
+
+// ──────────────────────────── Replication ────────────────────────────────────
+//
+// A follower that keeps up with a leader, one slice per iteration: the leader
+// commits Units units of UnitOps puts, changes_since reads them, and the
+// follower ingests them, with one fdatasync. Each row times one stage: Read is
+// a snapshot and changes_since with a copy of every entry, since the iterator's
+// views die as it advances; Ingest is ingest alone. Both databases hold the
+// whole key set, and the puts overwrite it. Snaps asks ingest for a snapshot at
+// every unit boundary, as a follower does above the committed position; without,
+// it takes none. Dropping the previous slice's snapshots is not timed, but it
+// leaves the caches cold for the read after it, so Read rows take none.
+
+enum class Stage { Read, Ingest };
+
+// One slice, copied out of a ChangeBatch.
+class OwnedSlice {
+public:
+  void assign(const bytecask::ChangeBatch &batch) {
+    header_ = batch.header;
+    bytes_.clear();
+    entries_.clear();
+  }
+
+  void append(const bytecask::DataEntryView &e) {
+    entries_.push_back({e.sequence, e.entry_type, e.key.size(), e.value.size()});
+    bytes_.insert(bytes_.end(), e.key.begin(), e.key.end());
+    bytes_.insert(bytes_.end(), e.value.begin(), e.value.end());
+  }
+
+  [[nodiscard]] auto header() const -> const bytecask::ChangeHeader & {
+    return header_;
+  }
+
+  // Borrows from this slice; valid until the next assign or append.
+  [[nodiscard]] auto views() const -> std::vector<bytecask::DataEntryView> {
+    std::vector<bytecask::DataEntryView> out;
+    out.reserve(entries_.size());
+    auto rest = std::span<const std::byte>{bytes_};
+    for (const auto &e : entries_) {
+      out.push_back({e.sequence, e.type, rest.first(e.key_size),
+                     rest.subspan(e.key_size, e.value_size)});
+      rest = rest.subspan(e.key_size + e.value_size);
+    }
+    return out;
+  }
+
+private:
+  struct Entry {
+    std::uint64_t sequence;
+    bytecask::EntryType type;
+    std::size_t key_size;
+    std::size_t value_size;
+  };
+  bytecask::ChangeHeader header_{};
+  std::vector<std::byte> bytes_;
+  std::vector<Entry> entries_;
+};
+
+// Reads the leader's history above the follower's position into `slice`.
+void read_slice(const bytecask::DB &leader, std::uint64_t position,
+                std::size_t max_bytes, OwnedSlice &slice) {
+  const auto snap = leader.snapshot();
+  auto batch = leader.changes_since(snap, position, max_bytes);
+  slice.assign(batch);
+  for (const auto &e : batch.entries) slice.append(e);
+}
+
+template <typename A, Stage Timed, int UnitOps, int Units, bool Snaps>
+void BM_Replicate(benchmark::State &state) {
+  static_assert(Timed == Stage::Ingest || !Snaps);
+  static auto keys = A::generate_keys(kDatasetSize);
+  static auto val = make_value();
+  auto leader = A::open_populated("leader", keys, val);
+  const TmpDir follower_dir{"follower"};
+  auto follower_options = A::open_options();
+  follower_options.initial_mode = bytecask::Mode::Follower;
+  auto follower = bytecask::DB::open(follower_dir.path, follower_options);
+
+  constexpr std::size_t kCatchUpBytes = std::size_t{4} << 20;
+  OwnedSlice slice;
+  while (follower.durable_sequence() < leader.engine.durable_sequence()) {
+    read_slice(leader.engine, follower.durable_sequence(), kCatchUpBytes,
+               slice);
+    follower.ingest(slice.header(), slice.views());
+  }
+
+  std::size_t idx = 0;
+  std::vector<double> samples;
+  samples.reserve(kMaxSamples);
+  std::vector<bytecask::Snapshot> snaps;
+
+  for (auto _ : state) {
+    for (int u = 0; u < Units; ++u) {
+      bytecask::WriteOptions wo;
+      wo.sync = u + 1 == Units;
+      bytecask::WritePlan unit;
+      for (int i = 0; i < UnitOps; ++i)
+        unit.put(bc_key(keys[idx++ * kKeyStride % keys.size()]), bc_val(val));
+      (void)leader.engine.apply_batch(wo, std::move(unit));
+    }
+    snaps.clear();
+
+    const auto t0 = std::chrono::high_resolution_clock::now();
+    read_slice(leader.engine, follower.durable_sequence(),
+               bytecask::kUnlimitedBytes, slice);
+    const auto t1 = std::chrono::high_resolution_clock::now();
+    const auto views = slice.views();
+    const auto t2 = std::chrono::high_resolution_clock::now();
+    follower.ingest(slice.header(), views, 0, Snaps ? &snaps : nullptr);
+    const auto t3 = std::chrono::high_resolution_clock::now();
+
+    if (follower.durable_sequence() != leader.engine.durable_sequence() ||
+        snaps.size() != (Snaps ? std::size_t{Units} : 0)) {
+      state.SkipWithError("the follower did not take the whole slice");
+      break;
+    }
+    const auto elapsed = Timed == Stage::Read ? t1 - t0 : t3 - t2;
+    const auto ns = static_cast<double>(
+        std::chrono::duration_cast<std::chrono::nanoseconds>(elapsed).count());
+    state.SetIterationTime(ns / 1e9);
+    if (samples.size() < kMaxSamples) samples.push_back(ns);
+  }
+
+  const auto ops = static_cast<int64_t>(state.iterations()) * Units * UnitOps;
+  state.SetItemsProcessed(ops);
+  state.counters["ops_per_us"] = benchmark::Counter(
+      static_cast<double>(ops), benchmark::Counter::kIsRate);
   attach_jitter(state, samples);
 }
 
@@ -1582,6 +1784,32 @@ BENCHMARK(BM_RangeGuard<Bc, 40000, false>) ->Name("ByteCaskDB/RangeGuard/Commit/
 BENCHMARK(BM_RangeGuard<Bc, 1, true>)      ->Name("ByteCaskDB/RangeGuard/Conflict/1")->UseManualTime();
 BENCHMARK(BM_RangeGuard<Bc, 10, true>)     ->Name("ByteCaskDB/RangeGuard/Conflict/10")->UseManualTime();
 BENCHMARK(BM_RangeGuard<Bc, 40000, true>)  ->Name("ByteCaskDB/RangeGuard/Conflict/40000")->UseManualTime();
+BENCHMARK(BM_PlanBase<Bc, PlanBase::Snapshot, 1, false>)->Name("ByteCaskDB/PlanBase/Update/Snapshot/1")->UseManualTime();
+BENCHMARK(BM_PlanBase<Bc, PlanBase::ReadPoint, 1, false>)->Name("ByteCaskDB/PlanBase/Update/ReadPoint/1")->UseManualTime();
+BENCHMARK(BM_PlanBase<Bc, PlanBase::Snapshot, 100, false>)->Name("ByteCaskDB/PlanBase/Update/Snapshot/100")->UseManualTime();
+BENCHMARK(BM_PlanBase<Bc, PlanBase::ReadPoint, 100, false>)->Name("ByteCaskDB/PlanBase/Update/ReadPoint/100")->UseManualTime();
+BENCHMARK(BM_PlanBase<Bc, PlanBase::Snapshot, 1, true>)->Name("ByteCaskDB/PlanBase/Insert/Snapshot/1")->UseManualTime();
+BENCHMARK(BM_PlanBase<Bc, PlanBase::ReadPoint, 1, true>)->Name("ByteCaskDB/PlanBase/Insert/ReadPoint/1")->UseManualTime();
+BENCHMARK(BM_PlanBase<Bc, PlanBase::Snapshot, 100, true>)->Name("ByteCaskDB/PlanBase/Insert/Snapshot/100")->UseManualTime();
+BENCHMARK(BM_PlanBase<Bc, PlanBase::ReadPoint, 100, true>)->Name("ByteCaskDB/PlanBase/Insert/ReadPoint/100")->UseManualTime();
+BENCHMARK(BM_RangeGuard<Bc, 1, false, PlanBase::ReadPoint>)->Name("ByteCaskDB/RangeGuard/ReadPoint/1")->UseManualTime();
+BENCHMARK(BM_RangeGuard<Bc, 10, false, PlanBase::ReadPoint>)->Name("ByteCaskDB/RangeGuard/ReadPoint/10")->UseManualTime();
+BENCHMARK(BM_RangeGuard<Bc, 40000, false, PlanBase::ReadPoint>)->Name("ByteCaskDB/RangeGuard/ReadPoint/40000")->UseManualTime();
+// Fixed iteration counts: every iteration syncs the leader and the follower,
+// and a count derived from the Read stage alone would run for hours.
+BENCHMARK(BM_Replicate<Bc, Stage::Read, 1, 1, false>)->Name("ByteCaskDB/Replicate/Read/1x1")->UseManualTime()->Iterations(1000);
+BENCHMARK(BM_Replicate<Bc, Stage::Read, 1, 10, false>)->Name("ByteCaskDB/Replicate/Read/10x1")->UseManualTime()->Iterations(1000);
+BENCHMARK(BM_Replicate<Bc, Stage::Read, 1, 100, false>)->Name("ByteCaskDB/Replicate/Read/100x1")->UseManualTime()->Iterations(500);
+BENCHMARK(BM_Replicate<Bc, Stage::Read, 10, 100, false>)->Name("ByteCaskDB/Replicate/Read/100x10")->UseManualTime()->Iterations(200);
+BENCHMARK(BM_Replicate<Bc, Stage::Read, 1, 1000, false>)->Name("ByteCaskDB/Replicate/Read/1000x1")->UseManualTime()->Iterations(200);
+BENCHMARK(BM_Replicate<Bc, Stage::Read, 1, 10000, false>)->Name("ByteCaskDB/Replicate/Read/10000x1")->UseManualTime()->Iterations(30);
+BENCHMARK(BM_Replicate<Bc, Stage::Ingest, 1, 1, true>)->Name("ByteCaskDB/Replicate/Ingest/Snaps/1x1")->UseManualTime()->Iterations(1000);
+BENCHMARK(BM_Replicate<Bc, Stage::Ingest, 1, 10, true>)->Name("ByteCaskDB/Replicate/Ingest/Snaps/10x1")->UseManualTime()->Iterations(1000);
+BENCHMARK(BM_Replicate<Bc, Stage::Ingest, 1, 100, true>)->Name("ByteCaskDB/Replicate/Ingest/Snaps/100x1")->UseManualTime()->Iterations(500);
+BENCHMARK(BM_Replicate<Bc, Stage::Ingest, 10, 100, true>)->Name("ByteCaskDB/Replicate/Ingest/Snaps/100x10")->UseManualTime()->Iterations(200);
+BENCHMARK(BM_Replicate<Bc, Stage::Ingest, 1, 1000, true>)->Name("ByteCaskDB/Replicate/Ingest/Snaps/1000x1")->UseManualTime()->Iterations(200);
+BENCHMARK(BM_Replicate<Bc, Stage::Ingest, 1, 1000, false>)->Name("ByteCaskDB/Replicate/Ingest/NoSnaps/1000x1")->UseManualTime()->Iterations(200);
+BENCHMARK(BM_Replicate<Bc, Stage::Ingest, 1, 10000, false>)->Name("ByteCaskDB/Replicate/Ingest/NoSnaps/10000x1")->UseManualTime()->Iterations(30);
 BENCH(BM_MixedBatch<Bc, true>)      ->Name("ByteCaskDB/MixedBatch/Sync");
 
 // --- mmap read path, the bar for the pool's hit path ---
