@@ -89,34 +89,34 @@ For comparison, RocksDB's `Get` falls from 1.28 Mops/s at 50k keys to 316.9 Kops
 
 > What `bytecaskdb-cluster` asks of the engine: a plan checked against a read point (a sequence and a marker) instead of the snapshot it was read from, and a follower that ingests the slices `changes_since` produces.
 
-Measured on 2027-01-02 on a 4-vCPU cloud VM (Intel Xeon 2.30 GHz, 15 GiB RAM), not on the machine of the tables above: compare these numbers only with each other. Each is the median of 3 runs. This VM's disk acknowledges an `fdatasync` quickly: a `Put (Sync)` takes 57 µs, against about 6 ms on the SSD above.
+Measured on 2027-01-02 with the engine of commit `e739124`, on a 4-vCPU cloud VM (Intel Xeon 2.30 GHz, 15 GiB RAM), not on the machine of the tables above: compare these numbers only with each other. This VM's disk acknowledges an `fdatasync` quickly: a `Put (Sync)` takes 57 µs, against about 6 ms on the SSD above.
 
-**`apply_batch`, unsynced, after one unrelated write since the plan's base.** An insert puts keys that were recently deleted, so a read point finds them in the delete log.
+**`apply_batch`, unsynced, after one unrelated write since the plan's base.** Medians of 5 runs for updates and inserts, 3 for range guards. An insert puts keys absent from the database, which a read point must look up in the log of recent deletes.
 
 | Plan | From a snapshot | From a read point |
 |---|---:|---:|
-| Update 1 key | 4.50 µs | 4.86 µs |
-| Update 100 keys | 137 µs | 166 µs |
-| Insert 1 key | 5.45 µs | 5.94 µs |
-| Insert 100 keys | 305 µs | 303 µs |
-| Put 1 key, range guard over 1 key | 5.74 µs | 5.19 µs |
-| Put 1 key, range guard over 10 keys | 5.47 µs | 6.34 µs |
-| Put 1 key, range guard over 40,000 keys | 6.34 µs | 5.12 ms |
+| Update 1 key | 4.78 µs | 5.10 µs |
+| Update 100 keys | 149 µs | 165 µs |
+| Insert 1 key | 5.14 µs | 5.66 µs |
+| Insert 100 keys | 192 µs | 218 µs |
+| Put 1 key, range guard over 1 key | 5.36 µs | 5.06 µs |
+| Put 1 key, range guard over 10 keys | 5.53 µs | 6.45 µs |
+| Put 1 key, range guard over 40,000 keys | 6.36 µs | 5.15 ms |
 
-The 100-key rows varied by up to 12 % between runs. A range guard from a read point reads every key of the range; one from a snapshot skips the parts of the tree that have not changed.
+A range guard from a read point reads every key of the range; one from a snapshot skips the parts of the tree that have not changed. Consecutive plans guard overlapping ranges, so the 40,000-key figure is for keys read moments before.
 
-**`changes_since` and `ingest`, one slice at a time.** The puts overwrite existing keys. `changes_since` includes copying the entries out, and reads records the leader has just written. `ingest` includes its one `fdatasync`. A follower takes a snapshot at every unit above the committed position; "one state" takes none.
+**`changes_since` and `ingest`, one slice at a time.** Medians of 3 runs. The puts overwrite existing keys. `changes_since` includes copying the entries out, and reads records the leader has just written. `ingest` includes its one `fdatasync`. With a snapshot per unit, which a follower takes above the committed position, the last column is the time to destroy those snapshots, oldest first.
 
-| Slice | `changes_since` | `ingest`, a snapshot per unit | `ingest`, one state |
-|---|---:|---:|---:|
-| 1 put | 24.6 µs | 72.5 µs | |
-| 10 puts | 28.6 µs | 107 µs | |
-| 100 puts | 61.6 µs | 514 µs | |
-| 100 batches of 10 puts | 229 µs | 2.85 ms | |
-| 1,000 puts | 233 µs | 4.89 ms | 2.82 ms |
-| 10,000 puts | 2.06 ms | | 25.7 ms |
+| Slice | `changes_since` | `ingest`, no snapshots | `ingest`, a snapshot per unit | Destroying them |
+|---|---:|---:|---:|---:|
+| 1 put | 24.2 µs | | 66.5 µs | 0.03 µs |
+| 10 puts | 29.3 µs | | 115 µs | 4.37 µs |
+| 100 puts | 61.9 µs | | 529 µs | 183 µs |
+| 100 batches of 10 puts | 230 µs | | 2.83 ms | 578 µs |
+| 1,000 puts | 242 µs | 2.35 ms | 4.30 ms | 29.1 ms |
+| 10,000 puts | 2.28 ms | 20.6 ms | | |
 
-In slices of 10,000 puts, one follower ingests about 390,000 puts per second.
+Destroying snapshots grows faster than their number: 1,000 take about 160 times as long as 100.
 
 ## Recovery
 
