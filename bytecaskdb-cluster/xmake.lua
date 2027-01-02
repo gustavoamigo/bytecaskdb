@@ -6,13 +6,17 @@
 -- Under ASan and TSan it is built with the sanitizer, and Abseil with it. Their
 -- headers lay out classes differently there, so code that is instrumented and a
 -- library that is not disagree on the size of a message. The fuzzer's own flag
--- changes no layout.
+-- changes no layout. CLANG_TARGET_TRIPLE: as for zstd in the root xmake.lua.
 local protobuf_configs = {}
 local sanitizer = get_config("sanitizer") or ""
 for _, name in ipairs({"address", "thread"}) do
     if sanitizer:find(name, 1, true) then
-        local flag = "-fsanitize=" .. name
-        protobuf_configs = {cflags = flag, cxflags = flag, ldflags = flag}
+        local flags = {"-fsanitize=" .. name}
+        local triple = os.getenv("CLANG_TARGET_TRIPLE")
+        if triple then
+            table.insert(flags, "--target=" .. triple)
+        end
+        protobuf_configs = {cflags = flags, cxflags = flags, ldflags = flags}
     end
 end
 add_requires("protobuf-cpp 36.2", {configs = protobuf_configs})

@@ -304,6 +304,31 @@ TEST_CASE("Cluster core: a leader registers its marker before it leads") {
   }
 }
 
+TEST_CASE("Cluster core: a leader on its own commits its marker at once") {
+  Driven a{upto5()};
+  auto alone = record(2, "a", {{1, kM1}});
+  alone.members = {"a"};
+  a.gets(alone);
+  CHECK(a.must<action::SetMode>().mode == Mode::Leader);
+  a.add(a.core.on_mode(a.now, upto6()));
+  const auto swap = a.must<action::SwapRecord>();
+  a.add(a.core.on_swapped(a.now, Swapped::Yes));
+  CHECK(!a.next<action::Show>());
+  a.gets(swap.next);
+  CHECK(a.core.committed() == 6);
+  CHECK(a.must<action::Show>().sequence == 6);
+}
+
+TEST_CASE("Cluster core: a leader that was restarted does not lead again in its term") {
+  Driven a{upto6()};
+  a.gets(record(2, "a", {{1, kM1}, {2, kM6}}));
+  CHECK(!a.next<action::SetMode>());
+  CHECK(!a.core.leads());
+  // In the next one it does.
+  a.poll(record(3, "a", {{1, kM1}, {2, kM6}}));
+  CHECK(a.must<action::SetMode>().mode == Mode::Leader);
+}
+
 TEST_CASE("Cluster core: a marker is registered after a read that is under way") {
   Driven a{upto5()};
   a.gets(record(2, "a", {{1, kM1}}));
@@ -641,6 +666,16 @@ TEST_CASE("Cluster core: a follower takes in a slice and shows what is committed
     CHECK(a.must<action::Show>().sequence == 5);
     a.add(a.core.on_ingested(a.now, upto6()));
     CHECK(a.must<action::Show>().sequence == 6);
+  }
+  SECTION("nor if it knows of more than its leader") {
+    // From the reply of term 2 it has learned that 20 is committed.
+    (void)accepted(20, 1);
+    a.add(a.core.on_ingested(a.now, upto6()));
+    CHECK(a.core.committed() == 20);
+    a.replies<wire::PullRequest>(
+        a.pull(upto6()), 2,
+        wire::PullReply{Accepted{10, 2, 1, 2, one_entry(7)}});
+    CHECK(a.must<action::Ingest>().min_snapshot_sequence == 20);
   }
   SECTION("a leader that knows of none asks for snapshots from its marker on") {
     CHECK(accepted(0, 9) == 9);

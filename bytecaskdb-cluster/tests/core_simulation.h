@@ -493,10 +493,15 @@ private:
   // What a leader counts as committed is held by a majority, above its marker.
   void check_counted(Node& n) {
     const auto sequence = n.core->committed();
-    if (!n.core->leads() || sequence <= n.counted) return;
+    if (!n.core->leads()) {
+      n.counted = sequence;  // heard from a leader
+      return;
+    }
+    if (sequence <= n.counted) return;
     n.counted = sequence;
     const auto marker = n.db->snapshot().marker();
-    if (sequence < marker.since_sequence) return;  // heard from the last leader
+    require(sequence >= marker.since_sequence,
+            "a leader commits from its marker on");
     const auto holders = std::ranges::count_if(nodes_, [&](const auto& e) {
       return holds(*e.second.db, sequence, marker);
     });
