@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: MIT
 # Sanitizer checks: bytecask_tests under ASan, TSan, MSan and UBSan.
-# sql-layer.yml calls it for sql_layer_tests.
+# sql-layer.yml calls it for sql_layer_tests, and cluster.yml for cluster_tests.
 #
 # ci.yml calls this workflow and picks the matrix: ASan, TSan and UBSan, for a
 # PR and for the push to main that merges it. The schedule below runs all four
@@ -31,6 +31,10 @@ on:
         default: bytecask_tests
       sql_layer:
         description: "Configure with the SQL layer (xmake option sql_layer), for sql_layer_tests"
+        type: boolean
+        default: false
+      cluster:
+        description: "Configure with the cluster package (xmake option cluster), for cluster_tests"
         type: boolean
         default: false
   schedule:
@@ -112,6 +116,13 @@ jobs:
           path: ~/.xmake/packages
           key: xmake-packages-sql-layer-${{ matrix.sanitizer }}-fedora43-${{ hashFiles('xmake.lua', 'bytecaskdb-sql-layer/xmake.lua') }}
 
+      - name: Cache the cluster package's xmake packages
+        if: inputs.cluster
+        uses: actions/cache@v4
+        with:
+          path: ~/.xmake/packages
+          key: xmake-packages-cluster-${{ matrix.sanitizer }}-fedora43-${{ hashFiles('xmake.lua', 'bytecaskdb-cluster/xmake.lua') }}
+
       - name: Configure xmake
         run: |
           RESOURCE_DIR=$(clang --print-resource-dir)
@@ -119,6 +130,7 @@ jobs:
             --cxflags="-resource-dir=${RESOURCE_DIR}" \
             --sanitizer=${{ matrix.sanitizer }} \
             --sql_layer=${{ inputs.sql_layer && 'y' || 'n' }} \
+            --cluster=${{ inputs.cluster && 'y' || 'n' }} \
             -m debug -y
 
       # Scheduled and dispatched runs have no inputs: bytecask_tests.

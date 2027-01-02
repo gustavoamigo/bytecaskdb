@@ -203,7 +203,11 @@ def load_models(mc_root: pathlib.Path):
 
 def load_catch2_tests(root: pathlib.Path) -> set[str]:
     names: set[str] = set()
-    for base in (root / "tests", root / "bytecaskdb-sql-layer" / "tests"):
+    for base in (
+        root / "tests",
+        root / "bytecaskdb-sql-layer" / "tests",
+        root / "bytecaskdb-cluster" / "tests",
+    ):
         if not base.exists():
             continue
         for src in base.rglob("*.cpp"):

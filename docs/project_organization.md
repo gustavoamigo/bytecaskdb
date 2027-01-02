@@ -89,11 +89,22 @@ what it guarantees is in `bytecaskdb-sql-layer/CONTRACT.md`, whose vocabulary
 ### MIT — Cluster Package (`bytecaskdb-cluster/`)
 
 A library that lets any node of a cluster commit through one leader, for any
-application of the engine. A design only, in
-`bytecaskdb-cluster/docs/cluster_design.md`, and the models it was checked with, in
-`bytecaskdb-cluster/model-check/` (`README.md` there says how to run them). The library will
-include `include/bytecask.hpp` and nothing from the SQL layer or the plugin; both
-may depend on it.
+application of the engine. The design is in `bytecaskdb-cluster/docs/cluster_design.md`,
+and the models it was checked with in `bytecaskdb-cluster/model-check/` (`README.md` there
+says how to run them). Of the code, only the messages exist, in
+`bytecaskdb-cluster/src/`; `bytecaskdb-cluster/docs/implementation_design.md` says how the
+rest is divided. The library includes `include/bytecask.hpp` and nothing from the SQL layer
+or the plugin; both may depend on it.
+
+Its code is C++23 modules named `bytecask.cluster.<name>`, one interface unit each,
+as the SQL layer's is. Only the public header is for C++20 and without modules,
+because an application such as the plugin may build that way; the target
+`cluster_header_cxx20` checks it.
+
+The messages between nodes are Protocol Buffers (BSD-3-Clause), which xmake builds from
+source with Abseil (Apache-2.0). The package is part of the build only with
+`xmake f --cluster=y`, so configuring the engine fetches neither. Its own workflow,
+`.github/workflows/cluster.yml`, runs `cluster_tests`, under the sanitizers too.
 
 ### GPL-2.0 — MariaDB Integration (`bytecaskdb-mariadb-plugin/`)
 
@@ -150,15 +161,21 @@ bytecask/
 │   ├── CONTRACT.md       # What the layer guarantees, with the tests that prove it
 │   └── xmake.lua         # sql_layer, sql_layer_testing, sql_layer_tests, sql_layer_bench, bytecask_sql; libpg_query and TinyCC package rules
 │
-├── bytecaskdb-cluster/   # MIT — any node commits through one leader (design only)
+├── bytecaskdb-cluster/   # MIT — any node commits through one leader (being built)
+│   ├── include/          # bytecask_cluster.hpp, the public header (C++20)
+│   ├── proto/            # cluster.proto: the schema of the messages between nodes
+│   ├── src/              # wire.cppm: the messages as types, and their bytes; term_record.cppm, store_record.cppm, recovery.cppm; bytecask_cluster.cpp: what the public header declares
+│   ├── tests/ fuzz/      # cluster_tests; fuzz_cluster_wire and its seeds' generator
 │   ├── docs/
-│   └── model-check/      # P models of the design, and proofs; run.py runs them all
+│   ├── model-check/      # P models of the design, and proofs; run.py runs them all
+│   ├── CONTRACT.md       # What the package guarantees, with what proves it
+│   └── xmake.lua         # bytecask_cluster, cluster_tests, fuzz_cluster_wire
 │
 ├── tests/                # MIT — engine tests (no MariaDB)
 ├── benchmarks/           # MIT — engine benchmarks
 ├── docs/                 # Documentation
 ├── scripts/              # Build and benchmark helper scripts
-└── xmake.lua             # xmake build — bytecaskdb/, tests/, benchmarks/; bytecaskdb-sql-layer/xmake.lua with --sql_layer=y
+└── xmake.lua             # xmake build — bytecaskdb/, tests/, benchmarks/; bytecaskdb-cluster/xmake.lua with --cluster=y, bytecaskdb-sql-layer/xmake.lua with --sql_layer=y
 ```
 
 `xmake.lua` builds `bytecaskdb/bytecask_hpp.cpp` into `libbytecask.a`. The
@@ -184,6 +201,8 @@ Builds the C++23 engine. Targets:
 | `sql_layer` | static lib | `libsql_layer.a` — the `bytecask.sql.*` modules and `plan_api.cpp`, from `bytecaskdb-sql-layer/xmake.lua` |
 | `sql_layer_testing` | static lib | `sql_layer` with `BYTECASK_SQL_TESTING`: adds the test-only calls; linked by `sql_layer_tests` and `bytecask_sql` |
 | `sql_layer_tests` | binary | SQL layer tests (Catch2), from `bytecaskdb-sql-layer/xmake.lua` |
+| `bytecask_cluster` | static lib | The `bytecask.cluster.*` modules, from `bytecaskdb-cluster/xmake.lua`; `cluster_proto` is what protoc generates for it |
+| `cluster_tests` | binary | Cluster package tests (Catch2) |
 
 The `bytecask` static target compiles `bytecaskdb/` sources plus
 `bytecaskdb/bytecask_hpp.cpp` (the header's bridge to the modules).
