@@ -49,7 +49,7 @@ auto with_record(std::map<std::string, Log> logs) -> RecoveryInput {
   RecoveryInput in;
   in.record = record();
   in.logs = std::move(logs);
-  in.held_back = "";
+  in.held_back.emplace();
   return in;
 }
 
@@ -61,7 +61,7 @@ auto without_record(std::map<std::string, Log> logs, Nodes members = three(),
                          .first_term = 100,
                          .first_node_number = 50};
   in.logs = std::move(logs);
-  in.held_back = "";
+  in.held_back.emplace();
   return in;
 }
 
@@ -99,21 +99,31 @@ TEST_CASE("Two logs agree up to the first marker that one of them lacks",
 TEST_CASE("Recovery writes no record if a majority holds the marker of its term",
           "[cluster][recovery]") {
   auto in = with_record({{"a", {9, {kM1}}}, {"b", {9, {kM1, kM2}}}, {"c", {6, {kM1, kM2}}}});
-  const auto empties = [&]() -> std::string {
+  const auto empties = [&]() -> Nodes {
     const auto d = decide_recovery(in);
     REQUIRE(std::holds_alternative<StartNodes>(d));
     return std::get<StartNodes>(d).empty_first;
   };
-  CHECK(empties().empty());
-  in.held_back = "a";
-  CHECK(empties() == "a");
-  in.held_back = "c";
-  CHECK(empties().empty());
-  in.held_back = "";
+  CHECK(empties() == Nodes{});
+  in.held_back = {"a"};
+  CHECK(empties() == Nodes{"a"});
+  in.held_back = {"a", "c"};
+  CHECK(empties() == Nodes{"a"});
+  in.held_back = {"c"};
+  CHECK(empties() == Nodes{});
+  in.held_back.emplace();
+  // Not a member any more: it is not started.
+  auto r = record();
+  r.previous = {"a", "b", "c", "d"};
+  in.record = r;
+  in.held_back = {"d"};
+  in.logs["d"] = {3, {kM1}};
+  CHECK(empties() == Nodes{});
+  in.held_back.emplace();
   in.logs.erase("a");
   CHECK(refused(in) == Why::NoReport);
   in.lost = {"a"};
-  CHECK(empties().empty());
+  CHECK(empties() == Nodes{});
 }
 
 TEST_CASE("Recovery with a record takes the best log and raises the term",
@@ -155,10 +165,12 @@ TEST_CASE("Recovery with a record takes the best log and raises the term",
     CHECK(leader(in) == "a");
   }
   SECTION("a node that is held back stays so, unless it is chosen") {
-    in.held_back = "c";
+    in.held_back = {"c"};
     CHECK(start_from(in).hold_back == Nodes{"c"});
-    in.held_back = "b";
+    CHECK(start_from(in).not_emptied == Nodes{"c"});
+    in.held_back = {"b"};
     CHECK(start_from(in).hold_back.empty());
+    CHECK(start_from(in).not_emptied == Nodes{"b"});
   }
 }
 
@@ -305,7 +317,7 @@ TEST_CASE("Recovery is refused while an input is missing or wrong",
   CHECK(why([](auto&, auto& gone) { gone.other = Nodes{"a", "b", "c", "c"}; }) ==
         Why::Invalid);
   CHECK(why([](auto& in, auto&) { in.lost = {"a"}; }) == Why::Invalid);
-  CHECK(why([](auto& in, auto&) { in.held_back = "d"; }) == Why::Invalid);
+  CHECK(why([](auto& in, auto&) { in.held_back = {"d"}; }) == Why::Invalid);
   CHECK(why([](auto& in, auto&) { in.cannot_lead = {"d"}; }) == Why::Invalid);
   CHECK(why([](auto& in, auto&) { in.accept_loss = "d"; }) == Why::Invalid);
   CHECK(why([](auto& in, auto&) {
@@ -320,7 +332,7 @@ TEST_CASE("Recovery is refused while an input is missing or wrong",
   CHECK(refused(in) == Why::Missing);
   auto last = record();
   last.term = std::numeric_limits<std::uint64_t>::max();
-  in.held_back = "";
+  in.held_back.emplace();
   in.record = last;
   CHECK(refused(in) == Why::Invalid);
 }
@@ -331,14 +343,14 @@ TEST_CASE("Recovery takes an equal log of a node that would be held back",
   r.members = {"a", "b"};
   auto in = with_record({{"a", {9, {kM1}}}, {"b", {9, {kM1}}}});
   in.record = r;
-  in.held_back = "b";
+  in.held_back = {"b"};
   CHECK(leader(in) == "b");
   CHECK(start_from(in).hold_back.empty());
 
   const Log same{9, {kM1}};
   in = without_record({{"a", same}, {"b", same}, {"c", same}}, three(), {"a", "b"});
   CHECK(leader(in) == "c");
-  in.held_back = "b";
+  in.held_back = {"b"};
   CHECK(start_from(in).hold_back.size() == 1);
 }
 
@@ -358,10 +370,16 @@ TEST_CASE("Recovery is refused if the nodes that may start cannot commit",
   // b and c are held back: one from before, and one because it is on one list.
   auto in = without_record(
       {{"a", {9, {kM1}}}, {"b", {7, {kM1}}}, {"c", {7, {kM1}}}}, three(), {"a", "b"});
-  in.held_back = "b";
+  in.held_back = {"b"};
   CHECK(refused(in) == Why::CannotCommit);
   in.cannot_lead = {"a"};
   CHECK(!refused(in));
+  CHECK(start_from(in).not_emptied == Nodes{"b", "c"});
+  // A lost node starts empty, and can make the majority.
+  in.cannot_lead.clear();
+  in.logs.erase("c");
+  in.lost = {"c"};
+  CHECK(start_from(in).hold_back == Nodes{"b"});
 }
 
 // ---------------------------------------------------------------------------
@@ -402,7 +420,7 @@ public:
     const auto lose = pick(4) == 0 ? pick(record_.members.size() + 1) : pick(2);
     for (std::size_t i = 0; i < lose; ++i) logs_.erase(any(known()));
     if (pick(2) == 0) gone_ = true;
-    std::string held;
+    std::set<std::string> held;
     std::set<std::string> cannot_lead;
     for (;;) {
       RecoveryInput in;
@@ -442,7 +460,7 @@ public:
         return false;
       }
       if (const auto* start = std::get_if<StartNodes>(&decision)) {
-        if (!start->empty_first.empty()) logs_.erase(start->empty_first);
+        for (const auto& node : start->empty_first) logs_.erase(node);
         return true;
       }
 
@@ -457,9 +475,7 @@ public:
       highest_term_ = record_.term;
       if (gone_) lists_ = {record_.members, {}};
       gone_ = false;
-      held = from.hold_back.empty() ? held : from.hold_back.front();
-      if (held == record_.leader && from.on_one_list != held) held.clear();
-      if (from.on_one_list == record_.leader) held = record_.leader;
+      held = {from.not_emptied.begin(), from.not_emptied.end()};
       const auto hold = from.hold_back;
 
       // The leader may fail at any point before its marker is committed.

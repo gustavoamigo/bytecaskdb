@@ -1735,7 +1735,9 @@ alone:
     lists has that node, that list is written;
   - unless `--held-back <id>` or `--held-back none` says which node an earlier
     recovery that was not finished held back, or chose while it was on only one
-    list, and did not empty yet;
+    list, and did not empty yet. There can be several, each with its own
+    `--held-back`, and the command says which to name if it has to be run again. A
+    lost one is not held back, since it starts with an empty directory;
   - if the record is gone and a list, `first_term` or `first_node_number` is not
     given. It cannot tell whether the values are high enough;
   - if the members that are not held back are no majority. The chosen leader's

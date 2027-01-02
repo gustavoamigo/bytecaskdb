@@ -68,7 +68,7 @@ public:
   auto swap(const std::string& version, const TermRecord& next,
             std::chrono::milliseconds timeout) -> Swapped override {
     const auto answer = MemoryTermStore::swap(version, next, timeout);
-    return ++swaps_ % 3 == 0 ? Swapped::Unknown : answer;
+    return ++swaps_ % 2 == 0 ? Swapped::Unknown : answer;
   }
 
 private:
@@ -76,12 +76,13 @@ private:
   std::atomic<int> swaps_{0};
 };
 
-class OftenAwayUnderTest : public StoreUnderTest {
+// Cannot make a store fail when it is told to.
+class WithoutHooks : public StoreUnderTest {
 public:
   auto client() -> std::shared_ptr<TermStore> override { return store_; }
 
 private:
-  std::shared_ptr<OftenAway> store_ = std::make_shared<OftenAway>();
+  std::shared_ptr<MemoryTermStore> store_ = std::make_shared<MemoryTermStore>();
 };
 
 template <typename Store>
@@ -212,7 +213,15 @@ TEST_CASE("The TermStore in memory passes the conformance checks",
 TEST_CASE("A TermStore that is often without an answer passes the conformance checks",
           "[cluster][term_store]") {
   const auto report =
-      check_term_store([] { return std::make_unique<OftenAwayUnderTest>(); });
+      check_term_store([] { return std::make_unique<InMemory<OftenAway>>(); });
+  CHECK(report.failures == std::vector<std::string>{});
+  CHECK(report.skipped.empty());
+}
+
+TEST_CASE("The TermStore conformance checks report what they skipped",
+          "[cluster][term_store]") {
+  const auto report =
+      check_term_store([] { return std::make_unique<WithoutHooks>(); });
   CHECK(report.failures == std::vector<std::string>{});
   CHECK(report.skipped.size() == 3);
 }

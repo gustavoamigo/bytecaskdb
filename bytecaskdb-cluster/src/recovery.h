@@ -45,18 +45,18 @@ struct RecoveryInput {
   std::map<std::string, Log> logs;    // node id -> its report
   std::set<std::string> lost;         // --lost, and a report of no database
   std::set<std::string> cannot_lead;  // opens, but cannot be started as leader
-  // The node that an unfinished recovery held back, or chose while it was on only
-  // one of the two lists, and did not empty yet. An empty string: none.
+  // The nodes that an unfinished recovery held back, or chose while they were on
+  // only one of the two lists, and did not empty yet: its StartFrom::not_emptied.
   // nullopt: the operator has not said, and recovery is refused.
-  std::optional<std::string> held_back;
+  std::optional<std::set<std::string>> held_back;
   // The log to take if the rules do not decide, whatever is lost by it.
   std::optional<std::string> accept_loss;
 };
 
 // Nothing is lost and no record is written. The nodes and the controllers can be
-// started, once the directory of `empty_first` is emptied, unless it is "".
+// started, once the directories of `empty_first` are emptied.
 struct StartNodes {
-  std::string empty_first;
+  std::vector<std::string> empty_first;
 };
 
 // Write `next`, and start `next.leader`. Start the other members but those of
@@ -65,6 +65,9 @@ struct StartNodes {
 struct StartFrom {
   TermRecord next;
   std::vector<std::string> hold_back;
+  // `hold_back`, and the leader if it was held back or is on only one list. To be
+  // logged: held_back, if recovery has to begin again before the controllers run.
+  std::vector<std::string> not_emptied;
   // The node that is on only one of the two lists, to be logged. Empty if none.
   std::string on_one_list;
   bool accepted_loss{false};  // the rules did not decide: accept_loss did

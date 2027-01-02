@@ -190,7 +190,7 @@ public:
     if (store_->lose_next_answer()) {
       expect(a_->swap(at, in_term(2), kTimeout) == Swapped::Unknown,
              "a swap without an answer returns Unknown");
-      expect(a_->swap(at, in_term(2), kTimeout) == Swapped::No,
+      expect(answer(*a_, at, in_term(2)) == Swapped::No,
              "a swap that was carried out is refused the second time");
       expect(read(*b_).record.term == 2, "a swap that was carried out is there");
     } else {
@@ -200,7 +200,7 @@ public:
     if (store_->lose_next_request()) {
       expect(a_->swap(at, in_term(3), kTimeout) == Swapped::Unknown,
              "a swap that did not arrive returns Unknown");
-      expect(a_->swap(at, in_term(3), kTimeout) == Swapped::Yes,
+      expect(swap(*a_, at, in_term(3)) == Swapped::Yes,
              "a swap that was not carried out is taken the second time");
       expect(read(*b_).record.term == 3, "the repeated swap is there");
     } else {
@@ -226,18 +226,24 @@ private:
     return {};
   }
 
-  // Settles an Unknown, and returns what the swap has done.
-  auto swap(TermStore& client, const std::string& version, const TermRecord& next)
-      -> Swapped {
+  // Sends the swap until it has an answer.
+  auto answer(TermStore& client, const std::string& version,
+              const TermRecord& next) -> Swapped {
     for (auto i = 0; i < kAttempts; ++i) {
-      const auto answer = client.swap(version, next, kTimeout);
-      if (answer == Swapped::Unknown) continue;
-      const bool earlier = answer == Swapped::No && i > 0;
-      return earlier && read(client).record == next ? Swapped::Yes : answer;
+      const auto got = client.swap(version, next, kTimeout);
+      if (got != Swapped::Unknown) return got;
     }
     expect(false, "a swap has an answer within " + std::to_string(kAttempts) +
                       " attempts");
     return Swapped::Unknown;
+  }
+
+  // What the swap has done, also if it was an attempt without an answer. None of
+  // the checks expects No for a record that is there already.
+  auto swap(TermStore& client, const std::string& version, const TermRecord& next)
+      -> Swapped {
+    const auto got = answer(client, version, next);
+    return got == Swapped::No && read(client).record == next ? Swapped::Yes : got;
   }
 
   void put(TermStore& client, const TermRecord& record) {

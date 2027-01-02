@@ -83,15 +83,16 @@ auto lists_of(const RecoveryInput& input) -> Lists {
 void check_names(const RecoveryInput& input, const Lists& lists) {
   if (!input.held_back) {
     refuse(Why::Missing,
-           "say which node an unfinished recovery held back, or none");
+           "say which nodes an unfinished recovery held back, or none");
   }
   if (!lists.other.empty() &&
       difference(lists.members, lists.other).size() != 1) {
     refuse(Why::Invalid, "the two member lists do not differ by one node");
   }
-  const auto& held = *input.held_back;
-  if (!held.empty() && !lists.has(held)) {
-    refuse(Why::Invalid, held + " is held back, and on no member list");
+  for (const auto& held : *input.held_back) {
+    if (!lists.has(held)) {
+      refuse(Why::Invalid, held + " is held back, and on no member list");
+    }
   }
   for (const auto& [node, log] : input.logs) {
     if (input.lost.contains(node)) {
@@ -261,7 +262,7 @@ private:
 };
 
 auto choose(const RecoveryInput& input, const Lists& lists) -> std::string {
-  Nodes first{*input.held_back};
+  Nodes first{input.held_back->begin(), input.held_back->end()};
   if (const auto* record = std::get_if<TermRecord>(&input.record)) {
     const Choice members{input, lists.members, lists.members, first};
     if (const auto best = members.by_rank(*record)) return *best;
@@ -278,19 +279,22 @@ auto decide(const RecoveryInput& input) -> RecoveryDecision {
   const auto lists = lists_of(input);
   check_names(input, lists);
   const auto* record = std::get_if<TermRecord>(&input.record);
-  const auto& held = *input.held_back;
 
   // Also if the record is gone, and the log of one of them is not needed.
   const Choice members{input, lists.members, lists.members};
   if (record != nullptr) {
     const auto own = record->markers.find(record->term);
     if (own != record->markers.end() && members.committed(own->second)) {
-      const auto log = input.logs.find(held);
-      const bool holds =
-          log != input.logs.end() &&
-          std::ranges::find(log->second.markers, own->second) !=
-              log->second.markers.end();
-      return StartNodes{holds || !contains(lists.members, held) ? "" : held};
+      StartNodes out;
+      for (const auto& held : *input.held_back) {
+        const auto log = input.logs.find(held);
+        if (contains(lists.members, held) && log != input.logs.end() &&
+            std::ranges::find(log->second.markers, own->second) ==
+                log->second.markers.end()) {
+          out.empty_first.push_back(held);
+        }
+      }
+      return out;
     }
   }
 
@@ -323,11 +327,13 @@ auto decide(const RecoveryInput& input) -> RecoveryDecision {
       out.on_one_list = difference(lists.members, lists.other).front();
     }
   }
-  for (const auto& node : {held, out.on_one_list}) {
-    if (is_member(out.next, node) && node != leader &&
-        !contains(out.hold_back, node)) {
-      out.hold_back.push_back(node);
-    }
+  auto held = *input.held_back;
+  held.insert(out.on_one_list);
+  for (const auto& node : held) {
+    // One that is lost starts with an empty directory anyway.
+    if (!is_member(out.next, node) || input.lost.contains(node)) continue;
+    out.not_emptied.push_back(node);
+    if (node != leader) out.hold_back.push_back(node);
   }
   if (out.next.members.size() - out.hold_back.size() <
       majority(out.next.members)) {
