@@ -165,7 +165,7 @@ def run_regular(dataset_size: int) -> dict:
     # them here only adds wall-clock time to every showcase run.
     filt = _exclude_filter([
         "Recovery", "CasMT", "BoundedStaleness", "UUIDv4",
-        "PeriodicSync", "_Pread", "_Mmap",
+        "PeriodicSync", "_Pread", "_Mmap", "PlanBase", "RangeGuard", "Replicate",
     ])
     if filt is None:
         raise RuntimeError("All benchmarks were excluded — nothing to run.")

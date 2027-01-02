@@ -922,7 +922,8 @@ template <typename A, PlanBase Base, int Count, bool Insert>
 void BM_PlanBase(benchmark::State &state) {
   static auto keys = A::generate_keys(kDatasetSize);
   static auto val = make_value();
-  static auto db = A::open_populated("planbase", keys, val);
+  // Not static: these rows would hold eight databases open to the end.
+  auto db = A::open_populated("planbase", keys, val);
   bytecask::WriteOptions wo;
   wo.sync = false;
 
@@ -1028,10 +1029,11 @@ void BM_RangeGuard(benchmark::State &state) {
 // views die as it advances; Ingest is ingest alone. Both databases hold the
 // whole key set, and the puts overwrite it. Snaps asks ingest for a snapshot at
 // every unit boundary, as a follower does above the committed position; without,
-// it takes none. Dropping the previous slice's snapshots is not timed, but it
-// leaves the caches cold for the read after it, so Read rows take none.
+// it takes none. Drop is destroying those snapshots, oldest first, as the
+// committed position passes them. It leaves the caches cold for the next
+// slice's read, so Read rows take no snapshots.
 
-enum class Stage { Read, Ingest };
+enum class Stage { Read, Ingest, Drop };
 
 // One slice, copied out of a ChangeBatch.
 class OwnedSlice {
@@ -1088,7 +1090,7 @@ void read_slice(const bytecask::DB &leader, std::uint64_t position,
 
 template <typename A, Stage Timed, int UnitOps, int Units, bool Snaps>
 void BM_Replicate(benchmark::State &state) {
-  static_assert(Timed == Stage::Ingest || !Snaps);
+  static_assert(Snaps ? Timed != Stage::Read : Timed != Stage::Drop);
   static auto keys = A::generate_keys(kDatasetSize);
   static auto val = make_value();
   auto leader = A::open_populated("leader", keys, val);
@@ -1119,7 +1121,6 @@ void BM_Replicate(benchmark::State &state) {
         unit.put(bc_key(keys[idx++ * kKeyStride % keys.size()]), bc_val(val));
       (void)leader.engine.apply_batch(wo, std::move(unit));
     }
-    snaps.clear();
 
     const auto t0 = std::chrono::high_resolution_clock::now();
     read_slice(leader.engine, follower.durable_sequence(),
@@ -1135,7 +1136,15 @@ void BM_Replicate(benchmark::State &state) {
       state.SkipWithError("the follower did not take the whole slice");
       break;
     }
-    const auto elapsed = Timed == Stage::Read ? t1 - t0 : t3 - t2;
+    const auto t4 = std::chrono::high_resolution_clock::now();
+    for (auto &s : snaps) {
+      const auto dropped = std::move(s);
+    }
+    const auto t5 = std::chrono::high_resolution_clock::now();
+    snaps.clear();
+    const auto elapsed = Timed == Stage::Read     ? t1 - t0
+                         : Timed == Stage::Ingest ? t3 - t2
+                                                  : t5 - t4;
     const auto ns = static_cast<double>(
         std::chrono::duration_cast<std::chrono::nanoseconds>(elapsed).count());
     state.SetIterationTime(ns / 1e9);
@@ -1784,14 +1793,15 @@ BENCHMARK(BM_RangeGuard<Bc, 40000, false>) ->Name("ByteCaskDB/RangeGuard/Commit/
 BENCHMARK(BM_RangeGuard<Bc, 1, true>)      ->Name("ByteCaskDB/RangeGuard/Conflict/1")->UseManualTime();
 BENCHMARK(BM_RangeGuard<Bc, 10, true>)     ->Name("ByteCaskDB/RangeGuard/Conflict/10")->UseManualTime();
 BENCHMARK(BM_RangeGuard<Bc, 40000, true>)  ->Name("ByteCaskDB/RangeGuard/Conflict/40000")->UseManualTime();
-BENCHMARK(BM_PlanBase<Bc, PlanBase::Snapshot, 1, false>)->Name("ByteCaskDB/PlanBase/Update/Snapshot/1")->UseManualTime();
-BENCHMARK(BM_PlanBase<Bc, PlanBase::ReadPoint, 1, false>)->Name("ByteCaskDB/PlanBase/Update/ReadPoint/1")->UseManualTime();
-BENCHMARK(BM_PlanBase<Bc, PlanBase::Snapshot, 100, false>)->Name("ByteCaskDB/PlanBase/Update/Snapshot/100")->UseManualTime();
-BENCHMARK(BM_PlanBase<Bc, PlanBase::ReadPoint, 100, false>)->Name("ByteCaskDB/PlanBase/Update/ReadPoint/100")->UseManualTime();
-BENCHMARK(BM_PlanBase<Bc, PlanBase::Snapshot, 1, true>)->Name("ByteCaskDB/PlanBase/Insert/Snapshot/1")->UseManualTime();
-BENCHMARK(BM_PlanBase<Bc, PlanBase::ReadPoint, 1, true>)->Name("ByteCaskDB/PlanBase/Insert/ReadPoint/1")->UseManualTime();
-BENCHMARK(BM_PlanBase<Bc, PlanBase::Snapshot, 100, true>)->Name("ByteCaskDB/PlanBase/Insert/Snapshot/100")->UseManualTime();
-BENCHMARK(BM_PlanBase<Bc, PlanBase::ReadPoint, 100, true>)->Name("ByteCaskDB/PlanBase/Insert/ReadPoint/100")->UseManualTime();
+// Fixed iteration counts, so both bases do the same work on a fresh database.
+BENCHMARK(BM_PlanBase<Bc, PlanBase::Snapshot, 1, false>)->Name("ByteCaskDB/PlanBase/Update/Snapshot/1")->UseManualTime()->Iterations(100000);
+BENCHMARK(BM_PlanBase<Bc, PlanBase::ReadPoint, 1, false>)->Name("ByteCaskDB/PlanBase/Update/ReadPoint/1")->UseManualTime()->Iterations(100000);
+BENCHMARK(BM_PlanBase<Bc, PlanBase::Snapshot, 100, false>)->Name("ByteCaskDB/PlanBase/Update/Snapshot/100")->UseManualTime()->Iterations(2500);
+BENCHMARK(BM_PlanBase<Bc, PlanBase::ReadPoint, 100, false>)->Name("ByteCaskDB/PlanBase/Update/ReadPoint/100")->UseManualTime()->Iterations(2500);
+BENCHMARK(BM_PlanBase<Bc, PlanBase::Snapshot, 1, true>)->Name("ByteCaskDB/PlanBase/Insert/Snapshot/1")->UseManualTime()->Iterations(100000);
+BENCHMARK(BM_PlanBase<Bc, PlanBase::ReadPoint, 1, true>)->Name("ByteCaskDB/PlanBase/Insert/ReadPoint/1")->UseManualTime()->Iterations(100000);
+BENCHMARK(BM_PlanBase<Bc, PlanBase::Snapshot, 100, true>)->Name("ByteCaskDB/PlanBase/Insert/Snapshot/100")->UseManualTime()->Iterations(2500);
+BENCHMARK(BM_PlanBase<Bc, PlanBase::ReadPoint, 100, true>)->Name("ByteCaskDB/PlanBase/Insert/ReadPoint/100")->UseManualTime()->Iterations(2500);
 BENCHMARK(BM_RangeGuard<Bc, 1, false, PlanBase::ReadPoint>)->Name("ByteCaskDB/RangeGuard/ReadPoint/1")->UseManualTime();
 BENCHMARK(BM_RangeGuard<Bc, 10, false, PlanBase::ReadPoint>)->Name("ByteCaskDB/RangeGuard/ReadPoint/10")->UseManualTime();
 BENCHMARK(BM_RangeGuard<Bc, 40000, false, PlanBase::ReadPoint>)->Name("ByteCaskDB/RangeGuard/ReadPoint/40000")->UseManualTime();
@@ -1810,6 +1820,11 @@ BENCHMARK(BM_Replicate<Bc, Stage::Ingest, 10, 100, true>)->Name("ByteCaskDB/Repl
 BENCHMARK(BM_Replicate<Bc, Stage::Ingest, 1, 1000, true>)->Name("ByteCaskDB/Replicate/Ingest/Snaps/1000x1")->UseManualTime()->Iterations(200);
 BENCHMARK(BM_Replicate<Bc, Stage::Ingest, 1, 1000, false>)->Name("ByteCaskDB/Replicate/Ingest/NoSnaps/1000x1")->UseManualTime()->Iterations(200);
 BENCHMARK(BM_Replicate<Bc, Stage::Ingest, 1, 10000, false>)->Name("ByteCaskDB/Replicate/Ingest/NoSnaps/10000x1")->UseManualTime()->Iterations(30);
+BENCHMARK(BM_Replicate<Bc, Stage::Drop, 1, 1, true>)->Name("ByteCaskDB/Replicate/Drop/1x1")->UseManualTime()->Iterations(1000);
+BENCHMARK(BM_Replicate<Bc, Stage::Drop, 1, 10, true>)->Name("ByteCaskDB/Replicate/Drop/10x1")->UseManualTime()->Iterations(1000);
+BENCHMARK(BM_Replicate<Bc, Stage::Drop, 1, 100, true>)->Name("ByteCaskDB/Replicate/Drop/100x1")->UseManualTime()->Iterations(500);
+BENCHMARK(BM_Replicate<Bc, Stage::Drop, 10, 100, true>)->Name("ByteCaskDB/Replicate/Drop/100x10")->UseManualTime()->Iterations(200);
+BENCHMARK(BM_Replicate<Bc, Stage::Drop, 1, 1000, true>)->Name("ByteCaskDB/Replicate/Drop/1000x1")->UseManualTime()->Iterations(200);
 BENCH(BM_MixedBatch<Bc, true>)      ->Name("ByteCaskDB/MixedBatch/Sync");
 
 // --- mmap read path, the bar for the pool's hit path ---
