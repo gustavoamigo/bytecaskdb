@@ -372,6 +372,42 @@ TEST_CASE("Cluster wire: a field of a later release is passed over") {
         reply);
 }
 
+TEST_CASE("Cluster wire: a field of a later release in any request or reply is passed over") {
+  const auto later = field(14, view("new"));
+  // The message with `later` at the end of its body; none if the body is no
+  // message but a number.
+  const auto extended = [&](const Bytes& message) -> std::optional<Bytes> {
+    Bytes out{covered(message).begin(), covered(message).end()};
+    // The term takes two bytes, the tag of the body one and its length one.
+    REQUIRE(out.size() >= 4);
+    REQUIRE(out[0] == std::byte{8});
+    if ((out[2] & std::byte{7}) != std::byte{2}) return std::nullopt;
+    REQUIRE(std::to_integer<std::size_t>(out[3]) == out.size() - 4);
+    REQUIRE(out.size() - 4 + later.size() < 128);
+    out[3] = static_cast<std::byte>(out.size() - 4 + later.size());
+    return sealed(out + later);
+  };
+  for (const auto& request : sample_requests()) {
+    const RequestMessage message{3, request};
+    const auto with_later = extended(encode(message));
+    REQUIRE(with_later);
+    CHECK(decode_request(*with_later) == message);
+  }
+  for_each_reply([&]<typename R>(const ReplyMessage<R>& reply) {
+    const auto with_later = extended(encode(reply));
+    CHECK(with_later.has_value() == !std::holds_alternative<Refusal>(reply.body));
+    if (with_later) CHECK(read_reply<R>(*with_later) == reply);
+  });
+
+  // Inside a position and a marker, and in an accepted PULL.
+  const auto at = field(2, later) + later;
+  const auto pull = decode_request(sealed(field(4, field(1, at))));
+  CHECK(std::get<PullRequest>(pull.body) ==
+        PullRequest{.at = Position{0, ChangeMarker{0, 0}}});
+  const auto accepted = field(5, field(1, field(2, {}))) + later;
+  CHECK_NOTHROW(read_reply<PullRequest>(sealed(field(4, field(1, accepted)))));
+}
+
 TEST_CASE("Cluster wire: what a later release asks for is unsupported, not malformed") {
   const auto reason = [](BytesView body) {
     return rejected_as([&] { (void)decode_request(sealed(body)); });
@@ -389,7 +425,11 @@ TEST_CASE("Cluster wire: what a later release asks for is unsupported, not malfo
   // A PULL that says no position, and one without its marker.
   CHECK(reason(field(4, {})) == RejectReason::Malformed);
   CHECK(reason(field(4, field(1, {}))) == RejectReason::Malformed);
-  // Answers that name neither of their cases, or an accepted PULL no slice.
+  // Answers without their position, that name neither of their cases, or an
+  // accepted PULL no slice.
+  CHECK_THROWS_AS(decode_reply<CatchUpRequest>(sealed(field(9, {}))), WireError);
+  CHECK_THROWS_AS(decode_reply<RewindInfoRequest>(sealed(field(5, {}))),
+                  WireError);
   CHECK_THROWS_AS(decode_reply<OpenRequest>(sealed(field(6, {}))), WireError);
   CHECK_THROWS_AS(decode_reply<PullRequest>(sealed(field(4, {}))), WireError);
   CHECK_THROWS_AS(decode_reply<PullRequest>(sealed(field(4, field(1, {})))),
