@@ -2517,7 +2517,7 @@ chunk would go unexercised.
 **`fuzz_cluster_wire`** (`bytecaskdb-cluster/fuzz/`) — the messages between the
 nodes of a cluster, and a plan on its own. Its control byte picks which message
 to read the input as, and the input gets a checksum that fits. What is read has
-to be the same bytes when it is written again.
+to be the same message when it is written and read again.
 
 All four build with `-fsanitize=fuzzer,address` and run nightly
 (`fuzz-nightly.yml`), 30 minutes per target; PR CI does not build them, so

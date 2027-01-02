@@ -6,14 +6,15 @@
 //
 // Run, from the repository root: xmake run gen_cluster_fuzz_corpus
 
-#include "fuzz_input.h"
-#include "wire_samples.h"
-
 #include <algorithm>
 #include <filesystem>
 #include <fstream>
 #include <string>
 #include <variant>
+
+// Imports a module, so after the standard headers.
+#include "fuzz_input.h"
+#include "wire_samples.h"
 
 using namespace bytecask;
 using namespace bytecask::cluster::wire;
@@ -30,7 +31,7 @@ void write_seed(const std::string& name, std::size_t which, BytesView input) {
 
 // The fuzzer adds the checksum itself.
 auto unsealed(const Bytes& message) -> BytesView {
-  return BytesView{message}.first(message.size() - 4);
+  return BytesView{message}.first(message.size() - 5);
 }
 
 }  // namespace

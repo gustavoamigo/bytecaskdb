@@ -5,12 +5,14 @@
 
 #pragma once
 
-#include "wire.h"
+#include <bytecask_cluster.hpp>
 
 #include <optional>
 #include <span>
 #include <string_view>
 #include <vector>
+
+import bytecask.cluster.wire;
 
 namespace bytecask::cluster::wire::samples {
 

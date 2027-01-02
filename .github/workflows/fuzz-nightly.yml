@@ -37,7 +37,7 @@ jobs:
           dnf install -y \
             clang llvm llvm-devel lld \
             libcxx libcxx-devel \
-            xmake \
+            xmake cmake \
             python3-pip python3-devel \
             git ninja-build
           pip3 install nanobind pytest hypothesis
@@ -48,6 +48,7 @@ jobs:
           xmake f --toolchain=clang \
             --cxflags="-resource-dir=${RESOURCE_DIR}" \
             --sanitizer=fuzzer,address \
+            --cluster=${{ matrix.target == 'fuzz_cluster_wire' && 'y' || 'n' }} \
             -m debug -y
 
       - name: Generate seed corpus

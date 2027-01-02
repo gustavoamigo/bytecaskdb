@@ -4,17 +4,19 @@
 // The changes of the term record, one by one: who may make each, when, and what
 // it leaves alone. And how logs rank by it.
 
-#include "term_record.h"
+#include <bytecask_cluster.hpp>
 
 #include <catch2/catch_test_macros.hpp>
 
 #include <cstdint>
+#include <expected>
 #include <limits>
 #include <map>
 #include <stdexcept>
 #include <string>
-#include <variant>
 #include <vector>
+
+import bytecask.cluster.term_record;
 
 using namespace bytecask;
 using namespace bytecask::cluster;
@@ -24,8 +26,8 @@ namespace {
 auto three() -> std::vector<std::string> { return {"a", "b", "c"}; }
 
 auto changed(const NextRecord& next) -> TermRecord {
-  REQUIRE(std::holds_alternative<TermRecord>(next));
-  return std::get<TermRecord>(next);
+  REQUIRE(next);
+  return *next;
 }
 
 // Term 1, led by a, whose marker is registered.
@@ -102,12 +104,12 @@ TEST_CASE("Name sets the leader of the term that was promised",
   expected.leader = "b";
   CHECK(changed(name(r, 2, "b")) == expected);
 
-  CHECK(name(r, 1, "b") == NextRecord{NoChange::OtherTerm});
-  CHECK(name(raise(r), 2, "b") == NextRecord{NoChange::OtherTerm});
-  CHECK(name(r, 2, "d") == NextRecord{NoChange::NotMember});
-  CHECK(name(r, 2, "") == NextRecord{NoChange::NotMember});
-  CHECK(name(expected, 2, "b") == NextRecord{NoChange::Done});
-  CHECK(name(expected, 2, "c") == NextRecord{NoChange::OtherLeader});
+  CHECK(name(r, 1, "b") == std::unexpected{NoChange::OtherTerm});
+  CHECK(name(raise(r), 2, "b") == std::unexpected{NoChange::OtherTerm});
+  CHECK(name(r, 2, "d") == std::unexpected{NoChange::NotMember});
+  CHECK(name(r, 2, "") == std::unexpected{NoChange::NotMember});
+  CHECK(name(expected, 2, "b") == std::unexpected{NoChange::Done});
+  CHECK(name(expected, 2, "c") == std::unexpected{NoChange::OtherLeader});
 }
 
 TEST_CASE("Register gives a term one marker", "[cluster][term_record]") {
@@ -115,31 +117,31 @@ TEST_CASE("Register gives a term one marker", "[cluster][term_record]") {
   auto expected = r;
   expected.markers[2] = {9, 22};
   CHECK(changed(register_marker(r, 2, "b", {9, 22})) == expected);
-  CHECK(register_marker(expected, 2, "b", {9, 22}) == NextRecord{NoChange::Done});
+  CHECK(register_marker(expected, 2, "b", {9, 22}) == std::unexpected{NoChange::Done});
   // A named node that crashed after it registered, and wrote another marker.
   CHECK(register_marker(expected, 2, "b", {9, 23}) ==
-        NextRecord{NoChange::OtherMarker});
+        std::unexpected{NoChange::OtherMarker});
 }
 
 TEST_CASE("Only the leader of the record's term changes it",
           "[cluster][term_record]") {
   for (const auto& next : leader_changes(led(), 1, "b")) {
-    CHECK(next == NextRecord{NoChange::OtherLeader});
+    CHECK(next == std::unexpected{NoChange::OtherLeader});
   }
   for (const auto& next : leader_changes(raise(led()), 1, "a")) {
-    CHECK(next == NextRecord{NoChange::OtherTerm});
+    CHECK(next == std::unexpected{NoChange::OtherTerm});
   }
   for (const auto& next : leader_changes(raise(led()), 2, "")) {
-    CHECK(next == NextRecord{NoChange::OtherLeader});
+    CHECK(next == std::unexpected{NoChange::OtherLeader});
   }
 }
 
 TEST_CASE("A leader without a registered marker changes no member and prunes nothing",
           "[cluster][term_record]") {
   const auto r = changed(name(raise(led()), 2, "a"));
-  CHECK(add_member(r, 2, "a", "d") == NextRecord{NoChange::NotRegistered});
-  CHECK(remove_member(r, 2, "a", "b") == NextRecord{NoChange::NotRegistered});
-  CHECK(prune(r, 2, "a") == NextRecord{NoChange::NotRegistered});
+  CHECK(add_member(r, 2, "a", "d") == std::unexpected{NoChange::NotRegistered});
+  CHECK(remove_member(r, 2, "a", "b") == std::unexpected{NoChange::NotRegistered});
+  CHECK(prune(r, 2, "a") == std::unexpected{NoChange::NotRegistered});
 }
 
 TEST_CASE("add_member and remove_member keep every node number",
@@ -152,13 +154,13 @@ TEST_CASE("add_member and remove_member keep every node number",
   added.node_numbers["d"] = 4;
   added.next_node_number = 5;
   CHECK(changed(add_member(r, 1, "a", "d")) == added);
-  CHECK(add_member(added, 1, "a", "d") == NextRecord{NoChange::Done});
+  CHECK(add_member(added, 1, "a", "d") == std::unexpected{NoChange::Done});
 
   auto removed = added;
   removed.members = {"a", "c", "d"};
   removed.previous = added.members;
   CHECK(changed(remove_member(added, 1, "a", "b")) == removed);
-  CHECK(remove_member(removed, 1, "a", "b") == NextRecord{NoChange::Done});
+  CHECK(remove_member(removed, 1, "a", "b") == std::unexpected{NoChange::Done});
 
   // It gets its old number.
   auto back = removed;
@@ -176,7 +178,7 @@ TEST_CASE("add_member ends at node number 32,767", "[cluster][term_record]") {
   r.node_numbers["gone"] = 9;
   const auto last = changed(add_member(r, 1, "a", "d"));
   CHECK(last.node_numbers.at("d") == 32'767);
-  CHECK(add_member(last, 1, "a", "e") == NextRecord{NoChange::Exhausted});
+  CHECK(add_member(last, 1, "a", "e") == std::unexpected{NoChange::Exhausted});
   CHECK(is_member(changed(add_member(last, 1, "a", "gone")), "gone"));
 }
 
@@ -187,11 +189,11 @@ TEST_CASE("Prune keeps the newest 32 markers", "[cluster][term_record]") {
     if (term % 10 == 0) continue;  // a term whose leader never registered
     r = changed(register_marker(r, term, "a", {term, term * 11}));
     if (r.markers.size() <= 32) {
-      CHECK(prune(r, term, "a") == NextRecord{NoChange::Done});
+      CHECK(prune(r, term, "a") == std::unexpected{NoChange::Done});
     }
   }
   r = changed(name(raise(r), 41, "a"));
-  CHECK(prune(r, 41, "a") == NextRecord{NoChange::NotRegistered});
+  CHECK(prune(r, 41, "a") == std::unexpected{NoChange::NotRegistered});
   r = changed(register_marker(r, 41, "a", {41, 451}));
 
   REQUIRE(r.markers.size() == 37);
