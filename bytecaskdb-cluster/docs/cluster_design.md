@@ -493,8 +493,8 @@ engine skips a data file it cannot read and opens without its keys. The node
 would report a position without all the entries below it, or, if the file was the
 newest, a position below what it has acknowledged. It could then be counted for
 commits or named leader without them. With the option on, `Node::open()` throws
-on such a directory. The operator empties it, and the node copies as after a
-lost disk. With either setting the engine cuts a damaged tail of the newest
+on such a directory. The operator moves it away, and the node copies as after
+a lost disk. With either setting the engine cuts a damaged tail of the newest
 file: that a synced entry stays on its disk is an assumption.
 
 ## The term record
@@ -1633,8 +1633,8 @@ majority of the members still has its data. Recovery requires the operator:
    empty directory. Every other member keeps its directory until the node has
    rewound it, or replaced it with a copy from the chosen leader (*A node on an
    abandoned history*). Do not empty a member's directory by hand: it may hold
-   the only other copy of a commit. One that `Node::open()` refuses is a missing
-   log: move it away, do not delete it, and start the node with an empty one,
+   the only other copy of a commit. One whose data `Node::open()` cannot read is a
+   missing log: move it away, do not delete it, and start the node with an empty one,
    like a new machine.
    - **One node may have to be held back.** With the record gone, step 2 goes by
      two lists. Write down which node this is, also if it is chosen now and
